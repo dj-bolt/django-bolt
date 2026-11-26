@@ -99,7 +99,7 @@ They take the same arguments. Each decorator returns the handler with no change,
 | `summary` | `str \| None` | `None` | The OpenAPI summary. `None` uses the first line of the handler docstring. |
 | `description` | `str \| None` | `None` | The OpenAPI description. `None` uses the docstring after its first line. |
 | `response_class` | `type \| None` | `None` | A class for the response of a generator handler. Use `EventSourceResponse` for [Server-Sent Events](../topics/sse.md). |
-| `include_in_schema` | `bool \| None` | `None` | Show the route in the OpenAPI document. `None` uses the value of the view class, then the value of the `BoltAPI`. |
+| `include_in_schema` | `bool \| None` | `None` | Show the route in the OpenAPI document. `None` uses the value of the view class, then the router, then the value of the `BoltAPI`. |
 | `deprecated` | `bool` | `False` | Mark the operation as deprecated in the OpenAPI document. |
 
 **Errors**
@@ -172,9 +172,9 @@ A class decorator that registers an `APIView` subclass. Each method of the class
 | `guards` | `list \| None` | `None` | The guards. `None` uses the `guards` attribute of the class. |
 | `auth` | `list \| None` | `None` | The authentication backends. `None` uses the `auth` attribute of the class. |
 | `status_code` | `int \| None` | `None` | The default status. `None` uses the `status_code` attribute of the class. |
-| `validate_response` | `bool \| None` | `None` | `None` uses the class attribute, then the `BoltAPI`. |
+| `validate_response` | `bool \| None` | `None` | `None` uses the class attribute, then the router, then the `BoltAPI`. |
 | `tags` | `list[str] \| None` | `None` | The OpenAPI tags. |
-| `include_in_schema` | `bool \| None` | `None` | `None` uses the class attribute, then the `BoltAPI`. |
+| `include_in_schema` | `bool \| None` | `None` | `None` uses the class attribute, then the router, then the `BoltAPI`. |
 | `deprecated` | `bool` | `False` | Mark each operation as deprecated. |
 
 **Errors**
@@ -213,10 +213,10 @@ A method with the `@action` decorator is also a route.
 | `guards` | `list \| None` | `None` | The guards of each route. An `@action` that sets `guards` keeps its value. |
 | `auth` | `list \| None` | `None` | The authentication backends of each route. An `@action` that sets `auth` keeps its value. |
 | `status_code` | `int \| None` | `None` | The status of each route, in place of the defaults above. An `@action` that sets `status_code` keeps its value. |
-| `validate_response` | `bool \| None` | `None` | The response validation of each route. An `@action` that sets it keeps its value. |
+| `validate_response` | `bool \| None` | `None` | The response validation of each route. `None` uses the class attribute, then the router, then the `BoltAPI`. An `@action` that sets it keeps its value. |
 | `lookup_field` | `str` | `"pk"` | The name of the path parameter of a detail route. A value other than `"pk"` wins over the `lookup_field` attribute of the class. |
 | `tags` | `list[str] \| None` | `None` | The OpenAPI tags of each route. An `@action` that sets `tags` keeps its value. |
-| `include_in_schema` | `bool \| None` | `None` | `None` uses the class attribute, then the `BoltAPI`. |
+| `include_in_schema` | `bool \| None` | `None` | `None` uses the class attribute, then the router, then the `BoltAPI`. |
 | `deprecated` | `bool` | `False` | Mark each operation as deprecated, the `@action` routes included. |
 
 **Errors**
@@ -423,6 +423,7 @@ router.view(path, **options)
 ```
 
 Register an `APIView` subclass on the router. The options match `api.view()`.
+They include `include_in_schema` and `validate_response`.
 
 ```python
 from django_bolt import Router
@@ -445,6 +446,7 @@ router.viewset(path, **options)
 ```
 
 Register a `ViewSet` subclass on the router. The options match `api.viewset()`.
+They include `include_in_schema` and `validate_response`.
 
 ```python
 from django_bolt import Router, action
@@ -467,7 +469,9 @@ Router prefixes and middleware apply to these routes. Router auth and guards are
 Nested routers add their prefixes once.
 `@action` works with `router.viewset()`, and `router.view()` rejects `@action`.
 The router keeps the class. `api.include_router()` makes the routes, as `api.view()` and `api.viewset()` do, and checks the class and the options then.
-The `Router` constructor has no `include_in_schema` or `validate_response` defaults.
+`Router(include_in_schema=..., validate_response=...)` sets router defaults.
+The chain is `BoltAPI < parent router < child router < APIView < handler`.
+`None` inherits. A non-`None` value wins at the most specific layer.
 
 ### router.include_router()
 

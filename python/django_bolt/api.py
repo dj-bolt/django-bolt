@@ -1492,8 +1492,9 @@ class BoltAPI:
                     if method not in available_methods:
                         raise ValueError(f"View class {view_cls.__name__} does not implement method '{method}'")
 
-            # Class attribute is the middle layer: decorator kwarg > class > API.
-            merged_include_in_schema = _layer(include_in_schema, view_cls.include_in_schema)
+            # Class attribute is the base for custom actions. Each method can
+            # override it on the handler.
+            base_include_in_schema = _layer(include_in_schema, view_cls.include_in_schema)
 
             # Register each method
             for method in methods_to_register:
@@ -1501,6 +1502,13 @@ class BoltAPI:
 
                 # Create handler using as_view()
                 handler = view_cls.as_view(method)
+
+                # Handler overrides class. The decorator kwarg overrides both.
+                merged_include_in_schema = include_in_schema
+                if merged_include_in_schema is None:
+                    merged_include_in_schema = getattr(handler, "include_in_schema", None)
+                if merged_include_in_schema is None:
+                    merged_include_in_schema = view_cls.include_in_schema
 
                 # Merge guards: route-level overrides class-level
                 merged_guards = guards
@@ -1554,7 +1562,7 @@ class BoltAPI:
                 base_path=None,
                 lookup_field=None,
                 base_name=None,
-                include_in_schema=merged_include_in_schema,
+                include_in_schema=base_include_in_schema,
                 router_defaults=_router_defaults,
             )
 
@@ -1654,8 +1662,9 @@ class BoltAPI:
             # the class-name fallback are used verbatim.
             vs_base = name if name is not None else viewset_cls.__name__
 
-            # Class attribute is the middle layer: decorator kwarg > class > API.
-            merged_include_in_schema = _layer(include_in_schema, viewset_cls.include_in_schema)
+            # Class attribute is the base for custom actions. Standard CRUD
+            # actions can override it on the method itself.
+            base_include_in_schema = _layer(include_in_schema, viewset_cls.include_in_schema)
 
             # Define standard action mappings with HTTP-compliant status codes
             # Format: action_name: (method, path, default_status_code)
@@ -1737,6 +1746,15 @@ class BoltAPI:
                 if merged_validate_response is None and hasattr(handler, "__bolt_validate_response__"):
                     merged_validate_response = handler.__bolt_validate_response__
 
+                # Handler overrides class. The decorator kwarg overrides both.
+                merged_include_in_schema = include_in_schema
+                if merged_include_in_schema is None:
+                    merged_include_in_schema = getattr(action_method, "include_in_schema", None)
+                if merged_include_in_schema is None:
+                    merged_include_in_schema = getattr(handler, "include_in_schema", None)
+                if merged_include_in_schema is None:
+                    merged_include_in_schema = viewset_cls.include_in_schema
+
                 # Apply pagination decorator for list actions when  handler is not paginated and pagination class is configured
                 if (
                     action_name == "list"
@@ -1773,7 +1791,7 @@ class BoltAPI:
                 viewset_cls,
                 base_path=path,
                 lookup_field=actual_lookup_field,
-                include_in_schema=merged_include_in_schema,
+                include_in_schema=base_include_in_schema,
                 deprecated=deprecated,
                 base_name=vs_base,
                 base_name_explicit=name is not None,
@@ -1963,9 +1981,14 @@ class BoltAPI:
                     # Action-specific takes precedence if explicitly set
                     final_auth = attr.auth if attr.auth is not None else class_auth
                     final_guards = attr.guards if attr.guards is not None else class_guards
-                    final_validate_response = (
-                        attr.validate_response if attr.validate_response is not None else class_validate_response
-                    )
+                    final_validate_response = attr.validate_response
+                    if final_validate_response is None:
+                        final_validate_response = validate_response
+                    if final_validate_response is None:
+                        final_validate_response = class_validate_response
+                    final_include_in_schema = attr.include_in_schema
+                    if final_include_in_schema is None:
+                        final_include_in_schema = include_in_schema
 
                     # Derive the action's reverse name: base + suffix. Both an explicit
                     # @action(name=...) suffix and the function-name fallback are used
@@ -1989,7 +2012,7 @@ class BoltAPI:
                         tags=attr.tags if attr.tags is not None else tags,
                         summary=attr.summary,
                         description=attr.description,
-                        include_in_schema=include_in_schema,
+                        include_in_schema=final_include_in_schema,
                         deprecated=attr.deprecated or deprecated,
                     )
                     decorator(custom_action_handler)
@@ -2003,9 +2026,9 @@ class BoltAPI:
         when the registration, the class and the `@action` do not set them.
         """
         if router_defaults is not None:
-            for key in ("auth", "guards", "tags"):
+            for key in ("auth", "guards", "tags", "include_in_schema", "validate_response"):
                 if options[key] is None:
-                    options[key] = router_defaults[key]
+                    options[key] = router_defaults.get(key)
             options["_router_middleware"] = router_defaults["middleware"]
         return self._route_decorator(method, path, **options)
 
@@ -4612,6 +4635,8 @@ class BoltAPI:
                         "guards": route_guards,
                         "tags": route_tags,
                         "middleware": route_router_middleware,
+                        "include_in_schema": route_meta.pop("include_in_schema", None),
+                        "validate_response": route_meta.pop("validate_response", None),
                     },
                 )(handler)
                 continue
