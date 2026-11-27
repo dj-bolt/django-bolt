@@ -15,6 +15,7 @@ from django_bolt.cookies import make_delete_cookie
 from django_bolt.responses import HTML, File, FileResponse, PlainText, Redirect
 from django_bolt.serialization import (
     compile_response_handlers,
+    django_cookie_tuples,
     serialize_html_response,
     serialize_plaintext_response,
     serialize_redirect_response,
@@ -535,6 +536,21 @@ class TestResponseDeleteCookie:
 
 class TestSerializationWithCookies:
     """Tests for raw cookie tuples in ResponseMeta (Rust handles serialization)."""
+
+    @pytest.mark.parametrize(
+        ("max_age", "expected"),
+        [(0, 0), ("0", 0), (3600, 3600), ("", None), (None, None)],
+        ids=["int-zero", "str-zero", "nonzero", "empty", "absent"],
+    )
+    def test_django_cookie_tuples_preserves_max_age(self, max_age, expected):
+        """max-age=0 deletes a cookie, so it must not become None (no Max-Age)."""
+        response = HttpResponse()
+        response.cookies["pref"] = "x"
+        if max_age is not None:
+            response.cookies["pref"]["max-age"] = max_age
+        cookies = django_cookie_tuples(response)
+        assert cookies is not None
+        assert cookies[0][3] == expected
 
     def test_plaintext_serialization_includes_cookies(self):
         """Test that PlainText serialization includes raw cookie tuples for Rust."""

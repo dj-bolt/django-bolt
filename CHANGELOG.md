@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Django middleware can answer with a Bolt response** - A Django middleware hook or a `__call__` middleware that returned `Redirect`, `HTML`, `JSON`, `PlainText`, `Response`, `File`, `FileResponse` or `StreamingResponse` gave a 500. Bolt read the object as a Django response and raised `AttributeError: ... has no attribute 'items'`. Now Bolt converts the response before the next middleware runs. The status, headers, cookies, content type and body stay. A middleware can replace an error page with a redirect, also in async error formatter flows.
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.
