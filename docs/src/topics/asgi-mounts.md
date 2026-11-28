@@ -174,7 +174,7 @@ For an HTTP request, the scope has these values:
 | `path` | The path after the prefix, percent-decoded. `/status` gives `/`. |
 | `raw_path` | The request path as received, with the prefix and the `%XX` escapes |
 | `query_string` | The query string as bytes, without `?` |
-| `headers` | The request headers as a list of byte pairs |
+| `headers` | The request headers as a list of byte pairs, with each name as the client sent it. Django's `ASGIRequest` drops a name with `_` |
 
 `mount_django()` puts the prefix back in `path` before Django reads the scope.
 With `FORCE_SCRIPT_NAME`, `root_path` starts with the script name, and `reverse()` in the app gives the URLs of the project under the script name.
@@ -230,6 +230,7 @@ For a request to a mount:
 - The global CORS settings and compression apply.
 - The `auth`, guards, `@rate_limit`, `@cors` and the middleware of a Bolt route do not run.
 - `BOLT_MAX_UPLOAD_SIZE` applies to the body. A larger body gets `413`.
+- `BOLT_MAX_HEADER_SIZE` and the limit of 100 headers apply. A request over a limit gets `400`.
 - The app must send its response headers within `BOLT_ASGI_MOUNT_TIMEOUT` seconds. The default is 30. After that, the client gets `504`. The body can then take any time.
 - When the client leaves, the app gets `http.disconnect` from `receive()`. A later `send()` does nothing.
 

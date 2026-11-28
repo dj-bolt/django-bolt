@@ -33,8 +33,8 @@ use bolt_core::middleware;
 use bolt_core::middleware::auth::populate_auth_context;
 use bolt_core::request::{self, PyRequest};
 use bolt_core::request_pipeline::{
-    EMPTY_TYPES, build_validation_error_response, extract_cookie_header, extract_headers,
-    query_sequences, set_query_sequences, validate_and_cache_source,
+    EMPTY_TYPES, build_validation_error_response, check_header_limits, extract_cookie_header,
+    extract_headers, query_sequences, set_query_sequences, validate_and_cache_source,
     validate_and_cache_typed_params,
 };
 use bolt_core::response_builder;
@@ -1298,13 +1298,18 @@ async fn route_request(
     let is_async_handler = plan.is_some_and(|p| p.is_async());
     let runs_python_middleware = plan.is_some_and(|p| p.runs_python_middleware());
 
-    // Extract and validate headers
+    // Extract and validate headers. A route that reads no header still gets
+    // the header limits: one pass that builds no map. The cookie read below
+    // checks them for a route that reads cookies.
     let mut headers = if must_extract_headers {
         match extract_headers(&req, state.max_header_size) {
             Ok(h) => Some(h),
             Err(response) => return response,
         }
     } else {
+        if !needs_cookies && let Err(response) = check_header_limits(&req, state.max_header_size) {
+            return response;
+        }
         None
     };
 

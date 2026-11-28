@@ -146,6 +146,14 @@ def test_route_miss_404_reaches_the_formatter(recorded):
     assert (data["kind"], data["detail"], data["path"]) == ("not_found", "Not Found", "/nowhere")
 
 
+def test_invalid_host_400_reaches_the_formatter(recorded):
+    response = recorded.get("/conflict", headers={"Host": "user@example.com", "X-Probe": "p2"})
+    assert response.status_code == 400
+    data = response.json()
+    assert (data["kind"], data["detail"], data["probe"]) == ("bad_request", "Invalid Host header", "p2")
+    assert data["exception"] is None
+
+
 def test_path_coercion_422_gives_structured_errors(recorded):
     response = recorded.get("/items/not-a-uuid")
     assert response.status_code == 422

@@ -161,29 +161,6 @@ fn internal_error(reason: String) -> HttpResponse {
     })
 }
 
-/// The header limits of Python routes: at most 100 headers, and no value
-/// longer than `BOLT_MAX_HEADER_SIZE`. A Python route drops a value that is
-/// not ASCII, but a native route gets it, so the raw bytes count.
-#[expect(
-    clippy::result_large_err,
-    reason = "the error is the response to send, as for the request_pipeline helpers; the path is cold"
-)]
-fn check_header_limits(req: &HttpRequest, max_header_size: usize) -> Result<(), HttpResponse> {
-    const MAX_HEADERS: usize = 100;
-    // `HeaderMap::len` counts each value, so a repeated name counts each time.
-    if req.headers().len() > MAX_HEADERS {
-        return Err(responses::error_400_too_many_headers());
-    }
-    if req
-        .headers()
-        .iter()
-        .any(|(_, value)| value.len() > max_header_size)
-    {
-        return Err(responses::error_400_header_too_large(max_header_size));
-    }
-    Ok(())
-}
-
 /// Errors that Bolt makes (413, a bad header, 500 and 504) carry `ErrorInfo`
 /// for the error formatter. A response of the handler has none, so the
 /// formatter leaves it as it is.
@@ -194,7 +171,11 @@ pub async fn dispatch(
     path_params: Option<PathParams<'_>>,
     state: &AppState,
 ) -> HttpResponse {
-    if let Err(response) = check_header_limits(req, state.max_header_size) {
+    // A route that Python serves drops a value that is not ASCII, but a native
+    // route gets it. The limit counts the bytes of each value in both.
+    if let Err(response) =
+        bolt_core::request_pipeline::check_header_limits(req, state.max_header_size)
+    {
         return response;
     }
     if crate::handler::content_length_exceeds_limit(

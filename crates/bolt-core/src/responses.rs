@@ -19,6 +19,7 @@ pub static ERROR_BODY_404: &[u8] = br#"{"detail":"Not Found"}"#;
 pub static ERROR_BODY_405: &[u8] = br#"{"detail":"Method Not Allowed"}"#;
 pub static ERROR_BODY_501: &[u8] = br#"{"detail":"Not Implemented"}"#;
 pub static ERROR_BODY_400_HEADERS: &[u8] = br#"{"detail":"Too many headers"}"#;
+pub static ERROR_BODY_400_HOST: &[u8] = br#"{"detail":"Invalid Host header"}"#;
 pub static ERROR_BODY_413: &[u8] = br#"{"detail":"Payload too large"}"#;
 
 /// The rate limit error body for a `retry_after` of one second.
@@ -168,6 +169,18 @@ pub fn error_400_too_many_headers() -> HttpResponse {
         .body(ERROR_BODY_400_HEADERS);
     with_error_info(response, || {
         ErrorInfo::core("bad_request", "Too many headers")
+    })
+}
+
+/// A 400 for a `Host` value that is not `uri-host [ ":" port ]`.
+///
+/// RFC 9112, section 3.2: a server must answer 400 to an invalid `Host`.
+pub fn error_400_invalid_host() -> HttpResponse {
+    let response = HttpResponse::BadRequest()
+        .content_type("application/json")
+        .body(ERROR_BODY_400_HOST);
+    with_error_info(response, || {
+        ErrorInfo::core("bad_request", "Invalid Host header")
     })
 }
 
@@ -364,6 +377,11 @@ mod tests {
                 error_400_too_many_headers(),
                 "bad_request",
                 "Too many headers",
+            ),
+            (
+                error_400_invalid_host(),
+                "bad_request",
+                "Invalid Host header",
             ),
             (
                 error_400_header_too_large(8192),

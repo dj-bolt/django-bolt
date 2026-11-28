@@ -75,8 +75,11 @@ Bolt reads it when it registers each route.
 
 Default: `8192`. Type: `int`, 0 or more.
 
-The longest header value in bytes that a route reads. A longer value gets `400` with `{"detail":"Header value too large (max 8192 bytes)"}`.
+The longest header value in bytes. A longer value gets `400` with `{"detail":"Header value too large (max 8192 bytes)"}`.
 A request with more than 100 headers also gets `400`.
+The limits apply to each route and each ASGI mount, also when the handler reads no header.
+The length is in bytes, also for a value that is not ASCII.
+actix-http also refuses a request head over 128 KiB or with more than 96 headers. It gives `431`.
 
 ### DJANGO_BOLT_MAX_PARAM_LENGTH
 

@@ -10,6 +10,27 @@ use std::sync::{Arc, OnceLock};
 /// `django_bolt.auth.anonymous.new_anonymous_user`, imported on the first read of an unset `request.user`.
 static NEW_ANONYMOUS_USER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
+/// Give the `request.META` key of the header `name`. `name` must be lowercase.
+///
+/// META writes `-` as `_`, so `x_forwarded_for` and `x-forwarded-for` would
+/// get the same key. Then a client could replace the value of a header that a
+/// proxy sets. Thus a name with `_` gets no key, as in Django's runserver, its
+/// `ASGIRequest`, gunicorn and nginx.
+#[inline]
+pub fn meta_header_key(name: &str) -> Option<Cow<'static, str>> {
+    if name.contains('_') {
+        return None;
+    }
+    match name {
+        "content-type" => Some(Cow::Borrowed("CONTENT_TYPE")),
+        "content-length" => Some(Cow::Borrowed("CONTENT_LENGTH")),
+        _ => Some(Cow::Owned(format!(
+            "HTTP_{}",
+            name.to_uppercase().replace('-', "_")
+        ))),
+    }
+}
+
 /// Parse host:port from Actix's connection_info().host()
 /// Returns (hostname, port_string) - port defaults to "443" for HTTPS, else "80"
 #[inline]
@@ -435,14 +456,10 @@ impl PyRequest {
         // A typed header holds its converted value in `headers`, so META
         // reads the original strings when Rust kept them.
         let set_header = |name: &str, value: &str| -> PyResult<()> {
-            let meta_key = if name == "content-type" {
-                "CONTENT_TYPE".to_string()
-            } else if name == "content-length" {
-                "CONTENT_LENGTH".to_string()
-            } else {
-                format!("HTTP_{}", name.to_uppercase().replace('-', "_"))
-            };
-            meta.set_item(meta_key, value)
+            match meta_header_key(name) {
+                Some(meta_key) => meta.set_item(meta_key, value),
+                None => Ok(()),
+            }
         };
         if let Some(raw) = &self.raw_headers {
             for (name, value) in raw {
@@ -668,6 +685,65 @@ mod tests {
             "/myapp/items/1"
         );
         assert_eq!(client_path(Some("/a/b//"), "/".into()), "/a/b/");
+    }
+
+    /// The META keys of `lines`, as the META getter sets them: a later line
+    /// of a key replaces an earlier one.
+    fn meta_of<'a>(
+        lines: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> AHashMap<String, String> {
+        let mut meta = AHashMap::new();
+        for (name, value) in lines {
+            if let Some(key) = meta_header_key(name) {
+                meta.insert(key.into_owned(), value.to_owned());
+            }
+        }
+        meta
+    }
+
+    #[test]
+    fn a_header_name_with_an_underscore_has_no_meta_key() {
+        assert_eq!(meta_header_key("x_forwarded_for"), None);
+        assert_eq!(meta_header_key("content_length"), None);
+        assert_eq!(
+            meta_header_key("x-forwarded-for").as_deref(),
+            Some("HTTP_X_FORWARDED_FOR")
+        );
+        assert_eq!(
+            meta_header_key("content-type").as_deref(),
+            Some("CONTENT_TYPE")
+        );
+        // The first line or the last line: the proxy value stays.
+        for lines in [
+            [
+                ("x-forwarded-for", "10.0.0.1"),
+                ("x_forwarded_for", "6.6.6.6"),
+            ],
+            [
+                ("x_forwarded_for", "6.6.6.6"),
+                ("x-forwarded-for", "10.0.0.1"),
+            ],
+        ] {
+            assert_eq!(meta_of(lines)["HTTP_X_FORWARDED_FOR"], "10.0.0.1");
+        }
+    }
+
+    proptest::proptest! {
+        /// A name with `_` never changes the value of a META key: the META of
+        /// all lines is the META of the lines with no `_` in the name.
+        #[test]
+        fn a_name_with_an_underscore_never_changes_meta(
+            lines in proptest::collection::vec(("[a-c_-]{1,4}", "[a-z0-9]{0,3}"), 0..12),
+        ) {
+            let all = meta_of(lines.iter().map(|(n, v)| (n.as_str(), v.as_str())));
+            let hyphen_only = meta_of(
+                lines
+                    .iter()
+                    .filter(|(name, _)| !name.contains('_'))
+                    .map(|(n, v)| (n.as_str(), v.as_str())),
+            );
+            proptest::prop_assert_eq!(all, hyphen_only);
+        }
     }
 
     #[test]

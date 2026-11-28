@@ -417,6 +417,138 @@ pub fn header_str(value: &HeaderValue) -> Option<&str> {
     Some(unsafe { std::str::from_utf8_unchecked(bytes) })
 }
 
+/// The header limits of each request: at most 100 headers, and no value
+/// longer than `max_header_size` bytes. A route that reads no header calls
+/// this, so the limits apply to each route. It builds no map: one pass over
+/// the header map of actix compares lengths.
+#[inline]
+pub fn check_header_limits(req: &HttpRequest, max_header_size: usize) -> Result<(), HttpResponse> {
+    let mut count = 0;
+    for (_, value) in req.headers().iter() {
+        count += 1;
+        if count > MAX_HEADERS {
+            return Err(responses::error_400_too_many_headers());
+        }
+        if value.len() > max_header_size {
+            return Err(responses::error_400_header_too_large(max_header_size));
+        }
+    }
+    Ok(())
+}
+
+/// The most headers that a request can have.
+const MAX_HEADERS: usize = 100;
+
+/// Whether `value` is a valid `Host` field value: `uri-host [ ":" port ]`.
+///
+/// RFC 9110, section 7.2, and RFC 3986, section 3.2.2, give the grammar. A
+/// `uri-host` is a bracketed IPv6 address, an `IPvFuture` literal, or a
+/// `reg-name` (this includes an IPv4 address). The port has digits only, and
+/// it can be empty. Two rules are stricter than RFC 3986:
+///
+/// - An empty host is not valid. An `http` URI with an empty host is not
+///   valid (RFC 9110, section 4.2.1), and Bolt serves `http` URIs only.
+/// - A `,` is not valid. RFC 9110, section 5.3, joins two field lines of one
+///   name with `,`, so `a, b` is two `Host` lines. No DNS name has a `,`.
+///
+/// RFC 9112, section 3.2: a server must answer `400` to an invalid `Host`.
+pub fn is_valid_host(value: &[u8]) -> bool {
+    if let Some(literal) = value.strip_prefix(b"[") {
+        let Some(end) = literal.iter().position(|&byte| byte == b']') else {
+            return false;
+        };
+        return is_ip_literal(&literal[..end]) && is_port(&literal[end + 1..]);
+    }
+    // Most hosts are reg-name bytes up to the end or up to `:`. One pass
+    // finds the first other byte. A reg-name has no `:`, so it starts the port.
+    let end = value
+        .iter()
+        .position(|&byte| !REG_NAME[byte as usize])
+        .unwrap_or(value.len());
+    match value.get(end) {
+        None => end > 0,
+        Some(b':') => end > 0 && is_port(&value[end..]),
+        Some(b'%') => {
+            let colon = value
+                .iter()
+                .position(|&byte| byte == b':')
+                .unwrap_or(value.len());
+            is_reg_name(&value[..colon]) && is_port(&value[colon..])
+        }
+        Some(_) => false,
+    }
+}
+
+/// Whether `rest` is empty or `:` and digits: the optional port after a host.
+#[inline]
+fn is_port(rest: &[u8]) -> bool {
+    match rest {
+        [] => true,
+        [b':', digits @ ..] => digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+/// The bytes of a reg-name other than `%`: unreserved and sub-delims of
+/// RFC 3986, without `,`.
+const REG_NAME: [bool; 256] = {
+    let mut table = [false; 256];
+    let allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+;=";
+    let mut index = 0;
+    while index < allowed.len() {
+        table[allowed[index] as usize] = true;
+        index += 1;
+    }
+    table
+};
+
+/// Whether `host` is a non-empty reg-name: allowed bytes and `%` with two hex digits.
+#[inline]
+fn is_reg_name(host: &[u8]) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < host.len() {
+        let byte = host[index];
+        if byte == b'%' {
+            match host.get(index + 1..index + 3) {
+                Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                    index += 3;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        if !REG_NAME[byte as usize] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether `literal`, the text in the brackets, is an IPv6 address or an
+/// `IPvFuture` literal: `"v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )`.
+fn is_ip_literal(literal: &[u8]) -> bool {
+    if let Some(future) = literal
+        .strip_prefix(b"v")
+        .or_else(|| literal.strip_prefix(b"V"))
+    {
+        let Some(dot) = future.iter().position(|&byte| byte == b'.') else {
+            return false;
+        };
+        let (version, rest) = (&future[..dot], &future[dot + 1..]);
+        return !version.is_empty()
+            && version.iter().all(u8::is_ascii_hexdigit)
+            && !rest.is_empty()
+            && rest
+                .iter()
+                .all(|&byte| byte == b':' || byte == b',' || REG_NAME[byte as usize]);
+    }
+    std::str::from_utf8(literal).is_ok_and(|text| text.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
 /// Extract headers from request with validation
 /// OPTIMIZATION: HeaderName::as_str() already returns lowercase (http crate canonical form)
 /// so we skip the redundant to_ascii_lowercase() call (~50ns saved per header)
@@ -426,7 +558,6 @@ pub fn extract_headers(
     req: &HttpRequest,
     max_header_size: usize,
 ) -> Result<AHashMap<String, String>, HttpResponse> {
-    const MAX_HEADERS: usize = 100;
     let mut headers: AHashMap<String, String> = AHashMap::with_capacity(16);
     let mut header_count = 0;
 
@@ -435,10 +566,12 @@ pub fn extract_headers(
         if header_count > MAX_HEADERS {
             return Err(responses::error_400_too_many_headers());
         }
+        // The limit counts the bytes of each value, also of a value that is
+        // not ASCII and that the map does not get. See `check_header_limits`.
+        if value.len() > max_header_size {
+            return Err(responses::error_400_header_too_large(max_header_size));
+        }
         if let Some(v) = header_str(value) {
-            if v.len() > max_header_size {
-                return Err(responses::error_400_header_too_large(max_header_size));
-            }
             // HeaderName::as_str() returns lowercase already (http crate stores canonically)
             insert_header_line(&mut headers, name.as_str(), v);
         }
@@ -453,20 +586,20 @@ pub fn extract_cookie_header(
 ) -> Result<Option<Cow<'_, str>>, HttpResponse> {
     let mut cookie: Option<Cow<'_, str>> = None;
     for (index, (name, value)) in req.headers().iter().enumerate() {
-        if index >= 100 {
+        if index >= MAX_HEADERS {
             return Err(responses::error_400_too_many_headers());
         }
-        if let Some(value) = header_str(value) {
-            if value.len() > max_header_size {
-                return Err(responses::error_400_header_too_large(max_header_size));
-            }
-            if name == actix_web::http::header::COOKIE {
-                if let Some(joined) = cookie.as_mut() {
-                    joined.to_mut().push_str("; ");
-                    joined.to_mut().push_str(value);
-                } else {
-                    cookie = Some(Cow::Borrowed(value));
-                }
+        if value.len() > max_header_size {
+            return Err(responses::error_400_header_too_large(max_header_size));
+        }
+        if name == actix_web::http::header::COOKIE
+            && let Some(value) = header_str(value)
+        {
+            if let Some(joined) = cookie.as_mut() {
+                joined.to_mut().push_str("; ");
+                joined.to_mut().push_str(value);
+            } else {
+                cookie = Some(Cow::Borrowed(value));
             }
         }
     }
@@ -932,6 +1065,137 @@ mod tests {
                 request.append_header((format!("x-h{i}"), "v"))
             })
             .to_http_request()
+    }
+
+    #[test]
+    fn a_valid_host_passes() {
+        for host in [
+            "example.com",
+            "example.com:8080",
+            "EXAMPLE.com:",
+            "localhost",
+            "127.0.0.1:8000",
+            "my_service:8000",
+            "xn--bcher-kva.example",
+            "a-b.c~d",
+            "%41bc",
+            "!$&'()*+;=",
+            "[::1]",
+            "[::1]:443",
+            "[2001:db8::7]:80",
+            "[::ffff:192.0.2.1]",
+            "[v1.fe:80::1]",
+            "1",
+        ] {
+            assert!(is_valid_host(host.as_bytes()), "{host:?} must pass");
+        }
+    }
+
+    #[test]
+    fn an_invalid_host_fails() {
+        for host in [
+            "",
+            "user@example.com",
+            "example.com/path",
+            "example.com, other.example",
+            "example.com,other.example",
+            "example.com:80, other.example",
+            "example.com:8o",
+            "example.com:80:80",
+            "exa mple.com",
+            "example.com?x",
+            "example.com#x",
+            "exa\\mple.com",
+            "%4",
+            "%zz",
+            "[::1",
+            "::1",
+            "[::1]x",
+            "[::1]:8o",
+            "[]",
+            "[example.com]",
+            "[fe80::1%25eth0]",
+            "[v.x]",
+            "[v1.]",
+            ":80",
+            "\"example.com\"",
+            "<script>",
+        ] {
+            assert!(!is_valid_host(host.as_bytes()), "{host:?} must fail");
+        }
+    }
+
+    /// RFC 3986 `uri-host [ ":" port ]` with the two stricter rules of
+    /// `is_valid_host`, written as a regular expression.
+    fn host_grammar() -> regex::bytes::Regex {
+        let unreserved = r"A-Za-z0-9\-._~";
+        let sub_delims = r"!$&'()*+;="; // without ","
+        let reg_name = format!(r"(?:[{unreserved}{sub_delims}]|%[0-9A-Fa-f]{{2}})+");
+        let ip_future = format!(r"[vV][0-9A-Fa-f]+\.[{unreserved}{sub_delims},:]+");
+        let ip_literal = format!(r"\[(?:[0-9A-Fa-f:.]+|{ip_future})\]");
+        regex::bytes::Regex::new(&format!(r"\A(?:{reg_name}|{ip_literal})(?::[0-9]*)?\z")).unwrap()
+    }
+
+    proptest! {
+        /// The validator agrees with the grammar. An IPv6 literal must also
+        /// parse as an IPv6 address, which the expression cannot say.
+        #[test]
+        fn is_valid_host_follows_the_grammar(
+            value in prop::collection::vec(
+                prop_oneof![
+                    6 => prop::sample::select(b"az09.-_~%:[]v@/,; !=\"#?\\\t".to_vec()),
+                    1 => any::<u8>(),
+                ],
+                0..24,
+            ),
+        ) {
+            let grammar = host_grammar().is_match(&value);
+            let ipv6_ok = match value.iter().position(|&byte| byte == b']') {
+                Some(end) if value.first() == Some(&b'[') && !matches!(value.get(1), Some(b'v' | b'V')) => {
+                    std::str::from_utf8(&value[1..end])
+                        .is_ok_and(|text| text.parse::<std::net::Ipv6Addr>().is_ok())
+                }
+                _ => true,
+            };
+            prop_assert_eq!(is_valid_host(&value), grammar && ipv6_ok, "{:?}", String::from_utf8_lossy(&value));
+        }
+
+        /// Each valid reg-name with a port passes.
+        #[test]
+        fn a_reg_name_with_a_port_passes(
+            name in "[A-Za-z0-9._~!$&'()*+;=-]{1,40}",
+            port in proptest::option::of(0u32..100_000),
+        ) {
+            let host = match port {
+                Some(port) => format!("{name}:{port}"),
+                None => name,
+            };
+            prop_assert!(is_valid_host(host.as_bytes()), "{:?}", host);
+        }
+    }
+
+    #[test]
+    fn check_header_limits_counts_each_value_and_the_bytes_of_each_value() {
+        assert!(check_header_limits(&request_with_headers(100), 1024).is_ok());
+        let response = check_header_limits(&request_with_headers(101), 1024).unwrap_err();
+        assert_eq!(response.status(), 400);
+        let body = response.into_body().try_into_bytes().unwrap();
+        assert_eq!(&body[..], responses::ERROR_BODY_400_HEADERS);
+
+        // A value that is not ASCII counts by its bytes too.
+        let request = actix_web::test::TestRequest::default()
+            .append_header(("x-tag", HeaderValue::from_bytes(&[0xe9; 16]).unwrap()))
+            .to_http_request();
+        assert!(check_header_limits(&request, 16).is_ok());
+        let request = actix_web::test::TestRequest::default()
+            .append_header(("x-tag", HeaderValue::from_bytes(&[0xe9; 17]).unwrap()))
+            .to_http_request();
+        assert_eq!(check_header_limits(&request, 16).unwrap_err().status(), 400);
+        assert_eq!(extract_headers(&request, 16).unwrap_err().status(), 400);
+        assert_eq!(
+            extract_cookie_header(&request, 16).unwrap_err().status(),
+            400
+        );
     }
 
     #[test]

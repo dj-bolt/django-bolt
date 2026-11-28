@@ -1,7 +1,8 @@
 """App under test for requests that only a raw TCP client can send.
 
-TestClient cannot send HTTP/1.0, the target ``*``, or a method that Bolt does
-not route. ``/items`` reads the request body for each method. ``/ws`` is a
+TestClient cannot send HTTP/1.0, the target ``*``, a method that Bolt does
+not route, or a request with no Host or two. ``/items`` reads the request body
+for each method. ``/plain`` reads nothing of the request. ``/ws`` is a
 WebSocket route. The app at ``/mounted`` reads the body and sends back the method.
 """
 
@@ -15,6 +16,11 @@ api = BoltAPI()
 @api.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@api.get("/plain")
+def plain():
+    return {"ok": True}
 
 
 @api.get("/items")

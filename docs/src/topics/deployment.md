@@ -254,6 +254,9 @@ With `BOLT_TRUSTED_PROXIES = ["127.0.0.1"]`:
 Rate limits with `key="ip"` and the scheme of a mounted Django app, such as the admin, use the same values.
 Without this setting, all clients behind the proxy share one rate-limit bucket.
 
+`request.META` has no header with `_` in its name, as in Django's `runserver` and nginx.
+Thus a client cannot send `X_Forwarded_For` to replace the `X-Forwarded-For` of the proxy in `META`.
+
 You do not need Django's `SECURE_PROXY_SSL_HEADER`.
 That setting trusts the header from every peer. If you set it, make sure that the proxy replaces the header of the client, as `proxy_set_header` does.
 

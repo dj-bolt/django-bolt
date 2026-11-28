@@ -1,7 +1,8 @@
 """A real server answers requests that TestClient cannot send.
 
-TestClient sends no HTTP/1.0, no target ``*`` and no method outside the
-methods of Bolt. These tests send raw bytes to runbolt.
+TestClient sends no HTTP/1.0, no target ``*``, no method outside the
+methods of Bolt, and no request without a Host or with two. It also skips the
+parser of actix-http. These tests send raw bytes to runbolt.
 """
 
 from __future__ import annotations
@@ -126,3 +127,65 @@ def test_options_asterisk_and_501_do_not_run_the_middleware_of_the_api(make_serv
     assert b"x-tenant" not in asterisk[1]
     assert unknown[0] == b"HTTP/1.1 501 Not Implemented"
     assert b"x-tenant" not in unknown[1]
+
+
+@pytest.mark.parametrize(
+    ("head", "status"),
+    [
+        (b"GET /plain HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: localhost/path\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: localhost, other.example\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: \r\n", b"400"),
+        # actix-http refuses no Host and two Host lines in HTTP/1.1.
+        (b"GET /plain HTTP/1.1\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n", b"400"),
+        (b"GET /plain HTTP/1.0\r\n", b"200"),
+        (b"GET /plain HTTP/1.0\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: localhost:8000\r\n", b"200"),
+        (b"GET /plain HTTP/1.1\r\nHost: my_service\r\n", b"200"),
+        (b"GET /plain HTTP/1.1\r\nHost: [::1]:8000\r\n", b"200"),
+        # Absolute form: Bolt routes by the path of the target.
+        (b"GET http://other.example/plain HTTP/1.1\r\nHost: localhost\r\n", b"200"),
+        (b"GET http://other.example/plain HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /nowhere HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /mounted/x HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /ws HTTP/1.1\r\nHost: user@localhost\r\n" + _UPGRADE, b"400"),
+    ],
+)
+def test_the_server_answers_400_to_an_invalid_host(make_server_project, head, status):
+    """RFC 9112, section 3.2: a server must answer 400 to an HTTP/1.1 request
+    with no Host, with two, or with an invalid value. HTTP/1.0 needs no Host.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _send(server, head + b"Connection: close\r\n\r\n")
+    assert _split(reply)[0].split(b" ")[1] == status, reply[:300]
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        # BOLT_MAX_HEADER_SIZE (8192) applies to a route that reads no header.
+        (b"X-Big: %s\r\n" % (b"x" * 8193), b"400"),
+        (b"X-Big: %s\r\n" % (b"x" * 8192), b"200"),
+        # actix-http gives 431 to a request with more than 96 headers.
+        (b"".join(b"X-%d: 1\r\n" % index for index in range(100)), b"431"),
+    ],
+    ids=["over-the-limit", "at-the-limit", "over-the-count-of-actix"],
+)
+def test_the_header_limits_apply_to_a_route_that_reads_no_header(make_server_project, headers, status):
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _http11(server, b"GET", b"/plain", headers)
+    assert _split(reply)[0].split(b" ")[1] == status, reply[:300]
+
+
+def test_actix_http_gives_431_to_a_head_of_128_kib(make_server_project):
+    """actix-http reads at most 128 KiB of a head. The client sends exactly that
+    much with no end of the head, so the server has no unread bytes when it closes.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        start = b"GET /plain HTTP/1.1\r\nHost: %s\r\nX-Big: " % server.host.encode()
+        reply = _send(server, start + b"x" * (131_072 - len(start)))
+    assert _split(reply)[0] == b"HTTP/1.1 431 Request Header Fields Too Large", reply[:300]

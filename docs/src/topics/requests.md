@@ -303,6 +303,11 @@ curl localhost:8000/articles/export -H "X-Api-Key: secret" -H "X-Page-Size: abc"
 
 To read all the headers, use `request.headers`. It is a `dict` with lower-case names.
 
+`request.META` has each header as `HTTP_` and the name in upper case, with `_` for each `-`.
+`META` has no header with `_` in its name, as in Django's `runserver`, gunicorn and nginx.
+Otherwise `X_Forwarded_For` from a client could replace the `X-Forwarded-For` of a proxy.
+`request.headers` keeps such a header under its own name, so it cannot replace another header.
+
 A header that the request sends more than once gives its last line. Bolt does not split a value at a comma.
 Thus a sequence type, such as `list[str]`, gives a list of one item for a header, a cookie or a path parameter.
 The OpenAPI schema of such a parameter has `maxItems: 1`.
@@ -528,6 +533,12 @@ See [Authentication](authentication.md).
 
 `request.build_absolute_uri(location=None)`, `request.scheme` and `request.is_secure()` work as in Django.
 `build_absolute_uri()` checks the host against `ALLOWED_HOSTS`. A host that is not allowed gets a 400 response.
+
+Bolt checks the syntax of the `Host` header before each request, also on a route that does not read it.
+The value must be a host name, an IPv4 address or an IPv6 address in brackets, with an optional port.
+An invalid value gets `400` with `{"detail": "Invalid Host header"}` (RFC 9112, section 3.2).
+Examples are `user@example.com`, `example.com/path`, `a, b` and an empty value.
+A host name with `_`, such as `my_service`, passes. `ALLOWED_HOSTS` still applies to it.
 
 Bolt does not end TLS, so the scheme is `"https"` only when a trusted proxy says so.
 Set the proxies in [`BOLT_TRUSTED_PROXIES`](../ref/settings.md). Django's `SECURE_PROXY_SSL_HEADER` also applies.
