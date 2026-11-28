@@ -157,6 +157,25 @@ class TestJwks:
             signed_by_sig_key = make_token(KEY1_PRIV, "key-1")
             assert c.get("/enc", headers={"Authorization": f"Bearer {signed_by_sig_key}"}).status_code == 200
 
+    def test_a_key_with_key_ops_without_verify_does_not_verify_a_token(self):
+        """RFC 7517, section 4.3: a key with "key_ops": ["encrypt"] is not for signatures."""
+        encrypt_jwk = {k: v for k, v in KEY2_JWK.items() if k != "use"} | {"key_ops": ["encrypt"]}
+        api = BoltAPI()
+
+        @api.get(
+            "/key-ops",
+            auth=[JWTAuthentication(jwks={"keys": [KEY1_JWK, encrypt_jwk]}, algorithms=["RS256"])],
+            guards=[IsAuthenticated()],
+        )
+        async def route(request: dict):
+            return {"ok": True}
+
+        with TestClient(api) as c:
+            signed_by_encrypt_key = make_token(KEY2_PRIV, "key-2")
+            assert c.get("/key-ops", headers={"Authorization": f"Bearer {signed_by_encrypt_key}"}).status_code == 401
+            signed_by_sig_key = make_token(KEY1_PRIV, "key-1")
+            assert c.get("/key-ops", headers={"Authorization": f"Bearer {signed_by_sig_key}"}).status_code == 200
+
     def test_a_set_with_only_encryption_keys_fails_startup(self):
         api = BoltAPI()
 

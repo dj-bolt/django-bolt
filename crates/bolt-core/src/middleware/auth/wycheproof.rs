@@ -22,16 +22,6 @@ const EXPECTED_DEVIATIONS: &[(u32, &str)] = &[
     // rejects. With PS384 in the allowlist, Bolt accepts the token.
     (346, "JWK alg PS256, token alg PS384: the allowlist rejects"),
     (350, "JWK alg PS256, token alg PS384: the allowlist rejects"),
-    // Bolt gap. build_jwks_key_source skips a key whose "use" is not "sig",
-    // but it does not read "key_ops". A key with only "encrypt" verifies.
-    (
-        355,
-        "JWKS key with key_ops [\"encrypt\"] verifies an RS256 token",
-    ),
-    (
-        356,
-        "JWKS key with key_ops [\"encrypt\"] verifies an ES256 token",
-    ),
     // The vector does not apply. Its token is the same string as the valid
     // token of tcId 357, so it has no padding to reject.
     (367, "token is the same as valid tcId 357"),
