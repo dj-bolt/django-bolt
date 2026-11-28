@@ -775,18 +775,25 @@ def _stored_cookie(set_cookie_header: str) -> dict[str, object]:
     }
 
 
+def _one_dot_changes_the_rest(domain: str) -> bool:
+    """Whether the leading dot of Domain is followed by another dot or a space.
+
+    The cookie crate drops one leading dot when it writes Domain, and Django
+    keeps it. A browser then trims the rest of Bolt's value, but reads the
+    dot and the rest of Django's. See test_the_cookie_crate_drops_one_leading_dot.
+    """
+    return domain.startswith(".") and (domain[1:2] == "." or domain[1:2].isspace())
+
+
 ascii_attribute = st.text(alphabet=st.characters(min_codepoint=0, max_codepoint=127), max_size=20)
 cookie_specs = st.fixed_dictionaries(
     {},
     optional={
         "path": st.one_of(st.just("/"), st.just("/a b"), ascii_attribute),
-        # The cookie crate drops one leading dot of Domain when it writes the header, and
-        # Django keeps it. Thus a domain that starts with ".." differs: no host matches
-        # Django's cookie, and a browser ignores it. Bolt does not change this here.
         "domain": st.one_of(
             st.just("example.com"),
             st.just(".example.com"),
-            ascii_attribute.filter(lambda domain: not domain.startswith("..")),
+            ascii_attribute.filter(lambda domain: not _one_dot_changes_the_rest(domain)),
         ),
         "expires": st.one_of(st.just("Thu, 01 Jan 2099 00:00:00 GMT"), ascii_attribute),
         "max_age": st.integers(min_value=0, max_value=10**6),
@@ -827,6 +834,24 @@ def test_a_cookie_has_the_attributes_that_django_gives(client, spec):
         # Django also writes the matching Expires. Max-Age wins in a browser.
         expected["expiry"] = ("max-age", str(spec["max_age"]))
     assert _stored_cookie(response.headers["set-cookie"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("domain", "bolt", "django"),
+    [("..example.com", ".example.com", "..example.com"), (". example.com", " example.com", ". example.com")],
+)
+def test_the_cookie_crate_drops_one_leading_dot(client, domain, bolt, django):
+    """Bolt writes Domain without its first dot, and Django writes it as given.
+
+    A browser strips one dot (RFC 6265, section 5.2.3). Thus Bolt's cookie is
+    for example.com. Django's domain still starts with a dot or a space, so no
+    host matches it, and a browser ignores the cookie (section 5.3).
+    """
+    response = client.post("/set-cookie-attributes", json={"domain": domain})
+    assert f"Domain={bolt}" in response.headers["set-cookie"].split("; ")
+    django_response = HttpResponse()
+    django_response.set_cookie("k", "v", domain=domain, samesite="Lax")
+    assert f"Domain={django}" in django_response.cookies["k"].output(header="").strip().split("; ")
 
 
 @given(value=latin1_text, control=st.sampled_from(CONTROL_CHARACTERS), at=st.integers(min_value=0))
