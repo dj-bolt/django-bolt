@@ -233,6 +233,10 @@ async def preview(article: ArticleIn | None = None) -> dict:
     return {"has_article": article is not None}
 ```
 
+A JSON body can have up to 1000 levels of nested arrays and objects.
+A deeper body gets a 422 with the error type `json_invalid`, before the handler runs.
+The same limit applies to `WebSocket.receive_json()` and `Serializer.model_validate_json()`. They raise `msgspec.DecodeError`.
+
 ### Read a JSON object with no fixed fields
 
 A `dict` argument on a `POST`, `PUT` or `PATCH` route reads a JSON object:
