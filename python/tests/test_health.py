@@ -3,12 +3,14 @@
 import asyncio
 import concurrent.futures
 import time
+from enum import Enum
 
 import pytest
 from asgiref.sync import sync_to_async
 from django.contrib.auth.models import User
 from django.db import connection, connections
 from django.db.utils import OperationalError
+from openapi_spec_validator import validate
 
 from django_bolt import BoltAPI, concurrency
 from django_bolt.health import (
@@ -20,6 +22,7 @@ from django_bolt.health import (
     ready_handler,
     register_health_checks,
 )
+from django_bolt.openapi import OpenAPIConfig
 from django_bolt.testing import TestClient
 from tests.thread_pools import shutdown_closing_connections
 
@@ -71,6 +74,8 @@ class TestHealthCheck:
         assert "check2" in results["checks"]
         assert results["checks"]["check1"]["healthy"] is True
         assert results["checks"]["check2"]["healthy"] is True
+        assert results["checks"]["check1"]["message"] == "Check 1 OK"
+        assert results["checks"]["check2"]["message"] == "Check 2 OK"
 
     @pytest.mark.asyncio
     async def test_run_checks_one_unhealthy(self):
@@ -275,6 +280,55 @@ class TestHealthIntegration:
 class TestReadyEndpoint:
     """The /ready endpoint through HTTP (#911)."""
 
+    def test_string_enum_message_is_preserved(self):
+        class Message(str, Enum):  # noqa: UP042 - Test the legacy string enum behavior.
+            OK = "ok"
+
+        async def custom():
+            return 1, Message.OK
+
+        checks = HealthCheck()
+        checks.add_check(custom)
+        result = asyncio.run(checks.run_checks())
+        assert result["checks"]["custom"]["healthy"] is True
+        assert result["checks"]["custom"]["message"] is Message.OK
+
+        _health_check._checks.clear()
+        add_health_check(custom)
+        api = BoltAPI()
+        register_health_checks(api)
+        with TestClient(api) as client:
+            response = client.get("/ready")
+        assert response.status_code == 200
+        assert response.json()["checks"]["custom"] == {"healthy": True, "message": "ok"}
+
+    @pytest.mark.parametrize(
+        ("value", "status_code", "status", "expected"),
+        [
+            ((True, "ok"), 200, "healthy", {"healthy": True, "message": "ok"}),
+            ((1, "ok"), 200, "healthy", {"healthy": True, "message": "ok"}),
+            ((True, None), 200, "healthy", {"healthy": True, "message": "None"}),
+            ((True, 12), 200, "healthy", {"healthy": True, "message": "12"}),
+            ((True, {"ms": 3}), 200, "healthy", {"healthy": True, "message": "{'ms': 3}"}),
+            ((0, None), 503, "unhealthy", {"healthy": False, "message": "None"}),
+        ],
+    )
+    def test_ready_normalizes_custom_check_results(self, value, status_code, status, expected):
+        """The endpoint returns the declared types for custom check results."""
+        _health_check._checks.clear()
+
+        async def custom():
+            return value
+
+        add_health_check(custom)
+        api = BoltAPI()
+        register_health_checks(api)
+        with TestClient(api) as client:
+            response = client.get("/ready")
+
+        assert response.status_code == status_code
+        assert response.json() == {"status": status, "checks": {"custom": expected}}
+
     def test_ready_returns_503_when_a_check_fails(self):
         """A load balancer reads only the status code, so a failed check must give 503."""
         api = BoltAPI()
@@ -422,6 +476,49 @@ class TestHealthCheckScenarios:
 
         # Two 0.1s checks running concurrently should complete in ~0.1s
         assert elapsed < 0.15
+
+
+def _resolve_schema(spec, schema):
+    while "$ref" in schema:
+        name = schema["$ref"].rsplit("/", 1)[1]
+        schema = spec["components"]["schemas"][name]
+    return schema
+
+
+class TestHealthOpenAPI:
+    """Test the OpenAPI schemas of the health endpoints."""
+
+    def test_health_and_ready_response_schemas(self):
+        api = BoltAPI(openapi_config=OpenAPIConfig(title="Health", version="1"))
+        register_health_checks(api)
+        with TestClient(api) as client:
+            response = client.get("/docs/openapi.json")
+        assert response.status_code == 200
+        spec = response.json()
+        validate(spec)
+        response = spec["paths"]["/health"]["get"]["responses"]["200"]
+        schema = _resolve_schema(spec, response["content"]["application/json"]["schema"])
+
+        assert set(schema["properties"]) == {"status"}
+        assert schema["properties"]["status"]["enum"] == ["ok"]
+
+        components = spec["components"]["schemas"]
+        assert "HealthEndpointResponse" in components
+        assert "HealthCheckResult" in components
+        responses = spec["paths"]["/ready"]["get"]["responses"]
+        for code, status, name in (
+            ("200", "healthy", "HealthyReadinessResponse"),
+            ("503", "unhealthy", "UnhealthyReadinessResponse"),
+        ):
+            assert name in components
+            schema = _resolve_schema(spec, responses[code]["content"]["application/json"]["schema"])
+            assert set(schema["properties"]) == {"status", "checks"}
+            assert schema["properties"]["status"]["enum"] == [status]
+            checks = _resolve_schema(spec, schema["properties"]["checks"])
+            check = _resolve_schema(spec, checks["additionalProperties"])
+            assert set(check["properties"]) == {"healthy", "message"}
+            assert check["properties"]["healthy"]["type"] == "boolean"
+            assert check["properties"]["message"]["type"] == "string"
 
 
 if __name__ == "__main__":

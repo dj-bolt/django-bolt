@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Health check endpoints have typed OpenAPI response schemas** - `GET /health` documents the `ok` status. `GET /ready` documents `healthy` for HTTP 200 and `unhealthy` for HTTP 503. Each check result has a boolean `healthy` field and a string `message` field. Bolt converts health values with `bool()` and non-string messages with `str()`. Checks that return the documented types keep their values.
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

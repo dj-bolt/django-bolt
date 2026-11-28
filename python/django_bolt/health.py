@@ -5,12 +5,42 @@ Provides standard health check endpoints for monitoring and load balancers.
 
 import asyncio
 from collections.abc import Callable
-from typing import Any
+from typing import Literal, TypedDict
 
 from asgiref.sync import sync_to_async
 from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections
 
 from .responses import JSON
+
+
+class HealthEndpointResponse(TypedDict):
+    """Response body of the liveness endpoint."""
+
+    status: Literal["ok"]
+
+
+class HealthCheckResult(TypedDict):
+    """Result of one readiness check."""
+
+    healthy: bool
+    message: str
+
+
+class HealthyReadinessResponse(TypedDict):
+    """Response body when all readiness checks pass."""
+
+    status: Literal["healthy"]
+    checks: dict[str, HealthCheckResult]
+
+
+class UnhealthyReadinessResponse(TypedDict):
+    """Response body when a readiness check fails."""
+
+    status: Literal["unhealthy"]
+    checks: dict[str, HealthCheckResult]
+
+
+ReadinessResponse = HealthyReadinessResponse | UnhealthyReadinessResponse
 
 
 class HealthCheck:
@@ -27,7 +57,7 @@ class HealthCheck:
         """
         self._checks.append(check_func)
 
-    async def run_checks(self) -> dict[str, Any]:
+    async def run_checks(self) -> ReadinessResponse:
         """Run all configured health checks.
 
         Returns:
@@ -35,14 +65,14 @@ class HealthCheck:
         """
         return (await self._run())[1]
 
-    async def _run(self) -> tuple[bool, dict[str, Any]]:
+    async def _run(self) -> tuple[bool, ReadinessResponse]:
         # Give the aggregate result as a bool too, so a caller does not compare strings.
         results_list = await asyncio.gather(
             *(check() for check in self._checks),
             return_exceptions=True,
         )
 
-        results = {}
+        results: dict[str, HealthCheckResult] = {}
         all_healthy = True
 
         for check, result in zip(self._checks, results_list, strict=True):
@@ -54,17 +84,17 @@ class HealthCheck:
                 all_healthy = False
             else:
                 is_healthy, message = result
+                is_healthy = bool(is_healthy)
                 results[check.__name__] = {
                     "healthy": is_healthy,
-                    "message": message,
+                    "message": message if isinstance(message, str) else str(message),
                 }
                 if not is_healthy:
                     all_healthy = False
 
-        return all_healthy, {
-            "status": "healthy" if all_healthy else "unhealthy",
-            "checks": results,
-        }
+        if all_healthy:
+            return True, {"status": "healthy", "checks": results}
+        return False, {"status": "unhealthy", "checks": results}
 
 
 def _ensure_connection() -> None:
@@ -104,7 +134,7 @@ _health_check.add_check(check_database)
 # Health endpoint handlers
 
 
-async def health_handler() -> dict[str, str]:
+async def health_handler() -> HealthEndpointResponse:
     """Simple liveness check.
 
     Returns:
@@ -113,7 +143,7 @@ async def health_handler() -> dict[str, str]:
     return {"status": "ok"}
 
 
-async def ready_handler() -> dict[str, Any]:
+async def ready_handler() -> ReadinessResponse | JSON:
     """Readiness check with dependency checks.
 
     A readiness probe reads only the status code. Thus a failed check gives
@@ -135,7 +165,7 @@ def register_health_checks(api) -> None:
         api: BoltAPI instance
     """
     api.get("/health")(health_handler)
-    api.get("/ready")(ready_handler)
+    api.get("/ready", response_model={200: HealthyReadinessResponse, 503: UnhealthyReadinessResponse})(ready_handler)
 
 
 def add_health_check(check_func: Callable) -> None:

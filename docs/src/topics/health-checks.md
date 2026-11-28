@@ -20,6 +20,10 @@ register_health_checks(api)
 - `/health` answers when the process runs. It does no other work.
 - `/ready` runs the checks and reports each result. It returns `503 Service Unavailable` when a check fails.
 
+The OpenAPI schema describes these response bodies. The liveness status is `ok`.
+Readiness returns `healthy` with HTTP 200 or `unhealthy` with HTTP 503.
+Each check result has a boolean `healthy` field and a string `message` field.
+
 ```bash
 curl localhost:8000/health
 ```
@@ -42,6 +46,8 @@ This check opens a new connection to the `default` database, and closes it. Thus
 ## Add a check
 
 A check is an `async` function with no arguments. It returns a tuple: `True` or `False`, and a message.
+Bolt converts the first value with `bool()` and non-string messages with `str()`.
+Checks that return the documented types keep their values.
 Add it with `add_health_check()`:
 
 ```python title="blog/api.py"
