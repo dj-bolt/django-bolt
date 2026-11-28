@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 
 import msgspec
 
-from .._json import check_json_depth
+from .. import _json
 from .close_codes import CloseCode, check_close_frame
 from .exceptions import WebSocketDisconnect, WebSocketException
 from .state import WebSocketState
@@ -192,14 +192,16 @@ class WebSocket:
 
         Args:
             mode: 'text' or 'binary' - how the JSON was sent
+
+        Raises:
+            msgspec.DecodeError: If the JSON is malformed, has invalid UTF-8, or
+                has more than ``MAX_JSON_DEPTH`` levels
         """
         if mode == "text":
             data = await self.receive_text()
         else:
             data = await self.receive_bytes()
-            data = data.decode("utf-8")
-        check_json_depth(data)
-        return msgspec.json.decode(data)
+        return _json.decode(data)
 
     async def send(self, message: dict[str, Any]) -> None:
         """Send a raw WebSocket message."""

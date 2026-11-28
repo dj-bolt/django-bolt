@@ -43,26 +43,7 @@ SHAPES: dict[str, tuple[str, type | None]] = {
 
 # (shape, file name) -> (the start of the deviation text, the reason).
 # The start of the text keeps the kind of each deviation. A crash that becomes a 500 fails the test.
-_INVALID_UTF8 = (
-    "server error: status 500",
-    "msgspec raises UnicodeDecodeError, not DecodeError, for invalid UTF-8 in a string it decodes."
-    " The body extractor catches only msgspec.DecodeError, so the request fails with a 500.",
-)
-KNOWN_DEVIATIONS: dict[tuple[str, str], tuple[str, str]] = {
-    ("any", "i_string_UTF-8_invalid_sequence.json"): _INVALID_UTF8,
-    ("any", "i_string_UTF8_surrogate_U+D800.json"): _INVALID_UTF8,
-    ("any", "i_string_invalid_utf-8.json"): _INVALID_UTF8,
-    ("any", "i_string_iso_latin_1.json"): _INVALID_UTF8,
-    ("any", "i_string_lone_utf8_continuation_byte.json"): _INVALID_UTF8,
-    ("any", "i_string_not_in_unicode_range.json"): _INVALID_UTF8,
-    ("any", "i_string_overlong_sequence_2_bytes.json"): _INVALID_UTF8,
-    ("any", "i_string_overlong_sequence_6_bytes.json"): _INVALID_UTF8,
-    ("any", "i_string_overlong_sequence_6_bytes_null.json"): _INVALID_UTF8,
-    ("any", "i_string_truncated-utf-8.json"): _INVALID_UTF8,
-    ("any", "n_object_lone_continuation_byte_in_key_and_trailing_comma.json"): _INVALID_UTF8,
-    # The top-level value is an object, so the dict decoder reads the key and fails in the same way.
-    ("dict", "n_object_lone_continuation_byte_in_key_and_trailing_comma.json"): _INVALID_UTF8,
-}
+KNOWN_DEVIATIONS: dict[tuple[str, str], tuple[str, str]] = {}
 
 _NOT_DECODED = object()
 

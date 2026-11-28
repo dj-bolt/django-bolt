@@ -175,10 +175,31 @@ def decode(value: bytes | str) -> Any:
         Decoded Python object
 
     Raises:
-        msgspec.DecodeError: If decoding fails, or the document is deeper than `MAX_JSON_DEPTH`
+        msgspec.DecodeError: If decoding fails, the document has invalid UTF-8, or the document
+            is deeper than `MAX_JSON_DEPTH`
     """
     check_json_depth(value)
-    return _DECODER.decode(value)
+    try:
+        return _DECODER.decode(value)
+    except UnicodeDecodeError as error:
+        raise invalid_utf8_error(value) from error
+
+
+def invalid_utf8_error(data: bytes) -> msgspec.DecodeError:
+    """Return the DecodeError for the JSON document `data` that has invalid UTF-8.
+
+    msgspec raises UnicodeDecodeError for invalid UTF-8 in a string that it decodes.
+    The position of that error is in the string, not in the document. So this
+    function finds the first invalid byte of the document. The message gives its
+    position, as the message of a malformed document does. The message does not
+    contain the invalid bytes.
+    """
+    try:
+        bytes(data).decode("utf-8")
+    except UnicodeDecodeError as error:
+        return msgspec.DecodeError(f"JSON is malformed: invalid UTF-8, {error.reason} (byte {error.start})")
+    # msgspec found invalid UTF-8 that the document does not contain. Give no position.
+    return msgspec.DecodeError("JSON is malformed: invalid UTF-8")
 
 
 __all__ = ["encode", "decode", "check_json_depth", "MAX_JSON_DEPTH", "DEFAULT_TYPE_ENCODERS", "default_serializer"]
