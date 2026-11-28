@@ -25,6 +25,7 @@ from urllib.parse import quote
 
 import httpx
 import jwt
+import msgspec
 import pytest
 from django.core.handlers.wsgi import WSGIRequest
 from django.http import HttpResponse, QueryDict
@@ -193,6 +194,31 @@ async def cookie_map(request):
 @api.get("/set-cookie")
 async def set_cookie(v: str):
     return JSON({}).set_cookie("k", v)
+
+
+class CookieSpec(msgspec.Struct):
+    path: str = "/"
+    domain: str | None = None
+    expires: str | None = None
+    max_age: int | None = None
+    secure: bool = False
+    httponly: bool = False
+    samesite: str | bool = "Lax"
+
+
+@api.post("/set-cookie-attributes")
+async def set_cookie_attributes(spec: CookieSpec):
+    return JSON({}).set_cookie(
+        "k",
+        "v",
+        max_age=spec.max_age,
+        expires=spec.expires,
+        path=spec.path,
+        domain=spec.domain,
+        secure=spec.secure,
+        httponly=spec.httponly,
+        samesite=spec.samesite,
+    )
 
 
 TYPED_PATHS = ["/int", "/float", "/bool", "/uuid", "/decimal", "/date", "/datetime", "/time"]
@@ -721,6 +747,111 @@ def test_a_cookie_value_reads_back_unchanged(client, value):
     response = client.get("/set-cookie", params={"v": value})
     name, written, _ = _browser_cookie(response.headers["set-cookie"])
     assert client.get("/cookies", headers={"cookie": f"{name}={written}"}).json() == {"k": value}
+
+
+def _stored_cookie(set_cookie_header: str) -> dict[str, object]:
+    """The cookie that a browser keeps from one Set-Cookie header (RFC 6265, section 5.2).
+
+    The last attribute of a name wins, names ignore case, Max-Age wins over
+    Expires, and one leading dot of Domain does not count. An empty Expires is
+    ignored. An empty Domain, also after the dot, gives a host-only cookie
+    (sections 5.2.3 and 5.3). A Path that does not start with "/" is the
+    default path (sections 5.2.1 and 5.2.4).
+    """
+    _, _, attributes = _browser_cookie(set_cookie_header)
+    seen: dict[str, str] = {}
+    for attribute in attributes:
+        key, _, value = attribute.partition("=")
+        seen[key.strip().lower()] = value.strip()
+    expiry = ("max-age", seen["max-age"]) if "max-age" in seen else ("expires", seen.get("expires") or None)
+    path = seen.get("path")
+    return {
+        "expiry": expiry,
+        "path": path if path and path.startswith("/") else None,
+        "domain": seen.get("domain", "").removeprefix(".").lower() or None,
+        "secure": "secure" in seen,
+        "httponly": "httponly" in seen,
+        "samesite": seen.get("samesite", "").lower() or None,
+    }
+
+
+def _one_dot_changes_the_rest(domain: str) -> bool:
+    """Whether the leading dot of Domain is followed by another dot or a space.
+
+    The cookie crate drops one leading dot when it writes Domain, and Django
+    keeps it. A browser then trims the rest of Bolt's value, but reads the
+    dot and the rest of Django's. See test_the_cookie_crate_drops_one_leading_dot.
+    """
+    return domain.startswith(".") and (domain[1:2] == "." or domain[1:2].isspace())
+
+
+ascii_attribute = st.text(alphabet=st.characters(min_codepoint=0, max_codepoint=127), max_size=20)
+cookie_specs = st.fixed_dictionaries(
+    {},
+    optional={
+        "path": st.one_of(st.just("/"), st.just("/a b"), ascii_attribute),
+        "domain": st.one_of(
+            st.just("example.com"),
+            st.just(".example.com"),
+            ascii_attribute.filter(lambda domain: not _one_dot_changes_the_rest(domain)),
+        ),
+        "expires": st.one_of(st.just("Thu, 01 Jan 2099 00:00:00 GMT"), ascii_attribute),
+        "max_age": st.integers(min_value=0, max_value=10**6),
+        "secure": st.booleans(),
+        "httponly": st.booleans(),
+        "samesite": st.sampled_from(["Lax", "Strict", "None", "lax", "NONE", False]),
+    },
+)
+
+
+@given(spec=cookie_specs)
+@example(spec={"domain": "."})
+@example(spec={"domain": ".example.com"})
+@example(spec={"domain": "example.com"})
+def test_a_cookie_has_the_attributes_that_django_gives(client, spec):
+    """A browser keeps the same cookie from Bolt's Set-Cookie as from Django's.
+
+    Django refuses a control character in an attribute, and Bolt sends no
+    cookie then. Bolt also sends no cookie for a ";" in an attribute, which
+    Django lets add an attribute (RFC 6265, section 4.1.1).
+    """
+    response = client.post("/set-cookie-attributes", json=spec)
+    assert response.status_code == 200
+    django_response = HttpResponse()
+    try:
+        # Bolt's default is samesite="Lax" (ref/responses.md); Django's is no SameSite.
+        django_response.set_cookie("k", "v", **{"samesite": "Lax", **spec})
+    except Exception:  # noqa: BLE001 - Django's CookieError: Bolt must not send the cookie
+        assert "set-cookie" not in response.headers
+        return
+    attributes = [spec.get(name) for name in ("path", "domain", "expires")]
+    if any(isinstance(value, str) and ";" in value for value in attributes):
+        assert "set-cookie" not in response.headers
+        return
+    django_header = django_response.cookies["k"].output(header="").strip()
+    expected = _stored_cookie(django_header)
+    if spec.get("max_age") is not None:
+        # Django also writes the matching Expires. Max-Age wins in a browser.
+        expected["expiry"] = ("max-age", str(spec["max_age"]))
+    assert _stored_cookie(response.headers["set-cookie"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("domain", "bolt", "django"),
+    [("..example.com", ".example.com", "..example.com"), (". example.com", " example.com", ". example.com")],
+)
+def test_the_cookie_crate_drops_one_leading_dot(client, domain, bolt, django):
+    """Bolt writes Domain without its first dot, and Django writes it as given.
+
+    A browser strips one dot (RFC 6265, section 5.2.3). Thus Bolt's cookie is
+    for example.com. Django's domain still starts with a dot or a space, so no
+    host matches it, and a browser ignores the cookie (section 5.3).
+    """
+    response = client.post("/set-cookie-attributes", json={"domain": domain})
+    assert f"Domain={bolt}" in response.headers["set-cookie"].split("; ")
+    django_response = HttpResponse()
+    django_response.set_cookie("k", "v", domain=domain, samesite="Lax")
+    assert f"Domain={django}" in django_response.cookies["k"].output(header="").strip().split("; ")
 
 
 @given(value=latin1_text, control=st.sampled_from(CONTROL_CHARACTERS), at=st.integers(min_value=0))

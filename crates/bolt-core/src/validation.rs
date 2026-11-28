@@ -352,6 +352,49 @@ mod tests {
             prop_assert!(!origin_matches(&url, scheme, &request_host), "{} {}", url, request_host);
         }
 
+        /// The WHATWG URL origin is the oracle (the `url` crate). A pass is a
+        /// same-origin request: the scheme, host and port of the header equal
+        /// those of the request. For the forms that a browser sends, the check
+        /// passes each same-origin request too. Other forms may fail closed.
+        #[test]
+        fn an_origin_passes_only_when_whatwg_finds_the_same_origin(
+            https in any::<bool>(),
+            url_scheme in prop::sample::select(vec!["http", "https", "HTTPS", "ftp"]),
+            userinfo in prop::sample::select(vec!["", "", "", "user@", "u:p@"]),
+            url_host in prop::sample::select(vec![
+                "example.com", "EXAMPLE.com", "example.com.", "evil.com", "sub.example.com",
+                "127.0.0.1", "0x7f.0.0.1", "[::1]", "[0:0::1]", "xn--exmple-cua.com", "ex%61mple.com",
+            ]),
+            url_port in prop::sample::select(vec!["", "", "", ":", ":80", ":443", ":8000", ":0443", ":65536", ":1a"]),
+            tail in prop::sample::select(vec!["", "/", "/path?q=1#f"]),
+            request_host in prop::sample::select(vec![
+                "example.com", "EXAMPLE.com", "sub.example.com", "127.0.0.1", "[::1]", "xn--exmple-cua.com",
+            ]),
+            request_port in prop::sample::select(vec!["", "", ":80", ":443", ":8000", ":", ":99999"]),
+        ) {
+            let scheme = if https { "https" } else { "http" };
+            let url = format!("{url_scheme}://{userinfo}{url_host}{url_port}{tail}");
+            let host = format!("{request_host}{request_port}");
+            let whatwg = match (url::Url::parse(&url), url::Url::parse(&format!("{scheme}://{host}/"))) {
+                (Ok(sent), Ok(request)) => sent.origin().is_tuple() && sent.origin() == request.origin(),
+                _ => false,
+            };
+            let passes = origin_matches(&url, scheme, &host);
+            prop_assert!(!passes || whatwg, "fails open: {} for {} on {}", url, host, scheme);
+            let browser_form = url::Url::parse(&url).is_ok_and(|parsed| {
+                parsed.origin().ascii_serialization() == url.trim_end_matches('/')
+            }) && url::Url::parse(&format!("{scheme}://{host}/")).is_ok_and(|parsed| {
+                let canonical = match parsed.port() {
+                    Some(port) => format!("{}:{port}", parsed.host_str().unwrap_or("")),
+                    None => parsed.host_str().unwrap_or("").to_string(),
+                };
+                canonical == host
+            });
+            if browser_form {
+                prop_assert_eq!(passes, whatwg, "{} for {} on {}", url, host, scheme);
+            }
+        }
+
         #[test]
         fn origin_matching_never_panics(url in any::<String>(), host in any::<String>(), https in any::<bool>()) {
             let _ = origin_matches(&url, if https { "https" } else { "http" }, &host);

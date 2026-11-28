@@ -2253,6 +2253,60 @@ mod tests {
         assert_eq!(jwks_kids(&document), ["good", "sig"]);
     }
 
+    /// Members of a key set, each with whether Bolt can use it to verify:
+    /// RFC 7517, section 5 (skip unusable keys) and section 4.2 (`use`).
+    const JWKS_MEMBERS: &[(&str, bool)] = &[
+        (r#"{"kty":"oct","k":"c2VjcmV0"}"#, true),
+        (r#"{"kty":"oct","use":"sig","k":"c2VjcmV0"}"#, true),
+        (r#"{"kty":"oct","use":"enc","k":"c2VjcmV0"}"#, false),
+        (r#"{"kty":"oct","use":"other","k":"c2VjcmV0"}"#, false),
+        (
+            r#"{"kty":"OKP","crv":"X25519","x":"hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"}"#,
+            false,
+        ),
+        (r#"{"kty":"AKP","alg":"ML-DSA-44","pub":"AAAA"}"#, false),
+        (r#"{"kty":"RSA","n":"AQAB"}"#, false),
+        (r#"{}"#, false),
+    ];
+
+    proptest! {
+        /// A key set gives exactly the keys that Bolt can use and that have a
+        /// `kid`, whatever the other members and their order. With none, the
+        /// set is an error.
+        #[test]
+        fn a_jwks_gives_exactly_its_usable_signing_keys(
+            members in proptest::collection::vec((0..JWKS_MEMBERS.len(), proptest::bool::ANY), 0..8),
+            junk in proptest::collection::vec(proptest::sample::select(vec![r#""x""#, "1", "null", "[]"]), 0..3),
+        ) {
+            let mut parts: Vec<String> = Vec::new();
+            let mut want: Vec<String> = Vec::new();
+            for (i, (member, with_kid)) in members.iter().enumerate() {
+                let (json, usable) = JWKS_MEMBERS[*member];
+                let kid = format!("k{i}");
+                let mut value: serde_json::Value = serde_json::from_str(json).unwrap();
+                if *with_kid {
+                    value["kid"] = serde_json::Value::String(kid.clone());
+                    if usable {
+                        want.push(kid);
+                    }
+                }
+                parts.push(value.to_string());
+            }
+            parts.extend(junk.iter().map(|j| j.to_string()));
+            let document = format!(r#"{{"keys":[{}]}}"#, parts.join(","));
+            want.sort();
+            match build_jwks_key_source(&document) {
+                Ok(JwtKeySource::Jwks(keys)) => {
+                    let mut kids: Vec<String> = keys.into_keys().collect();
+                    kids.sort();
+                    prop_assert_eq!(kids, want);
+                }
+                Ok(other) => prop_assert!(false, "{:?}", other),
+                Err(error) => prop_assert!(want.is_empty(), "{}", error),
+            }
+        }
+    }
+
     #[test]
     fn a_jwks_with_no_usable_key_is_an_error() {
         let document = r#"{"keys":[{"kty":"oct","kid":"enc","use":"enc","k":"c2VjcmV0"},"x"]}"#;
