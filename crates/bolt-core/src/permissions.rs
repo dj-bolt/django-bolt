@@ -1006,3 +1006,180 @@ mod tests {
         );
     }
 }
+
+/// `Requires` against the claim rules of the docs, on claims that serde reads
+/// from a token payload. Docs: `topics/authentication.md` (each typed claim is
+/// missing, valid or malformed) and `topics/permissions.md` (the match rules).
+#[cfg(test)]
+mod three_state_properties {
+    use super::*;
+    use crate::middleware::auth::{Claims, json_number};
+    use proptest::prelude::*;
+
+    const CLAIMS: &[&str] = &[
+        "is_staff",
+        "is_superuser",
+        "is_admin",
+        "permissions",
+        "amr",
+        "fam",
+        "oat",
+        "ver",
+        "iss",
+        "aud",
+        "role",
+        "tenant_id",
+    ];
+    const CLAIM_JSON: &[&str] = &[
+        "true",
+        "false",
+        "null",
+        "1",
+        "0",
+        "7",
+        "7.0",
+        "1e0",
+        "-1",
+        "1.5",
+        r#""editor""#,
+        r#""7""#,
+        "[]",
+        r#"["editor","admin"]"#,
+        r#"["editor",1]"#,
+        "[1,2]",
+        "[7.0]",
+        r#"{"a":1}"#,
+    ];
+    const GUARD_VALUES: &[&str] = &[
+        r#""editor""#,
+        r#""admin""#,
+        r#""7""#,
+        "7",
+        "1",
+        "true",
+        "false",
+        "1.5",
+    ];
+
+    #[derive(Debug, Clone, Copy)]
+    enum Form {
+        Values,
+        AllOf,
+        NoneOf,
+        Present,
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum State {
+        Missing,
+        Valid(Json),
+        Malformed,
+    }
+
+    /// The type table of `topics/authentication.md`. "A whole number is an
+    /// integer, also when the token writes it as `1.0` or `1e0`."
+    fn state(claim: &str, json: Option<&str>) -> State {
+        let Some(json) = json else {
+            return State::Missing;
+        };
+        let value: Json = serde_json::from_str(json).unwrap();
+        let strings = |v: &Json| v.as_array().is_some_and(|a| a.iter().all(Json::is_string));
+        let integer = |v: &Json| {
+            v.is_i64()
+                || v.is_u64()
+                || v.as_f64()
+                    .is_some_and(|f| f.fract() == 0.0 && f.abs() < 9.2e18)
+        };
+        let valid = match claim {
+            "is_staff" | "is_superuser" | "is_admin" => value.is_boolean(),
+            "permissions" | "amr" => strings(&value),
+            "fam" | "iss" => value.is_string(),
+            "aud" => value.is_string() || strings(&value),
+            "oat" | "ver" => integer(&value),
+            _ => true,
+        };
+        if valid {
+            State::Valid(value)
+        } else {
+            State::Malformed
+        }
+    }
+
+    /// "A scalar claim matches a value that is equal. A list claim matches a
+    /// value that it contains." Numbers compare by value.
+    fn matches(claim: &Json, wanted: &Json) -> bool {
+        let equal = |a: &Json, b: &Json| match (a.as_f64(), b.as_f64()) {
+            (Some(x), Some(y)) if a.is_number() && b.is_number() => x == y,
+            _ => a == b,
+        };
+        match claim {
+            Json::Array(items) => items.iter().any(|item| equal(item, wanted)),
+            scalar => equal(scalar, wanted),
+        }
+    }
+
+    fn expected(claim: &str, json: Option<&str>, form: Form, values: &[Json]) -> bool {
+        match state(claim, json) {
+            // "It matches no form, also `none_of`, and the guard gives 403."
+            State::Malformed => false,
+            // "An absent claim matches" `none_of`; nothing else matches it.
+            State::Missing => matches!(form, Form::NoneOf),
+            State::Valid(v) => match form {
+                // "With no values, the claim must be present and not `null`.
+                // For a boolean claim, present means `true`. For `permissions`,
+                // present means one permission or more."
+                Form::Present if claim == "permissions" => {
+                    v.as_array().is_some_and(|a| !a.is_empty())
+                }
+                Form::Present => !v.is_null() && v != Json::Bool(false),
+                Form::Values => values.iter().any(|w| matches(&v, w)),
+                Form::AllOf => values.iter().all(|w| matches(&v, w)),
+                Form::NoneOf => !values.iter().any(|w| matches(&v, w)),
+            },
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn requires_follows_the_claim_rules_of_the_docs(
+            claim in prop::sample::select(CLAIMS),
+            json in prop::option::weighted(0.85, prop::sample::select(CLAIM_JSON)),
+            form in prop::sample::select(vec![Form::Values, Form::AllOf, Form::NoneOf, Form::Present]),
+            raw_values in prop::collection::vec(prop::sample::select(GUARD_VALUES), 1..4),
+        ) {
+            let payload = match json {
+                Some(json) => format!(r#"{{"sub":"1","{claim}":{json}}}"#),
+                None => r#"{"sub":"1"}"#.to_string(),
+            };
+            let claims: Claims = serde_json::from_str(&payload).map_err(|e| {
+                TestCaseError::fail(format!("{payload}: the claims failed: {e}"))
+            })?;
+            let ctx = AuthContext::from_jwt_claims(claims, "jwt", false);
+            // Registration stores a float guard value as `json_number` gives it.
+            let values: Vec<Json> = raw_values
+                .iter()
+                .map(|raw| {
+                    let value: Json = serde_json::from_str(raw).unwrap();
+                    match value.as_f64() {
+                        Some(f) if value.is_f64() => json_number(f).map_or(value, Json::Number),
+                        _ => value,
+                    }
+                })
+                .collect();
+            let (guard_values, quantifier) = match form {
+                Form::Values => (values.clone(), Quantifier::Any),
+                Form::AllOf => (values.clone(), Quantifier::All),
+                Form::NoneOf => (values.clone(), Quantifier::None),
+                Form::Present => (Vec::new(), Quantifier::Any),
+            };
+            let guards = GuardSet::from_guards(vec![Guard::Requires {
+                claim: ClaimKey::parse(claim.to_string()),
+                values: guard_values,
+                quantifier,
+                denial: None,
+            }]);
+            let allowed = matches!(evaluate_guards(&guards, Some(&ctx)), GuardResult::Allow);
+            prop_assert_eq!(allowed, expected(claim, json, form, &values), "{} {:?} {:?}", payload, form, values);
+        }
+    }
+}

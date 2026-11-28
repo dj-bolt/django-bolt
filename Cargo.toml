@@ -74,6 +74,7 @@ tokio-util = "0.7"
 sha2 = "0.11"  # MRTR requestState digests (args/principal)
 # Property tests (dev only)
 proptest = "1"
+url = "2.5"  # WHATWG URL origin: the oracle of the cookie CSRF property tests
 # Internal crates
 bolt-loop = { path = "crates/bolt-loop" }
 bolt-core = { path = "crates/bolt-core" }
