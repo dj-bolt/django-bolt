@@ -65,7 +65,7 @@ The level follows the status, as in `runserver`:
 The access log includes the responses that Bolt sends before the handler runs. Examples are a `401` from authentication, a `429` from a rate limit and a `422` from validation.
 It also includes the redirect to the other slash form of a path, the automatic `OPTIONS` response, and a `405`.
 
-A request that matches no route writes a `404` line to the logger of the API. When `runbolt` serves more than one API, the line uses the logger and the options of the first API.
+A request that matches no route writes a `404` line to the logger of the API. A `501` for a method that Bolt cannot route and the answer to `OPTIONS *` write their lines to this logger too. When `runbolt` serves more than one API, the line uses the logger and the options of the first API.
 Bolt takes the GIL to write each `404` line. To write no `404` line, add `404` to `skip_status_codes`. This filter runs in Rust, before the GIL.
 
 The access log has no line for:

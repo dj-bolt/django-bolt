@@ -972,11 +972,15 @@ pub fn start_server(
                         // Register catch-all WebSocket 404 handler
                         // This matches all GET requests with WebSocket upgrade headers that didn't match
                         // registered WebSocket routes, and properly closes them with code 1000
+                        let upgrade_route = web::get()
+                            .guard(actix_web::guard::fn_guard(is_websocket_upgrade_guard));
                         app = app.route(
                             "/{path:.*}",
-                            web::get()
-                                .guard(actix_web::guard::fn_guard(is_websocket_upgrade_guard))
-                                .to(websocket_not_found_handler),
+                            if access_log_enabled {
+                                upgrade_route.to(websocket_not_found_handler::<true>)
+                            } else {
+                                upgrade_route.to(websocket_not_found_handler::<false>)
+                            },
                         );
 
                         // Register static & media handlers (if configured via Django settings).
@@ -1164,6 +1168,10 @@ async fn wait_for_shutdown_signal() -> bool {
 /// Guard function to detect WebSocket upgrade requests
 /// Used for catch-all WebSocket 404 route
 /// OPTIMIZATION: Use case-insensitive comparison without allocation
+///
+/// The guard reads the headers only. It also takes an HTTP/1.0 request with
+/// the upgrade headers: `websocket_not_found_handler` gives that request an
+/// empty body. On the default service, its read would wait for EOF.
 fn is_websocket_upgrade_guard(ctx: &actix_web::guard::GuardContext) -> bool {
     let headers = ctx.head().headers();
 
@@ -1280,13 +1288,32 @@ fn without_trailing_slash(path: &str) -> &str {
     }
 }
 
+/// An empty request body. `Payload` has no public constructor. Its extractor
+/// takes the given payload, here an empty one, and it cannot fail.
+fn empty_payload(req: &HttpRequest) -> web::Payload {
+    use actix_web::FromRequest;
+    web::Payload::from_request(req, &mut actix_web::dev::Payload::None)
+        .into_inner()
+        .expect("the Payload extractor cannot fail")
+}
+
 /// Handler for WebSocket upgrade requests to non-existent paths
 /// Properly upgrades then closes with code 1000, avoiding client hangs
-async fn websocket_not_found_handler(
+async fn websocket_not_found_handler<const ACCESS_LOG: bool>(
     req: HttpRequest,
     stream: web::Payload,
     state: web::Data<Arc<AppState>>,
 ) -> actix_web::Result<HttpResponse> {
+    // RFC 9110 section 7.8: a server ignores Upgrade in an HTTP/1.0 request.
+    // The request goes to the default service as an HTTP request. actix-http
+    // reads the body of a request with `Upgrade: websocket` up to EOF. Thus
+    // the request gets an empty body (RFC 9112 section 6.3), and no read waits.
+    if req.version() != actix_web::http::Version::HTTP_11 {
+        drop(stream);
+        let payload = empty_payload(&req);
+        return Ok(handle_request::<ACCESS_LOG>(req, payload, state).await);
+    }
+
     let path = req.path();
     let normalized_path = without_trailing_slash(path);
 

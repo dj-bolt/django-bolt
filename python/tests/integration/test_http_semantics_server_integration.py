@@ -1,0 +1,128 @@
+"""A real server answers requests that TestClient cannot send.
+
+TestClient sends no HTTP/1.0, no target ``*`` and no method outside the
+methods of Bolt. These tests send raw bytes to runbolt.
+"""
+
+from __future__ import annotations
+
+import socket
+
+import pytest
+
+from .apps import app_module
+
+pytestmark = pytest.mark.server_integration
+
+_UPGRADE = b"Connection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+
+
+def _send(server, raw: bytes) -> bytes:
+    """Send the raw request on a new connection and return the reply up to EOF."""
+    with socket.create_connection((server.host, server.port), timeout=5) as sock:
+        sock.sendall(raw)
+        chunks = []
+        while chunk := sock.recv(65536):
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _http11(server, method: bytes, target: bytes, extra: bytes = b"") -> bytes:
+    host = server.host.encode()
+    return _send(server, b"%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n" % (method, target, host, extra))
+
+
+def _split(reply: bytes) -> tuple[bytes, dict[bytes, bytes], bytes]:
+    """Return the status line, the headers with lowercase names, and the body."""
+    head, _, body = reply.partition(b"\r\n\r\n")
+    status, *lines = head.split(b"\r\n")
+    headers = {}
+    for line in lines:
+        name, _, value = line.partition(b":")
+        headers[name.strip().lower()] = value.strip()
+    return status, headers, body
+
+
+@pytest.mark.parametrize("path", [b"/items", b"/nowhere", b"/mounted/x", b"/ws"])
+def test_http10_request_ignores_the_upgrade_header(make_server_project, path):
+    """RFC 9110 section 7.8: a server ignores Upgrade in an HTTP/1.0 request.
+
+    The request gets the answer of the same request with no Upgrade, also on a
+    WebSocket route. The body of the request is empty, so no read waits for EOF.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        plain = _send(server, b"GET %s HTTP/1.0\r\n\r\n" % path)
+        upgrade = _send(server, b"GET %s HTTP/1.0\r\n%s\r\n" % (path, _UPGRADE))
+    assert not _split(plain)[0].endswith(b"101 Switching Protocols"), plain[:200]
+    assert _split(upgrade)[0] == _split(plain)[0], upgrade[:300]
+    assert _split(upgrade)[2] == _split(plain)[2], upgrade[:300]
+
+
+def test_http11_upgrade_on_a_websocket_route_still_switches(make_server_project):
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server, socket.create_connection((server.host, server.port), timeout=5) as sock:
+        sock.sendall(b"GET /ws HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (server.host.encode(), _UPGRADE))
+        reply = sock.recv(65536)
+    assert reply.startswith(b"HTTP/1.1 101 Switching Protocols"), reply[:200]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [b"", b"Origin: https://a.example\r\nAccess-Control-Request-Method: POST\r\n"],
+    ids=["plain", "preflight-headers"],
+)
+def test_options_asterisk_gets_204_with_the_methods_of_the_server(make_server_project, extra):
+    """RFC 9110 section 9.3.7: ``OPTIONS *`` asks about the server, not a resource."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _http11(server, b"OPTIONS", b"*", extra)
+    status, headers, body = _split(reply)
+    assert status == b"HTTP/1.1 204 No Content", reply[:300]
+    assert headers[b"allow"] == b"GET, POST, OPTIONS"
+    assert body == b""
+
+
+@pytest.mark.parametrize("method", [b"FOO", b"get", b"TRACE", b"CONNECT", b"X" * 4096])
+def test_a_method_that_bolt_cannot_route_gets_501(make_server_project, method):
+    """RFC 9110 section 15.6.2: a server that does not know the method answers 501.
+
+    A known method with no route on the path keeps 405 with ``Allow``.
+    A mounted app gets each method, as Bolt cannot route it.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        route_path = _http11(server, method, b"/items")
+        no_path = _http11(server, method, b"/nowhere")
+        known = _http11(server, b"PUT", b"/items")
+        mounted = _http11(server, b"PROPFIND", b"/mounted/x")
+    assert _split(route_path)[0] == b"HTTP/1.1 501 Not Implemented", route_path[:300]
+    assert _split(no_path)[0] == b"HTTP/1.1 501 Not Implemented", no_path[:300]
+    assert _split(known)[0] == b"HTTP/1.1 405 Method Not Allowed", known[:300]
+    assert _split(known)[1][b"allow"] == b"GET, POST, OPTIONS"
+    assert _split(mounted)[0] == b"HTTP/1.1 200 OK", mounted[:300]
+    assert _split(mounted)[2] == b"PROPFIND"
+
+
+def test_connect_to_a_mount_gets_501_and_a_close(make_server_project):
+    """CONNECT asks for a tunnel. No mounted app gets it, and the server closes the connection."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        # No `Connection: close`: the server closes, as it reads no tunnel bytes.
+        reply = _send(server, b"CONNECT /mounted/x HTTP/1.1\r\nHost: %s\r\n\r\n" % server.host.encode())
+    assert _split(reply)[0] == b"HTTP/1.1 501 Not Implemented", reply[:300]
+
+
+def test_options_asterisk_and_501_do_not_run_the_middleware_of_the_api(make_server_project):
+    """The middleware of the API gets a 404 of Rust, but not these server-wide answers."""
+    project = make_server_project(api_module=app_module("rust_answer_middleware"))
+    with project.start(startup_path="/health") as server:
+        not_found = _split(_http11(server, b"GET", b"/no-route"))
+        asterisk = _split(_http11(server, b"OPTIONS", b"*"))
+        unknown = _split(_http11(server, b"FOO", b"/open"))
+    assert not_found[0].endswith(b" 404 Not Found")
+    assert not_found[1].get(b"x-tenant") == b"acme"
+    assert asterisk[0] == b"HTTP/1.1 204 No Content"
+    assert b"x-tenant" not in asterisk[1]
+    assert unknown[0] == b"HTTP/1.1 501 Not Implemented"
+    assert b"x-tenant" not in unknown[1]

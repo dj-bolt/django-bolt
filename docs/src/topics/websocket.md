@@ -41,6 +41,8 @@ A WebSocket handler must be an `async def` function.
 ## Accept the connection
 
 A connection starts with an HTTP request: the handshake.
+The handshake needs HTTP/1.1.
+Bolt ignores the upgrade headers of an HTTP/1.0 request, as RFC 9110 section 7.8 says, and sends an HTTP answer.
 Bolt runs the rate limit, the Origin check, the authentication and the guards before the handler starts.
 The handler then decides the handshake:
 

@@ -141,8 +141,16 @@ fn get_build_request_fn(py: Python<'_>) -> PyResult<&Py<PyAny>> {
 
 /// Check if a request is a WebSocket upgrade request
 /// OPTIMIZATION: Use case-insensitive comparison without allocation
+///
+/// An upgrade needs HTTP/1.1. RFC 9110 section 7.8: a server ignores Upgrade
+/// in an HTTP/1.0 request. RFC 6455 section 4.1 needs HTTP/1.1 or later, and
+/// HTTP/2 has no Upgrade header.
 #[inline]
 pub fn is_websocket_upgrade(req: &HttpRequest) -> bool {
+    if req.version() != actix_web::http::Version::HTTP_11 {
+        return false;
+    }
+
     // Check for Connection: upgrade header (can be comma-separated list)
     let has_upgrade_connection = req
         .headers()
@@ -1170,7 +1178,28 @@ async fn close_accepted(ws_state: &WsConnectionState, code: u16, reason: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_close_frame_code, requested_subprotocols};
+    use super::{is_close_frame_code, is_websocket_upgrade, requested_subprotocols};
+    use actix_web::http::Version;
+    use actix_web::test::TestRequest;
+
+    #[test]
+    fn an_upgrade_needs_http_1_1_and_both_upgrade_headers() {
+        let upgrade = |version: Version| {
+            TestRequest::get()
+                .version(version)
+                .insert_header(("connection", "keep-alive, Upgrade"))
+                .insert_header(("upgrade", "WebSocket"))
+                .to_http_request()
+        };
+        assert!(is_websocket_upgrade(&upgrade(Version::HTTP_11)));
+        // RFC 9110 section 7.8: a server ignores Upgrade in an HTTP/1.0 request.
+        assert!(!is_websocket_upgrade(&upgrade(Version::HTTP_10)));
+        assert!(!is_websocket_upgrade(&upgrade(Version::HTTP_2)));
+        let no_connection = TestRequest::get()
+            .insert_header(("upgrade", "websocket"))
+            .to_http_request();
+        assert!(!is_websocket_upgrade(&no_connection));
+    }
 
     #[test]
     fn close_frame_codes_are_the_defined_and_the_private_codes() {
