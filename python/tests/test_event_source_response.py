@@ -80,9 +80,12 @@ def _dispatched_events(stream: bytes) -> list[dict[str, str]]:
     WHATWG HTML, section 9.2.6, "Interpreting an event stream": lines end at
     CRLF, LF or CR. A blank line dispatches the event when the data buffer is
     not empty, with one trailing LF removed. A space after the colon goes away.
+    The text after the last line break is no line. At the end of the stream,
+    a browser discards it and each event that has no blank line.
     """
     events, data, event_type, last_event_id = [], "", "", ""
-    for line in re.split(r"\r\n|\r|\n", stream.decode("utf-8")):
+    *lines, _rest = re.split(r"\r\n|\r|\n", stream.decode("utf-8"))
+    for line in lines:
         if line == "":
             if data:
                 events.append({"type": event_type or "message", "data": data.removesuffix("\n"), "id": last_event_id})
@@ -141,6 +144,11 @@ class TestEventStreamRoundTrip:
         data = msgspec.json.encode({"text": "a\u2028b\x85c"})
         [received] = _dispatched_events(format_sse_event(data_bytes=data, event="message"))
         assert msgspec.json.decode(received["data"]) == {"text": "a\u2028b\x85c"}
+
+    def test_an_event_without_its_blank_line_is_not_dispatched(self):
+        """At the end of the stream, a browser discards an event that has no blank line."""
+        assert _dispatched_events(b"data: hi\n") == []
+        assert _dispatched_events(b"data: hi\n\n") == [{"type": "message", "data": "hi", "id": ""}]
 
     @pytest.mark.parametrize("data", ["", "\n", "line\n", "\n\nend"])
     def test_empty_data_and_trailing_line_breaks_read_back(self, data):
