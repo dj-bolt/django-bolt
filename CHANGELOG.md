@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Health check endpoints have typed OpenAPI response schemas** - `GET /health` now documents one `status` field. Its value is `ok`. `GET /ready` now documents `status` as `healthy` or `unhealthy`. It documents `checks` as an object of check results. Each result has a boolean `healthy` field and a string `message` field. Runtime responses do not change.
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

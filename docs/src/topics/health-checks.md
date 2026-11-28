@@ -20,6 +20,8 @@ register_health_checks(api)
 - `/health` answers when the process runs. It does no other work.
 - `/ready` runs the checks and reports each result. It returns `503 Service Unavailable` when a check fails.
 
+The OpenAPI schema describes these response bodies. The liveness status is `ok`. The readiness status is `healthy` or `unhealthy`. Each check result has `healthy` and `message` fields.
+
 ```bash
 curl localhost:8000/health
 ```
