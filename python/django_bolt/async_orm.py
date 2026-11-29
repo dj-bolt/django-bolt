@@ -275,7 +275,10 @@ def _deliver(statement: _Statement, result: tuple[int, Any, Any], service: float
     if statement.abandoned:
         # The read stopped, and does not wait for the result.
         link.abandoned -= 1
-    else:
+    elif not statement.waiter.done():
+        # A task cancelled on this tick marks the waiter cancelled before its
+        # except CancelledError block sets ``abandoned``. Always finish the pool
+        # slot so cancellation cannot leak ``link.in_flight``.
         statement.waiter.set_result(result)
     link.pool.finished(link, kind, service)
 
@@ -555,6 +558,7 @@ class _Pool:
         "pg_version",
         "preparing",
         "reaper",
+        "sentry_db_attrs",
         "settings_dict",
         "slow_after",
         "waiters",
@@ -597,6 +601,8 @@ class _Pool:
         self.pg_version: int | None = None
         # True when a ``connection_created`` receiver installs an execute wrapper: see ``_pool_of``.
         self.wrapped = False
+        # Cached (attribute, value) pairs for Sentry DB spans, computed once per pool.
+        self.sentry_db_attrs: tuple[tuple[str, Any], ...] | None = None
         # Reads that start together wait for one ``prepare``.
         self.preparing = asyncio.Lock()
 
@@ -993,12 +999,48 @@ class _Pool:
             link.in_flight += 1
             try:
                 statement.execute(f'CLOSE "{name}"')
-            except _StaleConnection:
+            except Exception:
+                # Release the place taken for CLOSE; the fall-through below releases the cursor's place.
                 self.finished(link)
             else:
                 statement.waiter.add_done_callback(lambda _waiter: self.finished(link))
                 return
         self.finished(link)
+
+
+class _SentryAttrRecorder:
+    """Capture static Sentry DB span attributes once per ``_Pool``."""
+
+    __slots__ = ("attrs",)
+
+    def __init__(self) -> None:
+        self.attrs: list[tuple[str, Any]] = []
+
+    def set_attribute(self, key: str, value: Any) -> None:
+        self.attrs.append((key, value))
+
+    def set_data(self, key: str, value: Any) -> None:
+        self.attrs.append((key, value))
+
+
+class _SentryDbTarget:
+    """Pair the Django wrapper with the live psycopg3 connection for ``_set_db_data``."""
+
+    __slots__ = ("connection", "db")
+
+    def __init__(self, db: Any, connection: Any) -> None:
+        self.db = db
+        self.connection = connection
+
+
+def _sentry_db_attrs(pool: _Pool, wrapper: Any, link: _Connection, integration: Any) -> tuple[tuple[str, Any], ...]:
+    """Return cached Sentry DB span attributes for ``pool``, computing them once."""
+    attrs = pool.sentry_db_attrs
+    if attrs is None:
+        recorder = _SentryAttrRecorder()
+        integration._set_db_data(recorder, _SentryDbTarget(wrapper, link.connection))
+        attrs = pool.sentry_db_attrs = tuple(recorder.attrs)
+    return attrs
 
 
 def _sentry_is_on() -> bool:
@@ -1021,6 +1063,8 @@ def _sentry_span(statement: _Statement, wrapper: Any, sql: str, params: Any) -> 
     """
     integration = sys.modules["sentry_sdk.integrations.django"]
     tracing = sys.modules["sentry_sdk.tracing_utils"]
+    capture_internal = sys.modules["sentry_sdk.utils"].capture_internal_exceptions
+    link = statement.link
     with tracing.record_sql_queries(
         cursor=statement,
         query=sql,
@@ -1029,15 +1073,18 @@ def _sentry_span(statement: _Statement, wrapper: Any, sql: str, params: Any) -> 
         executemany=False,
         span_origin=integration.DjangoIntegration.origin_db,
     ) as span:
-        # The wrapper gives the name and the address of the database from the settings.
-        integration._set_db_data(span, wrapper)
-        yield
-        # A span of the span streaming gets its source before it ends.
-        with sys.modules["sentry_sdk.utils"].capture_internal_exceptions():
-            tracing.add_query_source(span)
+        set_attr = getattr(span, "set_attribute", None) or span.set_data
+        for key, value in _sentry_db_attrs(link.pool, wrapper, link, integration):
+            set_attr(key, value)
+        try:
+            yield
+        finally:
+            # A span of the span streaming gets its source before it ends, also on DB errors.
+            with capture_internal():
+                tracing.add_query_source(span)
     if getattr(span, "timestamp", None) is not None:
         # A span of a transaction gets its source after it ends, as in Sentry.
-        with sys.modules["sentry_sdk.utils"].capture_internal_exceptions():
+        with capture_internal():
             tracing.add_query_source(span)
 
 

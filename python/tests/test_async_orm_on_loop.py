@@ -7,7 +7,9 @@ must use the ORM thread pool, as with the setting off.
 
 from __future__ import annotations
 
+import asyncio
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -16,7 +18,7 @@ from django.db import connection, models
 from django.db.models import QuerySet
 from django.test import override_settings
 
-from django_bolt import BoltAPI, concurrency
+from django_bolt import BoltAPI, async_orm, concurrency
 from django_bolt.testing import TestClient
 
 
@@ -126,3 +128,60 @@ def test_a_server_with_the_setting_off_keeps_the_queryset_method_of_another_libr
         kept = QuerySet.__dict__["aget"]
 
     assert kept is aget_of_a_library
+
+
+def test_deliver_finishes_pool_slot_when_waiter_is_cancelled_before_abandon():
+    """A result arriving on the same tick as task.cancel() must not raise InvalidStateError or leak in_flight."""
+    finished_calls: list[tuple[Any, int, float | None]] = []
+
+    class FakePool:
+        def finished(self, link: Any, kind: int = 0, service: float | None = None) -> None:
+            link.in_flight -= 1
+            finished_calls.append((link, kind, service))
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        link = SimpleNamespace(pool=FakePool(), in_flight=1, abandoned=0)
+        stmt = async_orm._Statement(link)
+        stmt.waiter = loop.create_future()
+        stmt.pending = True
+        # Simulates task.cancel() cancelling the waiter before except CancelledError sets abandoned=True.
+        stmt.waiter.cancel()
+        assert stmt.abandoned is False
+
+        async_orm._deliver(stmt, (async_orm._Libpq.ROWS, (), []), 0.002)
+
+        assert stmt.pending is False
+        assert link.in_flight == 0
+        assert len(finished_calls) == 1
+
+    asyncio.run(run())
+
+
+def test_close_cursor_releases_both_slots_when_execute_raises():
+    """If CLOSE fails with an unexpected error, both the cursor slot and the CLOSE slot are released."""
+    finished_calls: list[Any] = []
+
+    class FakeLink:
+        closed = False
+        in_flight = 1
+        encoding = "utf-8"
+
+        def merge(self, sql: Any, params: Any) -> str:
+            raise RuntimeError("mogrify failed")
+
+        class native:
+            @staticmethod
+            def exclusive(fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+    class SubPool(async_orm._Pool):
+        def finished(self, link: Any, kind: int = 0, service: float | None = None) -> None:
+            link.in_flight -= 1
+            finished_calls.append(link)
+
+    pool = object.__new__(SubPool)
+    link = FakeLink()
+    pool.close_cursor(link, "_bolt_curs_1")
+    assert link.in_flight == 0
+    assert len(finished_calls) == 2
