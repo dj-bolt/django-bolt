@@ -562,14 +562,17 @@ name = "bolt-websocket"
 version = "0.13.0"
 dependencies = [
  "actix",
+ "actix-http",
  "actix-web",
  "actix-web-actors",
  "ahash",
  "bolt-core",
  "bolt-loop",
  "futures-util",
+ "log",
  "matchit",
  "once_cell",
+ "proptest",
  "pyo3",
  "pyo3-async-runtimes",
  "regex",
