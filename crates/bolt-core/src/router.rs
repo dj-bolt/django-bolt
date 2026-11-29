@@ -287,6 +287,22 @@ impl MethodRouter {
             dynamic_paths: DynamicPaths::default(),
         }
     }
+
+    /// Whether the method has a route on any path.
+    fn has_routes(&self) -> bool {
+        !self.static_routes.is_empty() || !self.dynamic_paths.is_empty()
+    }
+}
+
+/// Whether Bolt can route the method on some path. A method token is case
+/// sensitive (RFC 9110 section 9.1), so `get` is not `GET`. Bolt has no route
+/// for `TRACE` or `CONNECT`.
+#[inline]
+pub fn is_routable_method(method: &str) -> bool {
+    matches!(
+        method,
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "QUERY"
+    )
 }
 
 /// The path as written of each route in a matchit tree, by its matchit path.
@@ -540,6 +556,31 @@ impl Router {
             Ok(Match { value, params }) => Some(RouteMatch::Dynamic(value, params)),
             Err(_) => None,
         }
+    }
+
+    /// The methods of the server, for `OPTIONS *` (RFC 9110 section 9.3.7):
+    /// each method with a route on some path, and `OPTIONS`, which Bolt answers
+    /// for each route path.
+    pub fn server_methods(&self) -> Vec<&'static str> {
+        let mut methods: Vec<&'static str> = [
+            ("GET", &self.get),
+            ("POST", &self.post),
+            ("PUT", &self.put),
+            ("PATCH", &self.patch),
+            ("DELETE", &self.delete),
+            ("HEAD", &self.head),
+            ("OPTIONS", &self.options),
+            ("QUERY", &self.query),
+        ]
+        .into_iter()
+        .filter(|(_, method_router)| method_router.has_routes())
+        .map(|(method, _)| method)
+        .collect();
+        // The same order as `find_all_methods`: an automatic OPTIONS comes last.
+        if !methods.contains(&"OPTIONS") {
+            methods.push("OPTIONS");
+        }
+        methods
     }
 
     /// Find all HTTP methods that have handlers registered for the given path.
@@ -1277,6 +1318,36 @@ mod tests {
         // A registered OPTIONS route is listed once.
         assert_eq!(router.find_all_methods("/cors"), ["GET", "OPTIONS"]);
         assert!(router.find_all_methods("/none").is_empty());
+    }
+
+    #[test]
+    fn server_methods_lists_each_method_with_a_route_and_options() {
+        let router = router_with(&[
+            ("GET", "/items"),
+            ("DELETE", "/items/{id}"),
+            ("QUERY", "/q"),
+        ]);
+        assert_eq!(
+            router.server_methods(),
+            ["GET", "DELETE", "QUERY", "OPTIONS"]
+        );
+        // A registered OPTIONS route keeps its place and is listed once.
+        let router = router_with(&[("POST", "/a"), ("OPTIONS", "/a"), ("QUERY", "/a")]);
+        assert_eq!(router.server_methods(), ["POST", "OPTIONS", "QUERY"]);
+        // With no route, Bolt still answers OPTIONS.
+        assert_eq!(Router::new().server_methods(), ["OPTIONS"]);
+    }
+
+    #[test]
+    fn a_routable_method_is_one_of_the_methods_of_the_router() {
+        for method in [
+            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "QUERY",
+        ] {
+            assert!(is_routable_method(method), "{method}");
+        }
+        for method in ["get", "Get", "TRACE", "CONNECT", "PROPFIND", "FOO", ""] {
+            assert!(!is_routable_method(method), "{method}");
+        }
     }
 
     #[test]

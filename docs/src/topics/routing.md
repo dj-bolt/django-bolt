@@ -56,6 +56,8 @@ Bolt has one decorator for each method:
 A request to a known path with a method that has no route gets `405 Method Not Allowed`.
 The `Allow` header lists the methods of the path.
 A request to an unknown path gets `404 Not Found`.
+A method that no decorator has, for example `TRACE` or `get` in lowercase, gets `501 Not Implemented` on each path.
+A mounted app still gets such a method at its path, see [ASGI mounts](asgi-mounts.md#what-runs-for-a-mounted-app).
 
 ```bash
 curl -i -X DELETE localhost:8000/articles
@@ -71,6 +73,11 @@ content-type: application/json
 
 Bolt answers `OPTIONS` for each path. The response is `204 No Content` with the `Allow` header.
 Register `@api.options()` to send your own response.
+
+`OPTIONS *` asks about the server, not about a path (RFC 9110 section 9.3.7).
+Bolt answers `204 No Content`. The `Allow` header lists each method that has a route on a path, and `OPTIONS`.
+No route, middleware or mount runs for this request.
+A mounted app can accept more methods, and the header does not list them.
 
 Bolt does not add a `HEAD` route for a `GET` route. A `HEAD` request to a `GET` route gets 405.
 Register `@api.head()` to serve `HEAD`. Bolt sends the status and headers of the handler, with no body.
