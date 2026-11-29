@@ -847,12 +847,13 @@ fn rejected_handshake_head(
 
 /// Handle WebSocket test request - validates and routes WebSocket connections
 ///
-/// Returns `(rejected, is_asgi_mount, handler_id, handler, path_params, scope)`.
+/// Returns `(rejected, is_asgi_mount, handler_id, handler, path_params, scope, max_message_size)`.
 /// `rejected` is the HTTP status of a handshake that the server refuses before
 /// the upgrade: 400 or 431 for a head that fails the checks before routing,
 /// 404 for a path with no WebSocket route. It is None otherwise.
 /// When `is_asgi_mount` is true, `handler` is a raw ASGI application and the
 /// caller must drive it with the scope, receive, and send triple.
+/// `max_message_size` is `BOLT_WS_MAX_MESSAGE_SIZE`, the limit that the server applies.
 #[pyfunction]
 #[expect(
     clippy::type_complexity,
@@ -864,7 +865,15 @@ pub fn handle_test_websocket(
     mut path: String,
     headers: Vec<(String, String)>,
     query_string: Option<String>,
-) -> PyResult<(Option<u16>, bool, usize, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+) -> PyResult<(
+    Option<u16>,
+    bool,
+    usize,
+    Py<PyAny>,
+    Py<PyAny>,
+    Py<PyAny>,
+    usize,
+)> {
     use bolt_core::middleware::auth::authenticate;
     use bolt_core::permissions::{GuardResult, evaluate_guards};
     use bolt_core::router::parse_query_string;
@@ -872,6 +881,7 @@ pub fn handle_test_websocket(
     let entry = test_app(app_id)?;
 
     let app = entry.read();
+    let max_message_size = app.config.ws_config.max_message_size;
 
     // The server checks the head before routing, as for each request.
     if let Some(status) = rejected_handshake_head(
@@ -880,7 +890,15 @@ pub fn handle_test_websocket(
         query_string.as_deref(),
         app.config.max_header_size,
     )? {
-        return Ok((Some(status), false, 0, py.None(), py.None(), py.None()));
+        return Ok((
+            Some(status),
+            false,
+            0,
+            py.None(),
+            py.None(),
+            py.None(),
+            max_message_size,
+        ));
     }
 
     // Convert headers to map, with the `Cookie` lines joined as in production
@@ -950,9 +968,18 @@ pub fn handle_test_websocket(
                         mount.app.clone_ref(py),
                         pyo3::types::PyDict::new(py).into(),
                         scope,
+                        max_message_size,
                     ))
                 }
-                None => Ok((Some(404), false, 0, py.None(), py.None(), py.None())),
+                None => Ok((
+                    Some(404),
+                    false,
+                    0,
+                    py.None(),
+                    py.None(),
+                    py.None(),
+                    max_message_size,
+                )),
             };
         }
     };
@@ -1168,6 +1195,7 @@ pub fn handle_test_websocket(
         handler,
         path_params_dict.into(),
         scope_dict.into(),
+        max_message_size,
     ))
 }
 
