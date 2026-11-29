@@ -130,6 +130,26 @@ LOGIN = {"username": "alice", "password": "correct"}
 NO_CSRF_ORIGIN = {"Sec-Fetch-Site": "none"}
 
 
+def _refresh_cookies(response) -> dict[str, list[str]]:
+    """Give the attributes of each refresh_token cookie of the response, by the cookie path."""
+    cookies = {}
+    for cookie in response.headers.get_list("set-cookie"):
+        if cookie.startswith("refresh_token="):
+            attributes = cookie.split("; ")
+            cookies[next(a.removeprefix("Path=") for a in attributes if a.startswith("Path="))] = attributes
+    return cookies
+
+
+def _sets(response, path: str) -> bool:
+    """Tell if the response sets a refresh cookie with this path."""
+    return "Max-Age=0" not in _refresh_cookies(response).get(path, ["Max-Age=0"])
+
+
+def _expires(response, path: str) -> bool:
+    """Tell if the response expires the refresh cookie with this path."""
+    return "Max-Age=0" in _refresh_cookies(response).get(path, [])
+
+
 @pytest.mark.parametrize("secure_cookies", [True, False], ids=["secure", "not-secure"])
 def test_cookies_are_secure_unless_the_project_turns_it_off(secure_cookies):
     options = {} if secure_cookies else {"secure_cookies": False}
@@ -153,19 +173,15 @@ def test_refresh_cookie_path_is_the_prefix_of_the_routes(prefix, path):
     """The refresh cookie has the path of the routes. Routes at the root give the path ``/``."""
     api = _views_api(prefix=prefix, secure_cookies=False)
 
-    def refresh_cookie_path(response) -> str:
-        cookie = next(c for c in response.headers.get_list("set-cookie") if c.startswith("refresh_token="))
-        return next(a for a in cookie.split("; ") if a.startswith("Path"))
-
     with TestClient(api) as client:
         login = client.post(f"{path.rstrip('/')}/login", json=LOGIN)
         assert login.status_code == 200
-        assert refresh_cookie_path(login) == f"Path={path}"
+        assert _sets(login, path)
 
         logout = client.post(f"{path.rstrip('/')}/logout", headers=NO_CSRF_ORIGIN)
         assert logout.status_code == 200, logout.text
         # The cookie that clears the refresh cookie has the same path, or the browser keeps the cookie.
-        assert refresh_cookie_path(logout) == f"Path={path}"
+        assert _expires(logout, path)
 
 
 _urlconf_names = itertools.count()
@@ -217,10 +233,6 @@ def test_refresh_cookie_path_is_the_served_path_of_the_routes(serving, mount_url
         django_prefix = "<str:tenant>/" if serving == "urlconf-parameter" else "accounts/"
         mount_urlconf([path(django_prefix, api.urls)])
 
-    def refresh_cookie_path(response) -> str:
-        cookie = next(c for c in response.headers.get_list("set-cookie") if c.startswith("refresh_token="))
-        return next(a for a in cookie.split("; ") if a.startswith("Path"))
-
     def send_like_the_browser(response) -> None:
         # The browser sends the cookie to /sub/accounts/auth/refresh, and the proxy removes /sub.
         # The client of the test is behind the proxy, so it cannot match the path itself.
@@ -232,18 +244,18 @@ def test_refresh_cookie_path_is_the_served_path_of_the_routes(serving, mount_url
     with TestClient(api) as client:
         login = client.post(f"{request_prefix}/auth/login", json=LOGIN)
         assert login.status_code == 200, login.text
-        assert refresh_cookie_path(login) == f"Path={cookie_path}"
+        assert _sets(login, cookie_path)
         send_like_the_browser(login)
 
         refreshed = client.post(f"{request_prefix}/auth/refresh", headers=NO_CSRF_ORIGIN)
         assert refreshed.status_code == 200, refreshed.text
-        assert refresh_cookie_path(refreshed) == f"Path={cookie_path}"
+        assert _sets(refreshed, cookie_path)
         send_like_the_browser(refreshed)
 
         logout = client.post(f"{request_prefix}/auth/logout", headers=NO_CSRF_ORIGIN)
         assert logout.status_code == 200, logout.text
         # The cookie that clears the refresh cookie has the same path, or the browser keeps the cookie.
-        assert refresh_cookie_path(logout) == f"Path={cookie_path}"
+        assert _expires(logout, cookie_path)
 
 
 def test_refresh_cookie_path_is_percent_encoded():
@@ -253,8 +265,9 @@ def test_refresh_cookie_path_is_percent_encoded():
     with TestClient(api) as client:
         login = client.post("/caf%C3%A9%20auth/login", json=LOGIN)
         assert login.status_code == 200, login.text
-        cookie = next(c for c in login.headers.get_list("set-cookie") if c.startswith("refresh_token="))
-        assert "; Path=/caf%C3%A9%20auth;" in cookie
+        assert _sets(login, "/caf%C3%A9%20auth")
+        # The path of an earlier version is the same path, so no cookie expires.
+        assert list(_refresh_cookies(login)) == ["/caf%C3%A9%20auth"]
 
         refreshed = client.post("/caf%C3%A9%20auth/refresh", headers=NO_CSRF_ORIGIN)
         assert refreshed.status_code == 200, refreshed.text
@@ -265,8 +278,9 @@ def test_refresh_cookie_path_is_percent_encoded():
     [
         # A browser sends these characters of a path as they are, so the cookie path keeps them.
         ("acme|eu[1]^x", "/acme|eu[1]^x/auth"),
-        # ";" ends a cookie attribute, so it cannot add an attribute.
-        ("a;Domain=evil.example", "/a%3BDomain=evil.example/auth"),
+        # A cookie path cannot hold ";", and the browser compares the path as it sent it.
+        # The nearest parent path with no ";" covers the routes, and nothing can add an attribute.
+        ("a;Domain=evil.example", "/"),
     ],
     ids=["raw-characters", "semicolon"],
 )
@@ -279,13 +293,45 @@ def test_refresh_cookie_path_keeps_the_characters_that_the_client_sent(tenant, c
     with TestClient(api) as client:
         login = client.post(f"/{tenant}/auth/login", json=LOGIN)
         assert login.status_code == 200, login.text
-        cookie = next(c for c in login.headers.get_list("set-cookie") if c.startswith("refresh_token="))
-        assert f"; Path={cookie_path};" in cookie
-        assert "Domain" not in cookie.replace(cookie_path, "")
+        assert _sets(login, cookie_path)
+        assert not any("Domain" in cookie for cookie in login.headers.get_list("set-cookie"))
 
-        if ";" not in tenant:
-            refreshed = client.post(f"/{tenant}/auth/refresh", headers=NO_CSRF_ORIGIN)
-            assert refreshed.status_code == 200, refreshed.text
+        refreshed = client.post(f"/{tenant}/auth/refresh", headers=NO_CSRF_ORIGIN)
+        assert refreshed.status_code == 200, refreshed.text
+
+
+@pytest.mark.parametrize(("views_prefix", "legacy_path"), [("", "/"), ("/auth", "/auth")])
+def test_new_cookie_path_expires_the_refresh_cookie_of_an_earlier_version(views_prefix, legacy_path):
+    """An earlier version set the refresh cookie at the prefix of JWTAuthViews only.
+
+    A browser keeps that cookie next to the new one, and then sends two refresh cookies.
+    Bolt refuses a request with two cookies of one name, so the old cookie must expire.
+    """
+    api = _views_api(BoltAPI(prefix="/api"), prefix=views_prefix, secure_cookies=False)
+    routes = f"/api{views_prefix}"
+
+    with TestClient(api) as client:
+        client.cookies.set("refresh_token", "from-an-earlier-version", domain="testserver.local", path=legacy_path)
+        login = client.post(f"{routes}/login", json=LOGIN)
+        assert login.status_code == 200, login.text
+        assert _expires(login, legacy_path)
+        assert _sets(login, routes)
+
+        refreshed = client.post(f"{routes}/refresh", headers=NO_CSRF_ORIGIN)
+        assert refreshed.status_code == 200, refreshed.text
+
+        logout = client.post(f"{routes}/logout", headers=NO_CSRF_ORIGIN)
+        assert logout.status_code == 200, logout.text
+        assert client.cookies.get("refresh_token") is None
+
+
+def test_cookie_path_of_an_earlier_version_is_not_expired_when_it_is_the_same():
+    """Routes with no prefix keep the cookie path of earlier versions, so nothing expires."""
+    with TestClient(_views_api(secure_cookies=False)) as client:
+        login = client.post("/auth/login", json=LOGIN)
+
+    assert list(_refresh_cookies(login)) == ["/auth"]
+    assert _sets(login, "/auth")
 
 
 def test_views_use_the_given_key_algorithm_and_prefix():
