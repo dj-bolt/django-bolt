@@ -1,8 +1,8 @@
 """A real server answers requests that TestClient cannot send.
 
-TestClient sends no HTTP/1.0, no target ``*`` and no method outside the
-methods of Bolt. It also skips the parser of actix-http. These tests send raw
-bytes to runbolt.
+TestClient sends no HTTP/1.0, no target ``*``, no method outside the
+methods of Bolt, and no request without a Host or with two. It also skips the
+parser of actix-http. These tests send raw bytes to runbolt.
 """
 
 from __future__ import annotations
@@ -195,6 +195,92 @@ def test_options_asterisk_and_501_do_not_run_the_middleware_of_the_api(make_serv
     assert b"x-tenant" not in asterisk[1]
     assert unknown[0] == b"HTTP/1.1 501 Not Implemented"
     assert b"x-tenant" not in unknown[1]
+
+
+@pytest.mark.parametrize(
+    ("head", "status"),
+    [
+        (b"GET /plain HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: localhost/path\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: localhost, other.example\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: \r\n", b"400"),
+        # actix-http refuses no Host and two Host lines in HTTP/1.1.
+        (b"GET /plain HTTP/1.1\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: localhost\r\nHost: localhost\r\n", b"400"),
+        (b"GET /plain HTTP/1.0\r\n", b"200"),
+        (b"GET /plain HTTP/1.0\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /plain HTTP/1.1\r\nHost: localhost:8000\r\n", b"200"),
+        (b"GET /plain HTTP/1.1\r\nHost: my_service\r\n", b"200"),
+        (b"GET /plain HTTP/1.1\r\nHost: [::1]:8000\r\n", b"200"),
+        (b"GET http://localhost/plain HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /nowhere HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /mounted/x HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET /ws HTTP/1.1\r\nHost: user@localhost\r\n" + _UPGRADE, b"400"),
+    ],
+)
+def test_the_server_answers_400_to_an_invalid_host(make_server_project, head, status):
+    """RFC 9112, section 3.2: a server must answer 400 to an HTTP/1.1 request
+    with no Host, with two, or with an invalid value. HTTP/1.0 needs no Host.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _send(server, head + b"Connection: close\r\n\r\n")
+    assert _split(reply)[0].split(b" ")[1] == status, reply[:300]
+
+
+# (request line, Host line or None, status). The server sees no Host when the line is None.
+_ABSOLUTE_FORM = [
+    # RFC 9112, section 3.2.2: Bolt answers 400 when the target names another host than Host.
+    (b"GET http://other.example/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://other.example/nowhere HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://other.example/mounted/x HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://localhost/plain HTTP/1.1", b"other.example", b"400"),
+    (b"GET http://localhost:8000/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://localhost/plain HTTP/1.1", b"localhost:8000", b"400"),
+    (b"GET http://localhost:443/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET https://localhost:80/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://localhost:080/plain HTTP/1.1", b"localhost:80", b"400"),
+    (b"GET http://user@localhost/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://local_host%zz/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://other.example/plain HTTP/1.0", b"localhost", b"400"),
+    # The same host: case does not matter, and the default port of the scheme is no port.
+    (b"GET http://localhost/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET http://LocalHost/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET http://localhost:80/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET http://localhost/plain HTTP/1.1", b"localhost:80", b"200"),
+    (b"GET http://localhost:/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET https://localhost:443/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET https://localhost/plain HTTP/1.1", b"localhost:443", b"200"),
+    (b"GET http://[::1]:8000/plain HTTP/1.1", b"[::1]:8000", b"200"),
+    (b"GET http://localhost:8000/mounted/x HTTP/1.1", b"localhost:8000", b"200"),
+    # HTTP/1.1 needs a Host (actix-http). HTTP/1.0 does not, so the target has nothing to disagree with.
+    (b"GET http://localhost/plain HTTP/1.1", None, b"400"),
+    (b"GET http://localhost/plain HTTP/1.0", None, b"200"),
+    # The asterisk form and the authority form of CONNECT have no path. The check does not apply.
+    (b"OPTIONS * HTTP/1.1", b"localhost", b"204"),
+    (b"CONNECT other.example:443 HTTP/1.1", b"localhost", b"501"),
+]
+
+
+def test_an_absolute_form_target_must_name_the_host_of_the_host_header(make_server_project):
+    """RFC 9112, section 3.2.2: a target with an authority and a different Host gets 400.
+
+    Django and a mounted app read the host from Host, and actix routes by the
+    path of the target. Thus a proxy that routes by the target authority and
+    Bolt could see two different hosts in one request.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        for line, host, status in _ABSOLUTE_FORM:
+            host_line = b"" if host is None else b"Host: %s\r\n" % host
+            reply = _send(server, line + b"\r\n" + host_line + b"Connection: close\r\n\r\n")
+            assert _split(reply)[0].split(b" ")[1] == status, (line, host, reply[:300])
+            # actix-http refuses no Host in HTTP/1.1 and a bad escape with no body. Bolt refuses the others.
+            if status == b"400" and host is not None and b"%zz" not in line:
+                assert _split(reply)[2] == b'{"detail":"Invalid request target"}', (line, host, reply[:300])
+        # The 400 of the check goes through a WebSocket route too.
+        reply = _send(server, b"GET http://other.example/ws HTTP/1.1\r\nHost: localhost\r\n" + _UPGRADE + b"\r\n")
+        assert _split(reply)[0].split(b" ")[1] == b"400", reply[:300]
 
 
 # The connection timeouts. The tests set 1 s, so no test waits for the defaults of 5 s and 75 s.

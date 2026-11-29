@@ -122,24 +122,25 @@ class TestCookieCsrf:
         assert r.status_code == 403
 
     @pytest.mark.parametrize(
-        ("origin", "host"),
+        ("origin", "host", "status"),
         [
-            ("http://testserver:99999", "testserver"),
-            ("http://testserver:1a", "testserver"),
-            ("http://testserver:+80", "testserver"),
-            ("http://testserver", "testserver:99999"),
-            ("http://[::1]", "[::1]x:99999"),
-            ("http://[::1]", "[::1]x"),
+            ("http://testserver:99999", "testserver", 403),
+            ("http://testserver:1a", "testserver", 403),
+            ("http://testserver:+80", "testserver", 403),
+            ("http://testserver", "testserver:99999", 403),
+            # An invalid Host gets 400 before the check runs.
+            ("http://[::1]", "[::1]x:99999", 400),
+            ("http://[::1]", "[::1]x", 400),
         ],
     )
-    def test_origin_fallback_refuses_a_port_that_is_not_a_number_in_range(self, client, origin, host):
+    def test_origin_fallback_refuses_a_port_that_is_not_a_number_in_range(self, client, origin, host, status):
         """WHATWG URL: such a port fails the URL, so it is not the default port of the scheme."""
         r = client.request(
             "POST",
             "/cookie-write",
             headers=cookie_hdr({"Origin": origin, "Host": host}),
         )
-        assert r.status_code == 403
+        assert r.status_code == status
 
     @pytest.mark.parametrize("trusted_proxies", [[], ["127.0.0.1"]])
     @pytest.mark.parametrize(("origin", "status"), [("https://testserver", 200), ("http://testserver", 403)])
