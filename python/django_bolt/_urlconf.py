@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
+from django.http import Http404
 from django.urls import URLResolver, get_resolver, include, path
 from django.urls.converters import StringConverter
 from django.urls.resolvers import LocalePrefixPattern, RegexPattern, RoutePattern
@@ -49,8 +50,8 @@ def _to_django_route(bolt_path: str) -> str:
     return _PARAM_RE.sub(_convert, bolt_path).lstrip("/")
 
 
-def _reverse_only_view(*args, **kwargs):  # pragma: no cover - never invoked
-    raise RuntimeError("django_bolt reverse-only view should never be called")
+def _reverse_only_view(*args, **kwargs):
+    raise Http404("reverse-only Bolt route")
 
 
 def _iter_named_routes(api, *, by_mount: bool):
