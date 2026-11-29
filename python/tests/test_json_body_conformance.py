@@ -9,19 +9,12 @@ Each file goes to each body shape as the raw body of a POST request.
 
 ``KNOWN_DEVIATIONS`` records each case that does not do what the rules above say.
 The test of a recorded case fails when the case starts to conform, as a strict xfail does.
-
-A case in ``ISOLATED_FILES`` can stop the test process (a stack overflow in a worker thread).
-A child pytest process runs such a case alone, and the parent reads its exit code.
 """
 
 from __future__ import annotations
 
 import json
 import math
-import os
-import signal
-import subprocess
-import sys
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -34,11 +27,6 @@ from django_bolt.testing import TestClient
 
 VECTORS = Path(__file__).parent / "vectors" / "jsontestsuite" / "test_parsing"
 FILES = sorted(path.name for path in VECTORS.glob("*.json"))
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-# The child process sets this variable. It runs one case in the process and ignores KNOWN_DEVIATIONS.
-_CHILD_ENV = "DJANGO_BOLT_JSON_CONFORMANCE_CHILD"
-# Deeply nested files. A child process runs each of their cases.
-ISOLATED_FILES = frozenset({"n_structure_100000_opening_arrays.json", "n_structure_open_array_object.json"})
 
 
 class AnyObject(msgspec.Struct):
@@ -60,11 +48,6 @@ _INVALID_UTF8 = (
     "msgspec raises UnicodeDecodeError, not DecodeError, for invalid UTF-8 in a string it decodes."
     " The body extractor catches only msgspec.DecodeError, so the request fails with a 500.",
 )
-_STACK_OVERFLOW = (
-    "test process stopped by SIGSEGV",
-    "msgspec recurses on the C stack for each nesting level. On a worker thread, the stack overflows"
-    " before the recursion limit of msgspec stops it, so the process stops.",
-)
 KNOWN_DEVIATIONS: dict[tuple[str, str], tuple[str, str]] = {
     ("any", "i_string_UTF-8_invalid_sequence.json"): _INVALID_UTF8,
     ("any", "i_string_UTF8_surrogate_U+D800.json"): _INVALID_UTF8,
@@ -79,8 +62,6 @@ KNOWN_DEVIATIONS: dict[tuple[str, str], tuple[str, str]] = {
     ("any", "n_object_lone_continuation_byte_in_key_and_trailing_comma.json"): _INVALID_UTF8,
     # The top-level value is an object, so the dict decoder reads the key and fails in the same way.
     ("dict", "n_object_lone_continuation_byte_in_key_and_trailing_comma.json"): _INVALID_UTF8,
-    ("any", "n_structure_100000_opening_arrays.json"): _STACK_OVERFLOW,
-    ("any", "n_structure_open_array_object.json"): _STACK_OVERFLOW,
 }
 
 _NOT_DECODED = object()
@@ -180,39 +161,10 @@ def test_known_deviations_name_real_cases():
         assert name in FILES
 
 
-def _deviation_in_child(shape: str, name: str) -> str | None:
-    """Run one case in a child pytest process. Return a description of the deviation, or None."""
-    node = f"{Path(__file__).relative_to(_REPO_ROOT)}::test_json_body_conformance[{shape}-{name}]"
-    env = {key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"}
-    env[_CHILD_ENV] = "1"
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", node, "-p", "no:cacheprovider", "-q"],
-        cwd=_REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    if result.returncode == 0:
-        return None
-    if result.returncode < 0:
-        return f"test process stopped by {signal.Signals(-result.returncode).name}"
-    return f"child pytest exit code {result.returncode}: {result.stdout[-1500:]}"
-
-
 @pytest.mark.parametrize(("shape", "name"), CASES)
-def test_json_body_conformance(request, shape: str, name: str):
-    if os.environ.get(_CHILD_ENV):
-        client, received = request.getfixturevalue("conformance")
-        deviation = _deviation(shape, name, client, received)
-        assert deviation is None, f"{shape}/{name}: {deviation}"
-        return
-    if name in ISOLATED_FILES:
-        deviation = _deviation_in_child(shape, name)
-    else:
-        client, received = request.getfixturevalue("conformance")
-        deviation = _deviation(shape, name, client, received)
+def test_json_body_conformance(conformance, shape: str, name: str):
+    client, received = conformance
+    deviation = _deviation(shape, name, client, received)
     if (shape, name) in KNOWN_DEVIATIONS:
         kind, reason = KNOWN_DEVIATIONS[(shape, name)]
         assert deviation is not None, f"{shape}/{name} conforms now. Remove it from KNOWN_DEVIATIONS: {reason}"

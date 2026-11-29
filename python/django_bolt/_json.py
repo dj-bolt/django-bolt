@@ -35,6 +35,8 @@ from uuid import UUID
 
 import msgspec
 
+from ._core import json_depth_error
+
 # Default type encoders for non-JSON-native types
 # Maps type -> encoder function
 DEFAULT_TYPE_ENCODERS: dict[type, Callable[[Any], Any]] = {
@@ -116,6 +118,30 @@ def default_serializer(value: Any) -> Any:
     raise TypeError(f"Unsupported type: {type(value)!r}")
 
 
+# The maximum nesting depth of a JSON document from a request. Jackson uses the same limit,
+# and Python code that walks a value with recursion stops at about 1000 levels.
+# msgspec uses one C call for each level. Deeper documents can overflow the 2 MiB
+# stack of a worker thread, and the process stops with SIGSEGV.
+MAX_JSON_DEPTH = 1000
+
+
+def check_json_depth(data: bytes | str) -> None:
+    """Make sure that the JSON document `data` has no more than `MAX_JSON_DEPTH` levels.
+
+    Call this function before msgspec decodes a document from a request.
+    A document shorter than the limit cannot be too deep, so it costs only `len()`.
+    Rust does the scan of a longer document. Brackets in strings do not count.
+
+    Raises:
+        msgspec.DecodeError: If the document is too deep. The message gives the byte
+            position, as the message of a malformed document does.
+    """
+    if len(data) > MAX_JSON_DEPTH:
+        position = json_depth_error(data, MAX_JSON_DEPTH)
+        if position is not None:
+            raise msgspec.DecodeError(f"JSON is nested too deeply: more than {MAX_JSON_DEPTH} levels (byte {position})")
+
+
 # Module-level singleton encoder/decoder instances (Litestar pattern).
 # Thread-safe under GIL: only one thread can access Python objects at a time.
 # Reuses internal buffer across calls for better performance.
@@ -149,9 +175,10 @@ def decode(value: bytes | str) -> Any:
         Decoded Python object
 
     Raises:
-        msgspec.DecodeError: If decoding fails
+        msgspec.DecodeError: If decoding fails, or the document is deeper than `MAX_JSON_DEPTH`
     """
+    check_json_depth(value)
     return _DECODER.decode(value)
 
 
-__all__ = ["encode", "decode", "DEFAULT_TYPE_ENCODERS", "default_serializer"]
+__all__ = ["encode", "decode", "check_json_depth", "MAX_JSON_DEPTH", "DEFAULT_TYPE_ENCODERS", "default_serializer"]

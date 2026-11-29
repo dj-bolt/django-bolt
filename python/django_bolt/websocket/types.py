@@ -9,6 +9,7 @@ from urllib.parse import parse_qs
 
 import msgspec
 
+from .._json import check_json_depth
 from .close_codes import CloseCode, check_close_frame
 from .exceptions import WebSocketDisconnect, WebSocketException
 from .state import WebSocketState
@@ -197,6 +198,7 @@ class WebSocket:
         else:
             data = await self.receive_bytes()
             data = data.decode("utf-8")
+        check_json_depth(data)
         return msgspec.json.decode(data)
 
     async def send(self, message: dict[str, Any]) -> None:
