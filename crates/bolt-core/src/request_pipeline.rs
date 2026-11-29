@@ -287,10 +287,12 @@ fn coerce_into<'t>(
     }
 }
 
-/// Coerce one value when `types` gives it a non-string type hint.
+/// Check one header or cookie value that `types` declares, and coerce a typed one.
 ///
-/// Returns `Ok(None)` for a value with no type hint or a string type hint.
-/// The error is the 422 detail text, prefixed with `label` and `name`.
+/// The length limit applies to each declared value, also a string, as in
+/// [`validate_and_cache_source`]. Returns `Ok(None)` for a value with no type
+/// hint or a string type hint. The error is the detail text, prefixed with
+/// `label` and `name`.
 #[inline]
 pub fn coerce_declared_value(
     name: &str,
@@ -300,6 +302,9 @@ pub fn coerce_declared_value(
     label: &str,
 ) -> Result<Option<CoercedValue>, String> {
     match types.get(name) {
+        Some(&TYPE_STRING) if value.len() > max_length => {
+            Err(too_long_detail(label, name, value.len(), max_length))
+        }
         Some(&type_hint) if type_hint != TYPE_STRING => coerce_param(value, type_hint, max_length)
             .map(Some)
             .map_err(|error| format!("{} '{}': {}", label, name, error)),
@@ -310,8 +315,9 @@ pub fn coerce_declared_value(
 /// Coerce one path or query value as `types` declares, and check its length.
 ///
 /// Unlike [`coerce_declared_value`], the length limit applies to all values,
-/// including strings. `query` holds the raw query string of a query value, as
-/// in [`validate_and_cache_typed_params`]. The error is the detail text.
+/// also a value that `types` does not declare. `query` holds the raw query
+/// string of a query value, as in [`validate_and_cache_typed_params`]. The
+/// error is the detail text.
 #[inline]
 pub fn coerce_param_value(
     name: &str,
@@ -339,8 +345,9 @@ pub fn coerce_param_value(
 
 /// Set `name` in a WebSocket scope dict, coerced when `types` declares it.
 ///
-/// A bad typed value is a `ValueError`, which rejects the upgrade. Values with
-/// no type hint stay strings and get no length check, as before.
+/// A declared value that is too long or a bad typed value is a `ValueError`,
+/// which rejects the upgrade. A value that `types` does not declare stays a
+/// string and gets no length check, as in HTTP.
 pub fn set_declared_item(
     py: Python<'_>,
     dict: &Bound<'_, PyDict>,
@@ -1014,6 +1021,23 @@ mod tests {
         );
         assert!(
             coerce_declared_value("other", "1", &hints, 64, "Header")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn declared_value_checks_the_length_of_each_declared_name() {
+        let long = "a".repeat(65);
+        let hints = types(&[("x-name", TYPE_STRING), ("x-count", TYPE_INT)]);
+        for name in ["x-name", "x-count"] {
+            assert_eq!(
+                coerce_declared_value(name, &long, &hints, 64, "Header").unwrap_err(),
+                format!("Header '{name}': Parameter too long: 65 bytes (max 64 bytes)")
+            );
+        }
+        assert!(
+            coerce_declared_value("other", &long, &hints, 64, "Header")
                 .unwrap()
                 .is_none()
         );

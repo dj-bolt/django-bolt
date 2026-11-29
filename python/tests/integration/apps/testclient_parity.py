@@ -6,7 +6,10 @@ process and over a real server, and expects the same answers.
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from django_bolt import BoltAPI, Request, WebSocket
+from django_bolt.param_functions import Cookie, Header
 from django_bolt.responses import JSON
 
 api = BoltAPI()
@@ -44,5 +47,15 @@ async def utf8_header():
 
 @api.websocket("/ws")
 async def ws(websocket: WebSocket):
+    await websocket.accept()
+    await websocket.close()
+
+
+@api.websocket("/ws/declared")
+async def ws_declared(
+    websocket: WebSocket,
+    x_tag: Annotated[str, Header()] = "none",
+    session: Annotated[str, Cookie()] = "none",
+):
     await websocket.accept()
     await websocket.close()

@@ -150,7 +150,7 @@ def test_invalid_host_400_reaches_the_formatter(recorded):
     response = recorded.get("/conflict", headers={"Host": "user@example.com", "X-Probe": "p2"})
     assert response.status_code == 400
     data = response.json()
-    assert (data["kind"], data["detail"], data["probe"]) == ("bad_request", "Invalid Host header", "p2")
+    assert (data["kind"], data["detail"], data["probe"]) == ("invalid_host", "Invalid Host header", "p2")
     assert data["exception"] is None
 
 

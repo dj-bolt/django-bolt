@@ -170,7 +170,7 @@ pub fn error_400_invalid_host() -> HttpResponse {
         .content_type("application/json")
         .body(ERROR_BODY_400_HOST);
     with_error_info(response, || {
-        ErrorInfo::core("bad_request", "Invalid Host header")
+        ErrorInfo::core("invalid_host", "Invalid Host header")
     })
 }
 
@@ -381,7 +381,7 @@ mod tests {
             (error_501(), "not_implemented", "Not Implemented"),
             (
                 error_400_invalid_host(),
-                "bad_request",
+                "invalid_host",
                 "Invalid Host header",
             ),
             (

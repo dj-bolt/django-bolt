@@ -31,6 +31,9 @@ async def test_the_test_client_answers_a_handshake_as_runbolt(case: WebSocketPar
                 status = 101
         except HandshakeRejected as rejected:
             status = rejected.status_code
+        except ValueError:
+            # The client raises ValueError for a refused request value. The server answers 400.
+            status = 400
     assert status == case.status
 
 

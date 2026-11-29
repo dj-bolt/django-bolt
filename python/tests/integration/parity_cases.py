@@ -260,4 +260,22 @@ WEBSOCKET_CASES = [
     WebSocketParityCase(
         id="ws-target-that-names-the-host-passes", path="http://a.example/ws", headers={"Host": "a.example"}
     ),
+    # DJANGO_BOLT_MAX_PARAM_LENGTH (8192 bytes) checks each declared header and cookie, also a string.
+    WebSocketParityCase(
+        id="ws-declared-string-header-over-max-param-length-gets-400",
+        path="/ws/declared",
+        headers={"X-Tag": "x" * 8193},
+        status=400,
+    ),
+    WebSocketParityCase(
+        id="ws-declared-string-cookie-over-max-param-length-gets-400",
+        path="/ws/declared",
+        headers={"Cookie": f"session={'x' * 8193}"},
+        status=400,
+    ),
+    WebSocketParityCase(
+        id="ws-undeclared-header-over-max-param-length-passes",
+        path="/ws/declared",
+        headers={"X-Big": "x" * 9000, "Cookie": f"big={'x' * 9000}"},
+    ),
 ]

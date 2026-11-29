@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import re
 import time
 from typing import Annotated
 
@@ -885,6 +886,37 @@ async def test_websocket_invalid_typed_cookie_rejects_upgrade(injection_api):
     with pytest.raises(ValueError, match="Cookie 'page'"):
         async with WebSocketTestClient(injection_api, "/ws/inject/typed", headers=headers):
             pass
+
+
+TOO_LONG = "Parameter too long: 8193 bytes (max 8192 bytes)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "headers", "detail"),
+    [
+        ("/ws/inject/header", {"Authorization": "x" * 8193}, f"Header 'authorization': {TOO_LONG}"),
+        ("/ws/inject/cookie", {"Cookie": f"session={'x' * 8193}"}, f"Cookie 'session': {TOO_LONG}"),
+        ("/ws/inject/typed", {"X-Count": "1" * 8193}, f"Header 'x-count': {TOO_LONG}"),
+        ("/ws/inject/typed", {"X-Count": "1", "Cookie": f"page={'1' * 8193}"}, f"Cookie 'page': {TOO_LONG}"),
+    ],
+)
+async def test_websocket_declared_header_or_cookie_over_max_param_length_rejects_upgrade(
+    injection_api, path, headers, detail
+):
+    """DJANGO_BOLT_MAX_PARAM_LENGTH checks each declared header and cookie, also a string, as for an HTTP route."""
+    with pytest.raises(ValueError, match=f"^{re.escape(detail)}$"):
+        async with WebSocketTestClient(injection_api, path, headers=headers):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_websocket_undeclared_header_or_cookie_over_max_param_length_passes(injection_api):
+    """DJANGO_BOLT_MAX_PARAM_LENGTH does not check a header or cookie that the handler does not declare."""
+    headers = {"X-Big": "x" * 9000, "Cookie": f"big={'x' * 9000}; session=s"}
+    async with WebSocketTestClient(injection_api, "/ws/inject/cookie", headers=headers) as ws:
+        response = await ws.receive_json()
+        assert response == {"session_id": "s", "theme": "light"}
 
 
 @pytest.mark.asyncio

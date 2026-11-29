@@ -201,7 +201,8 @@ The error that the formatter gets. It is a frozen `msgspec.Struct`.
 
 | `kind` | Status | Source |
 | --- | --- | --- |
-| `bad_request` | 400 | A bad request, for example an invalid `Host` or a `SuspiciousOperation` |
+| `bad_request` | 400 | A bad request, for example a `SuspiciousOperation` or `HTTPException(400)` |
+| `invalid_host` | 400 | A `Host` header that is not valid. The detail is `Invalid Host header` |
 | `invalid_target` | 400 | A request target that names another host than `Host`, or that has an authority that is not valid. The detail is `Invalid request target` |
 | `not_authenticated` | 401 | A guard, or `HTTPException(401)` |
 | `forbidden` | 403 | A guard, `PermissionDenied`, `ResponseFileNotAllowed`, or `HTTPException(403)` |
