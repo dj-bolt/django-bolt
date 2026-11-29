@@ -1173,8 +1173,12 @@ async fn wait_for_shutdown_signal() -> bool {
     false
 }
 
-/// The default idle timeout and request head timeout in seconds. Actix has the same defaults.
-const DEFAULT_KEEP_ALIVE_SECONDS: u64 = 5;
+/// The default idle timeout and request head timeout in seconds.
+///
+/// The idle timeout must be longer than the upstream idle timeout of a proxy.
+/// nginx and AWS ALB use 60 s. A shorter value lets the proxy send a request
+/// on a connection that Bolt closes, and the client gets 502.
+const DEFAULT_KEEP_ALIVE_SECONDS: u64 = 75;
 const DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS: u64 = 5;
 
 /// Make the keep-alive setting and the request head timeout from the values in seconds.
@@ -1360,11 +1364,11 @@ mod tests {
     use std::net::IpAddr;
 
     #[test]
-    fn connection_timeouts_default_to_5_seconds() {
+    fn connection_timeouts_default_to_75_and_5_seconds() {
         assert_eq!(
             connection_timeouts(None, None),
             (
-                KeepAlive::Timeout(Duration::from_secs(5)),
+                KeepAlive::Timeout(Duration::from_secs(75)),
                 Duration::from_secs(5)
             )
         );

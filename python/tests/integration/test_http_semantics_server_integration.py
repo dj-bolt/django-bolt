@@ -331,7 +331,7 @@ def test_actix_http_gives_431_to_a_head_of_128_kib(make_server_project):
     assert _split(reply)[0] == b"HTTP/1.1 431 Request Header Fields Too Large", reply[:300]
 
 
-# The connection timeouts. The tests set 1 s, so no test waits for the default of 5 s.
+# The connection timeouts. The tests set 1 s, so no test waits for the defaults of 5 s and 75 s.
 _SHORT_TIMEOUTS = {"DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT": "1", "DJANGO_BOLT_KEEP_ALIVE": "1"}
 
 

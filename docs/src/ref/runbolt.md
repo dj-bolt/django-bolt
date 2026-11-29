@@ -30,7 +30,7 @@ For a guide to production use, see [Deployment](../topics/deployment.md).
 | `--no-admin` | flag | off | none |
 | `--skip-checks` | flag | off | none |
 | `--backlog` | int, 0 or more | `1024` | `DJANGO_BOLT_BACKLOG` (set by `runbolt`) |
-| `--keep-alive` | int, 0 or more | `5` | `DJANGO_BOLT_KEEP_ALIVE` |
+| `--keep-alive` | int, 0 or more | `75` | `DJANGO_BOLT_KEEP_ALIVE` |
 | `--client-request-timeout` | int, 0 or more | `5` | `DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT` |
 | `--max-rss` | int, 0 or more | `0` (off) | none |
 | `--workers-lifetime` | int, 0 or more | `0` (off) | none |
@@ -104,8 +104,8 @@ The kernel limit `net.core.somaxconn` can make the real queue smaller.
 
 The time in seconds that an idle HTTP/1.1 connection stays open after its last response. The server then closes it with no response.
 `0` turns the timeout off. An idle connection then stays open until the client or the OS closes it.
-Without the option, `runbolt` reads `DJANGO_BOLT_KEEP_ALIVE`. Without both, the timeout is 5 seconds.
-Behind a proxy that keeps its upstream connections open, set a value above the idle timeout of the proxy. See [Set the connection timeouts](../topics/deployment.md#set-the-connection-timeouts).
+Without the option, `runbolt` reads `DJANGO_BOLT_KEEP_ALIVE`. Without both, the timeout is 75 seconds.
+Behind a proxy that keeps its upstream connections open, the value must stay above the idle timeout of the proxy. See [Set the connection timeouts](../topics/deployment.md#set-the-connection-timeouts).
 
 ### --client-request-timeout
 

@@ -691,7 +691,7 @@ class Command(BaseCommand):
             "--keep-alive",
             type=int,
             default=None,
-            help="Seconds an idle HTTP connection stays open (default: 5; 0 = no timeout)",
+            help="Seconds an idle HTTP connection stays open (default: 75; 0 = no timeout)",
         )
         parser.add_argument(
             "--client-request-timeout",

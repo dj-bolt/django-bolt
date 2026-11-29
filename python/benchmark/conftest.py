@@ -108,22 +108,7 @@ def _run_server(port: int, errors: list[BaseException]) -> None:
     from django.core.management import call_command  # noqa: PLC0415
 
     try:
-        # One connection serves the whole session. Under valgrind, the time
-        # between two benchmarks can be longer than the default idle timeout.
-        # `--keep-alive 0` turns that timeout off.
-        call_command(
-            "runbolt",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-            "--processes",
-            "1",
-            "--workers",
-            "1",
-            "--keep-alive",
-            "0",
-        )
+        call_command("runbolt", "--host", "127.0.0.1", "--port", str(port), "--processes", "1", "--workers", "1")
     except BaseException as exc:
         errors.append(exc)
         raise
