@@ -6,6 +6,7 @@ import contextlib
 import importlib
 import importlib.metadata
 import importlib.util
+import inspect
 import os
 import signal
 import sys
@@ -654,8 +655,14 @@ def _handler_label(handler: object) -> str:
     """
     target = handler if hasattr(handler, "__qualname__") else type(handler)
     label = f"{target.__module__}.{target.__qualname__}"
-    code = getattr(handler, "__code__", None)
+    # A decorator with functools.wraps copies the name, but not the code, of the handler.
+    code = getattr(inspect.unwrap(handler), "__code__", None)
     return f"{label} (line {code.co_firstlineno})" if code else label
+
+
+def _label_of(handler: object | None) -> str:
+    """Give the label of a Python handler. A native route has no handler."""
+    return "a native route" if handler is None else _handler_label(handler)
 
 
 class Command(BaseCommand):
@@ -1500,7 +1507,7 @@ class Command(BaseCommand):
                         # Both routes are in this API, so the API path does not tell them apart.
                         raise CommandError(
                             f"Route conflict: {route_key} has two handlers in {api_path}: "
-                            f"{_handler_label(handlers[route_key])} and {_handler_label(handler)}"
+                            f"{_label_of(handlers.get(route_key))} and {_handler_label(handler)}"
                         )
                     raise CommandError(
                         f"Route conflict: {route_key} defined in both {route_map[route_key]} and {api_path}"
@@ -1554,10 +1561,9 @@ class Command(BaseCommand):
                 if route_key in route_map:
                     if route_map[route_key] == api_path:
                         # A native route has no Python name. The other route of this API can be native too.
-                        other = handlers.get(route_key)
-                        other_label = "a native route" if other is None else _handler_label(other)
                         raise CommandError(
-                            f"Route conflict: {route_key} has two handlers in {api_path}: {other_label} and a native route"
+                            f"Route conflict: {route_key} has two handlers in {api_path}: "
+                            f"{_label_of(handlers.get(route_key))} and a native route"
                         )
                     raise CommandError(
                         f"Route conflict: {route_key} defined in both {route_map[route_key]} and {api_path}"

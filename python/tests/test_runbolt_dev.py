@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import gc
 import importlib
 import os
@@ -903,6 +904,35 @@ def test_merge_apis_names_both_handlers_of_one_path_in_one_api():
         f"Route conflict: GET /same has two handlers in blog.api: {prefix}.first_handler (line {first_line}) "
         f"and {prefix}.second_handler (line {second_line})"
     )
+
+
+def _logged(handler):
+    @functools.wraps(handler)
+    async def wrapper(*args, **kwargs):
+        return await handler(*args, **kwargs)
+
+    return wrapper
+
+
+def test_merge_apis_gives_the_line_of_a_decorated_handler():
+    """A decorator with functools.wraps does not hide the line of the handler."""
+    api = BoltAPI()
+
+    @api.get("/same")
+    @_logged
+    async def first_handler():
+        return {}
+
+    @api.get("/same")
+    @_logged
+    async def second_handler():
+        return {}
+
+    with pytest.raises(CommandError) as error:
+        runbolt_module.Command().merge_apis([("blog.api", api), ("other.api", BoltAPI())])
+
+    assert f"first_handler (line {first_handler.__wrapped__.__code__.co_firstlineno})" in str(error.value)
+    assert f"second_handler (line {second_handler.__wrapped__.__code__.co_firstlineno})" in str(error.value)
 
 
 def test_merge_apis_tells_apart_two_handlers_with_one_name():
