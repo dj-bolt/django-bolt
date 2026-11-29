@@ -145,8 +145,9 @@ sudo supervisorctl status blog
 
 ## Run behind a reverse proxy
 
-`runbolt` does not end TLS. It has no timeout for a slow client that sends its request headers.
-Put a reverse proxy in front of it for TLS, for request timeouts, and for the static files.
+`runbolt` does not end TLS. It has no timeout for a slow request body, and no limit on the total time of a request.
+Put a reverse proxy in front of it for TLS, for these timeouts, and for the static files.
+`runbolt` closes a connection that sends its request head too slowly, and an idle connection. See [Set the connection timeouts](#set-the-connection-timeouts).
 
 ### nginx
 
@@ -207,6 +208,29 @@ api.example.com {
 ```
 
 Caddy gets a TLS certificate, and it sets `X-Forwarded-For` and `X-Forwarded-Proto`. It also passes WebSocket upgrades.
+
+### Set the connection timeouts
+
+`runbolt` has two timeouts for each connection. Each one is 5 seconds by default.
+
+| Timeout | What it limits | Option |
+| --- | --- | --- |
+| Request head | The time from the first byte of a request to the end of its headers. A slow client gets `408` and the server closes the connection. | `--client-request-timeout` |
+| Idle | The time that a connection stays open after its last response, with no new request. | `--keep-alive` |
+
+Neither timeout applies to the request body, the handler, the response, a streaming response or a WebSocket connection.
+A connection that sends no byte at all is not closed by these timeouts. `0` turns a timeout off.
+
+A proxy keeps its upstream connections open and sends new requests on them.
+When the idle timeout of the proxy is longer than the idle timeout of `runbolt`, the proxy can send a request on a connection that `runbolt` closes at that time.
+The client then gets `502`.
+Set `--keep-alive` to a value above the upstream idle timeout of the proxy.
+nginx keeps an upstream connection open for 60 seconds (`keepalive_timeout` in the `upstream` block). An AWS Application Load Balancer keeps it for 60 seconds.
+For these, give `--keep-alive 75`:
+
+```bash
+python manage.py runbolt --host 127.0.0.1 --port 8000 --processes 4 --keep-alive 75
+```
 
 ### Trust the proxy headers
 

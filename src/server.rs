@@ -796,16 +796,21 @@ pub fn start_server(
     // we need enough threads to handle simultaneous blocking tasks
     let blocking_threads = env_positive_int(py, "DJANGO_BOLT_BLOCKING_THREADS", 1024usize)?; // Increased default to 1024 for better concurrent streaming support
     let workers = env_positive_int(py, "DJANGO_BOLT_WORKERS", 1usize)?;
-    // HTTP keep-alive in seconds; without the variable, the OS default applies
-    let keep_alive = match env_var(
-        py,
-        "DJANGO_BOLT_KEEP_ALIVE",
-        "an int of 0 or more",
-        |_: &u64| true,
-    )? {
-        Some(seconds) => KeepAlive::Timeout(Duration::from_secs(seconds)),
-        None => KeepAlive::Os,
-    };
+    // The idle timeout and the request head timeout of a connection, in seconds.
+    let (keep_alive, client_request_timeout) = connection_timeouts(
+        env_var(
+            py,
+            "DJANGO_BOLT_KEEP_ALIVE",
+            "an int of 0 or more",
+            |_: &u64| true,
+        )?,
+        env_var(
+            py,
+            "DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT",
+            "an int of 0 or more",
+            |_: &u64| true,
+        )?,
+    );
     // Graceful-shutdown window: how long in-flight connections get
     // to finish after a shutdown signal before being force-closed.
     // The runbolt supervisor sets this to --workers-kill-timeout.
@@ -969,20 +974,6 @@ pub fn start_server(
                             }
                         }
 
-                        // Register catch-all WebSocket 404 handler
-                        // This matches all GET requests with WebSocket upgrade headers that didn't match
-                        // registered WebSocket routes, and properly closes them with code 1000
-                        let upgrade_route = web::get()
-                            .guard(actix_web::guard::fn_guard(is_websocket_upgrade_guard));
-                        app = app.route(
-                            "/{path:.*}",
-                            if access_log_enabled {
-                                upgrade_route.to(websocket_not_found_handler::<true>)
-                            } else {
-                                upgrade_route.to(websocket_not_found_handler::<false>)
-                            },
-                        );
-
                         // Register static & media handlers (if configured via Django settings).
                         // Each is mounted under its own `web::scope` so that:
                         //  1. A single `web::Data<Arc<ScopeConfig>>` per scope carries all
@@ -996,6 +987,21 @@ pub fn start_server(
                         // behaviour (finders fallback, media XSS-disarm, cache
                         // visibility) is data on each `ScopeConfig`.
                         app = app.configure(|cfg| configure_file_scopes(cfg, &app_state));
+
+                        // Each other request with `Upgrade: websocket`: a handshake
+                        // with no WebSocket route, or an HTTP request that has the
+                        // header. The file scopes above read no body, so they keep
+                        // their requests.
+                        let upgrade_route = web::route()
+                            .guard(actix_web::guard::fn_guard(has_websocket_upgrade_header));
+                        app = app.route(
+                            "/{path:.*}",
+                            if access_log_enabled {
+                                upgrade_route.to(upgrade_request_handler::<true>)
+                            } else {
+                                upgrade_route.to(upgrade_request_handler::<false>)
+                            },
+                        );
 
                         // Default service handles all unmatched HTTP requests.
                         // Granian pattern: select handler variant at registration time.
@@ -1021,7 +1027,7 @@ pub fn start_server(
                     // went away. Drop the handler, so ASGI mounts get
                     // `http.disconnect` (same as hyper/uvicorn).
                     .h1_allow_half_closed(false)
-                    .client_request_timeout(std::time::Duration::from_secs(0))
+                    .client_request_timeout(client_request_timeout)
                     // Signals are handled by our own task below (WebSocket
                     // drain must run before the Actix graceful stop).
                     .disable_signals()
@@ -1165,37 +1171,44 @@ async fn wait_for_shutdown_signal() -> bool {
     false
 }
 
-/// Guard function to detect WebSocket upgrade requests
-/// Used for catch-all WebSocket 404 route
-/// OPTIMIZATION: Use case-insensitive comparison without allocation
+/// The default idle timeout and request head timeout in seconds. Actix has the same defaults.
+const DEFAULT_KEEP_ALIVE_SECONDS: u64 = 5;
+const DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS: u64 = 5;
+
+/// Make the keep-alive setting and the request head timeout from the values in seconds.
 ///
-/// The guard reads the headers only. It also takes an HTTP/1.0 request with
-/// the upgrade headers: `websocket_not_found_handler` gives that request an
-/// empty body. On the default service, its read would wait for EOF.
-fn is_websocket_upgrade_guard(ctx: &actix_web::guard::GuardContext) -> bool {
-    let headers = ctx.head().headers();
+/// No value gives the default. 0 turns the timeout off. Then an idle connection
+/// stays open until the client or the OS closes it, and a request head can take
+/// any time. Actix ends the head timeout when the head is complete. Thus it
+/// does not apply to the body, the response, or WebSocket traffic.
+fn connection_timeouts(
+    keep_alive: Option<u64>,
+    client_request_timeout: Option<u64>,
+) -> (KeepAlive, Duration) {
+    let keep_alive = match keep_alive.unwrap_or(DEFAULT_KEEP_ALIVE_SECONDS) {
+        0 => KeepAlive::Os,
+        seconds => KeepAlive::Timeout(Duration::from_secs(seconds)),
+    };
+    let client_request_timeout = Duration::from_secs(
+        client_request_timeout.unwrap_or(DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS),
+    );
+    (keep_alive, client_request_timeout)
+}
 
-    // Check for Connection: upgrade header (can be comma-separated list)
-    // OPTIMIZATION: Use eq_ignore_ascii_case instead of to_lowercase().contains()
-    let has_upgrade_connection = headers
-        .get("connection")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| {
-            v.split(',')
-                .any(|p| p.trim().eq_ignore_ascii_case("upgrade"))
+/// Return true when the request has `Upgrade: websocket`, with any method.
+///
+/// actix-http reads the body of such a request up to EOF, unless the body is
+/// chunked. The default service would wait for that EOF. The guard has the
+/// same test as actix-http.
+fn has_websocket_upgrade_header(ctx: &actix_web::guard::GuardContext) -> bool {
+    ctx.head()
+        .headers()
+        .get_all(actix_web::http::header::UPGRADE)
+        .any(|value| {
+            value
+                .to_str()
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("websocket"))
         })
-        .unwrap_or(false);
-
-    if !has_upgrade_connection {
-        return false;
-    }
-
-    // Check for Upgrade: websocket header
-    headers
-        .get("upgrade")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("websocket"))
-        .unwrap_or(false)
 }
 
 /// Handler for WebSocket upgrade requests
@@ -1247,89 +1260,6 @@ pub async fn websocket_upgrade_handler(
         .await;
     }
 
-    Ok(HttpResponse::NotFound().body("WebSocket endpoint not found"))
-}
-
-/// Minimal WebSocket actor for 404 - accepts then immediately closes
-struct WebSocketNotFoundActor;
-
-impl actix::Actor for WebSocketNotFoundActor {
-    type Context = actix_web_actors::ws::WebsocketContext<Self>;
-
-    fn started(&mut self, ctx: &mut Self::Context) {
-        use actix::ActorContext;
-        // Immediately close with code 1000 (normal closure) - like Starlette
-        ctx.close(Some(actix_web_actors::ws::CloseReason {
-            code: actix_web_actors::ws::CloseCode::Normal,
-            description: Some("Not Found".to_string()),
-        }));
-        ctx.stop();
-    }
-}
-
-impl
-    actix::StreamHandler<Result<actix_web_actors::ws::Message, actix_web_actors::ws::ProtocolError>>
-    for WebSocketNotFoundActor
-{
-    fn handle(
-        &mut self,
-        _msg: Result<actix_web_actors::ws::Message, actix_web_actors::ws::ProtocolError>,
-        _ctx: &mut Self::Context,
-    ) {
-        // Ignore all messages - we're closing immediately
-    }
-}
-
-/// Remove the one trailing slash of a WebSocket request path. The root path stays.
-fn without_trailing_slash(path: &str) -> &str {
-    match path.strip_suffix('/') {
-        Some(stripped) if !stripped.is_empty() => stripped,
-        _ => path,
-    }
-}
-
-/// An empty request body. `Payload` has no public constructor. Its extractor
-/// takes the given payload, here an empty one, and it cannot fail.
-fn empty_payload(req: &HttpRequest) -> web::Payload {
-    use actix_web::FromRequest;
-    web::Payload::from_request(req, &mut actix_web::dev::Payload::None)
-        .into_inner()
-        .expect("the Payload extractor cannot fail")
-}
-
-/// Handler for WebSocket upgrade requests to non-existent paths
-/// Properly upgrades then closes with code 1000, avoiding client hangs
-async fn websocket_not_found_handler<const ACCESS_LOG: bool>(
-    req: HttpRequest,
-    stream: web::Payload,
-    state: web::Data<Arc<AppState>>,
-) -> actix_web::Result<HttpResponse> {
-    // RFC 9110 section 7.8: a server ignores Upgrade in an HTTP/1.0 request.
-    // The request goes to the default service as an HTTP request. actix-http
-    // reads the body of a request with `Upgrade: websocket` up to EOF. Thus
-    // the request gets an empty body (RFC 9112 section 6.3), and no read waits.
-    if req.version() != actix_web::http::Version::HTTP_11 {
-        drop(stream);
-        let payload = empty_payload(&req);
-        return Ok(handle_request::<ACCESS_LOG>(req, payload, state).await);
-    }
-
-    let path = req.path();
-    let normalized_path = without_trailing_slash(path);
-
-    // Actix has each WebSocket route path with no trailing slash. A request path
-    // with a trailing slash comes here. Find its route, as the test backend does.
-    // Each form of a `%XX` escape matches, as in `websocket_upgrade_handler`.
-    let is_route = normalized_path.len() != path.len()
-        && GLOBAL_WEBSOCKET_ROUTER.get().is_some_and(|ws_router| {
-            ws_router
-                .find(&normalize_request_path(normalized_path))
-                .is_some()
-        });
-    if is_route {
-        return websocket_upgrade_handler(req, stream, state).await;
-    }
-
     // No WebSocket route matched. Try a mounted ASGI app, as the HTTP path does.
     if let Some(mount) = find_websocket_mount(state.get_ref(), normalized_path) {
         let app = Python::attach(|py| mount.app.clone_ref(py));
@@ -1343,7 +1273,83 @@ async fn websocket_not_found_handler<const ACCESS_LOG: bool>(
         .await;
     }
 
-    actix_web_actors::ws::start(WebSocketNotFoundActor, &req, stream)
+    // RFC 6455 section 4.2.2: refuse the handshake with an HTTP status.
+    // actix-http reads the body of the request up to EOF, so the next request
+    // has no known start. The response closes the connection.
+    Ok(HttpResponse::NotFound()
+        .force_close()
+        .body("WebSocket endpoint not found"))
+}
+
+/// Make the body of an HTTP request that has `Upgrade: websocket`.
+///
+/// actix-http gives a chunked body as it is. For each other body, it ignores
+/// `Content-Length` and reads up to EOF. The body then ends after
+/// `Content-Length` bytes (RFC 9112 section 6.3), or at once with no length.
+fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
+    use actix_web::FromRequest;
+    use actix_web::error::PayloadError;
+    use actix_web::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+    use futures_util::StreamExt;
+
+    let is_chunked = req.version() == actix_web::http::Version::HTTP_11
+        && req
+            .headers()
+            .get(TRANSFER_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("chunked"));
+    if is_chunked {
+        return stream;
+    }
+    // actix-http refused the request when its Content-Length is not valid.
+    let length = req
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let body =
+        futures_util::stream::unfold((stream, length), |(mut stream, remaining)| async move {
+            if remaining == 0 {
+                return None;
+            }
+            match stream.next().await {
+                Some(Ok(mut chunk)) => {
+                    // The bytes after the body are not part of this request.
+                    chunk.truncate(usize::try_from(remaining).unwrap_or(usize::MAX));
+                    let remaining = remaining - chunk.len() as u64;
+                    Some((Ok(chunk), (stream, remaining)))
+                }
+                Some(Err(err)) => Some((Err(err), (stream, 0))),
+                None => Some((Err(PayloadError::Incomplete(None)), (stream, 0))),
+            }
+        });
+    let mut payload: actix_web::dev::Payload = actix_web::dev::Payload::Stream {
+        payload: Box::pin(body),
+    };
+    web::Payload::from_request(req, &mut payload)
+        .into_inner()
+        .expect("the Payload extractor cannot fail")
+}
+
+/// Serve a request with `Upgrade: websocket` that no WebSocket route took.
+///
+/// A WebSocket handshake goes to `websocket_upgrade_handler`. It finds the
+/// route of a path with a trailing slash, or a mounted ASGI app, or it answers
+/// 404. Each other request is an HTTP request, and the server ignores the
+/// Upgrade header (RFC 9110 section 7.8). Examples are an HTTP/1.0 request, a
+/// POST, and a request with no `Connection: upgrade`. actix-http closes the
+/// connection after the response, because it cannot find the next request.
+async fn upgrade_request_handler<const ACCESS_LOG: bool>(
+    req: HttpRequest,
+    stream: web::Payload,
+    state: web::Data<Arc<AppState>>,
+) -> actix_web::Result<HttpResponse> {
+    if req.method() == actix_web::http::Method::GET && is_websocket_upgrade(&req) {
+        return websocket_upgrade_handler(req, stream, state).await;
+    }
+    let payload = framed_payload(&req, stream);
+    Ok(handle_request::<ACCESS_LOG>(req, payload, state).await)
 }
 
 #[cfg(test)]
@@ -1352,12 +1358,29 @@ mod tests {
     use std::net::IpAddr;
 
     #[test]
-    fn without_trailing_slash_removes_one_slash_and_keeps_the_root() {
-        assert_eq!(without_trailing_slash("/ws/room/"), "/ws/room");
-        assert_eq!(without_trailing_slash("/ws/room"), "/ws/room");
-        assert_eq!(without_trailing_slash("/ws/room//"), "/ws/room/");
-        assert_eq!(without_trailing_slash("/"), "/");
-        assert_eq!(without_trailing_slash(""), "");
+    fn connection_timeouts_default_to_5_seconds() {
+        assert_eq!(
+            connection_timeouts(None, None),
+            (
+                KeepAlive::Timeout(Duration::from_secs(5)),
+                Duration::from_secs(5)
+            )
+        );
+    }
+
+    #[test]
+    fn connection_timeouts_of_0_turn_the_timeouts_off() {
+        assert_eq!(
+            connection_timeouts(Some(0), Some(0)),
+            (KeepAlive::Os, Duration::ZERO)
+        );
+        assert_eq!(
+            connection_timeouts(Some(75), Some(1)),
+            (
+                KeepAlive::Timeout(Duration::from_secs(75)),
+                Duration::from_secs(1)
+            )
+        );
     }
 
     #[test]
