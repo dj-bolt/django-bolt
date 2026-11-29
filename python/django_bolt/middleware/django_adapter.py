@@ -187,6 +187,10 @@ _STANDARD_REQUEST_ATTRS = frozenset(
         "csrf_cookie_needs_reset",
     )
 )
+# Private Django attributes that views and context processors read. PyRequest
+# resolves unknown attributes from state, so copying them needs no Rust change.
+_FORWARDED_PRIVATE_REQUEST_ATTRS = frozenset(("_csp_nonce",))
+_MISSING_REQUEST_ATTR = object()
 
 
 async def _run_request_affine(call: Callable, request: Request, *, allow_loop_reads: bool = False) -> Response:
@@ -1632,6 +1636,13 @@ def _sync_request_attributes(django_request: HttpRequest, bolt_request: Request)
     csrf_cookie_needs_reset = getattr(django_request, "csrf_cookie_needs_reset", None)
     if csrf_cookie_needs_reset is not None:
         bolt_request.state["csrf_cookie_needs_reset"] = csrf_cookie_needs_reset
+
+    for name in _FORWARDED_PRIVATE_REQUEST_ATTRS:
+        value = getattr(django_request, name, _MISSING_REQUEST_ATTR)
+        if value is _MISSING_REQUEST_ATTR:
+            bolt_request.state.pop(name, None)
+        else:
+            bolt_request.state[name] = value
 
     # Copy custom middleware attributes, such as the ``tenant`` of
     # django-tenants. An async handler can then read them on any thread.
