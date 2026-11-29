@@ -111,6 +111,7 @@ Behind a proxy that keeps its upstream connections open, the value must stay abo
 
 The time in seconds that a client has to send a complete request head: the request line and the headers.
 The time starts at the first byte of the request. After the time, the client gets `408 Request Timeout`, and the server closes the connection.
+A new connection that sends no byte in this time closes with no response.
 The timeout stops when the head is complete. It does not apply to the body, the response or WebSocket traffic.
 `0` turns the timeout off.
 Without the option, `runbolt` reads `DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT`. Without both, the timeout is 5 seconds.

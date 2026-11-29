@@ -374,6 +374,18 @@ def test_a_partial_head_gets_408_and_a_close_after_the_head_timeout(make_server_
     assert 0.5 < elapsed < 5, elapsed
 
 
+def test_a_connection_with_no_byte_closes_after_the_head_timeout(make_server_project):
+    """A client that connects and sends nothing cannot hold a file descriptor with no limit."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with (
+        project.start(env=_SHORT_TIMEOUTS) as server,
+        socket.create_connection((server.host, server.port), timeout=10) as sock,
+    ):
+        reply, elapsed = _read_until_eof(sock)
+    assert reply == b""
+    assert 0.5 < elapsed < 5, elapsed
+
+
 def test_a_partial_second_head_on_a_kept_alive_connection_gets_408(make_server_project):
     project = make_server_project(api_module=app_module("http_semantics"))
     host = b"Host: %s\r\n"

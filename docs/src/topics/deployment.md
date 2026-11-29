@@ -219,7 +219,7 @@ Caddy gets a TLS certificate, and it sets `X-Forwarded-For` and `X-Forwarded-Pro
 | Idle | The time that a connection stays open after its last response, with no new request. | `--keep-alive` | 75 s |
 
 Neither timeout applies to the request body, the handler, the response, a streaming response or a WebSocket connection.
-A connection that sends no byte at all is not closed by these timeouts. `0` turns a timeout off.
+A new connection that sends no byte closes with no response after the request head timeout. `0` turns a timeout off.
 
 A proxy keeps its upstream connections open and sends new requests on them.
 When the idle timeout of the proxy is longer than the idle timeout of `runbolt`, the proxy can send a request on a connection that `runbolt` closes at that time.

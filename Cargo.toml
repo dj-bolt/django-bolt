@@ -21,7 +21,7 @@ pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 # builds Set-Cookie with cookie 0.18 directly. The other features are the defaults.
 actix-web = { version = "4.20.0", default-features = false, features = ["macros", "compress-gzip", "compress-brotli", "compress-zstd", "http2", "unicode", "compat", "ws"] }
 cookie = "0.18.3"
-actix-http = "3.21.3"
+actix-http = "3.22.1"
 actix-web-actors = "4"  # WebSocket support
 actix = "0.13"  # Actor framework for WebSocket
 actix-files = "0.7.4"
