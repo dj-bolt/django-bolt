@@ -14,10 +14,11 @@ repos:
       # must stay exactly 100 bytes); the .py files there are still covered by ruff.
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
-        exclude: '^python/example/(test_data|media|static)/'
+        # The JSONTestSuite vectors must keep their exact bytes.
+        exclude: '^python/(example/(test_data|media|static)|tests/vectors/jsontestsuite/test_parsing)/'
       # Ensure every file ends with exactly one newline.
       - id: end-of-file-fixer
-        exclude: '^python/example/(test_data|media|static)/'
+        exclude: '^python/(example/(test_data|media|static)|tests/vectors/jsontestsuite/test_parsing)/'
       # Validate config-file syntax (Cargo.toml, pyproject.toml, workflows, etc.).
       - id: check-toml
       - id: check-yaml
