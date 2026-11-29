@@ -957,8 +957,11 @@ pub fn build_jwt_decoding_key(
 /// a key of an unknown type, a key with a missing or bad member, and a value
 /// that is not a JWK. A key with no `kid` is skipped, because no token can
 /// select it. A key whose `use` is not "sig" is skipped (RFC 7517, section
-/// 4.2), so an encryption key never verifies a token. A document with no
-/// usable key is an error.
+/// 4.2), so an encryption key never verifies a token. A key with `key_ops`
+/// that does not contain "verify" is skipped (RFC 7517, section 4.3). An
+/// empty `key_ops` allows no operation, so that key is skipped too. Each
+/// filter applies alone, so `use` "sig" with `key_ops` ["encrypt"] is
+/// skipped. A document with no usable key is an error.
 pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
     #[derive(serde::Deserialize)]
     struct Members {
@@ -982,6 +985,14 @@ pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
         {
             continue;
         }
+        if jwk
+            .common
+            .key_operations
+            .as_ref()
+            .is_some_and(|ops| !ops.contains(&jsonwebtoken::jwk::KeyOperations::Verify))
+        {
+            continue;
+        }
         let Ok(key) = DecodingKey::from_jwk(&jwk) else {
             continue;
         };
@@ -989,7 +1000,7 @@ pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
     }
     if keys.is_empty() {
         return Err(
-            "JWKS document contained no usable keys (each key needs a 'kid', a type that Bolt supports, and no 'use' other than 'sig')"
+            "JWKS document contained no usable keys (each key needs a 'kid', a type that Bolt supports, no 'use' other than 'sig', and no 'key_ops' without 'verify')"
                 .to_string(),
         );
     }
@@ -2269,13 +2280,77 @@ mod tests {
         assert_eq!(jwks_kids(&document), ["good", "sig"]);
     }
 
+    #[test]
+    fn a_jwks_key_verifies_only_when_key_ops_allows_verify() {
+        // RFC 7517, section 4.3. An empty list allows no operation. "use"
+        // "sig" does not make up for "key_ops" without "verify".
+        for (extra, usable) in [
+            ("", true),
+            (r#","key_ops":["verify"]"#, true),
+            (r#","key_ops":["sign","verify"]"#, true),
+            (r#","key_ops":["encrypt"]"#, false),
+            (r#","key_ops":[]"#, false),
+            (r#","key_ops":["verify, sign"]"#, false),
+            (r#","use":"sig","key_ops":["encrypt"]"#, false),
+        ] {
+            let document = format!(
+                r#"{{"keys":[{GOOD_JWK},{{"kty":"oct","kid":"x","k":"c2VjcmV0"{extra}}}]}}"#
+            );
+            let want: &[&str] = if usable { &["good", "x"] } else { &["good"] };
+            assert_eq!(jwks_kids(&document), want, "{extra}");
+        }
+    }
+
+    #[test]
+    fn a_skipped_jwks_key_does_not_replace_a_usable_key_with_its_kid() {
+        // The usable key holds SECRET. The skipped key holds another secret
+        // and has the same kid, before or after the usable key.
+        let usable = r#"{"kty":"oct","kid":"k","key_ops":["verify"],"k":"dGVzdC1zZWNyZXQ"}"#;
+        let skipped = r#"{"kty":"oct","kid":"k","key_ops":["encrypt"],"k":"b3RoZXI"}"#;
+        let token = sign_token(
+            r#"{"alg":"HS256","kid":"k"}"#,
+            r#"{"sub":"42"}"#,
+            Algorithm::HS256,
+        );
+        for document in [
+            format!(r#"{{"keys":[{usable},{skipped}]}}"#),
+            format!(r#"{{"keys":[{skipped},{usable}]}}"#),
+        ] {
+            let keys = build_jwks_key_source(&document).unwrap();
+            assert!(
+                verify_compact_jws(&token, &keys, &[Algorithm::HS256]).is_some(),
+                "{document}"
+            );
+        }
+    }
+
     /// Members of a key set, each with whether Bolt can use it to verify:
-    /// RFC 7517, section 5 (skip unusable keys) and section 4.2 (`use`).
+    /// RFC 7517, section 5 (skip unusable keys), section 4.2 (`use`) and
+    /// section 4.3 (`key_ops`).
     const JWKS_MEMBERS: &[(&str, bool)] = &[
         (r#"{"kty":"oct","k":"c2VjcmV0"}"#, true),
         (r#"{"kty":"oct","use":"sig","k":"c2VjcmV0"}"#, true),
         (r#"{"kty":"oct","use":"enc","k":"c2VjcmV0"}"#, false),
         (r#"{"kty":"oct","use":"other","k":"c2VjcmV0"}"#, false),
+        (r#"{"kty":"oct","key_ops":["verify"],"k":"c2VjcmV0"}"#, true),
+        (
+            r#"{"kty":"oct","key_ops":["sign","verify"],"k":"c2VjcmV0"}"#,
+            true,
+        ),
+        (
+            r#"{"kty":"oct","use":"sig","key_ops":["verify"],"k":"c2VjcmV0"}"#,
+            true,
+        ),
+        (
+            r#"{"kty":"oct","key_ops":["encrypt"],"k":"c2VjcmV0"}"#,
+            false,
+        ),
+        (r#"{"kty":"oct","key_ops":[],"k":"c2VjcmV0"}"#, false),
+        (r#"{"kty":"oct","key_ops":["other"],"k":"c2VjcmV0"}"#, false),
+        (
+            r#"{"kty":"oct","use":"sig","key_ops":["encrypt"],"k":"c2VjcmV0"}"#,
+            false,
+        ),
         (
             r#"{"kty":"OKP","crv":"X25519","x":"hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"}"#,
             false,
@@ -2325,9 +2400,13 @@ mod tests {
 
     #[test]
     fn a_jwks_with_no_usable_key_is_an_error() {
-        let document = r#"{"keys":[{"kty":"oct","kid":"enc","use":"enc","k":"c2VjcmV0"},"x"]}"#;
-        let error = build_jwks_key_source(document).unwrap_err();
-        assert!(error.contains("no usable keys"), "{error}");
+        for document in [
+            r#"{"keys":[{"kty":"oct","kid":"enc","use":"enc","k":"c2VjcmV0"},"x"]}"#,
+            r#"{"keys":[{"kty":"oct","kid":"a","key_ops":["encrypt"],"k":"c2VjcmV0"},{"kty":"oct","kid":"b","key_ops":[],"k":"c2VjcmV0"}]}"#,
+        ] {
+            let error = build_jwks_key_source(document).unwrap_err();
+            assert!(error.contains("no usable keys"), "{error}");
+        }
     }
 
     #[test]
