@@ -734,3 +734,25 @@ def test_default_login_checks_the_django_user(settings):
     # The login passes the request of the client to Django, for backends that read it.
     assert len(recorded_requests) == 1
     assert recorded_requests[0] is not None
+
+
+@pytest.mark.parametrize("name", ["__Host-refresh", "__host-refresh"])
+def test_a_host_prefixed_refresh_cookie_keeps_the_root_path(name):
+    """A browser refuses a ``__Host-`` cookie with a path other than ``/`` (RFC 6265bis, section 4.1.3.2)."""
+    api = _views_api(BoltAPI(prefix="/api"), prefix="", refresh_cookie=name)
+
+    with TestClient(api) as client:
+        login = client.post("/api/login", json=LOGIN, headers={"X-Forwarded-Proto": "https"})
+        assert login.status_code == 200, login.text
+        cookies = [c.split("; ") for c in login.headers.get_list("set-cookie") if c.startswith(f"{name}=")]
+        # One cookie: no cookie of an earlier version expires, because its path was "/" too.
+        assert len(cookies) == 1
+        assert "Path=/" in cookies[0]
+        assert "Max-Age=0" not in cookies[0]
+
+        # The cookie is Secure, so the client of the test keeps it only when the test puts it in the jar.
+        client.cookies.set(name, cookies[0][0].split("=", 1)[1], domain="testserver.local")
+        logout = client.post("/api/logout", headers=NO_CSRF_ORIGIN)
+        assert logout.status_code == 200, logout.text
+        expired = [c.split("; ") for c in logout.headers.get_list("set-cookie") if c.startswith(f"{name}=")]
+        assert [[a for a in c if a.startswith("Path=")] for c in expired] == [["Path=/"]]

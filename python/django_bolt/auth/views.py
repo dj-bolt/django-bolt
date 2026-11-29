@@ -111,8 +111,11 @@ class JWTAuthViews:
         self.public_key = public_key
         self.kid = kid
         self.prefix = prefix.rstrip("/")
+        # A browser refuses a "__Host-" cookie with a path other than "/" (RFC 6265bis,
+        # section 4.1.3.2), so such a cookie keeps the root path.
+        self._host_cookie = refresh_cookie.lower().startswith("__host-")
         # Earlier versions set the refresh cookie at this path, also under a prefix.
-        self._legacy_refresh_path = quote(self.prefix, safe=_COOKIE_PATH_SAFE) or "/"
+        self._legacy_refresh_path = "/" if self._host_cookie else quote(self.prefix, safe=_COOKIE_PATH_SAFE) or "/"
         self.access_cookie = access_cookie
         self.refresh_cookie = refresh_cookie
         self.secure_cookies = secure_cookies
@@ -129,8 +132,11 @@ class JWTAuthViews:
             response.delete_cookie(self.refresh_cookie, path=self._legacy_refresh_path)
         return response
 
+    def _refresh_path(self, request: Any) -> str:
+        return "/" if self._host_cookie else _refresh_cookie_path(request)
+
     def _token_response(self, request: Any, pair: Any) -> JSON:
-        refresh_path = _refresh_cookie_path(request)
+        refresh_path = self._refresh_path(request)
         return set_token_cookies(
             self._expire_legacy_refresh_cookie(JSON({"ok": True}), refresh_path),
             pair,
@@ -141,7 +147,7 @@ class JWTAuthViews:
         )
 
     def _clear_cookies(self, request: Any, response: JSON) -> JSON:
-        refresh_path = _refresh_cookie_path(request)
+        refresh_path = self._refresh_path(request)
         response.delete_cookie(self.access_cookie, path="/")
         response.delete_cookie(self.refresh_cookie, path=refresh_path)
         return self._expire_legacy_refresh_cookie(response, refresh_path)
