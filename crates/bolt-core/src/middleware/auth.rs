@@ -1256,22 +1256,16 @@ fn check_time_claims(claims: &Claims, now: f64, leeway: f64) -> Result<(), &'sta
     Ok(())
 }
 
-/// Decode and validate a JWT against a prebuilt key and algorithm allowlist.
+/// Verify a JWS in compact serialization against a prebuilt key and
+/// algorithm allowlist, and return the decoded payload.
 ///
-/// Owns the full validation loop instead of `jsonwebtoken::decode()` so the
-/// JOSE header is parsed leniently (see [`TokenHeader`]) and claims
-/// validation matches real-world tokens (`aud` as string or array; `aud`
-/// ignored when no audience is configured).
-#[allow(clippy::too_many_arguments)]
-fn decode_and_validate(
+/// This is the signature part of [`decode_and_validate`]. It does not read
+/// the payload as JWT claims.
+fn verify_compact_jws(
     token: &str,
     keys: &JwtKeySource,
     algorithms: &[Algorithm],
-    audience: Option<&str>,
-    issuer: Option<&str>,
-    leeway: i64,
-    token_type: Option<&str>,
-) -> Option<Claims> {
+) -> Option<Vec<u8>> {
     let (message, signature) = token.rsplit_once('.')?;
     let (header_b64, claims_b64) = message.split_once('.')?;
 
@@ -1337,7 +1331,26 @@ fn decode_and_validate(
         }
     }
 
-    let claims_bytes = URL_SAFE_NO_PAD.decode(claims_b64).ok()?;
+    URL_SAFE_NO_PAD.decode(claims_b64).ok()
+}
+
+/// Decode and validate a JWT against a prebuilt key and algorithm allowlist.
+///
+/// Owns the full validation loop instead of `jsonwebtoken::decode()` so the
+/// JOSE header is parsed leniently (see [`TokenHeader`]) and claims
+/// validation matches real-world tokens (`aud` as string or array; `aud`
+/// ignored when no audience is configured).
+#[allow(clippy::too_many_arguments)]
+fn decode_and_validate(
+    token: &str,
+    keys: &JwtKeySource,
+    algorithms: &[Algorithm],
+    audience: Option<&str>,
+    issuer: Option<&str>,
+    leeway: i64,
+    token_type: Option<&str>,
+) -> Option<Claims> {
+    let claims_bytes = verify_compact_jws(token, keys, algorithms)?;
     let claims = match parse_token_claims(&claims_bytes) {
         Ok(claims) => claims,
         Err(e) => {
@@ -1608,6 +1621,9 @@ fn number_to_py(py: Python<'_>, number: &Number) -> Py<PyAny> {
     };
     value.unwrap_or_else(|_| py.None())
 }
+
+#[cfg(test)]
+mod wycheproof;
 
 #[cfg(test)]
 mod tests {
