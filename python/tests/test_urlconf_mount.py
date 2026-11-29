@@ -1124,3 +1124,47 @@ async def test_websocket_connections_to_a_mounted_api_share_its_rate_limit(mount
     with pytest.raises(PermissionError, match="Rate limit exceeded"):
         async with WebSocketTestClient(api, "/missions/limited", **options):
             pass
+
+
+def test_broad_mount_django_returns_404_for_reverse_only_bolt_routes(fresh_bolt_urls, mount_urlconf, settings):
+    settings.BOLT_API = [f"{__name__}:UNMOUNTED"]
+    mount_urlconf([path("", include("django_bolt.urls")), path("demo/control/<int:pk>", _django_view, name="control")])
+
+    api = BoltAPI()
+    api.mount_django("/", clear_root_path=True)
+
+    assert reverse("own_detail", kwargs={"mission_id": 5}) == "/own/5"
+    with TestClient(api) as client:
+        assert client.get("/own/5").status_code == 404
+        control = client.get("/demo/control/5")
+    assert control.status_code == 200
+    assert control.content == b"django"
+
+
+def test_broad_mount_django_returns_404_for_http_get_on_named_websocket_route(mount_urlconf):
+    api = BoltAPI()
+
+    @api.websocket("/ws/chat", name="chat")
+    async def chat(websocket: WebSocket) -> None:
+        await websocket.close()
+
+    api.mount_django("/", clear_root_path=True)
+    mount_urlconf([path("", api.urls), path("page/", _django_view, name="page")])
+
+    assert reverse("chat") == "/ws/chat"
+    with TestClient(api) as client:
+        assert client.get("/ws/chat").status_code == 404
+        page = client.get("/page/")
+    assert page.status_code == 200
+    assert page.content == b"django"
+
+
+def test_django_client_returns_404_for_reverse_only_bolt_route(mount_urlconf):
+    api = _api(namespace="api")
+    mount_urlconf([path("api/", api.urls), path("page/", _django_view, name="page")])
+
+    url = reverse("api:detail", kwargs={"mission_id": 5})
+    assert url == "/api/5"
+    assert resolve(url).url_name == "detail"
+    assert DjangoClient().get(url).status_code == 404
+    assert DjangoClient().get("/page/").status_code == 200
