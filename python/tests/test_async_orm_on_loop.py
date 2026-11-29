@@ -97,17 +97,6 @@ def test_an_invalid_count_stops_the_server_at_startup(monkeypatch, name, value):
         TestClient(_api())
 
 
-# A timer cannot wait for 1e19 seconds. Without the check at startup, each read would fail.
-@pytest.mark.parametrize("value", ["0", "-1", "soon", "nan", "inf", "1e19"])
-@pytest.mark.parametrize("name", ["ACQUIRE", "IDLE", "LIFETIME"])
-def test_an_invalid_time_stops_the_server_at_startup(monkeypatch, name, value):
-    variable = f"DJANGO_BOLT_LOOP_{name}_SECONDS"
-    monkeypatch.setenv(variable, value)
-
-    with pytest.raises(ImproperlyConfigured, match=f"{variable} must be a number more than 0"):
-        TestClient(_api())
-
-
 @pytest.mark.parametrize("value", ["yes", 1, None])
 def test_a_setting_that_is_not_a_bool_stops_the_server_at_startup(value):
     with (

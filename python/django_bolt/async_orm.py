@@ -34,7 +34,6 @@ import contextvars
 import ctypes
 import logging
 import math
-import os
 import sys
 import threading
 import time
@@ -69,11 +68,8 @@ SETTING = "BOLT_ASYNC_ORM_ON_LOOP"
 # The limits of a pool, with the defaults of the sqlx pool.
 CONNECTIONS_VARIABLE = "DJANGO_BOLT_LOOP_CONNECTIONS"
 DEFAULT_CONNECTIONS = 10
-ACQUIRE_VARIABLE = "DJANGO_BOLT_LOOP_ACQUIRE_SECONDS"
 DEFAULT_ACQUIRE_SECONDS = 30.0
-IDLE_VARIABLE = "DJANGO_BOLT_LOOP_IDLE_SECONDS"
 DEFAULT_IDLE_SECONDS = 600.0
-LIFETIME_VARIABLE = "DJANGO_BOLT_LOOP_LIFETIME_SECONDS"
 DEFAULT_LIFETIME_SECONDS = 1800.0
 # The statements that one connection can have in flight. With 1, a connection has one statement at a time.
 PIPELINE_VARIABLE = "DJANGO_BOLT_LOOP_PIPELINE_DEPTH"
@@ -147,7 +143,7 @@ _connection_limit = DEFAULT_CONNECTIONS
 # The statements in flight on one connection. ``configure`` sets the limit.
 _pipeline_depth = DEFAULT_PIPELINE_DEPTH
 
-# ``configure`` sets these times. A read waits this long for a free connection.
+# Pool timeouts (defaults of the sqlx pool). A read waits this long for a free connection.
 _acquire_seconds = DEFAULT_ACQUIRE_SECONDS
 # A connection that no query used for this time closes.
 _idle_seconds = DEFAULT_IDLE_SECONDS
@@ -1568,27 +1564,6 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     )
 
 
-def _seconds(name: str, default: float) -> float:
-    """
-    Read a time in seconds from the environment variable ``name``.
-
-    Raises:
-        ImproperlyConfigured: The value is not a number more than 0, or a timer cannot wait that long.
-    """
-    raw = os.environ.get(name, "")
-    if not raw.strip():
-        return default
-    try:
-        seconds = float(raw)
-    except ValueError:
-        seconds = 0.0
-    if not 0 < seconds <= threading.TIMEOUT_MAX:
-        raise ImproperlyConfigured(
-            f"{name} must be a number more than 0 and at most {threading.TIMEOUT_MAX:g}, got {raw!r}."
-        )
-    return seconds
-
-
 class _Unfetched(Exception):  # noqa: N818 - not an error: it carries a QuerySet out of a sync method
     """A sync ``QuerySet`` method reached the point where it reads its rows."""
 
@@ -1813,26 +1788,18 @@ def configure() -> None:
     With the setting off, it gets Django's methods back in their place.
 
     Raises:
-        ImproperlyConfigured: BOLT_ASYNC_ORM_ON_LOOP is not a bool,
+        ImproperlyConfigured: BOLT_ASYNC_ORM_ON_LOOP is not a bool, or
             DJANGO_BOLT_LOOP_CONNECTIONS or DJANGO_BOLT_LOOP_PIPELINE_DEPTH
-            is not an int of 1 or more, or
-            DJANGO_BOLT_LOOP_ACQUIRE_SECONDS, DJANGO_BOLT_LOOP_IDLE_SECONDS or
-            DJANGO_BOLT_LOOP_LIFETIME_SECONDS is not a number that ``_seconds`` accepts.
+            is not an int of 1 or more.
     """
-    global enabled, _connection_limit, _pipeline_depth, _acquire_seconds, _idle_seconds, _lifetime_seconds
+    global enabled, _connection_limit, _pipeline_depth
     global _query_span
     limit = _thread_count(CONNECTIONS_VARIABLE)
     depth = _thread_count(PIPELINE_VARIABLE)
-    acquire_seconds = _seconds(ACQUIRE_VARIABLE, DEFAULT_ACQUIRE_SECONDS)
-    idle_seconds = _seconds(IDLE_VARIABLE, DEFAULT_IDLE_SECONDS)
-    lifetime_seconds = _seconds(LIFETIME_VARIABLE, DEFAULT_LIFETIME_SECONDS)
     if not settings.configured:
         return
     _connection_limit = limit or DEFAULT_CONNECTIONS
     _pipeline_depth = depth or DEFAULT_PIPELINE_DEPTH
-    _acquire_seconds = acquire_seconds
-    _idle_seconds = idle_seconds
-    _lifetime_seconds = lifetime_seconds
     _query_span = _sentry_span if _sentry_is_on() else None
     # The code of a model can change between two servers of one process, as in tests.
     _models_on_threads.clear()

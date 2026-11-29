@@ -1661,7 +1661,7 @@ def test_aiterator_reads_a_cursor_of_the_server_on_one_connection_and_closes_it(
 def test_the_cursor_of_aiterator_gives_its_connection_back(on_loop, monkeypatch, one_statement_for_each_connection):
     """With one connection that takes one statement, the read after a cursor needs the place of the cursor."""
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_ACQUIRE_SECONDS", "5")
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 5.0)
     with TestClient(_api()) as client:
         threads = client.get("/chunk-threads").json()
         after = client.get("/authors")
@@ -2095,7 +2095,7 @@ def test_a_read_that_waits_for_the_acquire_time_fails_with_the_django_error(
     on_loop, monkeypatch, one_statement_for_each_connection
 ):
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_ACQUIRE_SECONDS", "0.2")
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 0.2)
     with TestClient(_api()) as client:
         outcome = client.get("/wait-too-long").json()
         after = client.get("/authors")
@@ -2115,7 +2115,7 @@ def test_a_read_that_waits_for_the_acquire_time_fails_with_the_django_error(
 def test_a_read_at_the_connection_limit_goes_out_behind_the_statement_in_flight(on_loop, monkeypatch):
     """The reads do not wait for the connection: a read that waits fails after the acquire time, which is short here."""
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_ACQUIRE_SECONDS", "0.2")
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 0.2)
     with TestClient(_api()) as client:
         response = client.get("/behind-a-slow-read")
 
@@ -2153,7 +2153,7 @@ def test_a_statement_goes_to_the_database_before_the_result_of_the_statement_bef
 def test_a_connection_takes_statements_up_to_the_pipeline_depth(on_loop, monkeypatch):
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
     monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", "3")
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_ACQUIRE_SECONDS", "0.2")
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 0.2)
     with TestClient(_api()) as client:
         response = client.get("/behind-a-slow-read")
 
@@ -2164,7 +2164,7 @@ def test_a_connection_takes_statements_up_to_the_pipeline_depth(on_loop, monkeyp
 
 def test_an_error_of_one_statement_does_not_fail_the_statements_behind_it(on_loop, monkeypatch):
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_ACQUIRE_SECONDS", "0.2")
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 0.2)
     with TestClient(_api()) as client:
         response = client.get("/an-error-between-reads")
 
@@ -2174,7 +2174,7 @@ def test_an_error_of_one_statement_does_not_fail_the_statements_behind_it(on_loo
 
 def test_a_statement_that_does_not_go_out_gives_its_place_back(on_loop, monkeypatch, one_statement_for_each_connection):
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_ACQUIRE_SECONDS", "0.2")
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 0.2)
     with TestClient(_api()) as client:
         response = client.get("/unsent-statement")
 
@@ -2207,7 +2207,7 @@ def test_a_read_that_stops_behind_another_statement_does_not_stop_that_statement
 
 
 def test_a_connection_older_than_the_lifetime_closes(on_loop, monkeypatch):
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_LIFETIME_SECONDS", "0.3")
+    monkeypatch.setattr(async_orm, "_lifetime_seconds", 0.3)
     with TestClient(_api()) as client:
         first = client.get("/get-backend-pid").json()["pid"]
         again = client.get("/get-backend-pid").json()["pid"]
@@ -2442,7 +2442,7 @@ def test_a_dead_connection_fails_no_request(on_loop):
 
 def test_an_idle_connection_closes_and_the_next_read_opens_one(on_loop, monkeypatch):
     """A burst must not leave its connections open for the life of the server."""
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_IDLE_SECONDS", "0.2")
+    monkeypatch.setattr(async_orm, "_idle_seconds", 0.2)
     with TestClient(_api()) as client:
         assert client.get("/two-at-once").status_code == 200
         connections[ALIAS].close()
@@ -2623,8 +2623,8 @@ def test_a_read_that_waits_opens_a_connection_when_the_one_in_use_closes(
 ):
     """The one connection is too old when its read gives it back, so it closes. Its place goes to the read that waits."""
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_LIFETIME_SECONDS", "0.01")
-    monkeypatch.setenv("DJANGO_BOLT_LOOP_ACQUIRE_SECONDS", "3")
+    monkeypatch.setattr(async_orm, "_lifetime_seconds", 0.01)
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 3.0)
     with TestClient(_api(), raise_server_exceptions=False) as client:
         response = client.get("/two-at-once")
 
@@ -3185,8 +3185,8 @@ def test_default_django_middleware_stack_runs_reads_on_the_loop(on_loop):
         assert r3.json() == {"seen": "a"}
 
 
-def test_async_only_and_opt_in_django_middleware_keep_reads_on_the_loop(on_loop):
-    """Async-only Django middleware and thread_sensitive=False custom middleware stay on WorkerLoop with ContextVar."""
+def test_async_only_django_middleware_keeps_reads_on_the_loop(on_loop):
+    """Async-only Django middleware stays on WorkerLoop and preserves request.state and ContextVar."""
     import contextvars  # noqa: PLC0415
 
     from asgiref.sync import iscoroutinefunction, markcoroutinefunction  # noqa: PLC0415
@@ -3213,15 +3213,9 @@ def test_async_only_and_opt_in_django_middleware_keep_reads_on_the_loop(on_loop)
             finally:
                 ctx_tenant.reset(token)
 
-    class OptInSyncMiddleware(MiddlewareMixin):
-        def process_request(self, request):
-            request.tenant = request.META.get("HTTP_X_TENANT", "beta")
-
     for mw in (
         [DjangoMiddleware(AsyncTenantMiddleware)],
         [DjangoMiddlewareStack([AsyncTenantMiddleware])],
-        [DjangoMiddleware(OptInSyncMiddleware, thread_sensitive=False)],
-        [DjangoMiddlewareStack([OptInSyncMiddleware], thread_sensitive=False)],
     ):
         api = BoltAPI(middleware=mw)
 
@@ -3242,8 +3236,7 @@ def test_async_only_and_opt_in_django_middleware_keep_reads_on_the_loop(on_loop)
             data = resp.json()
             assert data["built_on"] == data["handler"], (mw, data)
             assert data["state_tenant"] == "globex", (mw, data)
-            if mw[0] is not None and "AsyncTenantMiddleware" in repr(mw[0]):
-                assert data["ctx_tenant"] == "globex", (mw, data)
+            assert data["ctx_tenant"] == "globex", (mw, data)
 
 
 @pytest.mark.django_db(transaction=True)

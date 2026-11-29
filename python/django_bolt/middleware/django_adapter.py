@@ -306,7 +306,6 @@ class DjangoMiddleware:
     __slots__ = (
         "middleware_class",
         "init_kwargs",
-        "thread_sensitive",
         "get_response",
         "_middleware_instance",
         "_middleware_is_async",
@@ -320,13 +319,7 @@ class DjangoMiddleware:
         "_direct_loop_hooks",  # (process_request, process_response, response_may_block, response_async, get_response_bridge)
     )
 
-    def __init__(
-        self,
-        middleware_class_or_get_response: type | str | Callable,
-        *,
-        thread_sensitive: bool | None = None,
-        **init_kwargs: Any,
-    ):
+    def __init__(self, middleware_class_or_get_response: type | str | Callable, **init_kwargs: Any):
         """
         Initialize the Django middleware wrapper.
 
@@ -337,12 +330,6 @@ class DjangoMiddleware:
         Args:
             middleware_class_or_get_response: Django middleware class, import path string,
                 or get_response callable (when called during chain building)
-            thread_sensitive: Override whether this middleware requires a request-affine lane
-                thread. None (default) auto-detects: built-in Django middleware, Session/Auth/
-                Message middleware, and async-only middleware run on the event loop without a
-                lane; custom sync middleware uses a lane for thread-local safety. Pass False
-                for custom middleware that uses request.state / ContextVar instead of
-                threading.local or per-connection session state.
             **init_kwargs: Additional kwargs passed to middleware __init__
         """
         if not DJANGO_AVAILABLE:
@@ -367,7 +354,6 @@ class DjangoMiddleware:
         _check_capabilities(self.middleware_class)
 
         self.init_kwargs = init_kwargs
-        self.thread_sensitive = thread_sensitive
         self.get_response = None
         self._middleware_instance = None
         self._middleware_is_async = None
@@ -376,21 +362,13 @@ class DjangoMiddleware:
         self._hooks = None
         self._lane_hooks = None
         self._is_djdt = _is_debug_toolbar_middleware(self.middleware_class)
-        if thread_sensitive is not None:
-            self._needs_lane = bool(thread_sensitive)
-            self._allow_loop_reads_with_lane = False
-        else:
-            self._needs_lane = _middleware_needs_lane(self.middleware_class)
-            self._allow_loop_reads_with_lane = self._needs_lane and self._is_djdt
+        self._needs_lane = _middleware_needs_lane(self.middleware_class)
+        self._allow_loop_reads_with_lane = self._needs_lane and self._is_djdt
         self._direct_loop_hooks = None
 
     def clone(self) -> DjangoMiddleware:
         """Create an uninitialized copy for per-route chains."""
-        return DjangoMiddleware(
-            self.middleware_class,
-            thread_sensitive=self.thread_sensitive,
-            **self.init_kwargs,
-        )
+        return DjangoMiddleware(self.middleware_class, **self.init_kwargs)
 
     def _create_middleware_instance(self, get_response: Callable) -> None:
         """
@@ -884,12 +862,9 @@ def _is_async_only_middleware(middleware: Any) -> bool:
 def _middleware_needs_lane(middleware: Any) -> bool:
     """Return True when a Django middleware requires a request-affine lane thread.
 
-    Built-in Django middleware, Session/Auth/Message middleware, async-only
-    middleware, and middleware declaring ``bolt_loop_safe = True`` run on
-    WorkerLoop with no lane so ``BOLT_ASYNC_ORM_ON_LOOP`` stays active.
+    Built-in Django middleware, Session/Auth/Message middleware, and async-only
+    middleware run on WorkerLoop with no lane so ``BOLT_ASYNC_ORM_ON_LOOP`` stays active.
     """
-    if getattr(middleware, "bolt_loop_safe", False):
-        return False
     if _is_async_only_middleware(middleware):
         return False
     return not _is_loop_safe_hook_class(middleware)
@@ -943,7 +918,6 @@ class DjangoMiddlewareStack:
 
     __slots__ = (
         "middleware_classes",
-        "thread_sensitive",
         "get_response",
         "_django_hook_middleware",  # Django built-in: fast path (direct calls)
         "_thirdparty_hook_middleware",  # Third-party: safe path (sync_to_async)
@@ -960,7 +934,7 @@ class DjangoMiddlewareStack:
         "_allow_loop_reads_with_lane",
     )
 
-    def __init__(self, middleware_classes: list, *, thread_sensitive: bool | None = None):
+    def __init__(self, middleware_classes: list):
         """
         Initialize the Django middleware stack.
 
@@ -968,8 +942,6 @@ class DjangoMiddlewareStack:
             middleware_classes: List of Django middleware classes (not instances)
                                in the order they should be applied (outermost first).
                                An entry can be the dotted path of a class.
-            thread_sensitive: Override whether this stack requires a request-affine lane
-                thread. None (default) auto-detects per class.
         """
         if not DJANGO_AVAILABLE:
             raise ImportError(
@@ -984,7 +956,6 @@ class DjangoMiddlewareStack:
         for middleware in middleware_classes:
             _check_capabilities(middleware)
         self.middleware_classes = middleware_classes
-        self.thread_sensitive = thread_sensitive
         self.get_response = None
         self._django_hook_middleware = []  # Django built-in: direct calls
         self._thirdparty_hook_middleware = []  # Third-party: sync_to_async
@@ -997,19 +968,15 @@ class DjangoMiddlewareStack:
         self._hooks = None
         self._compatibility_chain = None
         self._ordered_hook_middleware = []
-        if thread_sensitive is not None:
-            self._needs_lane = bool(thread_sensitive)
-            self._allow_loop_reads_with_lane = False
-        else:
-            lane_classes = [mw for mw in middleware_classes if _middleware_needs_lane(mw)]
-            self._needs_lane = bool(lane_classes)
-            self._allow_loop_reads_with_lane = bool(lane_classes) and all(
-                _is_debug_toolbar_middleware(mw) for mw in lane_classes
-            )
+        lane_classes = [mw for mw in middleware_classes if _middleware_needs_lane(mw)]
+        self._needs_lane = bool(lane_classes)
+        self._allow_loop_reads_with_lane = bool(lane_classes) and all(
+            _is_debug_toolbar_middleware(mw) for mw in lane_classes
+        )
 
     def clone(self) -> DjangoMiddlewareStack:
         """Create an uninitialized copy for per-route chains."""
-        return DjangoMiddlewareStack(list(self.middleware_classes), thread_sensitive=self.thread_sensitive)
+        return DjangoMiddlewareStack(list(self.middleware_classes))
 
     @property
     def supports_lane_dispatch(self) -> bool:

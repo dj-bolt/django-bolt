@@ -238,7 +238,7 @@ Some reads need the database connection of a thread, or sync code. For these rea
 | Read | Cause |
 | --- | --- |
 | A QuerySet with `prefetch_related()` | The prefetch queries are sync code. |
-| A read on a route with custom sync Django middleware | The thread of the request keeps state, for example the schema of a tenant. Built-in Django middleware (including `SessionMiddleware`, `AuthenticationMiddleware` and `MessageMiddleware`), async-only Django middleware, `DebugToolbarMiddleware`, and middleware with `thread_sensitive=False` keep reads on the event loop. |
+| A read on a route with custom sync Django middleware | The thread of the request keeps state, for example the schema of a tenant. Built-in Django middleware (including `SessionMiddleware`, `AuthenticationMiddleware` and `MessageMiddleware`), async-only Django middleware, and `DebugToolbarMiddleware` keep reads on the event loop. |
 | A read in a transaction | Only the connection of the transaction has its rows. A `TestClient` in a Django `TestCase` gives such a connection to the handlers. |
 | A read in async code that sync code calls with `async_to_sync()` | The thread of the sync code can have a transaction. |
 | A database with another `ENGINE`, for example PostGIS or django-tenants | Another backend can change how a connection opens. |
@@ -270,9 +270,8 @@ Django opens each loop connection, with the parameters of `DATABASES`. No thread
 | --- | --- | --- |
 | `DJANGO_BOLT_LOOP_CONNECTIONS` | `10` | The limit: connections of one worker thread to one database. |
 | `DJANGO_BOLT_LOOP_PIPELINE_DEPTH` | `16` | Statements that one connection can have in flight. With `1`, a connection runs one statement at a time. |
-| `DJANGO_BOLT_LOOP_ACQUIRE_SECONDS` | `30` | A read that waits this long for a place on a connection fails with Django's `OperationalError`. |
-| `DJANGO_BOLT_LOOP_IDLE_SECONDS` | `600` | A connection that no read used for this time closes. |
-| `DJANGO_BOLT_LOOP_LIFETIME_SECONDS` | `1800` | A connection older than this time closes. |
+
+- A read that waits 30 seconds for a place on a connection fails with Django's `OperationalError`. An idle connection closes after 10 minutes, and a connection older than 30 minutes closes before its next use.
 
 - A read does not use a connection that the database closed while the connection was idle, for example after a database restart. The loop opens a new one.
 - A connection that ends during a query fails each read that has a statement in flight on it. Bolt does not send these statements again, because the database can have run them.

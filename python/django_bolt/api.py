@@ -3518,7 +3518,7 @@ class BoltAPI:
                 if len(classes) == len(spec.middleware_classes):
                     kept.append(spec)
                 elif classes:
-                    kept.append(DjangoMiddlewareStack(classes, thread_sensitive=spec.thread_sensitive))
+                    kept.append(DjangoMiddlewareStack(classes))
             elif not skip_all:
                 if isinstance(spec, FunctionMiddlewareSpec):
                     target = spec.func
