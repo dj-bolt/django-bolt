@@ -1,18 +1,21 @@
 """The checks of each request head: the header limits and the Host header.
 
 They apply to each path, also to a route that reads no header and to a
-path with no route, before routing.
+path with no route, before routing. ``DJANGO_BOLT_MAX_PARAM_LENGTH`` applies
+only to the header and cookie values that a handler declares.
 """
 
 from __future__ import annotations
 
 from typing import Annotated
 
+import msgspec
 import pytest
 from django.core.exceptions import DisallowedHost
 from django.test import override_settings
 
 from django_bolt import BoltAPI, Request
+from django_bolt.auth import APIKeyAuthentication, IsAuthenticated
 from django_bolt.param_functions import Cookie, Header
 from django_bolt.testing import TestClient
 
@@ -37,6 +40,36 @@ def header(x_tag: Annotated[str, Header()] = "none"):
 @api.get("/cookie")
 def cookie(session: Annotated[str, Cookie()] = "none"):
     return {"session": session}
+
+
+class TagHeaders(msgspec.Struct):
+    x_tag: str = "none"
+    x_count: int = 0
+
+
+@api.get("/header-model")
+def header_model(tags: Annotated[TagHeaders, Header()]):
+    return {"x_tag": tags.x_tag, "x_count": tags.x_count}
+
+
+@api.get("/header-list")
+def header_list(x_tag: Annotated[list[str] | None, Header()] = None):
+    return {"x_tag": [len(item) for item in x_tag or []]}
+
+
+@api.get("/raw-headers")
+def raw_headers(request: Request):
+    return {"x_big": len(request.headers.get("x-big", ""))}
+
+
+@api.get("/cookie-and-request")
+def cookie_and_request(request: Request, session: Annotated[str, Cookie()] = "none"):
+    return {"session": len(session), "big": len(request.cookies.get("big", ""))}
+
+
+@api.get("/api-key", auth=[APIKeyAuthentication(api_keys={"k" * 9000})], guards=[IsAuthenticated()])
+def api_key(x_tag: Annotated[str, Header()] = "none"):
+    return {"x_tag": x_tag}
 
 
 @api.get("/host")
@@ -97,11 +130,60 @@ def test_a_header_value_of_the_limit_passes(client, path):
 def test_the_default_has_no_header_size_limit_of_bolt(default_client, path):
     """Without the setting, a value of 9 KB passes. The old default of 8192 bytes refused it.
 
-    A route that reads header parameters still applies ``DJANGO_BOLT_MAX_PARAM_LENGTH``
-    (8192 bytes) to each header value, with 422.
+    A route that declares a header parameter does not check the headers that it does not declare.
     """
     response = default_client.get(path, headers={"x-big": "x" * 9000})
-    assert response.status_code == {"/nowhere": 404, "/header": 422}.get(path, 200)
+    assert response.status_code == {"/nowhere": 404}.get(path, 200)
+
+
+TOO_LONG = "Parameter too long: 8193 bytes (max 8192 bytes)"
+
+
+@pytest.mark.parametrize(
+    ("path", "headers", "detail"),
+    [
+        ("/header", {"x-tag": "x" * 8193}, f"Header 'x-tag': {TOO_LONG}"),
+        ("/header-model", {"x-tag": "x" * 8193}, f"Header 'x-tag': {TOO_LONG}"),
+        ("/header-model", {"x-count": "1" * 8193}, f"Header 'x-count': {TOO_LONG}"),
+        ("/header-list", {"x-tag": "x" * 8193}, f"Header 'x-tag': {TOO_LONG}"),
+        ("/cookie", {"cookie": f"session={'x' * 8193}"}, f"Cookie 'session': {TOO_LONG}"),
+        ("/cookie-and-request", {"cookie": f"session={'x' * 8193}"}, f"Cookie 'session': {TOO_LONG}"),
+    ],
+)
+def test_max_param_length_applies_to_a_declared_header_or_cookie(default_client, path, headers, detail):
+    response = default_client.get(path, headers=headers)
+    assert response.status_code == 422
+    assert response.json() == {"detail": detail}
+
+
+@pytest.mark.parametrize(
+    ("path", "headers", "expected"),
+    [
+        ("/header", {"x-big": "x" * 9000, "x-tag": "a"}, {"x_tag": "a"}),
+        ("/header-model", {"x-big": "x" * 9000, "x-count": "2"}, {"x_tag": "none", "x_count": 2}),
+        ("/header-list", {"x-big": "x" * 9000, "x-tag": "ab"}, {"x_tag": [2]}),
+        # A handler that reads request.headers declares no header parameter.
+        ("/raw-headers", {"x-big": "x" * 9000}, {"x_big": 9000}),
+        ("/cookie", {"cookie": f"big={'x' * 9000}; session=ok"}, {"session": "ok"}),
+        ("/cookie-and-request", {"cookie": f"big={'x' * 9000}; session=ok"}, {"session": 2, "big": 9000}),
+        # Rust reads the API key. The handler does not declare it.
+        ("/api-key", {"x-api-key": "k" * 9000, "x-tag": "a"}, {"x_tag": "a"}),
+    ],
+)
+def test_max_param_length_does_not_apply_to_an_undeclared_header_or_cookie(default_client, path, headers, expected):
+    response = default_client.get(path, headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+
+
+def test_max_param_length_checks_the_last_line_of_a_repeated_declared_header(default_client):
+    """A repeated header keeps its last line, also for a list parameter. The limit checks that value only."""
+    big_last = [("x-tag", "ab"), ("x-tag", "x" * 8193)]
+    response = default_client.get("/header-list", headers=big_last)
+    assert response.status_code == 422
+    assert response.json() == {"detail": f"Header 'x-tag': {TOO_LONG}"}
+    big_first = [("x-tag", "x" * 8193), ("x-tag", "ab")]
+    assert default_client.get("/header-list", headers=big_first).json() == {"x_tag": [2]}
 
 
 def _head_size(client, path: str, headers: dict[str, str]) -> int:

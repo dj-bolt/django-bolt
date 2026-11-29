@@ -275,6 +275,9 @@ def test_an_absolute_form_target_must_name_the_host_of_the_host_header(make_serv
             host_line = b"" if host is None else b"Host: %s\r\n" % host
             reply = _send(server, line + b"\r\n" + host_line + b"Connection: close\r\n\r\n")
             assert _split(reply)[0].split(b" ")[1] == status, (line, host, reply[:300])
+            # actix-http refuses no Host in HTTP/1.1 and a bad escape with no body. Bolt refuses the others.
+            if status == b"400" and host is not None and b"%zz" not in line:
+                assert _split(reply)[2] == b'{"detail":"Invalid request target"}', (line, host, reply[:300])
         # The 400 of the check goes through a WebSocket route too.
         reply = _send(server, b"GET http://other.example/ws HTTP/1.1\r\nHost: localhost\r\n" + _UPGRADE + b"\r\n")
         assert _split(reply)[0].split(b" ")[1] == b"400", reply[:300]

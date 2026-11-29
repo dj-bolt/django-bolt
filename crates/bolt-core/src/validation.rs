@@ -21,21 +21,17 @@ pub fn parse_cookies_inline(cookie_header: Option<&str>) -> AHashMap<String, Str
     cookies
 }
 
-/// Keep selected values and oversized values for the existing validation pass.
-/// Later duplicate values replace earlier values, including oversized ones.
+/// Keep the selected cookies of the `Cookie` header. A later value of a name
+/// replaces an earlier one, as in `parse_cookies_inline`.
 pub fn parse_selected_cookies(
     header: Option<&str>,
     selected: impl Fn(&str) -> bool,
-    max_length: usize,
 ) -> AHashMap<String, String> {
     let mut cookies = AHashMap::new();
     if let Some(header) = header {
         for (name, value) in cookie_pairs(header) {
-            if selected(name) || value.len() > max_length {
+            if selected(name) {
                 cookies.insert(name.to_owned(), value.into_owned());
-            } else {
-                // Remove an earlier oversized value with this unselected name.
-                cookies.remove(name);
             }
         }
     }
@@ -284,24 +280,22 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn selected_cookies_keep_limits_and_last_duplicate() {
+    fn selected_cookies_keep_only_the_last_selected_values() {
         let cookies = parse_selected_cookies(
-            Some("a=first; other=oversized; a=last; other=ok; big=toolong"),
+            Some("a=first; other=oversized; a=last; big=toolong"),
             |name| name == "a",
-            5,
         );
         assert_eq!(cookies.get("a").map(String::as_str), Some("last"));
-        assert!(!cookies.contains_key("other"));
-        assert_eq!(cookies.get("big").map(String::as_str), Some("toolong"));
+        assert_eq!(cookies.len(), 1);
     }
 
     proptest! {
         #[test]
-        fn selected_cookies_preserve_last_values_and_length_checks(header in ".{0,256}") {
+        fn selected_cookies_are_the_selected_part_of_all_cookies(header in ".{0,256}") {
             let full = parse_cookies_inline(Some(&header));
-            let selected = parse_selected_cookies(Some(&header), |name| name == "a", 8);
+            let selected = parse_selected_cookies(Some(&header), |name| name == "a");
             let expected: AHashMap<_, _> = full.into_iter()
-                .filter(|(name, value)| name == "a" || value.len() > 8).collect();
+                .filter(|(name, _)| name == "a").collect();
             prop_assert_eq!(selected, expected);
         }
 

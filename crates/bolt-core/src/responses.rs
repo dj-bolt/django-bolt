@@ -19,6 +19,7 @@ pub static ERROR_BODY_404: &[u8] = br#"{"detail":"Not Found"}"#;
 pub static ERROR_BODY_405: &[u8] = br#"{"detail":"Method Not Allowed"}"#;
 pub static ERROR_BODY_501: &[u8] = br#"{"detail":"Not Implemented"}"#;
 pub static ERROR_BODY_400_HOST: &[u8] = br#"{"detail":"Invalid Host header"}"#;
+pub static ERROR_BODY_400_TARGET: &[u8] = br#"{"detail":"Invalid request target"}"#;
 pub static ERROR_BODY_413: &[u8] = br#"{"detail":"Payload too large"}"#;
 
 /// The rate limit error body for a `retry_after` of one second.
@@ -170,6 +171,20 @@ pub fn error_400_invalid_host() -> HttpResponse {
         .body(ERROR_BODY_400_HOST);
     with_error_info(response, || {
         ErrorInfo::core("bad_request", "Invalid Host header")
+    })
+}
+
+/// A 400 for an absolute-form target with an authority that is not valid or
+/// that names another host or port than `Host`.
+///
+/// RFC 9112, section 3.2.2: such a target has a host of its own. Bolt does not
+/// serve a request that names two hosts.
+pub fn error_400_invalid_target() -> HttpResponse {
+    let response = HttpResponse::BadRequest()
+        .content_type("application/json")
+        .body(ERROR_BODY_400_TARGET);
+    with_error_info(response, || {
+        ErrorInfo::core("invalid_target", "Invalid request target")
     })
 }
 
@@ -368,6 +383,11 @@ mod tests {
                 error_400_invalid_host(),
                 "bad_request",
                 "Invalid Host header",
+            ),
+            (
+                error_400_invalid_target(),
+                "invalid_target",
+                "Invalid request target",
             ),
             (
                 error_431(8192),

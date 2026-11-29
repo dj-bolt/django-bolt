@@ -2,6 +2,9 @@
 
 The server side is `create_send_fn` in crates/bolt-websocket/src/handler.rs.
 A mounted ASGI app sends raw messages, so these checks reach it directly.
+WebSocketTestClient also refuses the handshakes that the server refuses before
+routing. ``test_testclient_parity_server_integration.py`` sends the same cases
+to a real runbolt server.
 """
 
 from __future__ import annotations
@@ -9,11 +12,26 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from django.test import override_settings
 
 from django_bolt import BoltAPI
 from django_bolt.testing import ConnectionClosed, HandshakeRejected, WebSocketTestClient
 from tests.integration.apps import websocket_send_after_close
+from tests.integration.apps.testclient_parity import api as parity_api
 from tests.integration.apps.websocket_close_frame import api as close_frame_api
+from tests.integration.parity_cases import WEBSOCKET_CASES, WebSocketParityCase
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", WEBSOCKET_CASES, ids=[case.id for case in WEBSOCKET_CASES])
+async def test_the_test_client_answers_a_handshake_as_runbolt(case: WebSocketParityCase):
+    with override_settings(**case.settings):
+        try:
+            async with WebSocketTestClient(parity_api, case.path, headers=case.headers):
+                status = 101
+        except HandshakeRejected as rejected:
+            status = rejected.status_code
+    assert status == case.status
 
 
 async def _error_of(send, message) -> str:

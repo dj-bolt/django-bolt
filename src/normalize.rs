@@ -12,8 +12,8 @@ use std::task::{Context, Poll};
 
 use actix_web::body::BoxBody;
 use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform};
-use actix_web::http::Method;
-use actix_web::http::header::HOST;
+use actix_web::http::header::{HOST, HeaderMap};
+use actix_web::http::{Method, Uri};
 use actix_web::middleware::{NormalizePath, TrailingSlash};
 use actix_web::{Error, HttpResponse, web};
 use bolt_core::request_pipeline::{is_valid_host, target_names_host};
@@ -82,30 +82,13 @@ where
     }
 
     fn call(&self, request: ServiceRequest) -> Self::Future {
-        // Without the setting, the limits of actix-http apply: at most 96
-        // headers and a head of 128 KiB. Bolt makes no pass over the headers.
-        if let Some(limit) = self.max_header_size
-            && request
-                .headers()
-                .iter()
-                .any(|(_, value)| value.len() > limit)
-        {
-            return Either::Left(ready(Ok(reject(request, responses::error_431(limit)))));
-        }
-        // RFC 9112, section 3.2: a server must answer 400 to an invalid
-        // `Host`. actix-http answers 400 to an HTTP/1.1 request with no
-        // `Host` or with two. An HTTP/1.0 request can have no `Host`.
-        let host = request.headers().get(HOST).map(|host| host.as_bytes());
-        if host.is_some_and(|host| !is_valid_host(host)) {
-            return Either::Left(ready(Ok(invalid_host(request))));
-        }
-        // An origin-form target has no authority. The authority form of
-        // CONNECT names a tunnel, not a resource: CONNECT gets 501 later.
-        if request.uri().authority().is_some()
-            && request.method() != Method::CONNECT
-            && !target_names_host(request.uri(), host)
-        {
-            return Either::Left(ready(Ok(invalid_host(request))));
+        if let Some(response) = check_request_head(
+            request.method(),
+            request.uri(),
+            request.headers(),
+            self.max_header_size,
+        ) {
+            return Either::Left(ready(Ok(reject(request, response))));
         }
         Either::Right(
             if request
@@ -122,10 +105,37 @@ where
     }
 }
 
-/// The 400 of an invalid `Host`, or of a target that names another host.
-#[cold]
-fn invalid_host(request: ServiceRequest) -> ServiceResponse<BoxBody> {
-    reject(request, responses::error_400_invalid_host())
+/// The answer to a request head that fails a check, or None when it passes.
+///
+/// The checks are the header size limit when it is set, the `Host` value and
+/// the request target. `TestClient` runs them on a WebSocket handshake too.
+#[inline]
+pub fn check_request_head(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    max_header_size: Option<usize>,
+) -> Option<HttpResponse> {
+    // Without the setting, the limits of actix-http apply: at most 96
+    // headers and a head of 128 KiB. Bolt makes no pass over the headers.
+    if let Some(limit) = max_header_size
+        && headers.iter().any(|(_, value)| value.len() > limit)
+    {
+        return Some(responses::error_431(limit));
+    }
+    // RFC 9112, section 3.2: a server must answer 400 to an invalid
+    // `Host`. actix-http answers 400 to an HTTP/1.1 request with no
+    // `Host` or with two. An HTTP/1.0 request can have no `Host`.
+    let host = headers.get(HOST).map(|host| host.as_bytes());
+    if host.is_some_and(|host| !is_valid_host(host)) {
+        return Some(responses::error_400_invalid_host());
+    }
+    // An origin-form target has no authority. The authority form of
+    // CONNECT names a tunnel, not a resource: CONNECT gets 501 later.
+    if uri.authority().is_some() && method != Method::CONNECT && !target_names_host(uri, host) {
+        return Some(responses::error_400_invalid_target());
+    }
+    None
 }
 
 /// Send `response` through the error formatter of the app.
