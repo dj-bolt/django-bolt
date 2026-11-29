@@ -576,6 +576,7 @@ _OPTION_RANGES: dict[str, tuple[int, int | None]] = {
     "workers": (1, 512),
     "backlog": (0, None),
     "keep_alive": (0, None),
+    "client_request_timeout": (0, None),
     "max_rss": (0, None),
     "workers_lifetime": (0, None),
     "workers_kill_timeout": (0, None),
@@ -687,7 +688,16 @@ class Command(BaseCommand):
         )
         parser.add_argument("--backlog", type=int, default=1024, help="Socket listen backlog size (default: 1024)")
         parser.add_argument(
-            "--keep-alive", type=int, default=None, help="HTTP keep-alive timeout in seconds (default: OS setting)"
+            "--keep-alive",
+            type=int,
+            default=None,
+            help="Seconds an idle HTTP connection stays open (default: 75; 0 = no timeout)",
+        )
+        parser.add_argument(
+            "--client-request-timeout",
+            type=int,
+            default=None,
+            help="Seconds a client has to send a complete request head (default: 5; 0 = no timeout)",
         )
         parser.add_argument(
             "--max-rss",
@@ -1120,6 +1130,8 @@ class Command(BaseCommand):
         os.environ.setdefault("DJANGO_BOLT_SHUTDOWN_TIMEOUT", str(options["workers_kill_timeout"]))
         if options.get("keep_alive") is not None:
             os.environ["DJANGO_BOLT_KEEP_ALIVE"] = str(options["keep_alive"])
+        if options.get("client_request_timeout") is not None:
+            os.environ["DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT"] = str(options["client_request_timeout"])
 
         # Determine compression config (server-level in Actix)
         # Priority: Django setting > first API with compression config

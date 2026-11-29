@@ -796,16 +796,21 @@ pub fn start_server(
     // we need enough threads to handle simultaneous blocking tasks
     let blocking_threads = env_positive_int(py, "DJANGO_BOLT_BLOCKING_THREADS", 1024usize)?; // Increased default to 1024 for better concurrent streaming support
     let workers = env_positive_int(py, "DJANGO_BOLT_WORKERS", 1usize)?;
-    // HTTP keep-alive in seconds; without the variable, the OS default applies
-    let keep_alive = match env_var(
-        py,
-        "DJANGO_BOLT_KEEP_ALIVE",
-        "an int of 0 or more",
-        |_: &u64| true,
-    )? {
-        Some(seconds) => KeepAlive::Timeout(Duration::from_secs(seconds)),
-        None => KeepAlive::Os,
-    };
+    // The idle timeout and the request head timeout of a connection, in seconds.
+    let (keep_alive, client_request_timeout) = connection_timeouts(
+        env_var(
+            py,
+            "DJANGO_BOLT_KEEP_ALIVE",
+            "an int of 0 or more",
+            |_: &u64| true,
+        )?,
+        env_var(
+            py,
+            "DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT",
+            "an int of 0 or more",
+            |_: &u64| true,
+        )?,
+    );
     // Graceful-shutdown window: how long in-flight connections get
     // to finish after a shutdown signal before being force-closed.
     // The runbolt supervisor sets this to --workers-kill-timeout.
@@ -1017,7 +1022,7 @@ pub fn start_server(
                     // went away. Drop the handler, so ASGI mounts get
                     // `http.disconnect` (same as hyper/uvicorn).
                     .h1_allow_half_closed(false)
-                    .client_request_timeout(std::time::Duration::from_secs(0))
+                    .client_request_timeout(client_request_timeout)
                     // Signals are handled by our own task below (WebSocket
                     // drain must run before the Actix graceful stop).
                     .disable_signals()
@@ -1159,6 +1164,34 @@ async fn wait_for_shutdown_signal() -> bool {
         std::future::pending::<()>().await;
     }
     false
+}
+
+/// The default idle timeout and request head timeout in seconds.
+///
+/// The idle timeout must be longer than the upstream idle timeout of a proxy.
+/// nginx and AWS ALB use 60 s. A shorter value lets the proxy send a request
+/// on a connection that Bolt closes, and the client gets 502.
+const DEFAULT_KEEP_ALIVE_SECONDS: u64 = 75;
+const DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS: u64 = 5;
+
+/// Make the keep-alive setting and the request head timeout from the values in seconds.
+///
+/// No value gives the default. 0 turns the timeout off. Then an idle connection
+/// stays open until the client or the OS closes it, and a request head can take
+/// any time. Actix ends the head timeout when the head is complete. Thus it
+/// does not apply to the body, the response, or WebSocket traffic.
+fn connection_timeouts(
+    keep_alive: Option<u64>,
+    client_request_timeout: Option<u64>,
+) -> (KeepAlive, Duration) {
+    let keep_alive = match keep_alive.unwrap_or(DEFAULT_KEEP_ALIVE_SECONDS) {
+        0 => KeepAlive::Os,
+        seconds => KeepAlive::Timeout(Duration::from_secs(seconds)),
+    };
+    let client_request_timeout = Duration::from_secs(
+        client_request_timeout.unwrap_or(DEFAULT_CLIENT_REQUEST_TIMEOUT_SECONDS),
+    );
+    (keep_alive, client_request_timeout)
 }
 
 /// Guard function to detect WebSocket upgrade requests
@@ -1323,6 +1356,32 @@ async fn websocket_not_found_handler(
 mod tests {
     use super::*;
     use std::net::IpAddr;
+
+    #[test]
+    fn connection_timeouts_default_to_75_and_5_seconds() {
+        assert_eq!(
+            connection_timeouts(None, None),
+            (
+                KeepAlive::Timeout(Duration::from_secs(75)),
+                Duration::from_secs(5)
+            )
+        );
+    }
+
+    #[test]
+    fn connection_timeouts_of_0_turn_the_timeouts_off() {
+        assert_eq!(
+            connection_timeouts(Some(0), Some(0)),
+            (KeepAlive::Os, Duration::ZERO)
+        );
+        assert_eq!(
+            connection_timeouts(Some(75), Some(1)),
+            (
+                KeepAlive::Timeout(Duration::from_secs(75)),
+                Duration::from_secs(1)
+            )
+        );
+    }
 
     #[test]
     fn without_trailing_slash_removes_one_slash_and_keeps_the_root() {

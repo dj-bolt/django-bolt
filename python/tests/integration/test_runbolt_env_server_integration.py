@@ -21,6 +21,7 @@ pytestmark = pytest.mark.server_integration
     [
         ("DJANGO_BOLT_BLOCKING_THREADS", "0", "an int of 1 or more"),
         ("DJANGO_BOLT_KEEP_ALIVE", "-1", "an int of 0 or more"),
+        ("DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT", "-1", "an int of 0 or more"),
         ("DJANGO_BOLT_SHUTDOWN_TIMEOUT", "soon", "an int of 0 or more"),
         ("DJANGO_BOLT_REUSE_PORT", "maybe", "1, 0, true or false"),
     ],
