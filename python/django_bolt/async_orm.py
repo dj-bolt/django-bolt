@@ -30,12 +30,14 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import contextvars
 import ctypes
 import logging
 import math
 import os
 import sys
 import threading
+import time
 from typing import Any
 
 from asgiref.sync import AsyncToSync, SyncToAsync
@@ -152,8 +154,52 @@ _idle_seconds = DEFAULT_IDLE_SECONDS
 # A connection older than this time closes before its next use.
 _lifetime_seconds = DEFAULT_LIFETIME_SECONDS
 
+# Makes the Sentry span of one statement, or None when Sentry does not record the queries: see ``_sentry_span``.
+_query_span: Any = None
+
+# True when Django Debug Toolbar middleware is registered on any API in this process.
+# In production without Debug Toolbar, this stays False so the hot path pays zero cost.
+_djdt_enabled = False
+# Set to True for a request whose only lane-requiring middleware is DebugToolbarMiddleware.
+# Loop reads then run on WorkerLoop (matching production) while writes/fallbacks keep the lane.
+_allow_loop_reads: contextvars.ContextVar[bool] = contextvars.ContextVar("django_bolt_allow_loop_reads", default=False)
+# The active SQLPanel of the current request when DebugToolbarMiddleware is showing the toolbar.
+_djdt_sql_panel: contextvars.ContextVar[Any] = contextvars.ContextVar("django_bolt_djdt_sql_panel", default=None)
+
 # The models whose rows only a thread can build: see ``_fetch_all``.
 _models_on_threads: set[type] = set()
+
+
+def enable_debug_toolbar() -> None:
+    """Enable per-request Debug Toolbar SQLPanel recording for loop reads."""
+    global _djdt_enabled
+    _djdt_enabled = True
+
+
+def allow_loop_reads() -> contextvars.Token[bool]:
+    """Allow loop reads inside a request lane whose only lane middleware is DebugToolbarMiddleware."""
+    return _allow_loop_reads.set(True)
+
+
+def reset_allow_loop_reads(token: contextvars.Token[bool]) -> None:
+    """Restore the loop-read override for the current request."""
+    _allow_loop_reads.reset(token)
+
+
+def set_djdt_sql_panel(panel: Any) -> contextvars.Token[Any]:
+    """Bind the current request's Debug Toolbar SQLPanel so loop reads record into it."""
+    return _djdt_sql_panel.set(panel)
+
+
+def reset_djdt_sql_panel(token: contextvars.Token[Any]) -> None:
+    """Clear the current request's Debug Toolbar SQLPanel binding."""
+    _djdt_sql_panel.reset(token)
+
+
+def can_run_on_loop() -> bool:
+    """Return True when async ORM reads for the current request run on WorkerLoop."""
+    return enabled and _loop_for_reads() is not None
+
 
 # The loops that have a pool, for ``close_connections``.
 _loops: list[WorkerLoop] = []
@@ -858,13 +904,11 @@ class _Pool:
             link = await self.acquire()
             statement = _Statement(link)
             try:
-                if wrapper.queries_logged:
-                    with CursorDebugWrapper(statement, wrapper).debug_sql(sql, params, use_last_executed_query=True):
-                        CursorWrapper(statement, wrapper).execute(sql, params)
-                        await statement.wait()
-                else:
+                if _query_span is None and not _djdt_enabled and not wrapper.queries_logged:
                     CursorWrapper(statement, wrapper).execute(sql, params)
                     await statement.wait()
+                else:
+                    await _send(statement, wrapper, sql, params)
                 return statement.fetchall()
             except _StaleConnection:
                 continue
@@ -894,13 +938,11 @@ class _Pool:
             # The place from ``acquire`` is the place of the cursor. Each statement takes one more place.
             link.in_flight += 1
             try:
-                if wrapper.queries_logged:
-                    with CursorDebugWrapper(statement, wrapper).debug_sql(sql, params, use_last_executed_query=True):
-                        CursorWrapper(statement, wrapper).execute(sql, params)
-                        await statement.wait()
-                else:
+                if _query_span is None and not _djdt_enabled and not wrapper.queries_logged:
                     CursorWrapper(statement, wrapper).execute(sql, params)
                     await statement.wait()
+                else:
+                    await _send(statement, wrapper, sql, params)
                 return link, name
             except _StaleConnection:
                 self.finished(link)
@@ -957,6 +999,133 @@ class _Pool:
                 statement.waiter.add_done_callback(lambda _waiter: self.finished(link))
                 return
         self.finished(link)
+
+
+def _sentry_is_on() -> bool:
+    """Return True when the Sentry SDK records the queries of Django in this process."""
+    sdk = sys.modules.get("sentry_sdk")
+    integration = sys.modules.get("sentry_sdk.integrations.django")
+    if sdk is None or integration is None:
+        return False
+    return sdk.get_client().get_integration(integration.DjangoIntegration) is not None
+
+
+@contextlib.contextmanager
+def _sentry_span(statement: _Statement, wrapper: Any, sql: str, params: Any) -> Any:
+    """Make the query span of Sentry around one statement and its result.
+
+    Sentry makes this span in its replacement of ``CursorWrapper.execute``.
+    On the event loop, that method returns before the query runs. This
+    function makes the same span with the functions of Sentry, and it ends
+    after the result. The span thus has the time and the error of the query.
+    """
+    integration = sys.modules["sentry_sdk.integrations.django"]
+    tracing = sys.modules["sentry_sdk.tracing_utils"]
+    with tracing.record_sql_queries(
+        cursor=statement,
+        query=sql,
+        params_list=params,
+        paramstyle="format",
+        executemany=False,
+        span_origin=integration.DjangoIntegration.origin_db,
+    ) as span:
+        # The wrapper gives the name and the address of the database from the settings.
+        integration._set_db_data(span, wrapper)
+        yield
+        # A span of the span streaming gets its source before it ends.
+        with sys.modules["sentry_sdk.utils"].capture_internal_exceptions():
+            tracing.add_query_source(span)
+    if getattr(span, "timestamp", None) is not None:
+        # A span of a transaction gets its source after it ends, as in Sentry.
+        with sys.modules["sentry_sdk.utils"].capture_internal_exceptions():
+            tracing.add_query_source(span)
+
+
+class _DjdtParamDecoder:
+    """Thin shim so ``NormalCursorMixin._decode`` can recurse on ``self._decode``."""
+
+    __slots__ = ("_decode",)
+
+    def __init__(self, decode: Any) -> None:
+        self._decode = lambda param: decode(self, param)
+
+
+_djdt_decoder: _DjdtParamDecoder | None = None
+
+
+def _record_djdt_query(
+    panel: Any, statement: _Statement, wrapper: Any, sql: Any, params: Any, duration_ms: float
+) -> None:
+    """Record one loop read into Django Debug Toolbar's ``SQLPanel``."""
+    global _djdt_decoder
+    from debug_toolbar import settings as dt_settings  # noqa: PLC0415
+    from debug_toolbar.panels.sql.tracking import DDT_MODELS, NormalCursorMixin, allow_sql  # noqa: PLC0415
+    from debug_toolbar.utils import get_stack_trace, get_template_info  # noqa: PLC0415
+
+    if not allow_sql.get():
+        return
+    link = statement.link
+    conn = link.connection
+    if not isinstance(sql, str):
+        sql_str = sql.decode("utf-8") if isinstance(sql, bytes) else sql.as_string(conn)
+    else:
+        sql_str = sql
+    if dt_settings.get_config()["SKIP_TOOLBAR_QUERIES"] and any(table in sql_str for table in DDT_MODELS):
+        return
+    if _djdt_decoder is None:
+        _djdt_decoder = _DjdtParamDecoder(NormalCursorMixin._decode)
+    decoded_params = None
+    with contextlib.suppress(TypeError):
+        decoded_params = _djdt_decoder._decode(params)
+    panel.record(
+        vendor="postgresql",
+        alias=wrapper.alias,
+        sql=wrapper.ops.last_executed_query(statement, sql_str, params),
+        duration=duration_ms,
+        raw_sql=sql_str,
+        params=decoded_params,
+        stacktrace=get_stack_trace(skip=2),
+        template_info=get_template_info(),
+        trans_id=None,
+        trans_status=link.database.pq.TransactionStatus.IDLE,
+        iso_level=conn.isolation_level,
+    )
+
+
+async def _send(statement: _Statement, wrapper: Any, sql: str, params: Any) -> None:
+    """Send one statement through the cursor wrapper of Django, and wait for its result.
+
+    ``wrapper`` is the connection wrapper of Django for this request. With
+    ``wrapper.queries_logged``, ``connection.queries`` and the
+    ``django.db.backends`` logger get the query, as with the cursor of Django.
+    """
+    cursor = CursorWrapper(statement, wrapper)
+    djdt_panel = _djdt_sql_panel.get() if _djdt_enabled else None
+    if _query_span is None and djdt_panel is None and not wrapper.queries_logged:
+        cursor.execute(sql, params)
+        await statement.wait()
+        return
+    with contextlib.ExitStack() as stack:
+        execute = cursor.execute
+        if wrapper.queries_logged:
+            stack.enter_context(
+                CursorDebugWrapper(statement, wrapper).debug_sql(sql, params, use_last_executed_query=True)
+            )
+        if _query_span is not None:
+            stack.enter_context(_query_span(statement, wrapper, sql, params))
+            # ``CursorWrapper.execute`` is the method of Sentry, which would make one more span for the send only.
+            execute = cursor._execute
+        if djdt_panel is not None:
+            started = time.perf_counter()
+            try:
+                execute(sql, params)
+                await statement.wait()
+            finally:
+                duration_ms = (time.perf_counter() - started) * 1000.0
+                _record_djdt_query(djdt_panel, statement, wrapper, sql, params, duration_ms)
+        else:
+            execute(sql, params)
+            await statement.wait()
 
 
 def _django_error(database: Any, error: Exception) -> Exception:
@@ -1021,7 +1190,9 @@ def _loop_for_reads() -> WorkerLoop | None:
         return None
     if type(loop) is not WorkerLoop:
         return None
-    if in_lane_mode() or _thread_sensitive_context.get(None) is not None:
+    if in_lane_mode():
+        return None
+    if _thread_sensitive_context.get(None) is not None and not (_djdt_enabled and _allow_loop_reads.get()):
         return None
     if getattr(AsyncToSync.executors, "current", None) is not None:
         return None
@@ -1602,6 +1773,7 @@ def configure() -> None:
             DJANGO_BOLT_LOOP_LIFETIME_SECONDS is not a number that ``_seconds`` accepts.
     """
     global enabled, _connection_limit, _pipeline_depth, _acquire_seconds, _idle_seconds, _lifetime_seconds
+    global _query_span
     limit = _thread_count(CONNECTIONS_VARIABLE)
     depth = _thread_count(PIPELINE_VARIABLE)
     acquire_seconds = _seconds(ACQUIRE_VARIABLE, DEFAULT_ACQUIRE_SECONDS)
@@ -1614,6 +1786,7 @@ def configure() -> None:
     _acquire_seconds = acquire_seconds
     _idle_seconds = idle_seconds
     _lifetime_seconds = lifetime_seconds
+    _query_span = _sentry_span if _sentry_is_on() else None
     # The code of a model can change between two servers of one process, as in tests.
     _models_on_threads.clear()
     setting = getattr(settings, SETTING, False)

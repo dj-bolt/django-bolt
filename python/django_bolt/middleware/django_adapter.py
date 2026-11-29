@@ -26,6 +26,7 @@ from urllib.parse import unquote_to_bytes
 
 import msgspec
 
+from .. import async_orm
 from .._core import RequestLane, populate_response_cookies
 from .._template_response import DJANGO_HOOKS, HOOK_ERROR_ATTR, render_template_response
 from ..concurrency import drive_on_lane, in_lane_mode, run_orm_blocking
@@ -50,7 +51,9 @@ try:
         markcoroutinefunction,
         sync_to_async,
     )
+    from django.conf import settings as django_settings
     from django.core.exceptions import BadRequest, SuspiciousOperation
+    from django.db import connections
     from django.http import HttpRequest, HttpResponse, QueryDict
     from django.http.multipartparser import MultiPartParserError
     from django.template.response import SimpleTemplateResponse
@@ -111,6 +114,8 @@ try:
     DJANGO_AVAILABLE = True
 except ImportError:
     DJANGO_AVAILABLE = False
+    django_settings = None
+    connections = None
     _BoltHttpRequest = None
     async_to_sync = None
     ThreadSensitiveContext = None
@@ -184,7 +189,7 @@ _STANDARD_REQUEST_ATTRS = frozenset(
 )
 
 
-async def _run_request_affine(call: Callable, request: Request) -> Response:
+async def _run_request_affine(call: Callable, request: Request, *, allow_loop_reads: bool = False) -> Response:
     """Run ``call`` with one request-owned thread for its sync work."""
     # This is the boundary of Django's ASGI handler (ThreadSensitiveContext).
     # The request takes a Rust lane at its first sync call (see lane.rs).
@@ -195,12 +200,66 @@ async def _run_request_affine(call: Callable, request: Request) -> Response:
     lane = RequestLane()
     SyncToAsync.context_to_thread_executor[context] = lane
     token = SyncToAsync.thread_sensitive_context.set(context)
+    loop_reads_token = async_orm.allow_loop_reads() if allow_loop_reads else None
     try:
         return await call(request)
     finally:
+        if loop_reads_token is not None:
+            async_orm.reset_allow_loop_reads(loop_reads_token)
         SyncToAsync.thread_sensitive_context.reset(token)
         del SyncToAsync.context_to_thread_executor[context]
         lane.release()
+
+
+def _clear_djdt_loggers() -> None:
+    """Clear Django Debug Toolbar's SQL logger on every initialized connection of the calling thread."""
+    for conn in connections.all(initialized_only=True):
+        if hasattr(conn, "_djdt_logger"):
+            conn._djdt_logger = None
+
+
+def _on_djdt_toolbar_created(sender: Any, toolbar: Any, **kwargs: Any) -> None:
+    """Bind the request's Debug Toolbar SQLPanel so loop reads record into it."""
+    panel = toolbar._panels.get("SQLPanel")
+    if panel is not None and panel.enabled:
+        async_orm.set_djdt_sql_panel(panel)
+
+
+def _install_djdt_hooks(instance: Any) -> None:
+    """Wire one async ``DebugToolbarMiddleware`` instance so loop reads stay on WorkerLoop.
+
+    - Connects ``DebugToolbar._created`` once so each request's ``SQLPanel`` is
+      bound to the request's ``ContextVar`` for ``async_orm``.
+    - Wraps ``instance._postprocess`` so it clears ``_djdt_logger`` on the lane
+      and runs stats generation (including ``RequestPanel``'s sync
+      ``dict(request.session)``) on the request lane via ``run_orm_blocking``.
+    """
+    from debug_toolbar.toolbar import DebugToolbar  # noqa: PLC0415
+
+    async_orm.enable_debug_toolbar()
+    DebugToolbar._created.connect(_on_djdt_toolbar_created, dispatch_uid="django_bolt.djdt_sql_panel")
+
+    orig_postprocess = instance._postprocess
+
+    def _postprocess_on_lane(req: HttpRequest, resp: HttpResponse, toolbar: Any) -> HttpResponse:
+        _clear_djdt_loggers()
+        return orig_postprocess(req, resp, toolbar)
+
+    instance._postprocess = partial(run_orm_blocking, _postprocess_on_lane)
+
+
+async def _call_djdt(instance: Any, django_request: HttpRequest) -> HttpResponse:
+    """Run ``DebugToolbarMiddleware.__acall__`` on WorkerLoop and clean up per-request SQLPanel state."""
+    token = async_orm.set_djdt_sql_panel(None)
+    try:
+        return await instance(django_request)
+    except BaseException:
+        # On an unhandled exception, ``_postprocess`` did not run to clear the lane logger.
+        if async_orm._djdt_sql_panel.get() is not None:
+            await sync_to_async(_clear_djdt_loggers, thread_sensitive=True)()
+        raise
+    finally:
+        async_orm.reset_djdt_sql_panel(token)
 
 
 class DjangoMiddleware:
@@ -247,6 +306,7 @@ class DjangoMiddleware:
     __slots__ = (
         "middleware_class",
         "init_kwargs",
+        "thread_sensitive",
         "get_response",
         "_middleware_instance",
         "_middleware_is_async",
@@ -254,9 +314,19 @@ class DjangoMiddleware:
         "_lane_instance",
         "_hooks",  # The layer hooks of the instance for the loop, or None. See _pack_hooks.
         "_lane_hooks",  # The same for the lane instance
+        "_needs_lane",
+        "_allow_loop_reads_with_lane",
+        "_is_djdt",
+        "_direct_loop_hooks",  # (process_request, process_response, response_may_block, response_async, get_response_bridge)
     )
 
-    def __init__(self, middleware_class_or_get_response: type | str | Callable, **init_kwargs: Any):
+    def __init__(
+        self,
+        middleware_class_or_get_response: type | str | Callable,
+        *,
+        thread_sensitive: bool | None = None,
+        **init_kwargs: Any,
+    ):
         """
         Initialize the Django middleware wrapper.
 
@@ -267,6 +337,12 @@ class DjangoMiddleware:
         Args:
             middleware_class_or_get_response: Django middleware class, import path string,
                 or get_response callable (when called during chain building)
+            thread_sensitive: Override whether this middleware requires a request-affine lane
+                thread. None (default) auto-detects: built-in Django middleware, Session/Auth/
+                Message middleware, and async-only middleware run on the event loop without a
+                lane; custom sync middleware uses a lane for thread-local safety. Pass False
+                for custom middleware that uses request.state / ContextVar instead of
+                threading.local or per-connection session state.
             **init_kwargs: Additional kwargs passed to middleware __init__
         """
         if not DJANGO_AVAILABLE:
@@ -291,6 +367,7 @@ class DjangoMiddleware:
         _check_capabilities(self.middleware_class)
 
         self.init_kwargs = init_kwargs
+        self.thread_sensitive = thread_sensitive
         self.get_response = None
         self._middleware_instance = None
         self._middleware_is_async = None
@@ -298,6 +375,22 @@ class DjangoMiddleware:
         self._lane_instance = None
         self._hooks = None
         self._lane_hooks = None
+        self._is_djdt = _is_debug_toolbar_middleware(self.middleware_class)
+        if thread_sensitive is not None:
+            self._needs_lane = bool(thread_sensitive)
+            self._allow_loop_reads_with_lane = False
+        else:
+            self._needs_lane = _middleware_needs_lane(self.middleware_class)
+            self._allow_loop_reads_with_lane = self._needs_lane and self._is_djdt
+        self._direct_loop_hooks = None
+
+    def clone(self) -> DjangoMiddleware:
+        """Create an uninitialized copy for per-route chains."""
+        return DjangoMiddleware(
+            self.middleware_class,
+            thread_sensitive=self.thread_sensitive,
+            **self.init_kwargs,
+        )
 
     def _create_middleware_instance(self, get_response: Callable) -> None:
         """
@@ -373,14 +466,16 @@ class DjangoMiddleware:
 
         # Create middleware instance with the bridge
         self._middleware_instance = self.middleware_class(get_response_bridge, **self.init_kwargs)
+        if self._is_djdt:
+            _install_djdt_hooks(self._middleware_instance)
         # The bridge above reads these hooks. A third-party hook can block, so it
         # runs on the thread of the request, as in DjangoMiddlewareStack.
         raw_view_hook = getattr(self._middleware_instance, "process_view", None)
         view_hook = raw_view_hook
-        if raw_view_hook is not None and not _is_django_builtin_middleware(self.middleware_class):
-            view_hook = sync_to_async(raw_view_hook, thread_sensitive=True)
+        if raw_view_hook is not None and not _is_loop_safe_hook_class(self.middleware_class):
+            view_hook = sync_to_async(raw_view_hook, thread_sensitive=self._needs_lane)
         self._hooks = _pack_hooks(
-            _exception_hook_pairs(self._middleware_instance, self.middleware_class),
+            _exception_hook_pairs(self._middleware_instance, self.middleware_class, thread_sensitive=self._needs_lane),
             _template_hooks(self._middleware_instance),
         )
 
@@ -408,6 +503,26 @@ class DjangoMiddleware:
             and instance_call is not MiddlewareMixin.__call__
             and not iscoroutinefunction(instance_call)
         )
+        # Loop-safe built-in and contrib MiddlewareMixin classes (Security, Common,
+        # Csrf, Session, Auth, Message, etc.) would otherwise pay two sync_to_async
+        # hops inside MiddlewareMixin.__acall__. Run their pure-CPU hooks directly
+        # on the event loop, and offload process_response only when it may block.
+        self._direct_loop_hooks = None
+        if (
+            isinstance(self._middleware_instance, MiddlewareMixin)
+            and not self._sync_call_override
+            and getattr(type(self._middleware_instance), "__acall__", None) is MiddlewareMixin.__acall__
+            and _is_loop_safe_hook_class(self.middleware_class)
+        ):
+            raw_req = getattr(self._middleware_instance, "process_request", None)
+            raw_resp = getattr(self._middleware_instance, "process_response", None)
+            blocker = _contrib_response_blocker(self.middleware_class)
+            resp_async = (
+                sync_to_async(raw_resp, thread_sensitive=self._needs_lane)
+                if raw_resp is not None and blocker is not None
+                else None
+            )
+            self._direct_loop_hooks = (raw_req, raw_resp, blocker, resp_async, get_response_bridge)
 
         if self.supports_lane_dispatch:
             # A lane has no event loop. It uses a second instance in sync mode,
@@ -444,12 +559,17 @@ class DjangoMiddleware:
             and getattr(middleware_class, "sync_capable", True)
             and not iscoroutinefunction(middleware_class.__call__)
             # A subclass can put logic in ``__acall__``, which sync mode does not run.
-            and getattr(middleware_class, "__acall__", MiddlewareMixin.__acall__) is MiddlewareMixin.__acall__
+            and (
+                self._is_djdt
+                or getattr(middleware_class, "__acall__", MiddlewareMixin.__acall__) is MiddlewareMixin.__acall__
+            )
         )
 
     async def __call__(self, request: Request) -> Response:
-        """Run the Django middleware in one request-owned sync context."""
-        return await _run_request_affine(self._call, request)
+        """Run the Django middleware, using a request lane only when needed."""
+        if not self._needs_lane:
+            return await self._call(request)
+        return await _run_request_affine(self._call, request, allow_loop_reads=self._allow_loop_reads_with_lane)
 
     async def _call(self, request: Request) -> Response:
         """
@@ -495,11 +615,23 @@ class DjangoMiddleware:
         try:
             if in_lane_mode():
                 django_response = self._lane_instance(django_request)
+            elif self._direct_loop_hooks is not None:
+                raw_req, raw_resp, blocker, resp_async, bridge = self._direct_loop_hooks
+                django_response = raw_req(django_request) if raw_req is not None else None
+                if django_response is None:
+                    django_response = await bridge(django_request)
+                if raw_resp is not None:
+                    if resp_async is not None and blocker(django_request, django_response):
+                        django_response = await resp_async(django_request, django_response)
+                    else:
+                        django_response = raw_resp(django_request, django_response)
+            elif self._is_djdt:
+                django_response = await _call_djdt(self._middleware_instance, django_request)
             elif self._sync_call_override:
                 # The bound method has no coroutine mark, where the instance has one.
-                django_response = await sync_to_async(self._middleware_instance.__call__, thread_sensitive=True)(
-                    django_request
-                )
+                django_response = await sync_to_async(
+                    self._middleware_instance.__call__, thread_sensitive=self._needs_lane
+                )(django_request)
                 if isawaitable(django_response):
                     django_response = await django_response
             elif self._middleware_is_async:
@@ -510,7 +642,9 @@ class DjangoMiddleware:
                 django_response = await self._middleware_instance(django_request)
             else:
                 # Sync middleware without async support - run in thread pool
-                django_response = await sync_to_async(self._middleware_instance, thread_sensitive=True)(django_request)
+                django_response = await sync_to_async(self._middleware_instance, thread_sensitive=self._needs_lane)(
+                    django_request
+                )
             return _to_bolt_response(django_response)
         finally:
             if hooks is not None:
@@ -534,7 +668,7 @@ def _noop_get_response(request):
 _RESPONSE_EXCEPTIONS = (HTTPException, ValidationException, msgspec.ValidationError)
 
 
-def _exception_hook_pairs(instance: Any, middleware_class: type) -> tuple:
+def _exception_hook_pairs(instance: Any, middleware_class: type, *, thread_sensitive: bool = True) -> tuple:
     """Return ``((raw, hook),)`` for process_exception of ``instance``, or ``()``.
 
     ``hook`` is the form for the event loop. A third-party hook can block, so
@@ -543,9 +677,9 @@ def _exception_hook_pairs(instance: Any, middleware_class: type) -> tuple:
     raw = getattr(instance, "process_exception", None)
     if raw is None:
         return ()
-    if _is_django_builtin_middleware(middleware_class):
+    if _is_loop_safe_hook_class(middleware_class):
         return ((raw, raw),)
-    return ((raw, sync_to_async(raw, thread_sensitive=True)),)
+    return ((raw, sync_to_async(raw, thread_sensitive=thread_sensitive)),)
 
 
 def _template_hooks(instance: Any) -> tuple:
@@ -645,9 +779,6 @@ _EMPTY_DICT: dict = {}
 
 # Known-safe Django middleware modules that don't do blocking I/O in hooks
 # These get the fast path (direct calls without sync_to_async)
-# NOTE: django.contrib.sessions, django.contrib.auth, and django.contrib.messages
-# are NOT included here because they can perform blocking database I/O
-# (e.g., SessionMiddleware.process_response saves session to DB)
 _DJANGO_SAFE_MIDDLEWARE_PREFIXES = frozenset(
     [
         "django.middleware.",  # security, common, csrf, clickjacking, gzip, locale, http
@@ -657,6 +788,39 @@ _DJANGO_SAFE_MIDDLEWARE_PREFIXES = frozenset(
         "django.contrib.admindocs.",  # XViewMiddleware
     ]
 )
+
+# Standard Django contrib middleware whose process_request is pure CPU and whose
+# process_response only touches storage/DB when mutated on that request.
+# Matched by exact (module, name) so user subclasses with custom blocking code
+# keep the conservative third-party lane path.
+_LOOP_SAFE_CONTRIB_CLASSES = frozenset(
+    (
+        ("django.contrib.sessions.middleware", "SessionMiddleware"),
+        ("django.contrib.auth.middleware", "AuthenticationMiddleware"),
+        ("django.contrib.messages.middleware", "MessageMiddleware"),
+    )
+)
+
+
+def _session_response_may_block(django_request: HttpRequest, django_response: HttpResponse) -> bool:
+    """Return True when ``SessionMiddleware.process_response`` will call ``session.save()``."""
+    if django_response.status_code >= 500:
+        return False
+    session = getattr(django_request, "session", None)
+    if session is None:
+        return False
+    try:
+        return bool((session.modified or django_settings.SESSION_SAVE_EVERY_REQUEST) and not session.is_empty())
+    except AttributeError:
+        return False
+
+
+def _messages_response_may_block(django_request: HttpRequest, django_response: HttpResponse) -> bool:
+    """Return True when ``MessageMiddleware.process_response`` may touch session storage."""
+    messages = getattr(django_request, "_messages", None)
+    if messages is None:
+        return False
+    return bool(getattr(messages, "used", False) or getattr(messages, "added_new", False))
 
 
 def _is_django_builtin_middleware(middleware_class: type) -> bool:
@@ -673,6 +837,62 @@ def _is_django_builtin_middleware(middleware_class: type) -> bool:
     """
     module = middleware_class.__module__
     return any(module.startswith(prefix) for prefix in _DJANGO_SAFE_MIDDLEWARE_PREFIXES)
+
+
+def _is_loop_safe_contrib_middleware(middleware_class: Any) -> bool:
+    """Return True for exact built-in Session/Authentication/Message middleware classes."""
+    return (
+        isinstance(middleware_class, type)
+        and (middleware_class.__module__, middleware_class.__name__) in _LOOP_SAFE_CONTRIB_CLASSES
+        and middleware_class.__qualname__ == middleware_class.__name__
+    )
+
+
+def _contrib_response_blocker(middleware_class: Any) -> Callable[[HttpRequest, HttpResponse], bool] | None:
+    """Return the predicate for when a loop-safe contrib middleware's ``process_response`` may block."""
+    if not _is_loop_safe_contrib_middleware(middleware_class):
+        return None
+    name = middleware_class.__name__
+    if name == "SessionMiddleware":
+        return _session_response_may_block
+    if name == "MessageMiddleware":
+        return _messages_response_may_block
+    return None
+
+
+def _is_loop_safe_hook_class(middleware_class: Any) -> bool:
+    """Return True when a hook-based middleware's request phase runs directly on WorkerLoop."""
+    return isinstance(middleware_class, type) and (
+        _is_django_builtin_middleware(middleware_class) or _is_loop_safe_contrib_middleware(middleware_class)
+    )
+
+
+def _is_debug_toolbar_middleware(middleware_class: Any) -> bool:
+    """Return True for ``debug_toolbar.middleware.DebugToolbarMiddleware``."""
+    return (
+        isinstance(middleware_class, type)
+        and middleware_class.__module__ == "debug_toolbar.middleware"
+        and middleware_class.__name__ == "DebugToolbarMiddleware"
+    )
+
+
+def _is_async_only_middleware(middleware: Any) -> bool:
+    """Return True when Django marks this middleware as async-only (never uses a lane)."""
+    return not getattr(middleware, "sync_capable", True) and getattr(middleware, "async_capable", False)
+
+
+def _middleware_needs_lane(middleware: Any) -> bool:
+    """Return True when a Django middleware requires a request-affine lane thread.
+
+    Built-in Django middleware, Session/Auth/Message middleware, async-only
+    middleware, and middleware declaring ``bolt_loop_safe = True`` run on
+    WorkerLoop with no lane so ``BOLT_ASYNC_ORM_ON_LOOP`` stays active.
+    """
+    if getattr(middleware, "bolt_loop_safe", False):
+        return False
+    if _is_async_only_middleware(middleware):
+        return False
+    return not _is_loop_safe_hook_class(middleware)
 
 
 def _check_capabilities(middleware: Any) -> None:
@@ -723,6 +943,7 @@ class DjangoMiddlewareStack:
 
     __slots__ = (
         "middleware_classes",
+        "thread_sensitive",
         "get_response",
         "_django_hook_middleware",  # Django built-in: fast path (direct calls)
         "_thirdparty_hook_middleware",  # Third-party: safe path (sync_to_async)
@@ -730,12 +951,16 @@ class DjangoMiddlewareStack:
         "_call_middleware_chain_async",  # Precomputed sync_to_async wrapper
         "_request_phase_async",  # One thread hop for all request-phase hooks
         "_response_phase_async",  # One thread hop for all response-phase hooks
+        "_conditional_response_checkers",  # Predicates for contrib response hooks that may block
+        "_response_phase_conditional_async",  # Non-lane executor hop used only when a checker returns True
         "_hooks",  # The layer hooks of the stack, or None. See _pack_hooks.
         "_compatibility_chain",  # Correctness-first mixed hook/call-only path
         "_ordered_hook_middleware",  # Hook middleware in declared order
+        "_needs_lane",
+        "_allow_loop_reads_with_lane",
     )
 
-    def __init__(self, middleware_classes: list):
+    def __init__(self, middleware_classes: list, *, thread_sensitive: bool | None = None):
         """
         Initialize the Django middleware stack.
 
@@ -743,6 +968,8 @@ class DjangoMiddlewareStack:
             middleware_classes: List of Django middleware classes (not instances)
                                in the order they should be applied (outermost first).
                                An entry can be the dotted path of a class.
+            thread_sensitive: Override whether this stack requires a request-affine lane
+                thread. None (default) auto-detects per class.
         """
         if not DJANGO_AVAILABLE:
             raise ImportError(
@@ -757,6 +984,7 @@ class DjangoMiddlewareStack:
         for middleware in middleware_classes:
             _check_capabilities(middleware)
         self.middleware_classes = middleware_classes
+        self.thread_sensitive = thread_sensitive
         self.get_response = None
         self._django_hook_middleware = []  # Django built-in: direct calls
         self._thirdparty_hook_middleware = []  # Third-party: sync_to_async
@@ -764,9 +992,24 @@ class DjangoMiddlewareStack:
         self._call_middleware_chain_async = None
         self._request_phase_async = None
         self._response_phase_async = None
+        self._conditional_response_checkers = ()
+        self._response_phase_conditional_async = None
         self._hooks = None
         self._compatibility_chain = None
         self._ordered_hook_middleware = []
+        if thread_sensitive is not None:
+            self._needs_lane = bool(thread_sensitive)
+            self._allow_loop_reads_with_lane = False
+        else:
+            lane_classes = [mw for mw in middleware_classes if _middleware_needs_lane(mw)]
+            self._needs_lane = bool(lane_classes)
+            self._allow_loop_reads_with_lane = bool(lane_classes) and all(
+                _is_debug_toolbar_middleware(mw) for mw in lane_classes
+            )
+
+    def clone(self) -> DjangoMiddlewareStack:
+        """Create an uninitialized copy for per-route chains."""
+        return DjangoMiddlewareStack(list(self.middleware_classes), thread_sensitive=self.thread_sensitive)
 
     @property
     def supports_lane_dispatch(self) -> bool:
@@ -787,11 +1030,13 @@ class DjangoMiddlewareStack:
 
     def _create_hook_entry(self, middleware_class: type) -> dict[str, Any]:
         """Create a middleware hook entry with precomputed wrappers."""
-        is_django_builtin = _is_django_builtin_middleware(middleware_class)
+        is_loop_safe = _is_loop_safe_hook_class(middleware_class)
+        response_blocker = _contrib_response_blocker(middleware_class)
         instance = middleware_class(_noop_get_response)
         entry = {
             "instance": instance,
-            "is_django_builtin": is_django_builtin,
+            "is_django_builtin": is_loop_safe,
+            "response_may_block": response_blocker,
             "process_template_response": _template_hooks(instance),
         }
         for name in ("process_request", "process_view", "process_response", "process_exception"):
@@ -799,11 +1044,12 @@ class DjangoMiddlewareStack:
             # The plain sync hook. One thread hop runs all of them in order.
             entry[f"raw_{name}"] = raw
             # The compatibility chain calls hook by hook. A third-party hook can
-            # block, so there it runs on the thread of the request.
-            if raw is None or is_django_builtin:
+            # block, so there it runs on a thread. Loop-safe contrib response hooks
+            # keep a precomputed async wrapper used only when ``response_may_block`` is True.
+            if raw is None or (is_loop_safe and (name != "process_response" or response_blocker is None)):
                 entry[name] = raw
             else:
-                entry[name] = sync_to_async(raw, thread_sensitive=True)
+                entry[name] = sync_to_async(raw, thread_sensitive=self._needs_lane)
         return entry
 
     async def _invoke_hook(self, raw: Callable | None, hook: Callable | None, *args: Any) -> Any:
@@ -817,10 +1063,11 @@ class DjangoMiddlewareStack:
     def _create_middleware_instance(self, get_response: Callable) -> None:
         """
         Create middleware instances, separating into three categories:
-        1. Django built-in hook-based -> direct calls (fast, safe)
-        2. Third-party hook-based -> sync_to_async (slower, but safe for blocking I/O)
-        3. __call__-only -> sync chain with sync_to_async
-        An async-only __call__ middleware goes to the compatibility chain, which awaits it.
+        1. Django built-in & loop-safe contrib hook-based -> direct calls on WorkerLoop
+        2. Third-party hook-based -> sync_to_async (safe for blocking I/O)
+        3. __call__-only -> sync chain with sync_to_async (or async in compatibility chain)
+        An async-only __call__ middleware or DebugToolbarMiddleware goes to the
+        compatibility chain, which awaits it on WorkerLoop.
         """
         self.get_response = get_response
         self._django_hook_middleware = []
@@ -829,6 +1076,8 @@ class DjangoMiddlewareStack:
         self._call_middleware_chain_async = None
         self._request_phase_async = None
         self._response_phase_async = None
+        self._conditional_response_checkers = ()
+        self._response_phase_conditional_async = None
         self._hooks = None
         self._compatibility_chain = None
         self._ordered_hook_middleware = []
@@ -847,14 +1096,25 @@ class DjangoMiddlewareStack:
             else:
                 call_only_classes.append(middleware_class)
 
-        # A third-party hook can block, so it needs the request's thread. One hop
+        # A third-party hook can block, so it needs a thread hop. One hop
         # then runs all hooks of a phase, the Django built-in ones too.
+        entries = self._ordered_hook_middleware
         if self._thirdparty_hook_middleware:
-            entries = self._ordered_hook_middleware
             if any(e["raw_process_request"] or e["raw_process_view"] for e in entries):
-                self._request_phase_async = sync_to_async(self._run_request_phase, thread_sensitive=True)
+                self._request_phase_async = sync_to_async(self._run_request_phase, thread_sensitive=self._needs_lane)
             if any(e["raw_process_response"] for e in entries):
-                self._response_phase_async = sync_to_async(self._run_response_phase, thread_sensitive=True)
+                self._response_phase_async = sync_to_async(self._run_response_phase, thread_sensitive=self._needs_lane)
+        else:
+            checkers = tuple(
+                e["response_may_block"]
+                for e in entries
+                if e["raw_process_response"] is not None and e["response_may_block"] is not None
+            )
+            if checkers:
+                self._conditional_response_checkers = checkers
+                self._response_phase_conditional_async = sync_to_async(
+                    self._run_response_phase, thread_sensitive=self._needs_lane
+                )
 
         # Django calls process_exception and process_template_response of the last middleware first.
         reversed_entries = self._ordered_hook_middleware[::-1]
@@ -872,16 +1132,20 @@ class DjangoMiddlewareStack:
 
         # Compatibility fallback: mixed hook + __call__ middleware cannot be safely flattened
         # while preserving strict declared order and process_view semantics.
-        # An async-only middleware awaits on the event loop, so the sync chain
-        # below cannot run it. The compatibility chain gives it an async get_response.
-        if (has_hook_middleware and has_call_only_middleware) or any(map(_needs_event_loop, call_only_classes)):
+        # An async-only middleware or DebugToolbarMiddleware awaits on the event loop, so
+        # the sync chain below cannot run it. The compatibility chain gives it an async get_response.
+        if (has_hook_middleware and has_call_only_middleware) or any(
+            _needs_event_loop(cls) or _is_debug_toolbar_middleware(cls) for cls in call_only_classes
+        ):
             self._compatibility_chain = self._build_compatibility_chain()
             return
 
         # __call__-only stack: keep one sync_to_async boundary, precomputed at build time.
         if has_call_only_middleware:
             self._call_middleware_chain = self._build_call_only_chain(call_only_classes)
-            self._call_middleware_chain_async = sync_to_async(self._call_middleware_chain, thread_sensitive=True)
+            self._call_middleware_chain_async = sync_to_async(
+                self._call_middleware_chain, thread_sensitive=self._needs_lane
+            )
 
     def _run_request_phase(self, django_request: HttpRequest, request: Request) -> tuple[HttpResponse | None, int]:
         """Run process_request and process_view of all hooks, in declared order.
@@ -1026,12 +1290,16 @@ class DjangoMiddlewareStack:
                         entered_hook_entries.pop()
 
                     if _entry["process_response"] is not None:
-                        response = await self._invoke_hook(
-                            _entry["raw_process_response"],
-                            _entry["process_response"],
-                            django_request,
-                            response,
-                        )
+                        blocker = _entry["response_may_block"]
+                        if blocker is not None and not in_lane_mode() and not blocker(django_request, response):
+                            response = _entry["raw_process_response"](django_request, response)
+                        else:
+                            response = await self._invoke_hook(
+                                _entry["raw_process_response"],
+                                _entry["process_response"],
+                                django_request,
+                                response,
+                            )
                     return response
 
                 chain = hook_layer
@@ -1043,7 +1311,9 @@ class DjangoMiddlewareStack:
                 # Django gives an async-only middleware an async get_response.
                 # The layer awaits its result, which can be any awaitable.
                 instance = middleware_class(next_layer)
-                exception_hooks.extend(_exception_hook_pairs(instance, middleware_class))
+                exception_hooks.extend(
+                    _exception_hook_pairs(instance, middleware_class, thread_sensitive=self._needs_lane)
+                )
                 template_hooks.extend(_template_hooks(instance))
 
                 async def call_layer(django_request, *, _instance=instance):
@@ -1057,8 +1327,25 @@ class DjangoMiddlewareStack:
                     return drive_on_lane(_next(django_request))
                 return async_to_sync(_next)(django_request)
 
+            if _is_debug_toolbar_middleware(middleware_class):
+                async_instance = middleware_class(next_layer)
+                _install_djdt_hooks(async_instance)
+                sync_instance = middleware_class(get_response_sync)
+                exception_hooks.extend(
+                    _exception_hook_pairs(async_instance, middleware_class, thread_sensitive=self._needs_lane)
+                )
+                template_hooks.extend(_template_hooks(async_instance))
+
+                async def call_layer(django_request, *, _async_inst=async_instance, _sync_inst=sync_instance):
+                    if in_lane_mode():
+                        return _sync_inst(django_request)
+                    return await _call_djdt(_async_inst, django_request)
+
+                chain = call_layer
+                continue
+
             instance = middleware_class(get_response_sync)
-            exception_hooks.extend(_exception_hook_pairs(instance, middleware_class))
+            exception_hooks.extend(_exception_hook_pairs(instance, middleware_class, thread_sensitive=self._needs_lane))
             template_hooks.extend(_template_hooks(instance))
             if iscoroutinefunction(instance):
 
@@ -1066,7 +1353,7 @@ class DjangoMiddlewareStack:
                     return await _instance(django_request)
 
             else:
-                call_layer_async = sync_to_async(instance, thread_sensitive=True)
+                call_layer_async = sync_to_async(instance, thread_sensitive=self._needs_lane)
 
                 async def call_layer(django_request, *, _call_layer=call_layer_async):
                     if in_lane_mode():
@@ -1079,8 +1366,10 @@ class DjangoMiddlewareStack:
         return chain
 
     async def __call__(self, request: Request) -> Response:
-        """Run the complete Django stack in one request-owned sync context."""
-        return await _run_request_affine(self._call, request)
+        """Run the Django stack, using a request lane only when needed."""
+        if not self._needs_lane:
+            return await self._call(request)
+        return await _run_request_affine(self._call, request, allow_loop_reads=self._allow_loop_reads_with_lane)
 
     async def _call(self, request: Request) -> Response:
         """
@@ -1137,10 +1426,18 @@ class DjangoMiddlewareStack:
                             django_response = await _answer_exception(request, exc)
                     else:
                         django_response = _to_django_response(bolt_response)
-                if inline or self._response_phase_async is None:
+                if inline:
                     django_response = self._run_response_phase(django_request, django_response, entered)
-                else:
+                elif self._response_phase_async is not None:
                     django_response = await self._response_phase_async(django_request, django_response, entered)
+                elif self._conditional_response_checkers and any(
+                    check(django_request, django_response) for check in self._conditional_response_checkers
+                ):
+                    django_response = await self._response_phase_conditional_async(
+                        django_request, django_response, entered
+                    )
+                else:
+                    django_response = self._run_response_phase(django_request, django_response, entered)
                 return _to_bolt_response(django_response)
 
             # __call__-only path (no hook middleware).

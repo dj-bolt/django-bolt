@@ -1221,12 +1221,13 @@ class TestMiddlewareCategorizationUnit:
     def test_stack_categorizes_middleware_correctly(self):
         """Test DjangoMiddlewareStack correctly categorizes middleware.
 
-        SessionMiddleware is now categorized as third-party (needs sync_to_async)
-        because it can do blocking database I/O.
+        SessionMiddleware's process_request is pure CPU (loop-safe) and its
+        process_response only offloads when the session is modified, so it is
+        categorized in _django_hook_middleware rather than _thirdparty_hook_middleware.
         """
         stack = DjangoMiddlewareStack(
             [
-                SessionMiddleware,  # Now third-party (can do blocking I/O)
+                SessionMiddleware,  # Built-in contrib: pure-CPU request hook, conditional response offload
                 HookBasedThirdPartyMiddleware,  # Third-party with hooks
                 CallOnlyMiddleware,  # __call__-only
             ]
@@ -1238,9 +1239,9 @@ class TestMiddlewareCategorizationUnit:
 
         stack._create_middleware_instance(dummy)
 
-        # Verify categorization - SessionMiddleware is now in thirdparty
-        assert len(stack._django_hook_middleware) == 0  # No Django safe middleware
-        assert len(stack._thirdparty_hook_middleware) == 2  # SessionMiddleware + HookBasedThirdPartyMiddleware
+        # Verify categorization
+        assert len(stack._django_hook_middleware) == 1  # SessionMiddleware
+        assert len(stack._thirdparty_hook_middleware) == 1  # HookBasedThirdPartyMiddleware
         assert stack._compatibility_chain is not None
         assert stack._call_middleware_chain is None
 

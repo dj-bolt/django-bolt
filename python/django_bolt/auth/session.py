@@ -16,9 +16,9 @@ from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
 from django.utils.module_loading import import_string
 
-from .. import _json
+from .. import _json, async_orm
 from .._core import GuardCheck
-from ..concurrency import in_lane_mode
+from ..concurrency import in_lane_mode, run_in_orm_executor
 from ..exceptions import HTTPException
 from ..middleware.django_adapter import DjangoMiddleware, DjangoMiddlewareStack
 from ..middleware_response import MiddlewareResponse
@@ -166,6 +166,27 @@ def build_session_guard_check(
     # picks it for Django's ORM. Django's async auth chain takes one hop per query.
     averdict = sync_to_async(verdict, thread_sensitive=True)
 
+    async def averdict_on_loop(request: Any) -> tuple[int, bytes] | None:
+        # With BOLT_ASYNC_ORM_ON_LOOP active, request.auser() runs both the
+        # session lookup and the user lookup directly on WorkerLoop.
+        user = await request.auser()
+        request.user = user
+        if not user.is_authenticated:
+            return guard_check.check(None, False, False, _NO_PERMISSIONS)
+        if reads_permissions:
+            aget_perms = getattr(user, "aget_all_permissions", None)
+            permissions = (
+                await aget_perms() if aget_perms is not None else await run_in_orm_executor(user.get_all_permissions)
+            )
+        else:
+            permissions = _NO_PERMISSIONS
+        return guard_check.check(
+            str(user.pk),
+            user.is_staff if reads_staff else False,
+            user.is_superuser if reads_superuser else False,
+            permissions,
+        )
+
     async def check_session_guards(request: Any) -> MiddlewareResponse | HTTPException | None:
         context = request.context
         if context is None or context["auth_backend"] != "session":
@@ -173,7 +194,12 @@ def build_session_guard_check(
             return None
 
         # A lane runs the whole request on its thread with no suspend.
-        rejection = verdict(request) if in_lane_mode() else await averdict(request)
+        if in_lane_mode():
+            rejection = verdict(request)
+        elif async_orm.can_run_on_loop():
+            rejection = await averdict_on_loop(request)
+        else:
+            rejection = await averdict(request)
         # request.user is loaded. Without Django's auser, request.auser() gives it with no query.
         request.state.pop("auser", None)
         if rejection is None:

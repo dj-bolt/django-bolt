@@ -30,6 +30,7 @@ from typing import Any, NamedTuple
 import msgspec
 import psycopg
 import pytest
+import sentry_sdk
 from asgiref.sync import async_to_sync, sync_to_async
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
@@ -44,6 +45,8 @@ from django.db.models.signals import post_init
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils.deprecation import MiddlewareMixin
+from sentry_sdk.integrations.django import DjangoIntegration
+from sentry_sdk.transport import Transport
 
 from django_bolt import BoltAPI, LimitOffsetPagination, Request, async_orm, concurrency, paginate
 from django_bolt.auth import IsAuthenticated, JWTAuthentication
@@ -51,6 +54,7 @@ from django_bolt.auth.jwt_utils import create_jwt_for_user
 from django_bolt.middleware import DjangoMiddlewareStack
 from django_bolt.serializers import Serializer, computed_field, field_validator
 from django_bolt.testing import TestClient
+from tests.test_debug_toolbar_integration import TOOLBAR, toolbar_settings  # noqa: F401 - a fixture
 from tests.test_models import Author, BlogPost, Tag
 from tests.thread_pools import shutdown_closing_connections
 
@@ -2999,3 +3003,292 @@ def test_a_cancel_request_that_comes_late_does_not_stop_the_next_query(on_loop_t
 
     assert response.status_code == 200, response.text
     assert response.json() == {"next": "ok"}
+
+
+@pytest.fixture
+def sentry_spans():
+    """Start Sentry with its Django integration, and give the spans that it sends."""
+    spans: list[dict[str, Any]] = []
+
+    class Recorder(Transport):
+        def capture_envelope(self, envelope: Any) -> None:
+            for item in envelope.items:
+                if item.headers["type"] == "span":
+                    spans.extend(item.payload.json["items"])
+
+    sentry_sdk.init(
+        dsn="http://key@localhost/1",
+        traces_sample_rate=1.0,
+        transport=Recorder,
+        default_integrations=False,
+        integrations=[DjangoIntegration()],
+        # In this repository, Bolt is in the project root. In a project, it is an installed package.
+        in_app_exclude=["django_bolt"],
+    )
+    try:
+        yield spans
+    finally:
+        # Sentry keeps its replacement of ``CursorWrapper.execute``. Without the integration, it calls Django's method.
+        sentry_sdk.init(default_integrations=False)
+
+
+def _sentry_api() -> BoltAPI:
+    api = BoltAPI()
+
+    @api.get("/slow")
+    async def slow():
+        probes = LoopProbe.objects.using(ALIAS).filter(label="a")
+        with sentry_sdk.start_span(name="request"):
+            probe = await probes.annotate(nap=RawSQL("(SELECT 1 FROM pg_sleep(0.2))", [])).aget()
+        return {"label": probe.label, "built_on": probe.built_on}
+
+    @api.get("/failed")
+    async def failed():
+        with sentry_sdk.start_span(name="request"):
+            try:
+                await LoopProbe.objects.using(ALIAS).annotate(bad=RawSQL("bolt_fail()", [])).aget(label="a")
+            except Exception as error:
+                return _error_outcome(error)
+        return {}
+
+    return api
+
+
+def _query_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    sentry_sdk.flush()
+    return [span for span in spans if span["name"].startswith("SELECT")]
+
+
+def test_sentry_gets_the_time_of_a_loop_query(on_loop, sentry_spans):
+    """Sentry makes its span in ``CursorWrapper.execute``, which returns before a loop query runs."""
+    with TestClient(_sentry_api()) as client:
+        response = client.get("/slow")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["built_on"] != ORM_THREAD
+    (span,) = _query_spans(sentry_spans)
+    assert span["name"].startswith('SELECT "django_bolt_loopprobe"."id"'), span
+    assert span["end_timestamp"] - span["start_timestamp"] >= 0.2, span
+    assert span["status"] == "ok", span
+    assert span["attributes"]["sentry.origin"]["value"] == DjangoIntegration.origin_db
+    assert span["attributes"]["db.system.name"]["value"] == "postgresql"
+    assert span["attributes"]["db.namespace"]["value"] == on_loop.params["dbname"]
+    # The source of the query is the handler. A query of a thread has no frame of the handler.
+    assert span["attributes"]["code.function"]["value"] == "slow", span
+
+
+def test_sentry_gets_the_database_error_of_a_loop_query(on_loop, sentry_spans):
+    with TestClient(_sentry_api()) as client:
+        response = client.get("/failed")
+
+    assert response.json()["module"] == "django.db.utils", response.text
+    (span,) = _query_spans(sentry_spans)
+    assert "bolt_fail()" in span["name"], span
+    assert span["status"] == "error", span
+
+
+def test_the_debug_toolbar_records_each_async_read_with_the_setting_on(on_loop, toolbar_settings):  # noqa: F811
+    """Debug Toolbar runs on the loop so reads take the same loop path as production and still appear in SQLPanel."""
+    from debug_toolbar.store import get_store  # noqa: PLC0415 - needs debug_toolbar in INSTALLED_APPS
+
+    api = BoltAPI(django_middleware=TOOLBAR)
+
+    @api.get("/reads")
+    async def reads():
+        handler_thread = threading.current_thread().name
+        probes = LoopProbe.objects.using(ALIAS)
+        first = await probes.aget(label="a")
+        items = [probe async for probe in probes.order_by("label")]
+        chunks = [probe.label async for probe in probes.order_by("label").aiterator()]
+        count = await probes.acount()
+        # A write still runs on the lane where SQLPanel wrapped the connection,
+        # so both loop reads and thread writes appear in the same SQLPanel.
+        created = await probes.acreate(label="c")
+        try:
+            return {
+                "handler_thread": handler_thread,
+                "first": first.label,
+                "first_thread": first.built_on,
+                "labels": [p.label for p in items],
+                "item_threads": [p.built_on for p in items],
+                "chunks": chunks,
+                "count": count,
+            }
+        finally:
+            await probes.filter(pk=created.pk).adelete()
+
+    with TestClient(api) as client:
+        response = client.get("/reads")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    handler_thread = body["handler_thread"]
+    assert body["first"] == "a"
+    assert body["first_thread"] == handler_thread, body
+    assert body["labels"] == ["a", "b"]
+    assert body["item_threads"] == [handler_thread, handler_thread], body
+    assert body["chunks"] == ["a", "b"]
+    assert body["count"] == 2
+    stats = get_store().panel(response.headers["djdt-request-id"], "SQLPanel")
+    queries = [query["sql"] for query in stats["queries"] if "django_bolt_loopprobe" in query["sql"]]
+    # 4 reads (aget, async for, aiterator DECLARE, acount) + 1 INSERT + 1 DELETE = 6
+    assert len(queries) == 6, stats["queries"]
+    assert {query["alias"] for query in stats["queries"]} == {ALIAS}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_default_django_middleware_stack_runs_reads_on_the_loop(on_loop):
+    """Built-in Django middleware (including Session, Auth, Messages) keeps async ORM reads on WorkerLoop."""
+    default_mw = [
+        "django.middleware.security.SecurityMiddleware",
+        "django.contrib.sessions.middleware.SessionMiddleware",
+        "django.middleware.common.CommonMiddleware",
+        "django.middleware.csrf.CsrfViewMiddleware",
+        "django.contrib.auth.middleware.AuthenticationMiddleware",
+        "django.contrib.messages.middleware.MessageMiddleware",
+        "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    ]
+    api = BoltAPI(django_middleware=default_mw)
+
+    @api.get("/read")
+    async def read_only():
+        handler_thread = threading.current_thread().name
+        first = await LoopProbe.objects.using(ALIAS).aget(label="a")
+        return {"handler": handler_thread, "built_on": first.built_on, "label": first.label}
+
+    @api.get("/session-write")
+    async def session_write(request: Request):
+        handler_thread = threading.current_thread().name
+        first = await LoopProbe.objects.using(ALIAS).aget(label="a")
+        await request.session.aset("seen", first.label)
+        return {"handler": handler_thread, "built_on": first.built_on, "seen": await request.session.aget("seen")}
+
+    @api.get("/session-read")
+    async def session_read(request: Request):
+        return {"seen": await request.session.aget("seen")}
+
+    with TestClient(api) as client:
+        r1 = client.get("/read")
+        assert r1.status_code == 200, r1.text
+        b1 = r1.json()
+        assert b1["built_on"] == b1["handler"], b1
+        assert b1["label"] == "a"
+
+        r2 = client.get("/session-write")
+        assert r2.status_code == 200, r2.text
+        b2 = r2.json()
+        assert b2["built_on"] == b2["handler"], b2
+        assert b2["seen"] == "a"
+
+        r3 = client.get("/session-read")
+        assert r3.status_code == 200, r3.text
+        assert r3.json() == {"seen": "a"}
+
+
+def test_async_only_and_opt_in_django_middleware_keep_reads_on_the_loop(on_loop):
+    """Async-only Django middleware and thread_sensitive=False custom middleware stay on WorkerLoop with ContextVar."""
+    import contextvars  # noqa: PLC0415
+
+    from asgiref.sync import iscoroutinefunction, markcoroutinefunction  # noqa: PLC0415
+
+    from django_bolt.middleware import DjangoMiddleware  # noqa: PLC0415
+
+    ctx_tenant: contextvars.ContextVar[str] = contextvars.ContextVar("test_mw_tenant", default="")
+
+    class AsyncTenantMiddleware:
+        sync_capable = False
+        async_capable = True
+
+        def __init__(self, get_response):
+            self.get_response = get_response
+            if iscoroutinefunction(get_response):
+                markcoroutinefunction(self)
+
+        async def __call__(self, request):
+            tenant = request.META.get("HTTP_X_TENANT", "acme")
+            request.tenant = tenant
+            token = ctx_tenant.set(tenant)
+            try:
+                return await self.get_response(request)
+            finally:
+                ctx_tenant.reset(token)
+
+    class OptInSyncMiddleware(MiddlewareMixin):
+        def process_request(self, request):
+            request.tenant = request.META.get("HTTP_X_TENANT", "beta")
+
+    for mw in (
+        [DjangoMiddleware(AsyncTenantMiddleware)],
+        [DjangoMiddlewareStack([AsyncTenantMiddleware])],
+        [DjangoMiddleware(OptInSyncMiddleware, thread_sensitive=False)],
+        [DjangoMiddlewareStack([OptInSyncMiddleware], thread_sensitive=False)],
+    ):
+        api = BoltAPI(middleware=mw)
+
+        @api.get("/probe")
+        async def probe(request: Request):
+            handler_thread = threading.current_thread().name
+            row = await LoopProbe.objects.using(ALIAS).aget(label="a")
+            return {
+                "handler": handler_thread,
+                "built_on": row.built_on,
+                "state_tenant": request.state.get("tenant"),
+                "ctx_tenant": ctx_tenant.get(),
+            }
+
+        with TestClient(api) as client:
+            resp = client.get("/probe", headers={"X-Tenant": "globex"})
+            assert resp.status_code == 200, resp.text
+            data = resp.json()
+            assert data["built_on"] == data["handler"], (mw, data)
+            assert data["state_tenant"] == "globex", (mw, data)
+            if mw[0] is not None and "AsyncTenantMiddleware" in repr(mw[0]):
+                assert data["ctx_tenant"] == "globex", (mw, data)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_debug_toolbar_with_default_django_middleware_and_request_panel(on_loop, toolbar_settings):  # noqa: F811
+    """Dev config (default 7 Django middlewares + Debug Toolbar + RequestPanel) keeps reads on WorkerLoop."""
+    from debug_toolbar.store import get_store  # noqa: PLC0415
+
+    dev_mw = [
+        "django.middleware.security.SecurityMiddleware",
+        "django.contrib.sessions.middleware.SessionMiddleware",
+        "django.middleware.common.CommonMiddleware",
+        "django.middleware.csrf.CsrfViewMiddleware",
+        "django.contrib.auth.middleware.AuthenticationMiddleware",
+        "django.contrib.messages.middleware.MessageMiddleware",
+        "django.middleware.clickjacking.XFrameOptionsMiddleware",
+        *TOOLBAR,
+    ]
+    panels = [
+        "debug_toolbar.panels.history.HistoryPanel",
+        "debug_toolbar.panels.request.RequestPanel",
+        "debug_toolbar.panels.sql.SQLPanel",
+    ]
+    with override_settings(DEBUG_TOOLBAR_PANELS=panels):
+        api = BoltAPI(django_middleware=dev_mw)
+
+        @api.get("/set-session")
+        async def set_session(request: Request):
+            await request.session.aset("role", "dev")
+            return {"ok": True}
+
+        @api.get("/reads")
+        async def reads():
+            handler_thread = threading.current_thread().name
+            first = await LoopProbe.objects.using(ALIAS).aget(label="a")
+            return {"handler": handler_thread, "built_on": first.built_on, "label": first.label}
+
+        with TestClient(api) as client:
+            assert client.get("/set-session").status_code == 200
+            # Request has a session cookie that the handler does NOT read; RequestPanel reads dict(request.session).
+            response = client.get("/reads")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["built_on"] == body["handler"], body
+    assert body["label"] == "a"
+    stats = get_store().panel(response.headers["djdt-request-id"], "SQLPanel")
+    queries = [query["sql"] for query in stats["queries"] if "django_bolt_loopprobe" in query["sql"]]
+    assert len(queries) == 1, stats["queries"]

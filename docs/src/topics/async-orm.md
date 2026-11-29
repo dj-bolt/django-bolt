@@ -238,7 +238,7 @@ Some reads need the database connection of a thread, or sync code. For these rea
 | Read | Cause |
 | --- | --- |
 | A QuerySet with `prefetch_related()` | The prefetch queries are sync code. |
-| A read on a route with Django middleware | The thread of the request keeps state, for example the schema of a tenant. |
+| A read on a route with custom sync Django middleware | The thread of the request keeps state, for example the schema of a tenant. Built-in Django middleware (including `SessionMiddleware`, `AuthenticationMiddleware` and `MessageMiddleware`), async-only Django middleware, `DebugToolbarMiddleware`, and middleware with `thread_sensitive=False` keep reads on the event loop. |
 | A read in a transaction | Only the connection of the transaction has its rows. A `TestClient` in a Django `TestCase` gives such a connection to the handlers. |
 | A read in async code that sync code calls with `async_to_sync()` | The thread of the sync code can have a transaction. |
 | A database with another `ENGINE`, for example PostGIS or django-tenants | Another backend can change how a connection opens. |
@@ -281,6 +281,9 @@ Django opens each loop connection, with the parameters of `DATABASES`. No thread
 - With `DEBUG = True`, `connection.queries` and the `django.db.backends` logger have each read, with its time.
 - A database error is a `django.db` error around the psycopg error, with the fields that the sync ORM gives.
 - A tool that replaces `CursorWrapper.execute` gets the statement of each read. It gets no query time and no database error, because the query runs after that method returns.
+- With the Django integration of [Sentry](https://docs.sentry.io/platforms/python/integrations/django/), each read has its query span, with the time and the error of the query. Start Sentry before the server starts.
+- [Django Debug Toolbar](debug-toolbar.md) shows each read, with its time and stack trace, while reads still run on the event loop as in production.
+- A tool that patches psycopg does not get the reads of the event loop, because psycopg does not send them.
 
 Add the loop connections to the connection count of your database. See [Tune the thread pools](#tune-the-thread-pools).
 
