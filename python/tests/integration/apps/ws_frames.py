@@ -2,9 +2,13 @@
 
 ``/ws/echo?conn=...`` sends each message back in a frame of the same type. When
 the client leaves, the handler keeps its close code, and ``/closes/{conn}`` returns it.
+``/ws/slow`` replies after a time longer than the close grace time of the server.
+``/ws/stream`` sends text frames with no end after the first message.
 """
 
 from __future__ import annotations
+
+import asyncio
 
 from django_bolt import BoltAPI, WebSocket
 from django_bolt.exceptions import HTTPException
@@ -40,3 +44,20 @@ async def echo(websocket: WebSocket, conn: str):
                 await websocket.send_bytes(message["bytes"])
     except WebSocketDisconnect as exc:
         closes[conn] = exc.code
+
+
+@api.websocket("/ws/slow")
+async def slow(websocket: WebSocket):
+    await websocket.accept()
+    message = await websocket.receive_text()
+    await asyncio.sleep(3)
+    await websocket.send_text(message)
+
+
+@api.websocket("/ws/stream")
+async def stream(websocket: WebSocket):
+    await websocket.accept()
+    await websocket.receive_text()
+    while True:
+        await websocket.send_text("tick")
+        await asyncio.sleep(0.01)

@@ -7,7 +7,8 @@ need a raw socket. The case numbers are those of the Autobahn|Testsuite.
 from __future__ import annotations
 
 import secrets
-from contextlib import closing
+import time
+from contextlib import closing, suppress
 
 import pytest
 
@@ -27,11 +28,30 @@ def server(tmp_path_factory):
         yield running
 
 
-def connect(server) -> tuple[SimpleWebSocketClient, str]:
+# The close grace time of the server (`CLOSE_GRACE` in crates/bolt-websocket/src/actor.rs).
+CLOSE_GRACE = 1.0
+
+encode = SimpleWebSocketClient.encode_frame
+
+
+def connect(server, path: str = "/ws/echo") -> tuple[SimpleWebSocketClient, str]:
     conn = secrets.token_hex(8)
-    websocket = SimpleWebSocketClient(server.host, server.port, f"/ws/echo?conn={conn}")
+    websocket = SimpleWebSocketClient(server.host, server.port, f"{path}?conn={conn}")
     websocket.connect()
     return websocket, conn
+
+
+def send_in_one_write(websocket: SimpleWebSocketClient, *frames: bytes) -> None:
+    """Send the frames in one write, so the server reads them together."""
+    websocket._require_socket().sendall(b"".join(frames))
+
+
+def assert_connection_ends(websocket: SimpleWebSocketClient) -> None:
+    """The server sends nothing after its close frame and closes the TCP connection."""
+    sock = websocket._require_socket()
+    sock.settimeout(5)
+    with suppress(ConnectionResetError):
+        assert sock.recv(1) == b""
 
 
 def next_frame(websocket: SimpleWebSocketClient) -> tuple[int, bytes]:
@@ -185,3 +205,72 @@ def test_fragments_over_the_limit_close_with_1009(server):
     websocket._send_frame(CONTINUATION, b"x" * (MAX_MESSAGE_SIZE // 2), fin=False)
     websocket._send_frame(CONTINUATION, b"x", fin=False)
     assert_closed(server, websocket, conn, 1009)
+
+
+@pytest.mark.server_integration
+@pytest.mark.parametrize(
+    "violation",
+    [
+        pytest.param(encode(TEXT, b"two", rsv=0b100), id="reserved-bit-3.2"),
+        pytest.param(encode(0x3, b"two"), id="unknown-opcode-4.1.3"),
+        pytest.param(encode(TEXT, b"two", fin=False) + encode(TEXT, b"three"), id="message-inside-a-message-5.15"),
+        pytest.param(encode(CONTINUATION, b"two"), id="continuation-with-no-message"),
+    ],
+)
+def test_the_reply_to_a_message_goes_before_the_close_of_a_protocol_error(server, violation):
+    """Autobahn 3.2, 4.1.3 and 5.15: the violation comes in the same read as a valid message."""
+    websocket, conn = connect(server)
+    send_in_one_write(websocket, encode(TEXT, b"one"), violation)
+    assert next_frame(websocket) == (TEXT, b"one")
+    assert_closed(server, websocket, conn, 1002)
+
+
+@pytest.mark.server_integration
+def test_the_reply_to_a_message_goes_before_the_close_of_invalid_utf8(server):
+    websocket, conn = connect(server)
+    send_in_one_write(websocket, encode(TEXT, b"one"), encode(TEXT, b"\xff"))
+    assert next_frame(websocket) == (TEXT, b"one")
+    assert_closed(server, websocket, conn, 1007)
+
+
+@pytest.mark.server_integration
+def test_the_reply_to_a_message_goes_before_the_echo_of_a_client_close(server):
+    """Autobahn 7.1.6: a message, then a close, then a frame that the server ignores."""
+    websocket, conn = connect(server)
+    close = encode(CLOSE, (1000).to_bytes(2, "big") + b"bye")
+    send_in_one_write(websocket, encode(TEXT, b"one"), close, encode(PING, b"late"))
+    assert next_frame(websocket) == (TEXT, b"one")
+    assert next_frame(websocket) == (CLOSE, (1000).to_bytes(2, "big") + b"bye")
+    assert_connection_ends(websocket)
+    websocket.close()
+    assert server.wait_for_json(f"/closes/{conn}", lambda _body: True) == {"code": 1000}
+
+
+@pytest.mark.server_integration
+def test_a_slow_handler_gets_the_close_after_the_grace_time(server):
+    websocket, _conn = connect(server, "/ws/slow")
+    with closing(websocket):
+        start = time.monotonic()
+        send_in_one_write(websocket, encode(TEXT, b"one"), encode(TEXT, b"two", rsv=0b100))
+        # The handler replies after 3 s. The close does not wait for it.
+        opcode, payload = next_frame(websocket)
+        elapsed = time.monotonic() - start
+        assert (opcode, payload[:2]) == (CLOSE, (1002).to_bytes(2, "big"))
+        assert CLOSE_GRACE - 0.1 <= elapsed < CLOSE_GRACE + 1
+        assert_connection_ends(websocket)
+
+
+@pytest.mark.server_integration
+def test_a_handler_that_sends_with_no_end_is_cut_off_at_the_grace_time(server):
+    websocket, _conn = connect(server, "/ws/stream")
+    with closing(websocket):
+        start = time.monotonic()
+        send_in_one_write(websocket, encode(TEXT, b"one"), encode(TEXT, b"two", rsv=0b100))
+        ticks = 0
+        while (frame := next_frame(websocket)) == (TEXT, b"tick"):
+            ticks += 1
+        elapsed = time.monotonic() - start
+        assert ticks > 0
+        assert (frame[0], frame[1][:2]) == (CLOSE, (1002).to_bytes(2, "big"))
+        assert CLOSE_GRACE - 0.1 <= elapsed < CLOSE_GRACE + 1
+        assert_connection_ends(websocket)

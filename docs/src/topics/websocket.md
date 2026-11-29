@@ -203,6 +203,13 @@ The handler gets `WebSocketDisconnect` with the same code:
 | 1007 | A text message is not valid UTF-8. Bolt checks each fragment when it arrives, so it closes before the last fragment. A character that a fragment boundary cuts is valid. |
 | 1009 | A frame or a message is larger than `BOLT_WS_MAX_MESSAGE_SIZE`. The limit applies to the joined fragments. |
 
+After a protocol error or a close frame of the client, Bolt reads no more frames from the client.
+The handler first gets the messages that arrived before, then `WebSocketDisconnect`.
+Its replies to those messages go to the client before the close frame.
+Bolt sends the close frame when the handler ends, or after 1 second.
+Thus a slow handler or a handler that does not stop sending cannot keep the connection open.
+The close frame for a close frame of the client has the same code and reason.
+
 Bolt does not support permessage-deflate (RFC 7692), so messages are not compressed.
 
 ## Close the connection
@@ -522,6 +529,7 @@ An environment variable with the `DJANGO_BOLT_` prefix overrides the setting, fo
 | `BOLT_WS_CHANNEL_SIZE` | `100` | Messages from the client that wait for the handler. When the handler falls behind and the queue is full, Bolt closes the connection with code 1011. |
 
 When `runbolt` drains a worker, for example on `SIGTERM` or a recycle, it closes each open connection with code 1012 (Service Restart).
+A connection that is already closing keeps its close code, and closes within 1 second.
 A client can connect again and reach a different worker.
 A stop at once, for example on `SIGINT`, closes the connections with no close code. Thus a client must also handle an abnormal close.
 
