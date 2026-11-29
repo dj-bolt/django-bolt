@@ -35,9 +35,11 @@ class LoginCredentials(msgspec.Struct):
 
 CredentialValidator = Callable[[Any, LoginCredentials], Awaitable[Any | None]]
 
-# The characters that stay as they are. The path of the request is already
-# percent-encoded, so "%" stays. ";" ends a cookie attribute, so it is encoded.
-_COOKIE_PATH_SAFE = "/:@!$&'()*+,=-._~%"
+# The characters that stay as they are: each visible ASCII character but ";".
+# The path of the request is already percent-encoded, and a browser compares
+# the cookie path with that text. ";" ends a cookie attribute, so it is encoded,
+# as each control, space and non-ASCII character is.
+_COOKIE_PATH_SAFE = "".join(chr(code) for code in range(0x21, 0x7F) if chr(code) != ";")
 
 
 def _refresh_cookie_path(request: Any) -> str:
@@ -45,8 +47,8 @@ def _refresh_cookie_path(request: Any) -> str:
 
     The four routes are siblings, so their parent is the path that the browser
     requests. It includes the API prefix, the prefixes of ``mount()`` and of the
-    URLconf, and ``FORCE_SCRIPT_NAME``. The path stays percent-encoded, because a
-    browser compares the cookie path with the encoded path of the request.
+    URLconf, and ``FORCE_SCRIPT_NAME``. The path keeps the text that the client
+    sent, because a browser compares the cookie path with that text.
     """
     parent = request.path.rstrip("/").rpartition("/")[0]
     return quote(parent, safe=_COOKIE_PATH_SAFE) or "/"

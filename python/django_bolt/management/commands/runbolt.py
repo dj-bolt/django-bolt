@@ -647,9 +647,15 @@ def _merge_handler(merged, api, old_handler_id: int, new_handler_id: int) -> Non
 
 
 def _handler_label(handler: object) -> str:
-    """Give the dotted name of a handler. An object with ``__call__`` gives the name of its class."""
+    """Give the dotted name and the line of a handler.
+
+    An object with ``__call__`` gives the name of its class. Handlers from one
+    factory have one name, so the line of the definition tells them apart.
+    """
     target = handler if hasattr(handler, "__qualname__") else type(handler)
-    return f"{target.__module__}.{target.__qualname__}"
+    label = f"{target.__module__}.{target.__qualname__}"
+    code = getattr(handler, "__code__", None)
+    return f"{label} (line {code.co_firstlineno})" if code else label
 
 
 class Command(BaseCommand):
@@ -1546,6 +1552,13 @@ class Command(BaseCommand):
             for method, path, capsule in api._native_routes:
                 route_key = f"{method} {path}"
                 if route_key in route_map:
+                    if route_map[route_key] == api_path:
+                        # A native route has no Python name. The other route of this API can be native too.
+                        other = handlers.get(route_key)
+                        other_label = "a native route" if other is None else _handler_label(other)
+                        raise CommandError(
+                            f"Route conflict: {route_key} has two handlers in {api_path}: {other_label} and a native route"
+                        )
                     raise CommandError(
                         f"Route conflict: {route_key} defined in both {route_map[route_key]} and {api_path}"
                     )

@@ -260,6 +260,34 @@ def test_refresh_cookie_path_is_percent_encoded():
         assert refreshed.status_code == 200, refreshed.text
 
 
+@pytest.mark.parametrize(
+    ("tenant", "cookie_path"),
+    [
+        # A browser sends these characters of a path as they are, so the cookie path keeps them.
+        ("acme|eu[1]^x", "/acme|eu[1]^x/auth"),
+        # ";" ends a cookie attribute, so it cannot add an attribute.
+        ("a;Domain=evil.example", "/a%3BDomain=evil.example/auth"),
+    ],
+    ids=["raw-characters", "semicolon"],
+)
+def test_refresh_cookie_path_keeps_the_characters_that_the_client_sent(tenant, cookie_path, mount_urlconf):
+    api = _views_api(
+        BoltAPI(openapi_config=OpenAPIConfig(title="API", version="1", enabled=False)), secure_cookies=False
+    )
+    mount_urlconf([path("<str:tenant>/", api.urls)])
+
+    with TestClient(api) as client:
+        login = client.post(f"/{tenant}/auth/login", json=LOGIN)
+        assert login.status_code == 200, login.text
+        cookie = next(c for c in login.headers.get_list("set-cookie") if c.startswith("refresh_token="))
+        assert f"; Path={cookie_path};" in cookie
+        assert "Domain" not in cookie.replace(cookie_path, "")
+
+        if ";" not in tenant:
+            refreshed = client.post(f"/{tenant}/auth/refresh", headers=NO_CSRF_ORIGIN)
+            assert refreshed.status_code == 200, refreshed.text
+
+
 def test_views_use_the_given_key_algorithm_and_prefix():
     """Login signs with the secret, algorithm and ``kid`` of the views. The refresh route accepts these tokens."""
     api = _views_api(algorithm="HS512", kid="key-1", prefix="/api/auth-X/", secure_cookies=False)

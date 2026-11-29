@@ -897,9 +897,39 @@ def test_merge_apis_names_both_handlers_of_one_path_in_one_api():
         runbolt_module.Command().merge_apis([("blog.api", api), ("other.api", BoltAPI())])
 
     prefix = f"{__name__}.test_merge_apis_names_both_handlers_of_one_path_in_one_api.<locals>"
+    first_line = first_handler.__code__.co_firstlineno
+    second_line = second_handler.__code__.co_firstlineno
     assert str(error.value) == (
-        f"Route conflict: GET /same has two handlers in blog.api: {prefix}.first_handler and {prefix}.second_handler"
+        f"Route conflict: GET /same has two handlers in blog.api: {prefix}.first_handler (line {first_line}) "
+        f"and {prefix}.second_handler (line {second_line})"
     )
+
+
+def test_merge_apis_tells_apart_two_handlers_with_one_name():
+    """Handlers from one factory have one qualified name. The line of each definition tells them apart."""
+    api = BoltAPI()
+
+    def make(line_offset: int):
+        if line_offset:
+
+            async def handler():
+                return {}
+
+        else:
+
+            async def handler():
+                return {}
+
+        return handler
+
+    api.get("/same")(make(0))
+    api.get("/same")(make(1))
+
+    with pytest.raises(CommandError) as error:
+        runbolt_module.Command().merge_apis([("blog.api", api), ("other.api", BoltAPI())])
+
+    first, second = str(error.value).split(": ", 2)[2].split(" and ")
+    assert first != second
 
 
 @pytest.mark.parametrize(
