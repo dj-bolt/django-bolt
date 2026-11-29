@@ -231,7 +231,7 @@ For a request to a mount:
 - The global CORS settings and compression apply.
 - The `auth`, guards, `@rate_limit`, `@cors` and the middleware of a Bolt route do not run.
 - `BOLT_MAX_UPLOAD_SIZE` applies to the body. A larger body gets `413`.
-- `BOLT_MAX_HEADER_SIZE` and the limit of 100 headers apply. A request over a limit gets `400`.
+- `BOLT_MAX_HEADER_SIZE` applies when you set it. A longer header value gets `431`.
 - The app must send its response headers within `BOLT_ASGI_MOUNT_TIMEOUT` seconds. The default is 30. After that, the client gets `504`. The body can then take any time.
 - When the client leaves, the app gets `http.disconnect` from `receive()`. A later `send()` does nothing.
 

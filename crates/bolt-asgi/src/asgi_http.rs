@@ -520,12 +520,6 @@ pub async fn handle_asgi_mount_request(
         asgi_mount_timeout,
         ..
     } = *state;
-    // The header limits of each Bolt route apply to a mount too.
-    if let Err(response) =
-        bolt_core::request_pipeline::check_header_limits(&req, state.max_header_size)
-    {
-        return response;
-    }
     // 1. Buffer request body.
     // NOTE: This read loop currently has no timeout. Slow-client request body timeouts
     // should be enforced at the edge proxy/load balancer for now.

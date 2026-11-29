@@ -201,13 +201,14 @@ The error that the formatter gets. It is a frozen `msgspec.Struct`.
 
 | `kind` | Status | Source |
 | --- | --- | --- |
-| `bad_request` | 400 | A bad request, for example an invalid `Host` or a header over a limit, or a `SuspiciousOperation` |
+| `bad_request` | 400 | A bad request, for example an invalid `Host`, a target that names another host, or a `SuspiciousOperation` |
 | `not_authenticated` | 401 | A guard, or `HTTPException(401)` |
 | `forbidden` | 403 | A guard, `PermissionDenied`, `ResponseFileNotAllowed`, or `HTTPException(403)` |
 | `not_found` | 404 | No route, `Http404`, `ResponseFileNotFound`, or `HTTPException(404)` |
 | `method_not_allowed` | 405 | No route for the method, or `HTTPException(405)` |
 | `payload_too_large` | 413 | A body over `BOLT_MAX_UPLOAD_SIZE` |
 | `validation` | 422 | A request value that is not valid |
+| `header_too_large` | 431 | A header value over `BOLT_MAX_HEADER_SIZE`, or `HTTPException(431)` |
 | `rate_limited` | 429 | A rate limit |
 | `response_validation` | 500 | A return value that does not match the response type |
 | `internal_error` | 500 | An unhandled exception |

@@ -212,9 +212,7 @@ def test_options_asterisk_and_501_do_not_run_the_middleware_of_the_api(make_serv
         (b"GET /plain HTTP/1.1\r\nHost: localhost:8000\r\n", b"200"),
         (b"GET /plain HTTP/1.1\r\nHost: my_service\r\n", b"200"),
         (b"GET /plain HTTP/1.1\r\nHost: [::1]:8000\r\n", b"200"),
-        # Absolute form: Bolt routes by the path of the target.
-        (b"GET http://other.example/plain HTTP/1.1\r\nHost: localhost\r\n", b"200"),
-        (b"GET http://other.example/plain HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
+        (b"GET http://localhost/plain HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
         (b"GET /nowhere HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
         (b"GET /mounted/x HTTP/1.1\r\nHost: user@localhost\r\n", b"400"),
         (b"GET /ws HTTP/1.1\r\nHost: user@localhost\r\n" + _UPGRADE, b"400"),
@@ -230,22 +228,96 @@ def test_the_server_answers_400_to_an_invalid_host(make_server_project, head, st
     assert _split(reply)[0].split(b" ")[1] == status, reply[:300]
 
 
+# (request line, Host line or None, status). The server sees no Host when the line is None.
+_ABSOLUTE_FORM = [
+    # RFC 9112, section 3.2.2: Bolt answers 400 when the target names another host than Host.
+    (b"GET http://other.example/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://other.example/nowhere HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://other.example/mounted/x HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://localhost/plain HTTP/1.1", b"other.example", b"400"),
+    (b"GET http://localhost:8000/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://localhost/plain HTTP/1.1", b"localhost:8000", b"400"),
+    (b"GET http://localhost:443/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET https://localhost:80/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://localhost:080/plain HTTP/1.1", b"localhost:80", b"400"),
+    (b"GET http://user@localhost/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://local_host%zz/plain HTTP/1.1", b"localhost", b"400"),
+    (b"GET http://other.example/plain HTTP/1.0", b"localhost", b"400"),
+    # The same host: case does not matter, and the default port of the scheme is no port.
+    (b"GET http://localhost/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET http://LocalHost/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET http://localhost:80/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET http://localhost/plain HTTP/1.1", b"localhost:80", b"200"),
+    (b"GET http://localhost:/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET https://localhost:443/plain HTTP/1.1", b"localhost", b"200"),
+    (b"GET https://localhost/plain HTTP/1.1", b"localhost:443", b"200"),
+    (b"GET http://[::1]:8000/plain HTTP/1.1", b"[::1]:8000", b"200"),
+    (b"GET http://localhost:8000/mounted/x HTTP/1.1", b"localhost:8000", b"200"),
+    # HTTP/1.1 needs a Host (actix-http). HTTP/1.0 does not, so the target has nothing to disagree with.
+    (b"GET http://localhost/plain HTTP/1.1", None, b"400"),
+    (b"GET http://localhost/plain HTTP/1.0", None, b"200"),
+    # The asterisk form and the authority form of CONNECT have no path. The check does not apply.
+    (b"OPTIONS * HTTP/1.1", b"localhost", b"204"),
+    (b"CONNECT other.example:443 HTTP/1.1", b"localhost", b"501"),
+]
+
+
+def test_an_absolute_form_target_must_name_the_host_of_the_host_header(make_server_project):
+    """RFC 9112, section 3.2.2: a target with an authority and a different Host gets 400.
+
+    Django and a mounted app read the host from Host, and actix routes by the
+    path of the target. Thus a proxy that routes by the target authority and
+    Bolt could see two different hosts in one request.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        for line, host, status in _ABSOLUTE_FORM:
+            host_line = b"" if host is None else b"Host: %s\r\n" % host
+            reply = _send(server, line + b"\r\n" + host_line + b"Connection: close\r\n\r\n")
+            assert _split(reply)[0].split(b" ")[1] == status, (line, host, reply[:300])
+        # The 400 of the check goes through a WebSocket route too.
+        reply = _send(server, b"GET http://other.example/ws HTTP/1.1\r\nHost: localhost\r\n" + _UPGRADE + b"\r\n")
+        assert _split(reply)[0].split(b" ")[1] == b"400", reply[:300]
+
+
+_BIG = b"X-Big: %s\r\n" % (b"x" * 9000)
+
+
 @pytest.mark.parametrize(
     ("headers", "status"),
     [
-        # BOLT_MAX_HEADER_SIZE (8192) applies to a route that reads no header.
-        (b"X-Big: %s\r\n" % (b"x" * 8193), b"400"),
-        (b"X-Big: %s\r\n" % (b"x" * 8192), b"200"),
+        # Bolt has no header size limit of its own by default. The old default of 8192 bytes refused this.
+        (_BIG, b"200"),
         # actix-http gives 431 to a request with more than 96 headers.
         (b"".join(b"X-%d: 1\r\n" % index for index in range(100)), b"431"),
     ],
-    ids=["over-the-limit", "at-the-limit", "over-the-count-of-actix"],
+    ids=["9-kb-value", "over-the-count-of-actix"],
 )
-def test_the_header_limits_apply_to_a_route_that_reads_no_header(make_server_project, headers, status):
+def test_the_default_header_limits_are_the_limits_of_actix_http(make_server_project, headers, status):
     project = make_server_project(api_module=app_module("http_semantics"))
     with project.start() as server:
         reply = _http11(server, b"GET", b"/plain", headers)
     assert _split(reply)[0].split(b" ")[1] == status, reply[:300]
+
+
+def test_bolt_max_header_size_gives_431_on_each_path_and_keeps_the_connection(make_server_project):
+    """With the setting, the first step of each request checks each value: routes, mounts, WebSocket and 404s."""
+    project = make_server_project(api_module=app_module("http_semantics"), settings_extra="BOLT_MAX_HEADER_SIZE = 8192")
+    with project.start() as server:
+        host = server.host.encode()
+        for target, extra in [(b"/plain", b""), (b"/nowhere", b""), (b"/mounted/x", b""), (b"/ws", _UPGRADE)]:
+            at_limit = _http11(server, b"GET", target, extra + b"X-Big: %s\r\n" % (b"x" * 8192))
+            assert _split(at_limit)[0].split(b" ")[1] != b"431", (target, at_limit[:300])
+            over = _http11(server, b"GET", target, extra + b"X-Big: %s\r\n" % (b"x" * 8193))
+            status, headers, body = _split(over)
+            assert status == b"HTTP/1.1 431 Request Header Fields Too Large", (target, over[:300])
+            assert body == b'{"detail":"Header value too large (max 8192 bytes)"}'
+        # Bolt read the whole head, so the connection stays open for the next request.
+        with socket.create_connection((server.host, server.port), timeout=5) as sock:
+            sock.sendall(b"GET /plain HTTP/1.1\r\nHost: %s\r\nX-Big: %s\r\n\r\n" % (host, b"x" * 8193))
+            assert _read_response(sock).startswith(b"HTTP/1.1 431 ")
+            sock.sendall(b"GET /plain HTTP/1.1\r\nHost: %s\r\n\r\n" % host)
+            assert _read_response(sock).startswith(b"HTTP/1.1 200 ")
 
 
 def test_actix_http_gives_431_to_a_head_of_128_kib(make_server_project):

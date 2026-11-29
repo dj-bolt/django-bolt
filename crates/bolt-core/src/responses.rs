@@ -18,7 +18,6 @@ pub static ERROR_BODY_403: &[u8] = br#"{"detail":"Permission denied"}"#;
 pub static ERROR_BODY_404: &[u8] = br#"{"detail":"Not Found"}"#;
 pub static ERROR_BODY_405: &[u8] = br#"{"detail":"Method Not Allowed"}"#;
 pub static ERROR_BODY_501: &[u8] = br#"{"detail":"Not Implemented"}"#;
-pub static ERROR_BODY_400_HEADERS: &[u8] = br#"{"detail":"Too many headers"}"#;
 pub static ERROR_BODY_400_HOST: &[u8] = br#"{"detail":"Invalid Host header"}"#;
 pub static ERROR_BODY_413: &[u8] = br#"{"detail":"Payload too large"}"#;
 
@@ -162,16 +161,6 @@ pub fn error_501() -> HttpResponse {
     })
 }
 
-#[inline]
-pub fn error_400_too_many_headers() -> HttpResponse {
-    let response = HttpResponse::BadRequest()
-        .content_type("application/json")
-        .body(ERROR_BODY_400_HEADERS);
-    with_error_info(response, || {
-        ErrorInfo::core("bad_request", "Too many headers")
-    })
-}
-
 /// A 400 for a `Host` value that is not `uri-host [ ":" port ]`.
 ///
 /// RFC 9112, section 3.2: a server must answer 400 to an invalid `Host`.
@@ -195,19 +184,22 @@ pub fn error_413() -> HttpResponse {
     })
 }
 
-/// For errors that need dynamic content, we provide a fast formatter
-#[inline]
-pub fn error_400_header_too_large(max_size: usize) -> HttpResponse {
+/// A 431 for a header value longer than `BOLT_MAX_HEADER_SIZE` bytes.
+///
+/// RFC 6585, section 5: 431 Request Header Fields Too Large. actix-http gives
+/// the same status to a head that it cannot read.
+#[cold]
+pub fn error_431(max_size: usize) -> HttpResponse {
     let detail = format!("Header value too large (max {} bytes)", max_size);
     let mut body = Vec::with_capacity(16 + detail.len());
     body.extend_from_slice(br#"{"detail":""#);
     body.extend_from_slice(detail.as_bytes());
     body.extend_from_slice(br#""}"#);
 
-    let response = HttpResponse::BadRequest()
+    let response = HttpResponse::build(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
         .content_type("application/json")
         .body(body);
-    with_error_info(response, || ErrorInfo::core("bad_request", detail))
+    with_error_info(response, || ErrorInfo::core("header_too_large", detail))
 }
 
 /// The location source of a request value, from the label of its 422 detail.
@@ -270,7 +262,6 @@ mod tests {
         assert!(serde_json::from_slice::<serde_json::Value>(ERROR_BODY_401).is_ok());
         assert!(serde_json::from_slice::<serde_json::Value>(ERROR_BODY_403).is_ok());
         assert!(serde_json::from_slice::<serde_json::Value>(ERROR_BODY_404).is_ok());
-        assert!(serde_json::from_slice::<serde_json::Value>(ERROR_BODY_400_HEADERS).is_ok());
         assert!(serde_json::from_slice::<serde_json::Value>(ERROR_BODY_413).is_ok());
     }
 
@@ -374,18 +365,13 @@ mod tests {
             (error_413(), "payload_too_large", "Payload too large"),
             (error_501(), "not_implemented", "Not Implemented"),
             (
-                error_400_too_many_headers(),
-                "bad_request",
-                "Too many headers",
-            ),
-            (
                 error_400_invalid_host(),
                 "bad_request",
                 "Invalid Host header",
             ),
             (
-                error_400_header_too_large(8192),
-                "bad_request",
+                error_431(8192),
+                "header_too_large",
                 "Header value too large (max 8192 bytes)",
             ),
         ];
@@ -466,9 +452,17 @@ mod tests {
     }
 
     #[test]
-    fn test_error_400_header_size() {
-        let response = error_400_header_too_large(8192);
-        // Just verify it doesn't panic
-        assert_eq!(response.status(), actix_web::http::StatusCode::BAD_REQUEST);
+    fn a_header_over_the_limit_gets_431_with_a_json_body() {
+        use actix_web::body::MessageBody;
+        let response = error_431(8192);
+        assert_eq!(
+            response.status(),
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE
+        );
+        let body = response.into_body().try_into_bytes().unwrap();
+        assert_eq!(
+            &body[..],
+            br#"{"detail":"Header value too large (max 8192 bytes)"}"#
+        );
     }
 }

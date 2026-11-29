@@ -540,6 +540,13 @@ An invalid value gets `400` with `{"detail": "Invalid Host header"}` (RFC 9112, 
 Examples are `user@example.com`, `example.com/path`, `a, b` and an empty value.
 A host name with `_`, such as `my_service`, passes. `ALLOWED_HOSTS` still applies to it.
 
+A request target can have a host of its own, as in `GET http://example.com/path HTTP/1.1` (RFC 9112, section 3.2.2).
+Bolt routes by the path of such a target. Django and `build_absolute_uri()` read the `Host` header.
+Thus the target must name the host and port of `Host`, or the request gets `400` with `{"detail": "Invalid Host header"}`.
+Case does not matter. An empty port and the default port of the scheme (80 for `http`, 443 for `https`) are the same as no port.
+A target with a user name, such as `http://user@example.com/`, gets `400`.
+An HTTP/1.0 request with such a target and no `Host` passes.
+
 Bolt does not end TLS, so the scheme is `"https"` only when a trusted proxy says so.
 Set the proxies in [`BOLT_TRUSTED_PROXIES`](../ref/settings.md). Django's `SECURE_PROXY_SSL_HEADER` also applies.
 

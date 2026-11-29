@@ -280,7 +280,6 @@ mod tests {
             Arc::new(AppState {
                 dispatch: py.None(),
                 debug: false,
-                max_header_size: 8192,
                 max_payload_size: 1024 * 1024,
                 max_param_length: 4096,
                 asgi_mount_timeout: Duration::from_secs(30),

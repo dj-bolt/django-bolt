@@ -10,6 +10,7 @@
 // nothing, because a call writes only the `Ok` value.
 #![allow(clippy::result_large_err)]
 
+use actix_web::http::Uri;
 use actix_web::http::header::HeaderValue;
 use actix_web::{HttpRequest, HttpResponse};
 use ahash::{AHashMap, AHashSet};
@@ -417,28 +418,6 @@ pub fn header_str(value: &HeaderValue) -> Option<&str> {
     Some(unsafe { std::str::from_utf8_unchecked(bytes) })
 }
 
-/// The header limits of each request: at most 100 headers, and no value
-/// longer than `max_header_size` bytes. A route that reads no header calls
-/// this, so the limits apply to each route. It builds no map: one pass over
-/// the header map of actix compares lengths.
-#[inline]
-pub fn check_header_limits(req: &HttpRequest, max_header_size: usize) -> Result<(), HttpResponse> {
-    let mut count = 0;
-    for (_, value) in req.headers().iter() {
-        count += 1;
-        if count > MAX_HEADERS {
-            return Err(responses::error_400_too_many_headers());
-        }
-        if value.len() > max_header_size {
-            return Err(responses::error_400_header_too_large(max_header_size));
-        }
-    }
-    Ok(())
-}
-
-/// The most headers that a request can have.
-const MAX_HEADERS: usize = 100;
-
 /// Whether `value` is a valid `Host` field value: `uri-host [ ":" port ]`.
 ///
 /// RFC 9110, section 7.2, and RFC 3986, section 3.2.2, give the grammar. A
@@ -477,6 +456,67 @@ pub fn is_valid_host(value: &[u8]) -> bool {
         }
         Some(_) => false,
     }
+}
+
+/// Whether the request target names the host of the `Host` value.
+///
+/// RFC 9112, section 3.2.2: an absolute-form target such as
+/// `http://a.example/path` has an authority. Django and a mounted app read the
+/// host from `Host`, and Bolt routes by the path. Thus a target and a `Host`
+/// that name two hosts give two views of one request. Such a request fails.
+/// A target with no authority passes. An authority that is not a valid host
+/// fails, also one with userinfo (`user@host`). With no `Host` (HTTP/1.0),
+/// nothing disagrees, so the request passes. `host` must be a valid host.
+pub fn target_names_host(uri: &Uri, host: Option<&[u8]>) -> bool {
+    let Some(authority) = uri.authority() else {
+        return true;
+    };
+    let authority = authority.as_str().as_bytes();
+    if !is_valid_host(authority) {
+        return false;
+    }
+    host.is_none_or(|host| same_authority(uri.scheme_str().unwrap_or(""), authority, host))
+}
+
+/// Whether two valid hosts name the same host and port.
+///
+/// RFC 3986, section 6.2.3: the host does not change with case, and an empty
+/// port or the default port of the scheme is the same as no port. Bolt has no
+/// TLS, so the scheme of the target gives the default port: 80 for `http` and
+/// 443 for `https`. The ports are compared as text, so `080` is not `80`.
+fn same_authority(scheme: &str, target: &[u8], host: &[u8]) -> bool {
+    let default_port: &[u8] = match scheme {
+        "http" => b"80",
+        "https" => b"443",
+        _ => b"",
+    };
+    let (target_host, target_port) = split_host_port(target);
+    let (host, port) = split_host_port(host);
+    target_host.eq_ignore_ascii_case(host)
+        && explicit_port(target_port, default_port) == explicit_port(port, default_port)
+}
+
+/// The port, or None when it is empty or the default port.
+fn explicit_port<'a>(port: &'a [u8], default_port: &[u8]) -> Option<&'a [u8]> {
+    (!port.is_empty() && port != default_port).then_some(port)
+}
+
+/// Split a valid host into the host and the digits of the port. The port is
+/// empty when the value has none.
+fn split_host_port(value: &[u8]) -> (&[u8], &[u8]) {
+    let end = if value.first() == Some(&b'[') {
+        value
+            .iter()
+            .position(|&byte| byte == b']')
+            .map_or(value.len(), |bracket| bracket + 1)
+    } else {
+        value
+            .iter()
+            .position(|&byte| byte == b':')
+            .unwrap_or(value.len())
+    };
+    let (host, rest) = value.split_at(end);
+    (host, rest.strip_prefix(b":").unwrap_or(rest))
 }
 
 /// Whether `rest` is empty or `:` and digits: the optional port after a host.
@@ -549,52 +589,27 @@ fn is_ip_literal(literal: &[u8]) -> bool {
     std::str::from_utf8(literal).is_ok_and(|text| text.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
-/// Extract headers from request with validation
+/// Extract headers from request
 /// OPTIMIZATION: HeaderName::as_str() already returns lowercase (http crate canonical form)
 /// so we skip the redundant to_ascii_lowercase() call (~50ns saved per header)
 /// OPTIMIZATION: #[inline] on hot path - called on every request
 #[inline]
-pub fn extract_headers(
-    req: &HttpRequest,
-    max_header_size: usize,
-) -> Result<AHashMap<String, String>, HttpResponse> {
+pub fn extract_headers(req: &HttpRequest) -> AHashMap<String, String> {
     let mut headers: AHashMap<String, String> = AHashMap::with_capacity(16);
-    let mut header_count = 0;
-
     for (name, value) in req.headers().iter() {
-        header_count += 1;
-        if header_count > MAX_HEADERS {
-            return Err(responses::error_400_too_many_headers());
-        }
-        // The limit counts the bytes of each value, also of a value that is
-        // not ASCII and that the map does not get. See `check_header_limits`.
-        if value.len() > max_header_size {
-            return Err(responses::error_400_header_too_large(max_header_size));
-        }
         if let Some(v) = header_str(value) {
             // HeaderName::as_str() returns lowercase already (http crate stores canonically)
             insert_header_line(&mut headers, name.as_str(), v);
         }
     }
-    Ok(headers)
+    headers
 }
 
-/// Validate every header but copy only repeated Cookie lines.
-pub fn extract_cookie_header(
-    req: &HttpRequest,
-    max_header_size: usize,
-) -> Result<Option<Cow<'_, str>>, HttpResponse> {
+/// The value of the Cookie header. Repeated Cookie lines are joined with `; `.
+pub fn extract_cookie_header(req: &HttpRequest) -> Option<Cow<'_, str>> {
     let mut cookie: Option<Cow<'_, str>> = None;
-    for (index, (name, value)) in req.headers().iter().enumerate() {
-        if index >= MAX_HEADERS {
-            return Err(responses::error_400_too_many_headers());
-        }
-        if value.len() > max_header_size {
-            return Err(responses::error_400_header_too_large(max_header_size));
-        }
-        if name == actix_web::http::header::COOKIE
-            && let Some(value) = header_str(value)
-        {
+    for value in req.headers().get_all(actix_web::http::header::COOKIE) {
+        if let Some(value) = header_str(value) {
             if let Some(joined) = cookie.as_mut() {
                 joined.to_mut().push_str("; ");
                 joined.to_mut().push_str(value);
@@ -603,7 +618,7 @@ pub fn extract_cookie_header(
             }
         }
     }
-    Ok(cookie)
+    cookie
 }
 
 /// Add one header line to `headers`. `name` must be lowercase.
@@ -860,8 +875,12 @@ mod tests {
             .append_header(("x-tag", "first"))
             .append_header(("x-tag", "last"))
             .to_http_request();
-        let headers = extract_headers(&request, 1024).unwrap();
+        let headers = extract_headers(&request);
         assert_eq!(headers["cookie"], "a=1; b=2; c=3");
+        assert_eq!(
+            extract_cookie_header(&request).as_deref(),
+            Some("a=1; b=2; c=3")
+        );
         // Only `Cookie` lines join. Another repeated header keeps its last line.
         assert_eq!(headers["x-tag"], "last");
     }
@@ -1059,14 +1078,6 @@ mod tests {
         );
     }
 
-    fn request_with_headers(count: usize) -> HttpRequest {
-        (0..count)
-            .fold(actix_web::test::TestRequest::default(), |request, i| {
-                request.append_header((format!("x-h{i}"), "v"))
-            })
-            .to_http_request()
-    }
-
     #[test]
     fn a_valid_host_passes() {
         for host in [
@@ -1174,71 +1185,81 @@ mod tests {
         }
     }
 
-    #[test]
-    fn check_header_limits_counts_each_value_and_the_bytes_of_each_value() {
-        assert!(check_header_limits(&request_with_headers(100), 1024).is_ok());
-        let response = check_header_limits(&request_with_headers(101), 1024).unwrap_err();
-        assert_eq!(response.status(), 400);
-        let body = response.into_body().try_into_bytes().unwrap();
-        assert_eq!(&body[..], responses::ERROR_BODY_400_HEADERS);
-
-        // A value that is not ASCII counts by its bytes too.
-        let request = actix_web::test::TestRequest::default()
-            .append_header(("x-tag", HeaderValue::from_bytes(&[0xe9; 16]).unwrap()))
-            .to_http_request();
-        assert!(check_header_limits(&request, 16).is_ok());
-        let request = actix_web::test::TestRequest::default()
-            .append_header(("x-tag", HeaderValue::from_bytes(&[0xe9; 17]).unwrap()))
-            .to_http_request();
-        assert_eq!(check_header_limits(&request, 16).unwrap_err().status(), 400);
-        assert_eq!(extract_headers(&request, 16).unwrap_err().status(), 400);
-        assert_eq!(
-            extract_cookie_header(&request, 16).unwrap_err().status(),
-            400
-        );
+    /// Whether the request with this target and `Host` passes the check.
+    fn target_passes(target: &str, host: Option<&str>) -> bool {
+        target_names_host(&target.parse::<Uri>().unwrap(), host.map(str::as_bytes))
     }
 
     #[test]
-    fn a_request_can_have_100_headers_and_not_101() {
-        let request = request_with_headers(100);
-        assert_eq!(extract_headers(&request, 1024).unwrap().len(), 100);
-        assert!(extract_cookie_header(&request, 1024).is_ok());
-
-        let request = request_with_headers(101);
-        for response in [
-            extract_headers(&request, 1024).unwrap_err(),
-            extract_cookie_header(&request, 1024).unwrap_err(),
+    fn an_absolute_form_target_must_name_the_host_of_host() {
+        // No authority: the origin form and the asterisk form.
+        assert!(target_passes("/path", Some("a.example")));
+        assert!(target_passes("*", Some("a.example")));
+        for (target, host) in [
+            ("http://a.example/p", "a.example"),
+            ("http://A.Example/p", "a.EXAMPLE"),
+            ("http://a.example:80/p", "a.example"),
+            ("http://a.example/p", "a.example:80"),
+            ("http://a.example:/p", "a.example"),
+            ("http://a.example/p", "a.example:"),
+            ("https://a.example:443/p", "a.example"),
+            ("https://a.example/p", "a.example:443"),
+            ("http://a.example:8000/p", "a.example:8000"),
+            ("http://[::1]:8000/p", "[::1]:8000"),
+            ("http://[::1]/p", "[::1]:80"),
         ] {
-            assert_eq!(response.status(), 400);
-            let body = response.into_body().try_into_bytes().unwrap();
-            assert_eq!(&body[..], responses::ERROR_BODY_400_HEADERS);
+            assert!(target_passes(target, Some(host)), "{target} {host}");
         }
+        for (target, host) in [
+            ("http://b.example/p", "a.example"),
+            ("http://a.example:8000/p", "a.example"),
+            ("http://a.example/p", "a.example:8000"),
+            ("http://a.example:443/p", "a.example"),
+            ("https://a.example:80/p", "a.example"),
+            ("http://a.example:080/p", "a.example:80"),
+            ("http://user@a.example/p", "a.example"),
+            ("http://[::1]/p", "[::2]"),
+            ("http://a.example/p", "a.example.evil"),
+        ] {
+            assert!(!target_passes(target, Some(host)), "{target} {host}");
+        }
+        // HTTP/1.0 with no Host: nothing disagrees with a valid target.
+        assert!(target_passes("http://a.example/p", None));
+        assert!(!target_passes("http://user@a.example/p", None));
     }
 
-    #[test]
-    fn a_header_value_can_have_max_header_size_bytes_and_not_one_more() {
-        let max = format!("a={}", "b".repeat(14));
-        let request = actix_web::test::TestRequest::default()
-            .append_header(("cookie", max.as_str()))
-            .append_header(("x-tag", "c".repeat(16)))
-            .to_http_request();
-        assert_eq!(extract_headers(&request, 16).unwrap()["cookie"], max);
-        assert_eq!(
-            extract_cookie_header(&request, 16).unwrap().as_deref(),
-            Some(max.as_str())
-        );
-
-        for over in [("cookie", format!("{max}c")), ("x-tag", "c".repeat(17))] {
-            let request = actix_web::test::TestRequest::default()
-                .append_header(over)
-                .to_http_request();
-            assert_eq!(extract_headers(&request, 16).unwrap_err().status(), 400);
-            assert_eq!(
-                extract_cookie_header(&request, 16).unwrap_err().status(),
-                400
+    proptest! {
+        /// A target passes only when it names the host and port of `Host`:
+        /// the same host in any case, and the same port, where an empty port
+        /// and the default port of the scheme are no port. A target with
+        /// userinfo never passes.
+        #[test]
+        fn a_target_passes_only_with_the_host_and_port_of_host(
+            https in any::<bool>(),
+            userinfo in any::<bool>(),
+            target in (0usize..3, any::<bool>(), 0usize..6),
+            host in (0usize..3, any::<bool>(), 0usize..6),
+        ) {
+            const NAMES: [&str; 3] = ["a.example", "b.example", "[::1]"];
+            const PORTS: [Option<&str>; 6] =
+                [None, Some(""), Some("80"), Some("443"), Some("8000"), Some("080")];
+            let render = |(name, upper, port): (usize, bool, usize)| {
+                let name = if upper { NAMES[name].to_uppercase() } else { NAMES[name].to_owned() };
+                PORTS[port].map_or(name.clone(), |port| format!("{name}:{port}"))
+            };
+            let (scheme, default_port) = if https { ("https", "443") } else { ("http", "80") };
+            let port_of = |port: usize| PORTS[port].filter(|p| !p.is_empty() && *p != default_port);
+            let same = target.0 == host.0 && port_of(target.2) == port_of(host.2);
+            let user = if userinfo { "user@" } else { "" };
+            let uri: Uri = format!("{scheme}://{user}{}/p", render(target)).parse().unwrap();
+            prop_assert_eq!(
+                target_names_host(&uri, Some(render(host).as_bytes())),
+                same && !userinfo,
+                "{} {}", uri, render(host)
             );
         }
     }
+
     /// The JSON body of a response.
     fn json_body(response: HttpResponse) -> serde_json::Value {
         let bytes = response.into_body().try_into_bytes().unwrap();

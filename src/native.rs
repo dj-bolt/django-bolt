@@ -171,13 +171,6 @@ pub async fn dispatch(
     path_params: Option<PathParams<'_>>,
     state: &AppState,
 ) -> HttpResponse {
-    // A route that Python serves drops a value that is not ASCII, but a native
-    // route gets it. The limit counts the bytes of each value in both.
-    if let Err(response) =
-        bolt_core::request_pipeline::check_header_limits(req, state.max_header_size)
-    {
-        return response;
-    }
     if crate::handler::content_length_exceeds_limit(
         crate::handler::parse_content_length(req),
         state.max_payload_size,
