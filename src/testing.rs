@@ -799,9 +799,58 @@ pub fn test_request(
     })
 }
 
+/// The status of the server for a handshake head that fails the checks before
+/// routing, or None when the head passes.
+///
+/// The checks are the limits of actix-http and the checks of the entry
+/// middleware (`normalize::check_request_head`). An absolute-form target that
+/// passes gives its path in `path`, as the server routes by the path.
+fn rejected_handshake_head(
+    path: &mut String,
+    headers: &[(String, String)],
+    query_string: Option<&str>,
+    max_header_size: Option<usize>,
+) -> PyResult<Option<u16>> {
+    use actix_web::http::header::{HeaderMap, HeaderName};
+    use actix_web::http::{Method, Uri};
+
+    let target_len = path.len() + query_string.map_or(0, |query| query.len() + 1);
+    if exceeds_server_head_limits("GET", target_len, headers) {
+        return Ok(Some(431));
+    }
+    let target = match query_string {
+        Some(query) => format!("{path}?{query}"),
+        None => path.clone(),
+    };
+    let uri = Uri::try_from(target.as_str()).map_err(|error| {
+        pyo3::exceptions::PyValueError::new_err(format!("Invalid request URI {target:?}: {error}"))
+    })?;
+    let mut head = HeaderMap::new();
+    for (name, value) in headers {
+        let invalid = |error: &dyn std::fmt::Display| {
+            pyo3::exceptions::PyValueError::new_err(format!("Invalid header {name:?}: {error}"))
+        };
+        let name = HeaderName::try_from(name.as_str()).map_err(|error| invalid(&error))?;
+        let value = HeaderValue::from_str(value).map_err(|error| invalid(&error))?;
+        head.append(name, value);
+    }
+    if let Some(response) =
+        crate::normalize::check_request_head(&Method::GET, &uri, &head, max_header_size)
+    {
+        return Ok(Some(response.status().as_u16()));
+    }
+    if uri.authority().is_some() {
+        *path = uri.path().to_owned();
+    }
+    Ok(None)
+}
+
 /// Handle WebSocket test request - validates and routes WebSocket connections
 ///
-/// Returns `(found, is_asgi_mount, handler_id, handler, path_params, scope)`.
+/// Returns `(rejected, is_asgi_mount, handler_id, handler, path_params, scope)`.
+/// `rejected` is the HTTP status of a handshake that the server refuses before
+/// the upgrade: 400 or 431 for a head that fails the checks before routing,
+/// 404 for a path with no WebSocket route. It is None otherwise.
 /// When `is_asgi_mount` is true, `handler` is a raw ASGI application and the
 /// caller must drive it with the scope, receive, and send triple.
 #[pyfunction]
@@ -812,10 +861,10 @@ pub fn test_request(
 pub fn handle_test_websocket(
     py: Python<'_>,
     app_id: u64,
-    path: String,
+    mut path: String,
     headers: Vec<(String, String)>,
     query_string: Option<String>,
-) -> PyResult<(bool, bool, usize, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+) -> PyResult<(Option<u16>, bool, usize, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
     use bolt_core::middleware::auth::authenticate;
     use bolt_core::permissions::{GuardResult, evaluate_guards};
     use bolt_core::router::parse_query_string;
@@ -823,6 +872,16 @@ pub fn handle_test_websocket(
     let entry = test_app(app_id)?;
 
     let app = entry.read();
+
+    // The server checks the head before routing, as for each request.
+    if let Some(status) = rejected_handshake_head(
+        &mut path,
+        &headers,
+        query_string.as_deref(),
+        app.config.max_header_size,
+    )? {
+        return Ok((Some(status), false, 0, py.None(), py.None(), py.None()));
+    }
 
     // Convert headers to map, with the `Cookie` lines joined as in production
     let mut header_map: AHashMap<String, String> = AHashMap::with_capacity(headers.len());
@@ -885,7 +944,7 @@ pub fn handle_test_websocket(
                         Some(("127.0.0.1".to_string(), 0)),
                     )?;
                     Ok((
-                        true,
+                        None,
                         true,
                         0,
                         mount.app.clone_ref(py),
@@ -893,7 +952,7 @@ pub fn handle_test_websocket(
                         scope,
                     ))
                 }
-                None => Ok((false, false, 0, py.None(), py.None(), py.None())),
+                None => Ok((Some(404), false, 0, py.None(), py.None(), py.None())),
             };
         }
     };
@@ -1103,7 +1162,7 @@ pub fn handle_test_websocket(
     scope_dict.set_item("client", client_tuple)?;
 
     Ok((
-        true,
+        None,
         false,
         handler_id,
         handler,
