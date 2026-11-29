@@ -294,6 +294,10 @@ Thus a client cannot send `X_Forwarded_For` to replace the `X-Forwarded-For` of 
 A request target with a host, such as `GET http://a.example/path`, must name the host and port of the `Host` header.
 Otherwise the request gets `400`. Thus a proxy that routes by the target and Django see the same host.
 
+Bolt has no header size limit of its own by default. actix-http refuses a request head with more than 96 headers or over 128 KiB with `431`.
+Set the header limits of your clients on the proxy, for example `large_client_header_buffers` of nginx.
+To refuse long header values in Bolt as well, set [`BOLT_MAX_HEADER_SIZE`](../ref/settings.md#bolt_max_header_size).
+
 You do not need Django's `SECURE_PROXY_SSL_HEADER`.
 That setting trusts the header from every peer. If you set it, make sure that the proxy replaces the header of the client, as `proxy_set_header` does.
 

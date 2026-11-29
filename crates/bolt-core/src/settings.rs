@@ -86,9 +86,15 @@ impl<'py> DjangoSettings<'py> {
         name: &str,
         default: T,
     ) -> PyResult<T> {
-        Ok(self
-            .int(name, "an int of 0 or more", |_| true)?
-            .unwrap_or(default))
+        Ok(self.optional_non_negative_int(name)?.unwrap_or(default))
+    }
+
+    /// Read an int setting that is 0 or more, or None when it is missing.
+    pub fn optional_non_negative_int<T: FromPyObjectOwned<'py>>(
+        &self,
+        name: &str,
+    ) -> PyResult<Option<T>> {
+        self.int(name, "an int of 0 or more", |_| true)
     }
 
     /// Read an int setting that is 1 or more.

@@ -309,6 +309,11 @@ Thus a sequence type, such as `list[str]`, gives a list of one item for a header
 The OpenAPI schema of such a parameter has `maxItems: 1`.
 A default of two or more items raises `TypeError` when the route registers. This rule also applies to a sequence field of a header or cookie model.
 
+`DJANGO_BOLT_MAX_PARAM_LENGTH` (8192 bytes by default) applies to each header that the handler declares, also in a header model.
+A longer value gets `422`. For a repeated header, the limit applies to the last line.
+The limit does not apply to another header, also when the handler reads it from `request.headers`.
+[`BOLT_MAX_HEADER_SIZE`](../ref/settings.md#bolt_max_header_size) and the limits of the server guard those headers.
+
 ## Read cookies
 
 Use `Cookie()`. Without an `alias`, Bolt reads the cookie with the argument name:
@@ -323,6 +328,9 @@ async def preferences(theme: Annotated[str, Cookie()] = "light") -> dict:
 ```
 
 To read all the cookies, use `request.cookies`.
+
+`DJANGO_BOLT_MAX_PARAM_LENGTH` applies to each cookie that the handler declares. A longer value gets `422`.
+Another cookie in the same `Cookie` header gets no check.
 
 ## Read form data
 

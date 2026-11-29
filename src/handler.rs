@@ -1298,15 +1298,8 @@ async fn route_request(
     let is_async_handler = plan.is_some_and(|p| p.is_async());
     let runs_python_middleware = plan.is_some_and(|p| p.runs_python_middleware());
 
-    // Extract and validate headers
-    let mut headers = if must_extract_headers {
-        match extract_headers(&req, state.max_header_size) {
-            Ok(h) => Some(h),
-            Err(response) => return response,
-        }
-    } else {
-        None
-    };
+    // The entry middleware (`normalize.rs`) checked the header limit.
+    let mut headers = must_extract_headers.then(|| extract_headers(&req));
 
     // Routes that do not extract headers skip client-address work entirely.
     // Routes that do need connection metadata and IP rate limiting share this
@@ -1422,24 +1415,15 @@ async fn route_request(
                 .get("cookie")
                 .map(|value| Cow::Borrowed(value.as_str()))
         } else {
-            match extract_cookie_header(&req, state.max_header_size) {
-                Ok(value) => value,
-                Err(response) => return response,
-            }
+            extract_cookie_header(&req)
         };
         Some(
+            // A prebind_only route gives Python no cookie dict, so only the
+            // declared cookies matter.
             if let Some(meta) = route_metadata.filter(|meta| meta.prebind_only) {
-                parse_selected_cookies(
-                    cookie_header.as_deref(),
-                    |name| {
-                        meta.rust_arg_bindings.as_ref().is_some_and(|bindings| {
-                            bindings.iter().any(|binding| {
-                                binding.source == RustArgSource::Cookie && binding.key == name
-                            })
-                        })
-                    },
-                    max_param_length,
-                )
+                parse_selected_cookies(cookie_header.as_deref(), |name| {
+                    meta.cookie_types.contains_key(name)
+                })
             } else {
                 parse_cookies_inline(cookie_header.as_deref())
             },
@@ -1448,8 +1432,9 @@ async fn route_request(
         None
     };
 
-    // Type validation for the header and cookie values that Python receives
+    // Type validation for the header and cookie values that the route declares
     // (Rust-native, no GIL). Same length limit and 422 format as path/query.
+    // A header or cookie that the route does not declare gets no length check.
     let empty_types: &TypeHints = &EMPTY_TYPES;
     let header_types = route_metadata.map_or(empty_types, |m| &m.header_types);
     let cookie_types = route_metadata.map_or(empty_types, |m| &m.cookie_types);

@@ -232,7 +232,9 @@ pub(crate) fn static_scope_prefix(static_url: &str) -> Option<String> {
 #[derive(Clone)]
 pub(crate) struct ServerConfig {
     pub debug: bool,
-    pub max_header_size: usize,
+    /// `BOLT_MAX_HEADER_SIZE`. None when it is not set: then the limits of
+    /// actix-http apply, and Bolt checks no header size.
+    pub max_header_size: Option<usize>,
     pub max_payload_size: usize,
     pub max_param_length: usize,
     pub asgi_mount_timeout: Duration,
@@ -265,7 +267,7 @@ impl ServerConfig {
         // type raises ImproperlyConfigured that names the setting.
         let settings = DjangoSettings::load(py)?;
         let debug = settings.truth_flag("DEBUG", false)?;
-        let max_header_size = settings.non_negative_int("BOLT_MAX_HEADER_SIZE", 8192)?; // Default 8KB
+        let max_header_size = settings.optional_non_negative_int("BOLT_MAX_HEADER_SIZE")?;
         let max_payload_size = settings.non_negative_int("BOLT_MAX_UPLOAD_SIZE", 1024 * 1024)?; // Default 1MB
         let asgi_mount_timeout =
             settings.positive_seconds("BOLT_ASGI_MOUNT_TIMEOUT", Duration::from_secs(30))?; // Default 30s
@@ -868,6 +870,7 @@ pub fn start_server(
     });
 
     let max_payload_size = config.max_payload_size;
+    let max_header_size = config.max_header_size;
     let mut metadata = ROUTE_METADATA_TEMP.get().cloned().unwrap_or_default();
     inject_global_cors(&mut metadata, config.global_cors_config.as_ref());
     // Read each access-log logger and its levels once, before workers start.
@@ -911,7 +914,6 @@ pub fn start_server(
     let app_state = Arc::new(AppState {
         dispatch,
         debug: config.debug,
-        max_header_size: config.max_header_size,
         max_payload_size: config.max_payload_size,
         max_param_length: config.max_param_length,
         asgi_mount_timeout: config.asgi_mount_timeout,
@@ -962,7 +964,7 @@ pub fn start_server(
                             .app_data(web::PayloadConfig::new(max_payload_size)) // Configure max request body size from BOLT_MAX_UPLOAD_SIZE
                             // MergeOnly: only normalize // -> / (not trailing slashes)
                             // Trailing slash redirects are handled in handler.rs on 404
-                            .wrap(crate::normalize::MergeSlashes)
+                            .wrap(crate::normalize::MergeSlashes::new(max_header_size))
                             .wrap(CorsMiddleware::new()) // Add CORS headers to all responses
                             .wrap(CompressionMiddleware::new()); // Respects Content-Encoding: identity from skip_compression
 

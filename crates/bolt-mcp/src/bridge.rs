@@ -89,10 +89,7 @@ pub async fn handle_mcp_request(
     mount: &McpMount,
     state: &AppState,
 ) -> HttpResponse {
-    let headers = match extract_headers(&req, state.max_header_size) {
-        Ok(headers) => headers,
-        Err(response) => return response,
-    };
+    let headers = extract_headers(&req);
     let method = req.method().as_str().to_owned();
 
     // ---- Tier-1 auth + mount guards (Rust, before rmcp) ----

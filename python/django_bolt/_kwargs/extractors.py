@@ -579,8 +579,8 @@ def create_header_extractor(name: str, annotation: Any, default: Any, alias: str
     When annotation is a msgspec.Struct or Serializer, extracts all struct
     fields from the headers and constructs the struct instance.
 
-    Note: The compiler puts the non-string header types into ``header_types``,
-    keyed by header name. Rust converts and validates those values for HTTP
+    Note: The compiler puts the type of each declared header into ``header_types``,
+    keyed by header name. Rust converts and validates the non-string values for HTTP
     and WebSocket, and a bad value gives a 422 (HTTP) or a rejected upgrade.
     The extractor thus reads typed objects (int, float, bool, uuid.UUID,
     decimal.Decimal, datetime, date, time) and does no conversion.
@@ -627,8 +627,8 @@ def create_cookie_extractor(
     When annotation is a msgspec.Struct or Serializer, extracts all struct
     fields from the cookies and constructs the struct instance.
 
-    Note: The compiler puts the non-string cookie types into ``cookie_types``,
-    keyed by cookie name. Rust converts and validates those values for HTTP
+    Note: The compiler puts the type of each declared cookie into ``cookie_types``,
+    keyed by cookie name. Rust converts and validates the non-string values for HTTP
     and WebSocket, and a bad value gives a 422 (HTTP) or a rejected upgrade.
     The extractor thus reads typed objects (int, float, bool, uuid.UUID,
     decimal.Decimal, datetime, date, time) and does no conversion.

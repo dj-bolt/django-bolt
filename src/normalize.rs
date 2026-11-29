@@ -1,7 +1,7 @@
-//! The first step of each request: the check of the `Host` header and of the
-//! request target, and the merge of repeated slashes. It runs before routing,
-//! for each route, mount, WebSocket handshake, file and 404, and without the
-//! GIL.
+//! The first step of each request: the header size limit when it is set, the
+//! check of the `Host` header and of the request target, and the merge of
+//! repeated slashes. It runs before routing, for each route, mount, WebSocket
+//! handshake, file and 404, and without the GIL.
 //!
 //! The merge bypasses Actix's path allocation and regex for paths without
 //! repeated slashes.
@@ -21,7 +21,16 @@ use bolt_core::responses;
 use bolt_core::state::AppState;
 use futures_util::future::{Either, LocalBoxFuture, Ready, ready};
 
-pub struct MergeSlashes;
+pub struct MergeSlashes {
+    max_header_size: Option<usize>,
+}
+
+impl MergeSlashes {
+    /// `max_header_size` is `BOLT_MAX_HEADER_SIZE`, or None when it is not set.
+    pub fn new(max_header_size: Option<usize>) -> Self {
+        Self { max_header_size }
+    }
+}
 
 pub struct MergeSlashesService<S>
 where
@@ -29,6 +38,7 @@ where
 {
     service: Rc<S>,
     normalized: <NormalizePath as Transform<Rc<S>, ServiceRequest>>::Transform,
+    max_header_size: Option<usize>,
 }
 
 impl<S> Transform<S, ServiceRequest> for MergeSlashes
@@ -43,6 +53,7 @@ where
     type Future = LocalBoxFuture<'static, Result<Self::Transform, Self::InitError>>;
 
     fn new_transform(&self, service: S) -> Self::Future {
+        let max_header_size = self.max_header_size;
         Box::pin(async move {
             let service = Rc::new(service);
             let normalized = NormalizePath::new(TrailingSlash::MergeOnly)
@@ -51,6 +62,7 @@ where
             Ok(MergeSlashesService {
                 service,
                 normalized,
+                max_header_size,
             })
         })
     }
@@ -70,9 +82,12 @@ where
     }
 
     fn call(&self, request: ServiceRequest) -> Self::Future {
-        if let Some(response) =
-            check_request_head(request.method(), request.uri(), request.headers())
-        {
+        if let Some(response) = check_request_head(
+            request.method(),
+            request.uri(),
+            request.headers(),
+            self.max_header_size,
+        ) {
             return Either::Left(ready(Ok(reject(request, response))));
         }
         Either::Right(
@@ -92,9 +107,22 @@ where
 
 /// The answer to a request head that fails a check, or None when it passes.
 ///
-/// The checks are the `Host` value and the request target.
+/// The checks are the header size limit when it is set, the `Host` value and
+/// the request target.
 #[inline]
-pub fn check_request_head(method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<HttpResponse> {
+pub fn check_request_head(
+    method: &Method,
+    uri: &Uri,
+    headers: &HeaderMap,
+    max_header_size: Option<usize>,
+) -> Option<HttpResponse> {
+    // Without the setting, the limits of actix-http apply: at most 96
+    // headers and a head of 128 KiB. Bolt makes no pass over the headers.
+    if let Some(limit) = max_header_size
+        && headers.iter().any(|(_, value)| value.len() > limit)
+    {
+        return Some(responses::error_431(limit));
+    }
     // RFC 9112, section 3.2: a server must answer 400 to an invalid
     // `Host`. actix-http answers 400 to an HTTP/1.1 request with no
     // `Host` or with two. An HTTP/1.0 request can have no `Host`.

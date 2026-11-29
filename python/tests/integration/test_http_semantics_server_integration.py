@@ -283,6 +283,57 @@ def test_an_absolute_form_target_must_name_the_host_of_the_host_header(make_serv
         assert _split(reply)[0].split(b" ")[1] == b"400", reply[:300]
 
 
+_BIG = b"X-Big: %s\r\n" % (b"x" * 9000)
+
+
+@pytest.mark.parametrize(
+    ("headers", "status"),
+    [
+        # Bolt has no header size limit of its own by default. The old default of 8192 bytes refused this.
+        (_BIG, b"200"),
+        # actix-http gives 431 to a request with more than 96 headers.
+        (b"".join(b"X-%d: 1\r\n" % index for index in range(100)), b"431"),
+    ],
+    ids=["9-kb-value", "over-the-count-of-actix"],
+)
+def test_the_default_header_limits_are_the_limits_of_actix_http(make_server_project, headers, status):
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _http11(server, b"GET", b"/plain", headers)
+    assert _split(reply)[0].split(b" ")[1] == status, reply[:300]
+
+
+def test_bolt_max_header_size_gives_431_on_each_path_and_keeps_the_connection(make_server_project):
+    """With the setting, the first step of each request checks each value: routes, mounts, WebSocket and 404s."""
+    project = make_server_project(api_module=app_module("http_semantics"), settings_extra="BOLT_MAX_HEADER_SIZE = 8192")
+    with project.start() as server:
+        host = server.host.encode()
+        for target, extra in [(b"/plain", b""), (b"/nowhere", b""), (b"/mounted/x", b""), (b"/ws", _UPGRADE)]:
+            at_limit = _http11(server, b"GET", target, extra + b"X-Big: %s\r\n" % (b"x" * 8192))
+            assert _split(at_limit)[0].split(b" ")[1] != b"431", (target, at_limit[:300])
+            over = _http11(server, b"GET", target, extra + b"X-Big: %s\r\n" % (b"x" * 8193))
+            status, headers, body = _split(over)
+            assert status == b"HTTP/1.1 431 Request Header Fields Too Large", (target, over[:300])
+            assert body == b'{"detail":"Header value too large (max 8192 bytes)"}'
+        # Bolt read the whole head, so the connection stays open for the next request.
+        with socket.create_connection((server.host, server.port), timeout=5) as sock:
+            sock.sendall(b"GET /plain HTTP/1.1\r\nHost: %s\r\nX-Big: %s\r\n\r\n" % (host, b"x" * 8193))
+            assert _read_response(sock).startswith(b"HTTP/1.1 431 ")
+            sock.sendall(b"GET /plain HTTP/1.1\r\nHost: %s\r\n\r\n" % host)
+            assert _read_response(sock).startswith(b"HTTP/1.1 200 ")
+
+
+def test_actix_http_gives_431_to_a_head_of_128_kib(make_server_project):
+    """actix-http reads at most 128 KiB of a head. The client sends exactly that
+    much with no end of the head, so the server has no unread bytes when it closes.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        start = b"GET /plain HTTP/1.1\r\nHost: %s\r\nX-Big: " % server.host.encode()
+        reply = _send(server, start + b"x" * (131_072 - len(start)))
+    assert _split(reply)[0] == b"HTTP/1.1 431 Request Header Fields Too Large", reply[:300]
+
+
 # The connection timeouts. The tests set 1 s, so no test waits for the defaults of 5 s and 75 s.
 _SHORT_TIMEOUTS = {"DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT": "1", "DJANGO_BOLT_KEEP_ALIVE": "1"}
 

@@ -210,6 +210,7 @@ The error that the formatter gets. It is a frozen `msgspec.Struct`.
 | `method_not_allowed` | 405 | No route for the method, or `HTTPException(405)` |
 | `payload_too_large` | 413 | A body over `BOLT_MAX_UPLOAD_SIZE` |
 | `validation` | 422 | A request value that is not valid |
+| `header_too_large` | 431 | A header value over `BOLT_MAX_HEADER_SIZE`, or `HTTPException(431)` |
 | `rate_limited` | 429 | A rate limit |
 | `response_validation` | 500 | A return value that does not match the response type |
 | `internal_error` | 500 | An unhandled exception |

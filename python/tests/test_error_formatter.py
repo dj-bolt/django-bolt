@@ -204,6 +204,16 @@ def test_payload_too_large_413_reaches_the_formatter(settings):
     assert response.json()["kind"] == "payload_too_large"
 
 
+def test_header_too_large_431_reaches_the_formatter(settings):
+    settings.BOLT_MAX_HEADER_SIZE = 16
+    with TestClient(_routes(BoltAPI(error_formatter=_record))) as client:
+        response = client.get("/nowhere", headers={"X-Big": "x" * 17, "X-Probe": "p3"})
+    assert response.status_code == 431
+    data = response.json()
+    assert (data["kind"], data["detail"]) == ("header_too_large", "Header value too large (max 16 bytes)")
+    assert (data["probe"], data["exception"]) == ("p3", None)
+
+
 # --- Errors that Python builds -------------------------------------------
 
 
@@ -350,6 +360,7 @@ def test_response_validation_500_reaches_the_formatter(recorded, caplog, setting
         (410, "gone"),
         (413, "payload_too_large"),
         (422, "validation"),
+        (431, "header_too_large"),
         (429, "rate_limited"),
         (500, "internal_error"),
         (501, "not_implemented"),
