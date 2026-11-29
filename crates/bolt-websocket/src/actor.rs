@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use super::ConnectionSlot;
 use super::config::WsConfig;
+use super::fragments::{FragmentJoiner, Joined};
 use super::messages::{SendToClient, WsMessage};
 
 /// How often each connection polls the process-wide drain flag.
@@ -30,6 +31,8 @@ pub struct WebSocketActor {
     client_timeout: Duration,
     /// Max message size (from cached config)
     max_message_size: usize,
+    /// Joins the fragments of a message
+    fragments: FragmentJoiner,
 }
 
 impl WebSocketActor {
@@ -47,6 +50,7 @@ impl WebSocketActor {
             heartbeat_interval: config.heartbeat_interval,
             client_timeout: config.client_timeout,
             max_message_size: config.max_message_size,
+            fragments: FragmentJoiner::new(config.max_message_size),
         }
     }
 
@@ -86,12 +90,34 @@ impl WebSocketActor {
     /// Close connection with error code when Python channel fails
     fn close_on_channel_error(&mut self, ctx: &mut ws::WebsocketContext<Self>, error: &str) {
         eprintln!("[django-bolt] {}", error);
-        self.close_code = Some(1011); // Internal error
+        self.fail(ctx, 1011);
+    }
+
+    /// Send a close frame with `code` and stop. `stopped` gives the code to Python.
+    fn fail(&mut self, ctx: &mut ws::WebsocketContext<Self>, code: u16) {
+        let description = match code {
+            1007 => "Invalid UTF-8",
+            1009 => "Message too large",
+            1011 => "Internal server error",
+            _ => "Protocol error",
+        };
+        self.close_code = Some(code);
         ctx.close(Some(ws::CloseReason {
-            code: ws::CloseCode::Error,
-            description: Some("Internal server error".to_string()),
+            code: ws::CloseCode::from(code),
+            description: Some(description.to_string()),
         }));
         ctx.stop();
+    }
+
+    /// Give a complete message to the Python handler.
+    fn forward(&mut self, ctx: &mut ws::WebsocketContext<Self>, message: WsMessage) {
+        // Close the connection if the channel fails.
+        if let Err(e) = self.to_python_tx.try_send(message) {
+            self.close_on_channel_error(
+                ctx,
+                &format!("Failed to forward a message to Python: {}", e),
+            );
+        }
     }
 }
 
@@ -149,55 +175,31 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WebSocketActor {
             }
             Ok(ws::Message::Text(text)) => {
                 self.hb = Instant::now();
-                // Validate message size
+                // The codec refuses a frame over the limit, so this is a guard only.
                 if text.len() > self.max_message_size {
-                    eprintln!(
-                        "[django-bolt] WebSocket message too large: {} bytes (max {})",
-                        text.len(),
-                        self.max_message_size
-                    );
-                    self.close_code = Some(1009); // Message too big
-                    ctx.close(Some(ws::CloseReason {
-                        code: ws::CloseCode::Size,
-                        description: Some("Message too large".to_string()),
-                    }));
-                    ctx.stop();
+                    self.fail(ctx, 1009);
                     return;
                 }
-                // Forward to Python handler - close connection if channel fails
-                if let Err(e) = self
-                    .to_python_tx
-                    .try_send(WsMessage::Text(text.to_string()))
-                {
-                    self.close_on_channel_error(
-                        ctx,
-                        &format!("Failed to forward text message to Python: {}", e),
-                    );
-                }
+                self.forward(ctx, WsMessage::Text(text.to_string()));
             }
             Ok(ws::Message::Binary(bin)) => {
                 self.hb = Instant::now();
-                // Validate message size
                 if bin.len() > self.max_message_size {
-                    eprintln!(
-                        "[django-bolt] WebSocket binary message too large: {} bytes (max {})",
-                        bin.len(),
-                        self.max_message_size
-                    );
-                    self.close_code = Some(1009);
-                    ctx.close(Some(ws::CloseReason {
-                        code: ws::CloseCode::Size,
-                        description: Some("Message too large".to_string()),
-                    }));
-                    ctx.stop();
+                    self.fail(ctx, 1009);
                     return;
                 }
-                // Forward to Python handler - close connection if channel fails
-                if let Err(e) = self.to_python_tx.try_send(WsMessage::Binary(bin.to_vec())) {
-                    self.close_on_channel_error(
-                        ctx,
-                        &format!("Failed to forward binary message to Python: {}", e),
-                    );
+                self.forward(ctx, WsMessage::Binary(bin.to_vec()));
+            }
+            Ok(ws::Message::Continuation(item)) => {
+                self.hb = Instant::now();
+                match self.fragments.push(item) {
+                    Ok(None) => {}
+                    Ok(Some(Joined::Text(text))) => self.forward(ctx, WsMessage::Text(text)),
+                    Ok(Some(Joined::Binary(data))) => self.forward(ctx, WsMessage::Binary(data)),
+                    Err(error) => {
+                        log::debug!("WebSocket message refused: {:?}", error);
+                        self.fail(ctx, error.close_code());
+                    }
                 }
             }
             Ok(ws::Message::Close(reason)) => {
@@ -226,14 +228,81 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WebSocketActor {
                 ctx.stop();
             }
             Err(e) => {
-                eprintln!("[django-bolt] WebSocket protocol error: {}", e);
-                self.close_code = Some(1002); // Protocol error
-                let _ = self
-                    .to_python_tx
-                    .try_send(WsMessage::Disconnect { code: 1002 });
-                ctx.stop();
+                // A client controls how often this happens, so log at debug level only.
+                log::debug!("WebSocket protocol error: {}", e);
+                self.fail(ctx, protocol_error_close_code(&e));
             }
-            _ => {}
+            // actix-web-actors never gives `Nop` to the actor.
+            Ok(ws::Message::Nop) => {}
+        }
+    }
+}
+
+/// The close code for an error of the frame codec (RFC 6455 section 7.4.1).
+///
+/// actix-web-actors gives invalid UTF-8 in a text frame as an `Io` error of
+/// kind `Other`. Its text is the text of `std::str::Utf8Error`. A broken
+/// payload stream gives an `Io` error of kind `Other` too, with other text.
+fn protocol_error_close_code(error: &ws::ProtocolError) -> u16 {
+    match error {
+        ws::ProtocolError::Overflow => 1009,
+        ws::ProtocolError::Io(io) if io.kind() == std::io::ErrorKind::Other => {
+            let text = io.to_string();
+            if text.starts_with("invalid utf-8 sequence")
+                || text.starts_with("incomplete utf-8 byte sequence")
+            {
+                1007
+            } else {
+                1002
+            }
+        }
+        _ => 1002,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    /// The error that actix-web-actors makes for a text frame with invalid UTF-8.
+    /// Its `ByteString::try_from` gives the `Utf8Error` of `str::from_utf8`.
+    fn invalid_text_error(data: &'static [u8]) -> ws::ProtocolError {
+        let error = std::str::from_utf8(data).unwrap_err();
+        ws::ProtocolError::Io(io::Error::other(format!("{}", error)))
+    }
+
+    #[test]
+    fn protocol_errors_map_to_close_codes() {
+        assert_eq!(
+            protocol_error_close_code(&invalid_text_error(b"\xff")),
+            1007
+        );
+        assert_eq!(
+            protocol_error_close_code(&invalid_text_error(b"a\xe2\x82")),
+            1007
+        );
+        assert_eq!(
+            protocol_error_close_code(&ws::ProtocolError::Overflow),
+            1009
+        );
+        let reserved_bits = ws::ProtocolError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Received a frame with non-zero reserved bits",
+        ));
+        for error in [
+            reserved_bits,
+            ws::ProtocolError::UnmaskedFrame,
+            ws::ProtocolError::InvalidOpcode(3),
+            ws::ProtocolError::InvalidLength(126),
+            ws::ProtocolError::BadOpCode,
+            ws::ProtocolError::ContinuationNotStarted,
+            ws::ProtocolError::ContinuationStarted,
+            ws::ProtocolError::ContinuationFragment(actix_http::ws::OpCode::Ping),
+            // A broken payload stream is not a UTF-8 error.
+            ws::ProtocolError::Io(io::Error::other("Payload reached EOF")),
+        ] {
+            assert_eq!(protocol_error_close_code(&error), 1002, "{error}");
         }
     }
 }

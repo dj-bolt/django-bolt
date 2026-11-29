@@ -1,0 +1,42 @@
+"""App under test for WebSocket frames: fragments, protocol errors and close codes.
+
+``/ws/echo?conn=...`` sends each message back in a frame of the same type. When
+the client leaves, the handler keeps its close code, and ``/closes/{conn}`` returns it.
+"""
+
+from __future__ import annotations
+
+from django_bolt import BoltAPI, WebSocket
+from django_bolt.exceptions import HTTPException
+from django_bolt.websocket import WebSocketDisconnect
+
+api = BoltAPI()
+
+# The close code that each handler got, by connection id.
+closes: dict[str, int] = {}
+
+
+@api.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@api.get("/closes/{connection_id}")
+async def close_code(connection_id: str):
+    if connection_id not in closes:
+        raise HTTPException(status_code=404, detail="not closed")
+    return {"code": closes[connection_id]}
+
+
+@api.websocket("/ws/echo")
+async def echo(websocket: WebSocket, conn: str):
+    await websocket.accept()
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("text") is not None:
+                await websocket.send_text(message["text"])
+            else:
+                await websocket.send_bytes(message["bytes"])
+    except WebSocketDisconnect as exc:
+        closes[conn] = exc.code

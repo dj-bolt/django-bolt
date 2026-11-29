@@ -9,12 +9,14 @@
 //! - `config` - Cached configuration (read once at startup)
 //! - `messages` - Message types for actor/Python communication
 //! - `actor` - Actix WebSocket actor implementation
+//! - `fragments` - Joins the fragments of a message
 //! - `router` - WebSocket route matching
 //! - `handler` - HTTP upgrade handler
 //! - `origin` - Origin check of the handshake
 
 pub mod actor;
 pub mod config;
+mod fragments;
 pub mod handler;
 pub mod messages;
 pub mod origin;

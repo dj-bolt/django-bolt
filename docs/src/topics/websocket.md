@@ -188,6 +188,23 @@ A send that finds that the client left raises `WebSocketDisconnect`, with code 1
 A send after Bolt knows of the disconnect, for example after `receive_text()` raised, raises `RuntimeError`.
 The handler continues to run after the client leaves, so code after the receive loop runs.
 
+## Fragments and protocol errors
+
+A client can send one message in fragments, as RFC 6455 section 5.4 allows.
+Bolt joins the fragments, and the handler gets one message.
+A ping between two fragments gets its pong at once.
+
+When a client breaks the protocol, Bolt sends a close frame and closes the connection.
+The handler gets `WebSocketDisconnect` with the same code:
+
+| Code | Cause |
+| --- | --- |
+| 1002 | A frame breaks RFC 6455. Examples are a reserved bit, an unknown opcode, an unmasked frame, a continuation frame with no message, and a new message before the last fragment. |
+| 1007 | A text message is not valid UTF-8. Bolt checks each fragment when it arrives, so it closes before the last fragment. A character that a fragment boundary cuts is valid. |
+| 1009 | A frame or a message is larger than `BOLT_WS_MAX_MESSAGE_SIZE`. The limit applies to the joined fragments. |
+
+Bolt does not support permessage-deflate (RFC 7692), so messages are not compressed.
+
 ## Close the connection
 
 Call `close()` with a code and a reason:
@@ -499,7 +516,7 @@ An environment variable with the `DJANGO_BOLT_` prefix overrides the setting, fo
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `BOLT_WS_MAX_CONNECTIONS` | `10000` | Open connections in one process. A new handshake over the limit gets `503`. |
-| `BOLT_WS_MAX_MESSAGE_SIZE` | `1048576` (1 MiB) | A larger message closes the connection with code 1009. |
+| `BOLT_WS_MAX_MESSAGE_SIZE` | `1048576` (1 MiB) | The largest message in bytes. The limit applies to one frame and to all fragments of a message. A larger message closes the connection with code 1009. |
 | `BOLT_WS_HEARTBEAT_INTERVAL` | `5` | Seconds between the pings that Bolt sends. |
 | `BOLT_WS_CLIENT_TIMEOUT` | `10` | Seconds with no frame and no pong from the client. Bolt then closes the connection, and the handler gets code 1001. |
 | `BOLT_WS_CHANNEL_SIZE` | `100` | Messages from the client that wait for the handler. When the handler falls behind and the queue is full, Bolt closes the connection with code 1011. |

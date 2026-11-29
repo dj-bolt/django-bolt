@@ -1,0 +1,187 @@
+"""WebSocket frames on a real socket: fragments, protocol errors and close codes.
+
+The WebSocket test client sends whole messages, not frames, so these cases
+need a raw socket. The case numbers are those of the Autobahn|Testsuite.
+"""
+
+from __future__ import annotations
+
+import secrets
+from contextlib import closing
+
+import pytest
+
+from .apps import app_module
+from .helpers import SimpleWebSocketClient, create_server_project
+
+TEXT, BINARY, CONTINUATION, CLOSE, PING, PONG = 0x1, 0x2, 0x0, 0x8, 0x9, 0xA
+
+# The limit of a message, for frames and for joined fragments.
+MAX_MESSAGE_SIZE = 64
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    project = create_server_project(tmp_path_factory.mktemp("ws_frames"), api_module=app_module("ws_frames"))
+    with project.start(env={"DJANGO_BOLT_WS_MAX_MESSAGE_SIZE": str(MAX_MESSAGE_SIZE)}) as running:
+        yield running
+
+
+def connect(server) -> tuple[SimpleWebSocketClient, str]:
+    conn = secrets.token_hex(8)
+    websocket = SimpleWebSocketClient(server.host, server.port, f"/ws/echo?conn={conn}")
+    websocket.connect()
+    return websocket, conn
+
+
+def next_frame(websocket: SimpleWebSocketClient) -> tuple[int, bytes]:
+    """The next frame that is not a heartbeat ping of the server."""
+    while True:
+        opcode, payload = websocket._receive_frame()
+        if opcode != PING:
+            return opcode, payload
+
+
+def assert_closed(server, websocket: SimpleWebSocketClient, conn: str, code: int) -> None:
+    """The client gets a close frame with `code`, and the handler gets the same code."""
+    try:
+        opcode, payload = next_frame(websocket)
+    finally:
+        websocket.close()
+    assert opcode == CLOSE
+    assert int.from_bytes(payload[:2], "big") == code
+    assert server.wait_for_json(f"/closes/{conn}", lambda _body: True) == {"code": code}
+
+
+@pytest.mark.server_integration
+def test_fragmented_text_is_joined(server):
+    """Autobahn 5.3."""
+    websocket, _conn = connect(server)
+    with closing(websocket):
+        websocket._send_frame(TEXT, b"Hello, ", fin=False)
+        websocket._send_frame(CONTINUATION, b"wor", fin=False)
+        websocket._send_frame(CONTINUATION, b"ld")
+        assert next_frame(websocket) == (TEXT, b"Hello, world")
+
+
+@pytest.mark.server_integration
+def test_fragmented_binary_is_joined(server):
+    """Autobahn 5.4 with binary data."""
+    websocket, _conn = connect(server)
+    with closing(websocket):
+        websocket._send_frame(BINARY, b"\x00\xff", fin=False)
+        websocket._send_frame(CONTINUATION, b"\xfe")
+        assert next_frame(websocket) == (BINARY, b"\x00\xff\xfe")
+
+
+@pytest.mark.server_integration
+def test_empty_fragments_are_joined(server):
+    """Autobahn 5.x sends fragments with no payload."""
+    websocket, _conn = connect(server)
+    with closing(websocket):
+        websocket._send_frame(TEXT, b"", fin=False)
+        websocket._send_frame(CONTINUATION, b"a", fin=False)
+        websocket._send_frame(CONTINUATION, b"", fin=False)
+        websocket._send_frame(CONTINUATION, b"")
+        assert next_frame(websocket) == (TEXT, b"a")
+
+
+@pytest.mark.server_integration
+def test_ping_between_fragments_gets_a_pong(server):
+    """Autobahn 5.6: a control frame can come between the fragments of a message."""
+    websocket, _conn = connect(server)
+    with closing(websocket):
+        websocket._send_frame(TEXT, b"frag", fin=False)
+        websocket._send_frame(PING, b"ping")
+        assert next_frame(websocket) == (PONG, b"ping")
+        websocket._send_frame(CONTINUATION, b"ment")
+        assert next_frame(websocket) == (TEXT, b"fragment")
+
+
+@pytest.mark.server_integration
+def test_character_split_over_fragments_is_valid(server):
+    """Autobahn 6.2.x: a fragment boundary can cut a character."""
+    data = "κόσμε €".encode()
+    websocket, _conn = connect(server)
+    with closing(websocket):
+        websocket._send_frame(TEXT, data[:2], fin=False)
+        for index in range(2, len(data) - 1):
+            websocket._send_frame(CONTINUATION, data[index : index + 1], fin=False)
+        websocket._send_frame(CONTINUATION, data[-1:])
+        assert next_frame(websocket) == (TEXT, data)
+
+
+@pytest.mark.server_integration
+def test_continuation_with_no_message_closes_with_1002(server):
+    """Autobahn 5.9."""
+    websocket, conn = connect(server)
+    websocket._send_frame(CONTINUATION, b"orphan")
+    assert_closed(server, websocket, conn, 1002)
+
+
+@pytest.mark.server_integration
+def test_new_message_inside_a_message_closes_with_1002(server):
+    """Autobahn 5.15: RFC 6455 5.4 does not let two messages mix."""
+    websocket, conn = connect(server)
+    websocket._send_frame(TEXT, b"one", fin=False)
+    websocket._send_frame(TEXT, b"two")
+    assert_closed(server, websocket, conn, 1002)
+
+
+@pytest.mark.server_integration
+def test_invalid_utf8_in_a_fragment_closes_with_1007_before_the_message_ends(server):
+    """Autobahn 6.4.1: the close comes before the client sends the last fragment."""
+    websocket, conn = connect(server)
+    websocket._send_frame(TEXT, "κόσμε".encode(), fin=False)
+    websocket._send_frame(CONTINUATION, b"\xf4\x90\x80\x80", fin=False)
+    assert_closed(server, websocket, conn, 1007)
+
+
+@pytest.mark.server_integration
+def test_fragmented_text_that_ends_inside_a_character_closes_with_1007(server):
+    websocket, conn = connect(server)
+    websocket._send_frame(TEXT, b"a\xe2\x82", fin=False)
+    websocket._send_frame(CONTINUATION, b"")
+    assert_closed(server, websocket, conn, 1007)
+
+
+@pytest.mark.server_integration
+def test_invalid_utf8_in_a_text_frame_closes_with_1007(server):
+    """Autobahn 6.6.1 and the other single-frame cases of section 6."""
+    websocket, conn = connect(server)
+    websocket._send_frame(TEXT, b"\xce\xba\xe1\xbd\xb9\xcf\x83\xce\xbc\xce\xb5\xed\xa0\x80")
+    assert_closed(server, websocket, conn, 1007)
+
+
+@pytest.mark.server_integration
+def test_reserved_bit_closes_with_1002(server):
+    """Autobahn 3.1: no extension defines the reserved bits."""
+    websocket, conn = connect(server)
+    websocket._send_frame(TEXT, b"hello", rsv=0b100)
+    assert_closed(server, websocket, conn, 1002)
+
+
+@pytest.mark.server_integration
+def test_frame_over_the_limit_closes_with_1009(server):
+    websocket, conn = connect(server)
+    websocket._send_frame(BINARY, b"x" * (MAX_MESSAGE_SIZE + 1))
+    assert_closed(server, websocket, conn, 1009)
+
+
+@pytest.mark.server_integration
+def test_message_of_the_limit_is_delivered(server):
+    websocket, _conn = connect(server)
+    with closing(websocket):
+        websocket._send_frame(TEXT, b"x" * (MAX_MESSAGE_SIZE // 2), fin=False)
+        websocket._send_frame(CONTINUATION, b"y" * (MAX_MESSAGE_SIZE // 2))
+        assert next_frame(websocket) == (TEXT, b"x" * (MAX_MESSAGE_SIZE // 2) + b"y" * (MAX_MESSAGE_SIZE // 2))
+
+
+@pytest.mark.server_integration
+def test_fragments_over_the_limit_close_with_1009(server):
+    """Each fragment is below the limit, but the joined message is not."""
+    websocket, conn = connect(server)
+    websocket._send_frame(BINARY, b"x" * (MAX_MESSAGE_SIZE // 2), fin=False)
+    websocket._send_frame(CONTINUATION, b"x" * (MAX_MESSAGE_SIZE // 2), fin=False)
+    websocket._send_frame(CONTINUATION, b"x", fin=False)
+    assert_closed(server, websocket, conn, 1009)

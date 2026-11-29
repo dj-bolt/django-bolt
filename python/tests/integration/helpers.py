@@ -1032,10 +1032,11 @@ class SimpleWebSocketClient:
             chunks.extend(chunk)
         return bytes(chunks)
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
+    def _send_frame(self, opcode: int, payload: bytes, *, fin: bool = True, rsv: int = 0) -> None:
+        """Send one masked frame. ``fin=False`` sends a fragment, ``rsv`` sets the reserved bits."""
         sock = self._require_socket()
         frame = bytearray()
-        frame.append(0x80 | opcode)
+        frame.append((0x80 if fin else 0) | (rsv << 4) | opcode)
 
         payload_length = len(payload)
         mask = secrets.token_bytes(4)
