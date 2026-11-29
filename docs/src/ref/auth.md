@@ -447,7 +447,7 @@ Login, refresh and logout routes with cookies. Call `register(api)` to add them 
 | `store` | The revocation store of the refresh tokens |
 | `secret` | The signing key. `None` uses `SECRET_KEY`. With an asymmetric `algorithm`, the PEM private key. |
 | `public_key` | With an asymmetric `algorithm`, the PEM public key that verifies the refresh token |
-| `prefix` | The path prefix of the routes, and the path of the refresh cookie |
+| `prefix` | The path prefix of the routes. The refresh cookie has the path that the client requests for the routes, with each prefix in front. |
 | `secure_cookies` | The `Secure` flag of both cookies |
 | `credential_validator` | An async callable `(request, credentials: LoginCredentials) -> user \| None`. The default calls Django's `aauthenticate()`. |
 

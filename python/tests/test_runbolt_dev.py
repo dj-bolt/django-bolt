@@ -881,6 +881,27 @@ def test_merge_apis_stops_for_one_path_in_two_apis(add_first, add_second, messag
     assert str(error.value) == message
 
 
+def test_merge_apis_names_both_handlers_of_one_path_in_one_api():
+    """Two handlers in one API name the handlers, because the API is the same for both."""
+    api = BoltAPI()
+
+    @api.get("/same")
+    async def first_handler():
+        return {}
+
+    @api.get("/same")
+    async def second_handler():
+        return {}
+
+    with pytest.raises(CommandError) as error:
+        runbolt_module.Command().merge_apis([("blog.api", api), ("other.api", BoltAPI())])
+
+    prefix = f"{__name__}.test_merge_apis_names_both_handlers_of_one_path_in_one_api.<locals>"
+    assert str(error.value) == (
+        f"Route conflict: GET /same has two handlers in blog.api: {prefix}.first_handler and {prefix}.second_handler"
+    )
+
+
 @pytest.mark.parametrize(
     ("entry", "error_type", "message"),
     [

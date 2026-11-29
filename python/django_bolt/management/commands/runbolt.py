@@ -646,6 +646,12 @@ def _merge_handler(merged, api, old_handler_id: int, new_handler_id: int) -> Non
         merged._handler_middleware[new_handler_id] = api._handler_middleware[old_handler_id]
 
 
+def _handler_label(handler: object) -> str:
+    """Give the dotted name of a handler. An object with ``__call__`` gives the name of its class."""
+    target = handler if hasattr(handler, "__qualname__") else type(handler)
+    return f"{target.__module__}.{target.__qualname__}"
+
+
 class Command(BaseCommand):
     help = "Run Django-Bolt server with autodiscovered APIs"
 
@@ -1472,6 +1478,7 @@ class Command(BaseCommand):
         # Preserve trailing_slash from first API (routes are pre-normalized by their original API)
         merged.trailing_slash = apis[0][1].trailing_slash
         route_map = {}  # Track conflicts
+        handlers = {}  # The handler of each HTTP route key, to name it in a conflict
 
         # Track next available handler_id to avoid collisions
         next_handler_id = 0
@@ -1483,6 +1490,12 @@ class Command(BaseCommand):
                 route_key = f"{method} {path}"
 
                 if route_key in route_map:
+                    if route_map[route_key] == api_path:
+                        # Both routes are in this API, so the API path does not tell them apart.
+                        raise CommandError(
+                            f"Route conflict: {route_key} has two handlers in {api_path}: "
+                            f"{_handler_label(handlers[route_key])} and {_handler_label(handler)}"
+                        )
                     raise CommandError(
                         f"Route conflict: {route_key} defined in both {route_map[route_key]} and {api_path}"
                     )
@@ -1493,6 +1506,7 @@ class Command(BaseCommand):
                 next_handler_id += 1
 
                 route_map[route_key] = api_path
+                handlers[route_key] = handler
                 merged._routes.append((method, path, new_handler_id, handler))
                 _merge_handler(merged, api, old_handler_id, new_handler_id)
 
