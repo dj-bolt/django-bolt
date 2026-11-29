@@ -174,7 +174,7 @@ For an HTTP request, the scope has these values:
 | `path` | The path after the prefix, percent-decoded. `/status` gives `/`. |
 | `raw_path` | The request path as received, with the prefix and the `%XX` escapes |
 | `query_string` | The query string as bytes, without `?` |
-| `headers` | The request headers as a list of byte pairs |
+| `headers` | The request headers as a list of byte pairs, with each name as the client sent it. Django's `ASGIRequest` drops a name with `_` |
 
 `mount_django()` puts the prefix back in `path` before Django reads the scope.
 With `FORCE_SCRIPT_NAME`, `root_path` starts with the script name, and `reverse()` in the app gives the URLs of the project under the script name.
