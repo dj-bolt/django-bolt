@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import quote
 
 import msgspec
 from django.contrib.auth import aauthenticate
@@ -33,6 +34,28 @@ class LoginCredentials(msgspec.Struct):
 
 
 CredentialValidator = Callable[[Any, LoginCredentials], Awaitable[Any | None]]
+
+# The characters that stay as they are: each visible ASCII character. The path
+# of the request is already percent-encoded, and a browser compares the cookie
+# path with that text. Each control, space and non-ASCII character is encoded.
+_COOKIE_PATH_SAFE = "".join(chr(code) for code in range(0x21, 0x7F))
+
+
+def _refresh_cookie_path(request: Any) -> str:
+    """Give the path of the refresh cookie: the parent of the path of this route.
+
+    The four routes are siblings, so their parent is the path that the browser
+    requests. It includes the API prefix, the prefixes of ``mount()`` and of the
+    URLconf, and ``FORCE_SCRIPT_NAME``. The path keeps the text that the client
+    sent, because a browser compares the cookie path with that text.
+    """
+    parent = request.path.rstrip("/").rpartition("/")[0]
+    if ";" in parent:
+        # A cookie path cannot hold ";" (RFC 6265, section 4.1.1), and an encoded ";"
+        # does not match the path of the browser. The nearest parent path with no ";"
+        # covers the routes too.
+        parent = parent[: parent.index(";")].rpartition("/")[0]
+    return quote(parent, safe=_COOKIE_PATH_SAFE) or "/"
 
 
 class JWTAuthViews:
@@ -88,8 +111,11 @@ class JWTAuthViews:
         self.public_key = public_key
         self.kid = kid
         self.prefix = prefix.rstrip("/")
-        # The path of the refresh cookie. Routes at the root have an empty prefix.
-        self._refresh_path = self.prefix or "/"
+        # A browser refuses a "__Host-" cookie with a path other than "/" (RFC 6265bis,
+        # section 4.1.3.2), so such a cookie keeps the root path.
+        self._host_cookie = refresh_cookie.lower().startswith("__host-")
+        # Earlier versions set the refresh cookie at this path, also under a prefix.
+        self._legacy_refresh_path = "/" if self._host_cookie else quote(self.prefix, safe=_COOKIE_PATH_SAFE) or "/"
         self.access_cookie = access_cookie
         self.refresh_cookie = refresh_cookie
         self.secure_cookies = secure_cookies
@@ -98,10 +124,33 @@ class JWTAuthViews:
     async def _authenticate(self, request: Any, credentials: LoginCredentials) -> Any | None:
         return await aauthenticate(request=request, username=credentials.username, password=credentials.password)
 
-    def _clear_cookies(self, response: JSON) -> JSON:
-        response.delete_cookie(self.access_cookie, path="/")
-        response.delete_cookie(self.refresh_cookie, path=self._refresh_path)
+    def _expire_legacy_refresh_cookie(self, response: JSON, refresh_path: str) -> JSON:
+        # A browser keeps a cookie of an earlier version next to the new one, and then
+        # sends both. Bolt refuses a request with two cookies of one name, so refresh and
+        # logout would answer 401. Expire the old cookie when its path is not the new path.
+        if refresh_path != self._legacy_refresh_path:
+            response.delete_cookie(self.refresh_cookie, path=self._legacy_refresh_path)
         return response
+
+    def _refresh_path(self, request: Any) -> str:
+        return "/" if self._host_cookie else _refresh_cookie_path(request)
+
+    def _token_response(self, request: Any, pair: Any) -> JSON:
+        refresh_path = self._refresh_path(request)
+        return set_token_cookies(
+            self._expire_legacy_refresh_cookie(JSON({"ok": True}), refresh_path),
+            pair,
+            access_cookie=self.access_cookie,
+            refresh_cookie=self.refresh_cookie,
+            refresh_path=refresh_path,
+            secure=self.secure_cookies,
+        )
+
+    def _clear_cookies(self, request: Any, response: JSON) -> JSON:
+        refresh_path = self._refresh_path(request)
+        response.delete_cookie(self.access_cookie, path="/")
+        response.delete_cookie(self.refresh_cookie, path=refresh_path)
+        return self._expire_legacy_refresh_cookie(response, refresh_path)
 
     async def _token_live(self, claims: dict[str, Any], user_id: str) -> bool:
         # The Rust layer gives ``fam`` as a str and ``ver`` as an int, or leaves the claim out.
@@ -165,14 +214,7 @@ class JWTAuthViews:
                 version=version,
                 method="pwd",
             )
-            return set_token_cookies(
-                JSON({"ok": True}),
-                pair,
-                access_cookie=self.access_cookie,
-                refresh_cookie=self.refresh_cookie,
-                refresh_path=self._refresh_path,
-                secure=self.secure_cookies,
-            )
+            return self._token_response(request, pair)
 
         @api.post(
             f"{self.prefix}/refresh",
@@ -196,14 +238,7 @@ class JWTAuthViews:
                 )
             except TokenRotationError:
                 raise HTTPException(status_code=401, detail="Invalid token") from None
-            return set_token_cookies(
-                JSON({"ok": True}),
-                pair,
-                access_cookie=self.access_cookie,
-                refresh_cookie=self.refresh_cookie,
-                refresh_path=self._refresh_path,
-                secure=self.secure_cookies,
-            )
+            return self._token_response(request, pair)
 
         @api.post(
             f"{self.prefix}/logout",
@@ -219,7 +254,7 @@ class JWTAuthViews:
             # replacement, as for a token that comes back in ``rotate_refresh_token``.
             family_exp = max(int(time.time()) + DEFAULT_REFRESH_TTL, claims["exp"])
             await self.store.revoke_family(claims["fam"], exp=family_exp)
-            return self._clear_cookies(JSON({"ok": True}))
+            return self._clear_cookies(request, JSON({"ok": True}))
 
         @api.post(
             f"{self.prefix}/logout-all",
@@ -231,4 +266,4 @@ class JWTAuthViews:
         async def logout_all(request: Any):
             await self._require_live_refresh(request)
             await self.store.bump_user_version(request["context"]["user_id"])
-            return self._clear_cookies(JSON({"ok": True}))
+            return self._clear_cookies(request, JSON({"ok": True}))

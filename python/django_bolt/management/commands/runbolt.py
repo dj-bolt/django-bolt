@@ -6,6 +6,7 @@ import contextlib
 import importlib
 import importlib.metadata
 import importlib.util
+import inspect
 import os
 import signal
 import sys
@@ -644,6 +645,24 @@ def _merge_handler(merged, api, old_handler_id: int, new_handler_id: int) -> Non
         merged._handler_meta[new_handler_id] = api._handler_meta[old_handler_id]
     if old_handler_id in api._handler_middleware:
         merged._handler_middleware[new_handler_id] = api._handler_middleware[old_handler_id]
+
+
+def _handler_label(handler: object) -> str:
+    """Give the dotted name and the line of a handler.
+
+    An object with ``__call__`` gives the name of its class. Handlers from one
+    factory have one name, so the line of the definition tells them apart.
+    """
+    target = handler if hasattr(handler, "__qualname__") else type(handler)
+    label = f"{target.__module__}.{target.__qualname__}"
+    # A decorator with functools.wraps copies the name, but not the code, of the handler.
+    code = getattr(inspect.unwrap(handler), "__code__", None)
+    return f"{label} (line {code.co_firstlineno})" if code else label
+
+
+def _label_of(handler: object | None) -> str:
+    """Give the label of a Python handler. A native route has no handler."""
+    return "a native route" if handler is None else _handler_label(handler)
 
 
 class Command(BaseCommand):
@@ -1472,6 +1491,7 @@ class Command(BaseCommand):
         # Preserve trailing_slash from first API (routes are pre-normalized by their original API)
         merged.trailing_slash = apis[0][1].trailing_slash
         route_map = {}  # Track conflicts
+        handlers = {}  # The handler of each HTTP route key, to name it in a conflict
 
         # Track next available handler_id to avoid collisions
         next_handler_id = 0
@@ -1483,6 +1503,12 @@ class Command(BaseCommand):
                 route_key = f"{method} {path}"
 
                 if route_key in route_map:
+                    if route_map[route_key] == api_path:
+                        # Both routes are in this API, so the API path does not tell them apart.
+                        raise CommandError(
+                            f"Route conflict: {route_key} has two handlers in {api_path}: "
+                            f"{_label_of(handlers.get(route_key))} and {_handler_label(handler)}"
+                        )
                     raise CommandError(
                         f"Route conflict: {route_key} defined in both {route_map[route_key]} and {api_path}"
                     )
@@ -1493,6 +1519,7 @@ class Command(BaseCommand):
                 next_handler_id += 1
 
                 route_map[route_key] = api_path
+                handlers[route_key] = handler
                 merged._routes.append((method, path, new_handler_id, handler))
                 _merge_handler(merged, api, old_handler_id, new_handler_id)
 
@@ -1532,6 +1559,12 @@ class Command(BaseCommand):
             for method, path, capsule in api._native_routes:
                 route_key = f"{method} {path}"
                 if route_key in route_map:
+                    if route_map[route_key] == api_path:
+                        # A native route has no Python name. The other route of this API can be native too.
+                        raise CommandError(
+                            f"Route conflict: {route_key} has two handlers in {api_path}: "
+                            f"{_label_of(handlers.get(route_key))} and a native route"
+                        )
                     raise CommandError(
                         f"Route conflict: {route_key} defined in both {route_map[route_key]} and {api_path}"
                     )

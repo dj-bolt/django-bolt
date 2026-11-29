@@ -132,7 +132,8 @@ def make_delete_cookie(name: str, path: str = "/", domain: str | None = None) ->
         Cookie configured to expire immediately
     """
     # A browser ignores a `__Secure-` or `__Host-` cookie with no Secure flag.
-    # Django sets the flag on such a delete, so Bolt sets it too.
+    # Django sets the flag on such a delete, so Bolt sets it too. A browser matches
+    # the prefix in any letter case (RFC 6265bis, section 5.7), so Bolt does too.
     return Cookie(
         name=name,
         value="",
@@ -140,5 +141,5 @@ def make_delete_cookie(name: str, path: str = "/", domain: str | None = None) ->
         expires="Thu, 01 Jan 1970 00:00:00 GMT",
         path=path,
         domain=domain,
-        secure=name.startswith(("__Secure-", "__Host-")),
+        secure=name.lower().startswith(("__secure-", "__host-")),
     )

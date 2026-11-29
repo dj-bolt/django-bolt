@@ -481,6 +481,10 @@ set-cookie: access_token=eyJ...; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age
 set-cookie: refresh_token=eyJ...; HttpOnly; SameSite=Lax; Secure; Path=/auth; Max-Age=604800
 ```
 
+The path of the refresh cookie is the path that the browser requests for these routes.
+It includes the prefix of the API, the prefixes of `mount()` and of `api.urls`, and `FORCE_SCRIPT_NAME`.
+For example, `BoltAPI(prefix="/api")` gives the path `/api/auth`.
+
 A browser keeps a `Secure` cookie only from an HTTPS site, or from `localhost`. For local HTTP on another host, pass `secure_cookies=False`.
 The refresh, logout and logout-all routes do the CSRF check of a cookie backend.
 

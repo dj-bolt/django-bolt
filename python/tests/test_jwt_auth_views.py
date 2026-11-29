@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import itertools
+import sys
 import time
+import types
 import uuid
 from typing import ClassVar
 
@@ -11,9 +14,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from django.contrib.auth import get_user_model
 from django.contrib.auth.backends import ModelBackend
 from django.core.exceptions import ImproperlyConfigured
+from django.urls import path
 from django.utils.module_loading import import_string
 
-from django_bolt import BoltAPI
+from django_bolt import BoltAPI, OpenAPIConfig
 from django_bolt.auth import (
     DjangoCacheRevocation,
     DjangoORMRevocation,
@@ -111,8 +115,8 @@ def test_auth_views_are_documented_in_openapi():
 SECRET = "a-secure-test-secret-that-is-long-enough"
 
 
-def _views_api(**options) -> BoltAPI:
-    api = BoltAPI()
+def _views_api(api: BoltAPI | None = None, **options) -> BoltAPI:
+    api = api or BoltAPI()
 
     async def validate(request, credentials):
         return User() if credentials.password == "correct" else None
@@ -124,6 +128,26 @@ def _views_api(**options) -> BoltAPI:
 
 LOGIN = {"username": "alice", "password": "correct"}
 NO_CSRF_ORIGIN = {"Sec-Fetch-Site": "none"}
+
+
+def _refresh_cookies(response) -> dict[str, list[str]]:
+    """Give the attributes of each refresh_token cookie of the response, by the cookie path."""
+    cookies = {}
+    for cookie in response.headers.get_list("set-cookie"):
+        if cookie.startswith("refresh_token="):
+            attributes = cookie.split("; ")
+            cookies[next(a.removeprefix("Path=") for a in attributes if a.startswith("Path="))] = attributes
+    return cookies
+
+
+def _sets(response, path: str) -> bool:
+    """Tell if the response sets a refresh cookie with this path."""
+    return "Max-Age=0" not in _refresh_cookies(response).get(path, ["Max-Age=0"])
+
+
+def _expires(response, path: str) -> bool:
+    """Tell if the response expires the refresh cookie with this path."""
+    return "Max-Age=0" in _refresh_cookies(response).get(path, [])
 
 
 @pytest.mark.parametrize("secure_cookies", [True, False], ids=["secure", "not-secure"])
@@ -149,19 +173,165 @@ def test_refresh_cookie_path_is_the_prefix_of_the_routes(prefix, path):
     """The refresh cookie has the path of the routes. Routes at the root give the path ``/``."""
     api = _views_api(prefix=prefix, secure_cookies=False)
 
-    def refresh_cookie_path(response) -> str:
-        cookie = next(c for c in response.headers.get_list("set-cookie") if c.startswith("refresh_token="))
-        return next(a for a in cookie.split("; ") if a.startswith("Path"))
-
     with TestClient(api) as client:
         login = client.post(f"{path.rstrip('/')}/login", json=LOGIN)
         assert login.status_code == 200
-        assert refresh_cookie_path(login) == f"Path={path}"
+        assert _sets(login, path)
 
         logout = client.post(f"{path.rstrip('/')}/logout", headers=NO_CSRF_ORIGIN)
         assert logout.status_code == 200, logout.text
         # The cookie that clears the refresh cookie has the same path, or the browser keeps the cookie.
-        assert refresh_cookie_path(logout) == f"Path={path}"
+        assert _expires(logout, path)
+
+
+_urlconf_names = itertools.count()
+
+
+@pytest.fixture
+def mount_urlconf(settings):
+    """Return a function that makes ``urlpatterns`` the ROOT_URLCONF, in a new module each time."""
+    created: list[str] = []
+
+    def make(urlpatterns: list) -> None:
+        name = f"tests._jwt_auth_views_urls_{next(_urlconf_names)}"
+        module = types.ModuleType(name)
+        module.urlpatterns = urlpatterns
+        sys.modules[name] = module
+        created.append(name)
+        settings.ROOT_URLCONF = name
+
+    yield make
+    for name in created:
+        sys.modules.pop(name, None)
+
+
+@pytest.mark.parametrize("serving", ["api-prefix", "mounted", "urlconf", "urlconf-parameter", "script-name"])
+def test_refresh_cookie_path_is_the_served_path_of_the_routes(serving, mount_urlconf, settings):
+    """A browser sends the refresh cookie to the refresh route also when the routes are served under a prefix.
+
+    The cookie jar of the client sends a cookie only to the paths under its ``Path``, as a browser does.
+    """
+    request_prefix, cookie_path = {
+        "api-prefix": ("/api/v1", "/api/v1/auth"),
+        "mounted": ("/v2", "/v2/auth"),
+        "urlconf": ("/accounts", "/accounts/auth"),
+        "urlconf-parameter": ("/acme", "/acme/auth"),
+        "script-name": ("/accounts", "/sub/accounts/auth"),
+    }[serving]
+    if serving == "api-prefix":
+        api = _views_api(BoltAPI(prefix="/api/v1"), secure_cookies=False)
+    elif serving == "mounted":
+        api = BoltAPI()
+        api.mount("/v2", _views_api(secure_cookies=False))
+    else:
+        # The docs of an API cannot be under a prefix with a path parameter.
+        api = _views_api(
+            BoltAPI(openapi_config=OpenAPIConfig(title="API", version="1", enabled=False)), secure_cookies=False
+        )
+        if serving == "script-name":
+            settings.FORCE_SCRIPT_NAME = "/sub"
+        django_prefix = "<str:tenant>/" if serving == "urlconf-parameter" else "accounts/"
+        mount_urlconf([path(django_prefix, api.urls)])
+
+    def send_like_the_browser(response) -> None:
+        # The browser sends the cookie to /sub/accounts/auth/refresh, and the proxy removes /sub.
+        # The client of the test is behind the proxy, so it cannot match the path itself.
+        if serving == "script-name":
+            token = response.cookies["refresh_token"]
+            client.cookies.clear()
+            client.cookies.set("refresh_token", token)
+
+    with TestClient(api) as client:
+        login = client.post(f"{request_prefix}/auth/login", json=LOGIN)
+        assert login.status_code == 200, login.text
+        assert _sets(login, cookie_path)
+        send_like_the_browser(login)
+
+        refreshed = client.post(f"{request_prefix}/auth/refresh", headers=NO_CSRF_ORIGIN)
+        assert refreshed.status_code == 200, refreshed.text
+        assert _sets(refreshed, cookie_path)
+        send_like_the_browser(refreshed)
+
+        logout = client.post(f"{request_prefix}/auth/logout", headers=NO_CSRF_ORIGIN)
+        assert logout.status_code == 200, logout.text
+        # The cookie that clears the refresh cookie has the same path, or the browser keeps the cookie.
+        assert _expires(logout, cookie_path)
+
+
+def test_refresh_cookie_path_is_percent_encoded():
+    """A browser compares the cookie path with the encoded path of the request."""
+    api = _views_api(prefix="/café auth", secure_cookies=False)
+
+    with TestClient(api) as client:
+        login = client.post("/caf%C3%A9%20auth/login", json=LOGIN)
+        assert login.status_code == 200, login.text
+        assert _sets(login, "/caf%C3%A9%20auth")
+        # The path of an earlier version is the same path, so no cookie expires.
+        assert list(_refresh_cookies(login)) == ["/caf%C3%A9%20auth"]
+
+        refreshed = client.post("/caf%C3%A9%20auth/refresh", headers=NO_CSRF_ORIGIN)
+        assert refreshed.status_code == 200, refreshed.text
+
+
+@pytest.mark.parametrize(
+    ("tenant", "cookie_path"),
+    [
+        # A browser sends these characters of a path as they are, so the cookie path keeps them.
+        ("acme|eu[1]^x", "/acme|eu[1]^x/auth"),
+        # A cookie path cannot hold ";", and the browser compares the path as it sent it.
+        # The nearest parent path with no ";" covers the routes, and nothing can add an attribute.
+        ("a;Domain=evil.example", "/"),
+    ],
+    ids=["raw-characters", "semicolon"],
+)
+def test_refresh_cookie_path_keeps_the_characters_that_the_client_sent(tenant, cookie_path, mount_urlconf):
+    api = _views_api(
+        BoltAPI(openapi_config=OpenAPIConfig(title="API", version="1", enabled=False)), secure_cookies=False
+    )
+    mount_urlconf([path("<str:tenant>/", api.urls)])
+
+    with TestClient(api) as client:
+        login = client.post(f"/{tenant}/auth/login", json=LOGIN)
+        assert login.status_code == 200, login.text
+        assert _sets(login, cookie_path)
+        assert not any("Domain" in cookie for cookie in login.headers.get_list("set-cookie"))
+
+        refreshed = client.post(f"/{tenant}/auth/refresh", headers=NO_CSRF_ORIGIN)
+        assert refreshed.status_code == 200, refreshed.text
+
+
+@pytest.mark.parametrize(("views_prefix", "legacy_path"), [("", "/"), ("/auth", "/auth")])
+def test_new_cookie_path_expires_the_refresh_cookie_of_an_earlier_version(views_prefix, legacy_path):
+    """An earlier version set the refresh cookie at the prefix of JWTAuthViews only.
+
+    A browser keeps that cookie next to the new one, and then sends two refresh cookies.
+    Bolt refuses a request with two cookies of one name, so the old cookie must expire.
+    """
+    api = _views_api(BoltAPI(prefix="/api"), prefix=views_prefix, secure_cookies=False)
+    routes = f"/api{views_prefix}"
+
+    with TestClient(api) as client:
+        client.cookies.set("refresh_token", "from-an-earlier-version", domain="testserver.local", path=legacy_path)
+        login = client.post(f"{routes}/login", json=LOGIN)
+        assert login.status_code == 200, login.text
+        assert _expires(login, legacy_path)
+        assert _sets(login, routes)
+
+        refreshed = client.post(f"{routes}/refresh", headers=NO_CSRF_ORIGIN)
+        assert refreshed.status_code == 200, refreshed.text
+
+        logout = client.post(f"{routes}/logout", headers=NO_CSRF_ORIGIN)
+        assert logout.status_code == 200, logout.text
+        assert client.cookies.get("refresh_token") is None
+
+
+def test_cookie_path_of_an_earlier_version_is_not_expired_when_it_is_the_same():
+    """Routes with no prefix keep the cookie path of earlier versions, so nothing expires."""
+    with TestClient(_views_api(secure_cookies=False)) as client:
+        login = client.post("/auth/login", json=LOGIN)
+
+    assert list(_refresh_cookies(login)) == ["/auth"]
+    assert _sets(login, "/auth")
 
 
 def test_views_use_the_given_key_algorithm_and_prefix():
@@ -564,3 +734,27 @@ def test_default_login_checks_the_django_user(settings):
     # The login passes the request of the client to Django, for backends that read it.
     assert len(recorded_requests) == 1
     assert recorded_requests[0] is not None
+
+
+@pytest.mark.parametrize("name", ["__Host-refresh", "__host-refresh"])
+def test_a_host_prefixed_refresh_cookie_keeps_the_root_path(name):
+    """A browser refuses a ``__Host-`` cookie with a path other than ``/`` (RFC 6265bis, section 4.1.3.2)."""
+    api = _views_api(BoltAPI(prefix="/api"), prefix="", refresh_cookie=name)
+
+    with TestClient(api) as client:
+        login = client.post("/api/login", json=LOGIN, headers={"X-Forwarded-Proto": "https"})
+        assert login.status_code == 200, login.text
+        cookies = [c.split("; ") for c in login.headers.get_list("set-cookie") if c.startswith(f"{name}=")]
+        # One cookie: no cookie of an earlier version expires, because its path was "/" too.
+        assert len(cookies) == 1
+        assert "Path=/" in cookies[0]
+        assert "Max-Age=0" not in cookies[0]
+
+        # The cookie is Secure, so the client of the test keeps it only when the test puts it in the jar.
+        client.cookies.set(name, cookies[0][0].split("=", 1)[1], domain="testserver.local")
+        logout = client.post("/api/logout", headers=NO_CSRF_ORIGIN)
+        assert logout.status_code == 200, logout.text
+        expired = [c.split("; ") for c in logout.headers.get_list("set-cookie") if c.startswith(f"{name}=")]
+        assert [[a for a in c if a.startswith("Path=")] for c in expired] == [["Path=/"]]
+        # A browser ignores the delete of a "__Host-" cookie with no Secure, in any letter case.
+        assert all("Secure" in c for c in expired)
