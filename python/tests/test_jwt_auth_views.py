@@ -756,3 +756,5 @@ def test_a_host_prefixed_refresh_cookie_keeps_the_root_path(name):
         assert logout.status_code == 200, logout.text
         expired = [c.split("; ") for c in logout.headers.get_list("set-cookie") if c.startswith(f"{name}=")]
         assert [[a for a in c if a.startswith("Path=")] for c in expired] == [["Path=/"]]
+        # A browser ignores the delete of a "__Host-" cookie with no Secure, in any letter case.
+        assert all("Secure" in c for c in expired)

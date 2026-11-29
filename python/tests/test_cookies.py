@@ -514,6 +514,15 @@ class TestResponseDeleteCookie:
         django_response.delete_cookie(name)
         assert ("Secure" in attributes) == bool(django_response.cookies[name]["secure"])
 
+    @pytest.mark.parametrize("name", ["__secure-session", "__HOST-session", "__host-refresh"])
+    def test_delete_cookie_with_a_prefix_in_another_case_is_secure(self, name):
+        """A browser matches the `__Secure-` and `__Host-` prefixes in any letter case (RFC 6265bis, 5.7).
+
+        Thus it also ignores the delete of such a cookie when the delete has no `Secure`.
+        """
+        attributes = make_delete_cookie(name)
+        assert attributes.secure is True
+
     def test_combined_set_and_delete(self):
         """Test setting new cookies while deleting old ones."""
         response = Response({"ok": True}).set_cookie("new_session", "xyz").delete_cookie("old_session")
