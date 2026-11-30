@@ -132,8 +132,11 @@ fn wycheproof_json_web_signature_vectors() {
         let algorithms = [alg];
 
         for case in &group.tests {
-            // A bearer token is always in compact serialization.
-            if case.flags.iter().any(|flag| flag == "JsonSerialization") {
+            // A bearer token is always in compact serialization. Bolt must
+            // reject a JSON-serialized JWS, so check the vectors that expect
+            // a rejection and skip only the others.
+            if case.flags.iter().any(|flag| flag == "JsonSerialization") && case.result != "invalid"
+            {
                 summary.skipped_json_serialization.push(case.tc_id);
                 continue;
             }
@@ -178,7 +181,7 @@ fn wycheproof_json_web_signature_vectors() {
         summary.rejected_by_configuration
     );
     println!(
-        "  skipped, JWS JSON serialization (not a bearer token): {:?}",
+        "  skipped, JWS JSON serialization that is not invalid (not a bearer token): {:?}",
         summary.skipped_json_serialization
     );
     println!(
