@@ -759,8 +759,12 @@ impl RefreshingJwks {
         }
     }
 
-    /// Get the JWKS from the Python callback and replace the keys. A failed
-    /// fetch keeps the last known-good keys and logs a warning.
+    /// Get the JWKS from the Python callback and replace the keys.
+    ///
+    /// A failed fetch and a document that is not a JWK Set keep the last
+    /// keys and log a warning. A JWK Set with no usable key replaces the
+    /// keys with none and logs an error. The provider withdrew the old keys,
+    /// so Bolt refuses each token until a later fetch gives a usable key.
     fn fetch(&self) {
         let keys = Python::attach(|py| {
             let document = match self
@@ -776,9 +780,18 @@ impl RefreshingJwks {
                     return None;
                 }
             };
-            match build_jwks_key_source(&document) {
-                Ok(JwtKeySource::Jwks(keys)) => Some(keys),
-                Ok(_) => None,
+            match jwks_keys(&document) {
+                Ok(keys) => {
+                    if keys.is_empty() {
+                        log_to_auth_logger(
+                            py,
+                            intern!(py, "error"),
+                            "JWKS refresh gave a key set with no usable key. \
+                             Bolt refuses each token until a later refresh gives a usable key.",
+                        );
+                    }
+                    Some(keys)
+                }
                 Err(err) => {
                     log_jwks_refresh_failure(py, &err);
                     None
@@ -795,13 +808,19 @@ impl RefreshingJwks {
 /// Log a JWKS refresh that Bolt cannot use to the `django_bolt.auth` logger.
 ///
 /// Bolt keeps the last keys, so a token from a new key gets a 401. The log
-/// is the only sign that the provider fails. The `log` crate has no output here.
+/// is the only sign that the provider fails.
 fn log_jwks_refresh_failure(py: Python<'_>, reason: &str) {
     let message = format!("JWKS refresh failed: {reason}. Bolt keeps the last keys.");
+    log_to_auth_logger(py, intern!(py, "warning"), &message);
+}
+
+/// Log `message` at `level` to the `django_bolt.auth` logger. The `log`
+/// crate has no output here.
+fn log_to_auth_logger(py: Python<'_>, level: &Bound<'_, PyString>, message: &str) {
     let logged = py
         .import(intern!(py, "logging"))
         .and_then(|logging| logging.call_method1(intern!(py, "getLogger"), ("django_bolt.auth",)))
-        .and_then(|logger| logger.call_method1(intern!(py, "warning"), (message.as_str(),)));
+        .and_then(|logger| logger.call_method1(level, (message,)));
     if let Err(err) = logged {
         eprintln!("[django-bolt] {message} Logging failed: {err}");
     }
@@ -948,10 +967,27 @@ pub fn build_jwt_decoding_key(
     }
 }
 
-/// Build a `kid -> DecodingKey` map from a JWKS JSON document at
-/// registration time. The document is typically fetched from a provider's
-/// `jwks_url` (Clerk, Auth0, ...) by Python at startup and handed here as a
-/// string.
+/// Build the JWT key source from a JWKS JSON document at registration time.
+/// The document is typically fetched from a provider's `jwks_url` (Clerk,
+/// Auth0, ...) by Python at startup and handed here as a string.
+///
+/// A document with no usable key is an error, so the server does not start
+/// with no key. [`jwks_keys`] gives the rules for each key.
+pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
+    let keys = jwks_keys(jwks_json)?;
+    if keys.is_empty() {
+        return Err(
+            "JWKS document contained no usable keys (each key needs a 'kid', a type that Bolt supports, no 'use' other than 'sig', and no 'key_ops' without 'verify')"
+                .to_string(),
+        );
+    }
+    Ok(JwtKeySource::Jwks(keys))
+}
+
+/// Build a `kid -> DecodingKey` map from a JWKS JSON document.
+///
+/// A document that is not a JWK Set is an error. A JWK Set with no usable
+/// key gives an empty map, so a refresh can tell the two apart.
 ///
 /// A member that Bolt cannot use is skipped, as RFC 7517, section 5 asks:
 /// a key of an unknown type, a key with a missing or bad member, and a value
@@ -962,16 +998,17 @@ pub fn build_jwt_decoding_key(
 /// empty `key_ops` allows no operation, so that key is skipped too. A null
 /// `use` or `key_ops` is a bad member, so that key is skipped too. Each
 /// filter applies alone, so `use` "sig" with `key_ops` ["encrypt"] is
-/// skipped. A document with no usable key is an error.
-pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
-    #[derive(serde::Deserialize)]
-    struct Members {
-        keys: Vec<serde_json::Value>,
-    }
-    let set: Members = serde_json::from_str(jwks_json)
+/// skipped.
+fn jwks_keys(jwks_json: &str) -> Result<HashMap<String, DecodingKey>, String> {
+    // A JWK Set is a JSON object with a "keys" array. A derived struct also
+    // reads a JSON array, so read the object as a map.
+    let mut set: serde_json::Map<String, serde_json::Value> = serde_json::from_str(jwks_json)
         .map_err(|e| format!("Invalid JWKS document for JWT auth: {}", e))?;
+    let Some(serde_json::Value::Array(members)) = set.remove("keys") else {
+        return Err("Invalid JWKS document for JWT auth: it has no 'keys' array".to_string());
+    };
     let mut keys = HashMap::new();
-    for member in set.keys {
+    for member in members {
         // jsonwebtoken reads a null "use" or "key_ops" as an absent member,
         // and an absent member allows all operations. RFC 7517 defines "use"
         // as a string and "key_ops" as an array, so a null is a bad member.
@@ -1008,13 +1045,7 @@ pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
         };
         keys.insert(kid, key);
     }
-    if keys.is_empty() {
-        return Err(
-            "JWKS document contained no usable keys (each key needs a 'kid', a type that Bolt supports, no 'use' other than 'sig', and no 'key_ops' without 'verify')"
-                .to_string(),
-        );
-    }
-    Ok(JwtKeySource::Jwks(keys))
+    Ok(keys)
 }
 
 /// Authenticate using configured backends and return AuthContext.
@@ -2435,6 +2466,33 @@ mod tests {
     }
 
     #[test]
+    fn jwks_keys_tells_a_bad_document_from_a_set_with_no_usable_key() {
+        // Not a JWK Set (RFC 7517, section 5): an error.
+        for document in [
+            "not json",
+            "{}",
+            r#"{"keys":"x"}"#,
+            r#"{"keys":null}"#,
+            "[]",
+            "[[]]",
+            r#""keys""#,
+        ] {
+            assert!(jwks_keys(document).is_err(), "{document}");
+        }
+        // A JWK Set with no usable key: no keys, and no error.
+        for document in [
+            r#"{"keys":[]}"#,
+            r#"{"keys":[{"kty":"oct","kid":"a","key_ops":["encrypt"],"k":"c2VjcmV0"}]}"#,
+            r#"{"keys":[{"kty":"oct","kid":"a","use":"enc","k":"c2VjcmV0"},"x"]}"#,
+            r#"{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}"#,
+        ] {
+            assert!(jwks_keys(document).unwrap().is_empty(), "{document}");
+        }
+        let keys = jwks_keys(&format!(r#"{{"keys":[{GOOD_JWK}]}}"#)).unwrap();
+        assert_eq!(keys.keys().collect::<Vec<_>>(), ["good"]);
+    }
+
+    #[test]
     fn leeway_is_configurable() {
         // Expired 30s ago: accepted with 60s leeway, rejected with 0.
         let claims_json = format!(
@@ -2813,6 +2871,129 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
+        });
+    }
+
+    /// A `RefreshingJwks` with the key "a". Each refresh gives the next of
+    /// `documents`, then None. Returns the JWKS, the list of refresh calls,
+    /// and the records of the `django_bolt.auth` logger.
+    fn jwks_refreshing_to<'py>(
+        py: Python<'py>,
+        documents: &[Option<&str>],
+        refresh_interval: Duration,
+    ) -> (Arc<RefreshingJwks>, Bound<'py, PyAny>, Bound<'py, PyAny>) {
+        static MODULES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!(
+            "jwks_refreshing_to_{}",
+            MODULES.fetch_add(1, Ordering::Relaxed)
+        );
+        let code = "import logging\n\
+            calls = []\n\
+            records = []\n\
+            documents = []\n\
+            class Keep(logging.Handler):\n    \
+                def emit(self, record):\n        \
+                    records.append((record.levelname, record.getMessage()))\n\
+            logging.getLogger('django_bolt.auth').addHandler(Keep())\n\
+            def refresh():\n    \
+                calls.append(1)\n    \
+                return documents.pop(0) if documents else None\n";
+        let module = PyModule::from_code(
+            py,
+            &std::ffi::CString::new(code).unwrap(),
+            &std::ffi::CString::new(format!("{name}.py")).unwrap(),
+            &std::ffi::CString::new(name).unwrap(),
+        )
+        .unwrap();
+        module
+            .getattr("documents")
+            .unwrap()
+            .call_method1("extend", (documents.to_vec(),))
+            .unwrap();
+        let keys = HashMap::from([("a".to_string(), DecodingKey::from_secret(SECRET.as_bytes()))]);
+        let refresh = module.getattr("refresh").unwrap().unbind();
+        let jwks = Arc::new(RefreshingJwks::new(keys, refresh, refresh_interval));
+        (
+            jwks,
+            module.getattr("calls").unwrap(),
+            module.getattr("records").unwrap(),
+        )
+    }
+
+    const NO_USABLE_KEY_LOG: &str = "JWKS refresh gave a key set with no usable key. \
+        Bolt refuses each token until a later refresh gives a usable key.";
+
+    #[test]
+    fn a_refresh_with_no_usable_key_refuses_each_token() {
+        Python::initialize();
+        Python::attach(|py| {
+            for document in [
+                r#"{"keys":[]}"#,
+                r#"{"keys":[{"kty":"oct","kid":"a","key_ops":["encrypt"],"k":"c2VjcmV0"}]}"#,
+                r#"{"keys":[{"kty":"oct","kid":"a","use":"enc","k":"c2VjcmV0"}]}"#,
+            ] {
+                let hour = Duration::from_secs(3600);
+                let (jwks, _, records) = jwks_refreshing_to(py, &[Some(document)], hour);
+
+                jwks.fetch();
+
+                // The provider withdrew key "a", so it does not verify.
+                assert!(jwks.cached(Some("a")).is_none(), "{document}");
+                assert!(jwks.cached(None).is_none(), "{document}");
+                let records: Vec<(String, String)> = records.extract().unwrap();
+                let expected = ("ERROR".to_string(), NO_USABLE_KEY_LOG.to_string());
+                assert!(records.contains(&expected), "{records:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_refresh_that_gives_no_jwks_keeps_the_last_keys() {
+        Python::initialize();
+        Python::attach(|py| {
+            for document in [
+                None,
+                Some("not json"),
+                Some("[[]]"),
+                Some(r#"{"keys":"x"}"#),
+            ] {
+                let hour = Duration::from_secs(3600);
+                let (jwks, calls, _) = jwks_refreshing_to(py, &[document], hour);
+
+                jwks.fetch();
+
+                assert_eq!(calls.len().unwrap(), 1);
+                assert!(jwks.cached(Some("a")).is_some(), "{document:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_set_with_no_usable_key_fetches_at_most_once_in_each_cooldown() {
+        Python::initialize();
+        Python::attach(|py| {
+            let empty = Some(r#"{"keys":[]}"#);
+            let usable = Some(r#"{"keys":[{"kty":"oct","kid":"a","k":"c2VjcmV0"}]}"#);
+            // The interval ends at each request, so only the cooldown limits
+            // the fetches.
+            let (jwks, calls, _) = jwks_refreshing_to(py, &[empty, empty, usable], Duration::ZERO);
+            jwks.fetch();
+            assert_eq!(calls.len().unwrap(), 1);
+
+            // With no keys, each token has an unknown kid. The first fetches
+            // at once. The others in the cooldown do not fetch, and no
+            // background fetch starts.
+            for kid in [Some("a"), None, Some("b"), Some("a"), None] {
+                assert!(jwks.select(kid).is_none());
+            }
+            assert_eq!(calls.len().unwrap(), 2);
+            assert!(!jwks.refreshing.load(Ordering::Acquire));
+
+            // After the cooldown, a token fetches again and the usable key
+            // verifies again.
+            *jwks.last_unknown_kid_fetch.lock() = None;
+            assert!(jwks.select(Some("a")).is_some());
+            assert_eq!(calls.len().unwrap(), 3);
         });
     }
 

@@ -396,12 +396,15 @@ JWTAuthentication(
 Bolt fetches the key set at startup and selects a key by the `kid` header of the token.
 It fetches the set again each `jwks_refresh_interval` seconds (default 300) in the background.
 A token with an unknown `kid` starts a fetch at once. After that fetch, an unknown `kid` starts the next fetch after 30 seconds or more.
-When a fetch fails, Bolt keeps the last keys.
+When a fetch fails, or gives a document that is not a key set, Bolt keeps the last keys.
 Bolt skips a key that it cannot use, as RFC 7517, section 5 asks. Examples are a key type that Bolt does not support and a key with a missing member.
 Bolt also skips a key with no `kid`, and a key whose `use` is not `sig`. Thus an encryption key never verifies a token.
 Bolt also skips a key whose `key_ops` does not contain `verify`, as RFC 7517, section 4.3 asks. An empty `key_ops` allows no operation, so Bolt skips that key too.
 Bolt also skips a key with `"key_ops": null` or `"use": null`. RFC 7517 does not allow a null value for these members.
-A key set with no usable key stops the startup. In a later fetch, Bolt logs it and keeps the last keys.
+A key set with no usable key stops the startup.
+A later fetch can give a key set with no usable key, for example when the provider withdraws its keys.
+Then Bolt removes the last keys, logs an error, and refuses each token with 401.
+The next fetch that gives a usable key makes authentication work again. With no key, each token can start a fetch, but only one in 30 seconds.
 
 `oidc_issuer="https://auth.example.com"` reads the issuer, the key set URL and the algorithms from the OpenID Connect discovery document. It needs `audience`.
 `jwks={...}` gives the key set directly, for tests or for a server with no network access.
