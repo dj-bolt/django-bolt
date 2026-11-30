@@ -400,6 +400,7 @@ When a fetch fails, Bolt keeps the last keys.
 Bolt skips a key that it cannot use, as RFC 7517, section 5 asks. Examples are a key type that Bolt does not support and a key with a missing member.
 Bolt also skips a key with no `kid`, and a key whose `use` is not `sig`. Thus an encryption key never verifies a token.
 Bolt also skips a key whose `key_ops` does not contain `verify`, as RFC 7517, section 4.3 asks. An empty `key_ops` allows no operation, so Bolt skips that key too.
+Bolt also skips a key with `"key_ops": null` or `"use": null`. RFC 7517 does not allow a null value for these members.
 A key set with no usable key stops the startup. In a later fetch, Bolt logs it and keeps the last keys.
 
 `oidc_issuer="https://auth.example.com"` reads the issuer, the key set URL and the algorithms from the OpenID Connect discovery document. It needs `audience`.

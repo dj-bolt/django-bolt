@@ -959,7 +959,8 @@ pub fn build_jwt_decoding_key(
 /// select it. A key whose `use` is not "sig" is skipped (RFC 7517, section
 /// 4.2), so an encryption key never verifies a token. A key with `key_ops`
 /// that does not contain "verify" is skipped (RFC 7517, section 4.3). An
-/// empty `key_ops` allows no operation, so that key is skipped too. Each
+/// empty `key_ops` allows no operation, so that key is skipped too. A null
+/// `use` or `key_ops` is a bad member, so that key is skipped too. Each
 /// filter applies alone, so `use` "sig" with `key_ops` ["encrypt"] is
 /// skipped. A document with no usable key is an error.
 pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
@@ -971,6 +972,15 @@ pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
         .map_err(|e| format!("Invalid JWKS document for JWT auth: {}", e))?;
     let mut keys = HashMap::new();
     for member in set.keys {
+        // jsonwebtoken reads a null "use" or "key_ops" as an absent member,
+        // and an absent member allows all operations. RFC 7517 defines "use"
+        // as a string and "key_ops" as an array, so a null is a bad member.
+        if ["use", "key_ops"]
+            .iter()
+            .any(|name| member.get(name).is_some_and(serde_json::Value::is_null))
+        {
+            continue;
+        }
         let Ok(jwk) = serde_json::from_value::<jsonwebtoken::jwk::Jwk>(member) else {
             continue;
         };
@@ -2265,6 +2275,8 @@ mod tests {
             r#"{"kty":"RSA","n":"AQAB","kid":"x"}"#,
             r#""not-a-key""#,
             r#"{"kid":"x"}"#,
+            // jsonwebtoken reads a null kid as no kid.
+            r#"{"kty":"oct","kid":null,"k":"c2VjcmV0"}"#,
         ] {
             let document = format!(r#"{{"keys":[{GOOD_JWK},{member}]}}"#);
             assert_eq!(jwks_kids(&document), ["good"], "{member}");
@@ -2292,6 +2304,15 @@ mod tests {
             (r#","key_ops":[]"#, false),
             (r#","key_ops":["verify, sign"]"#, false),
             (r#","use":"sig","key_ops":["encrypt"]"#, false),
+            // A null, a string, or a list with a null is not a list of
+            // operations, so the member is bad and the key is skipped.
+            (r#","key_ops":null"#, false),
+            (r#","key_ops":"verify""#, false),
+            (r#","key_ops":[null]"#, false),
+            (r#","key_ops":["verify",null]"#, false),
+            (r#","use":null"#, false),
+            (r#","use":["sig"]"#, false),
+            (r#","use":"""#, false),
         ] {
             let document = format!(
                 r#"{{"keys":[{GOOD_JWK},{{"kty":"oct","kid":"x","k":"c2VjcmV0"{extra}}}]}}"#
@@ -2347,6 +2368,10 @@ mod tests {
         ),
         (r#"{"kty":"oct","key_ops":[],"k":"c2VjcmV0"}"#, false),
         (r#"{"kty":"oct","key_ops":["other"],"k":"c2VjcmV0"}"#, false),
+        (r#"{"kty":"oct","key_ops":null,"k":"c2VjcmV0"}"#, false),
+        (r#"{"kty":"oct","key_ops":"verify","k":"c2VjcmV0"}"#, false),
+        (r#"{"kty":"oct","key_ops":[null],"k":"c2VjcmV0"}"#, false),
+        (r#"{"kty":"oct","use":null,"k":"c2VjcmV0"}"#, false),
         (
             r#"{"kty":"oct","use":"sig","key_ops":["encrypt"],"k":"c2VjcmV0"}"#,
             false,

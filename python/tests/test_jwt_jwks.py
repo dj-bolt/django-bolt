@@ -157,9 +157,10 @@ class TestJwks:
             signed_by_sig_key = make_token(KEY1_PRIV, "key-1")
             assert c.get("/enc", headers={"Authorization": f"Bearer {signed_by_sig_key}"}).status_code == 200
 
-    def test_a_key_with_key_ops_without_verify_does_not_verify_a_token(self):
-        """RFC 7517, section 4.3: a key with "key_ops": ["encrypt"] is not for signatures."""
-        encrypt_jwk = {k: v for k, v in KEY2_JWK.items() if k != "use"} | {"key_ops": ["encrypt"]}
+    @pytest.mark.parametrize("key_ops", [["encrypt"], None], ids=["encrypt", "null"])
+    def test_a_key_with_key_ops_without_verify_does_not_verify_a_token(self, key_ops):
+        """RFC 7517, section 4.3: "key_ops" without "verify", or a null "key_ops", is not for signatures."""
+        encrypt_jwk = {k: v for k, v in KEY2_JWK.items() if k != "use"} | {"key_ops": key_ops}
         api = BoltAPI()
 
         @api.get(
