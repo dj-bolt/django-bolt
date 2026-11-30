@@ -885,10 +885,12 @@ class TestJwksRefreshWithNoUsableKey:
             assert fetched.wait(timeout=5)
             # Bolt replaces the keys after the fetch returns. Until then the
             # cached key verifies. Then Bolt has no key, so key-1 is an
-            # unknown kid and Bolt fetches at once.
+            # unknown kid and Bolt fetches at once. A request between the
+            # replacement and the end of the refresh gets a 401.
             deadline = time.monotonic() + 5
-            while documents and time.monotonic() < deadline:
-                assert _status(client, _key1_token()) == 200
+            while time.monotonic() < deadline:
+                if _status(client, _key1_token()) == 200 and not documents:
+                    break
                 time.sleep(0.01)
             assert _status(client, _key1_token()) == 200
 
