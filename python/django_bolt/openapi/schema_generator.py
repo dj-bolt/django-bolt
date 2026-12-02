@@ -33,6 +33,14 @@ from ..serializers.base import Serializer
 from ..serializers.fields import FieldConfig, _FieldMarker
 from ..typing import is_msgspec_struct, is_optional, resolve_type_alias, unwrap_optional
 from ..views import _layer
+from .diagnostics import (
+    OpenAPISchemaError,
+    _find_iterator,
+    _format_path,
+    _json_safe_copy,
+    find_unsupported_value,
+    handler_label,
+)
 from .spec import (
     Example,
     OpenAPI,
@@ -55,7 +63,7 @@ if TYPE_CHECKING:
     from ..api import BoltAPI
     from .config import OpenAPIConfig
 
-__all__ = ("ComponentNameCollisionError", "OpenAPIStrictError", "SchemaGenerator")
+__all__ = ("ComponentNameCollisionError", "OpenAPISchemaError", "OpenAPIStrictError", "SchemaGenerator")
 
 
 class OpenAPIStrictError(ValueError):
@@ -358,6 +366,44 @@ def _build_union_examples(response_type: Any) -> dict[str, Example] | None:
     return examples or None
 
 
+def _checked_schema_default(
+    default: Any,
+    *,
+    handler: Any,
+    method: str,
+    path: str,
+    alias: str,
+    source: str,
+    attribute: str = "schema.default",
+) -> Any:
+    """Return a safe schema default or raise a contextual diagnostic."""
+    # Inspect before copying: _json_safe_copy materializes iterators, including
+    # ones nested inside model and form field defaults. Reject them without
+    # advancing any request-facing iterator.
+    raw_iterator = _find_iterator(default)
+    if raw_iterator is not None:
+        default_path = _format_path(raw_iterator[0])
+        attribute = attribute if default_path == "$" else f"{attribute}{default_path[1:]}"
+        raise OpenAPISchemaError(
+            f"OpenAPI generation failed for handler {handler_label(handler)}: "
+            f"{method} {path} parameter {alias!r} "
+            f"(source={source}, attribute={attribute}) "
+            "has a one-shot iterator default that cannot be safely inspected."
+        )
+    schema_default = _json_safe_copy(default)
+    unsupported = find_unsupported_value(schema_default)
+    if unsupported is not None:
+        default_path, bad_value = unsupported
+        attribute = attribute if default_path == "$" else f"{attribute}{default_path[1:]}"
+        raise OpenAPISchemaError(
+            f"OpenAPI generation failed for handler {handler_label(handler)}: "
+            f"{method} {path} parameter {alias!r} "
+            f"(source={source}, attribute={attribute}) "
+            f"has a value that JSON cannot encode: {type(bad_value).__name__} {bad_value!r}."
+        )
+    return schema_default
+
+
 class SchemaGenerator:
     """Generate OpenAPI schema from BoltAPI routes."""
 
@@ -426,7 +472,18 @@ class SchemaGenerator:
             return arms[0]
         return cls._with_default(arms[0], schema.default)
 
-    def _form_field_schema(self, annotation: Any, marker: Any, default: Any) -> Schema | Reference:
+    def _form_field_schema(
+        self,
+        annotation: Any,
+        marker: Any,
+        default: Any,
+        *,
+        handler: Any,
+        method: str,
+        path: str,
+        alias: str,
+        source: str = "form",
+    ) -> Schema | Reference:
         """The schema of one form field, with the description and the default of its marker."""
         schema = self._type_to_schema(annotation, null_arm=False)
         if isinstance(schema, Schema) and marker and marker.description:
@@ -434,6 +491,14 @@ class SchemaGenerator:
         if isinstance(schema, Schema) and marker and marker.example is not None:
             schema = replace(schema, examples=[marker.example])
         if default not in (inspect.Parameter.empty, None):
+            default = _checked_schema_default(
+                default,
+                handler=handler,
+                method=method,
+                path=path,
+                alias=alias,
+                source=source,
+            )
             schema = self._with_default(schema, default)
         return schema
 
@@ -882,7 +947,7 @@ class SchemaGenerator:
         summary, description = self._summary_and_description(handler, summary, description)
 
         # Extract parameters
-        parameters = self._extract_parameters(meta, path)
+        parameters = self._extract_parameters(meta, path, handler=handler)
         pagination_class = getattr(handler, "__pagination_class__", None)
         if pagination_class is not None:
             # A parameter of the handler with the same name stays. A query name is documented one time.
@@ -894,7 +959,7 @@ class SchemaGenerator:
             )
 
         # Extract request body
-        request_body = self._extract_request_body(meta)
+        request_body = self._extract_request_body(meta, handler=handler, method=method, path=path)
 
         # Extract responses (pass handler_id for auth error responses)
         responses = self._extract_responses(meta, handler_id, method=method, path=path)
@@ -970,7 +1035,7 @@ class SchemaGenerator:
 
         # Extract parameters (path params, query params, headers, cookies)
         # Skip body/form/file parameters as WebSocket doesn't use request body
-        parameters = self._extract_parameters(meta, path)
+        parameters = self._extract_parameters(meta, path, handler=handler)
 
         # Add required WebSocket upgrade headers as parameters
         upgrade_headers = [
@@ -1084,12 +1149,13 @@ class SchemaGenerator:
         """
         return [*meta.get("fields", []), *meta.get("dependency_fields", ())]
 
-    def _extract_parameters(self, meta: dict[str, Any], path: str) -> list[Parameter]:
+    def _extract_parameters(self, meta: dict[str, Any], path: str, *, handler: Any) -> list[Parameter]:
         """Extract OpenAPI parameters from handler metadata.
 
         Args:
             meta: Handler metadata.
             path: Route path.
+            handler: Route handler function.
 
         Returns:
             List of Parameter objects.
@@ -1142,6 +1208,22 @@ class SchemaGenerator:
                     field_name, field_schema, field_required = self._msgspec_field_schema(struct_field, field_config)
                     # Remove the null arm first, so that the array rule below sees the array of `list | None`.
                     field_schema = self._model_field_schema(self._text_value_schema(field_schema))
+                    if (
+                        isinstance(field_schema, Schema)
+                        and field_schema.default is not _DEFAULT_UNSET
+                        and field_schema.default is not None
+                    ):
+                        field_schema = replace(
+                            field_schema,
+                            default=_checked_schema_default(
+                                field_schema.default,
+                                handler=handler,
+                                method=meta.get("http_method", "UNKNOWN"),
+                                path=path,
+                                alias=field_name,
+                                source=param_in,
+                            ),
+                        )
                     if source == "header":
                         # Bolt reads the x_request_id field from the x-request-id header.
                         field_name = field_name.lower().replace("_", "-")
@@ -1168,7 +1250,15 @@ class SchemaGenerator:
                 # An empty default must stay valid for the schema, so it sets no minimum.
                 schema = replace(schema, min_items=None if _is_empty_sequence(default) else 1, max_items=1)
             if default not in (inspect.Parameter.empty, None):
-                schema = replace(schema, default=default)
+                schema_default = _checked_schema_default(
+                    default,
+                    handler=handler,
+                    method=meta.get("http_method", "UNKNOWN"),
+                    path=path,
+                    alias=alias,
+                    source=source,
+                )
+                schema = replace(schema, default=schema_default)
 
             marker = field.param
             parameter = Parameter(
@@ -1205,7 +1295,9 @@ class SchemaGenerator:
 
         return parameters
 
-    def _extract_request_body(self, meta: dict[str, Any]) -> RequestBody | None:
+    def _extract_request_body(
+        self, meta: dict[str, Any], *, handler: Any, method: str, path: str
+    ) -> RequestBody | None:
         """Extract OpenAPI RequestBody from handler metadata.
 
         Args:
@@ -1275,12 +1367,37 @@ class SchemaGenerator:
                             sub_name, sub_schema, sub_required = self._msgspec_field_schema(
                                 struct_field, field_config, register_component=False
                             )
+                            if (
+                                isinstance(sub_schema, Schema)
+                                and sub_schema.default is not _DEFAULT_UNSET
+                                and sub_schema.default is not None
+                            ):
+                                sub_schema = replace(
+                                    sub_schema,
+                                    default=_checked_schema_default(
+                                        sub_schema.default,
+                                        handler=handler,
+                                        method=method,
+                                        path=path,
+                                        alias=sub_name,
+                                        source=field.source,
+                                    ),
+                                )
                             properties[sub_name] = self._model_field_schema(self._text_value_schema(sub_schema))
                             if sub_required:
                                 required.append(sub_name)
                         continue
 
-                    field_schema = self._form_field_schema(annotation, field.param, default)
+                    field_schema = self._form_field_schema(
+                        annotation,
+                        field.param,
+                        default,
+                        handler=handler,
+                        method=method,
+                        path=path,
+                        alias=name,
+                        source=field.source,
+                    )
                     if field.source == "file":
                         field_schema = self._file_part_schema(field_schema)
                     else:
