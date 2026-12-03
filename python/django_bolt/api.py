@@ -66,6 +66,7 @@ from .error_handlers import (
     handle_exception,
     handle_exception_with_formatter,
     http_exception_handler,
+    is_async_formatter,
     is_server_exception,
     render_core_error,
 )
@@ -157,6 +158,26 @@ def _revocation_handlers(backends: list[Any]) -> tuple[tuple[Callable, bool] | N
 
 
 Response = ResponseWireV1
+
+
+def _validate_async_error_formatter_middleware(formatter_is_async: bool, middleware_specs: Sequence[Any]) -> None:
+    """Reject async formatters when a Django middleware requires a sync lane.
+
+    A sync-only Django middleware calls its get_response bridge synchronously
+    from a request-affine lane. That bridge cannot await an async error
+    formatter. Reject the known-incompatible configuration at registration;
+    the sync error-chain guard remains a fallback for dynamic awaitables.
+    """
+    if not formatter_is_async:
+        return
+    if any(
+        isinstance(spec, (DjangoMiddleware, DjangoMiddlewareStack)) and getattr(spec, "_needs_lane", False)
+        for spec in middleware_specs
+    ):
+        raise ValueError(
+            "An async error_formatter cannot be used with synchronous Django middleware that requires a request lane. "
+            "Use async-capable Django middleware or remove the async error_formatter."
+        )
 
 
 # Opcodes that let an `async def` genuinely suspend. `await` emits
@@ -660,6 +681,22 @@ class _ErrorResponseFailure(Exception):
         self.error = error
 
 
+async def _wire_error_parts_async(parts: Any) -> ResponseWireV1:
+    """Await the parts of an async formatter, then wire them into a response."""
+    return _wire_from_error_parts(*(await parts))
+
+
+def _defer_awaitable_response(response: Any) -> Any:
+    """Return an event-loop thunk when a sync dispatch produces an awaitable response."""
+    if not inspect.isawaitable(response):
+        return response
+
+    async def resolve(_request: Any) -> Any:
+        return await response
+
+    return resolve
+
+
 def _wire_from_error_parts(status: int, headers: list[tuple[str, str]], body: bytes) -> ResponseWireV1:
     """Convert error-handler parts into ResponseWireV1."""
 
@@ -764,18 +801,15 @@ class BoltAPI:
                 It formats each error response that the framework makes, from
                 Rust or from Python. ``None`` keeps the ``{"detail": ...}`` body.
                 Use ``django_bolt.error_handlers.problem_details`` for RFC 9457.
+                The callable may be sync or async. An async one awaits on the
+                event loop of the worker.
         """
         if trailing_slash not in ("strip", "append", "keep"):
             raise ValueError(f'trailing_slash must be "strip", "append" or "keep", not {trailing_slash!r}')
-        if error_formatter is not None:
-            if not callable(error_formatter):
-                raise TypeError(f"error_formatter must be callable, not {type(error_formatter).__name__}")
-            # Rust calls the formatter on an error path that cannot await.
-            if inspect.iscoroutinefunction(error_formatter) or inspect.iscoroutinefunction(
-                type(error_formatter).__call__
-            ):
-                raise TypeError("error_formatter must be a sync callable, not an async one")
+        if error_formatter is not None and not callable(error_formatter):
+            raise TypeError(f"error_formatter must be callable, not {type(error_formatter).__name__}")
         self._error_formatter = error_formatter
+        self._error_formatter_is_async = error_formatter is not None and is_async_formatter(error_formatter)
         # The settings of this API without its routes. ``_served_at`` makes an API with them.
         self._init_kwargs: dict[str, Any] = {
             "trailing_slash": trailing_slash,
@@ -821,6 +855,7 @@ class BoltAPI:
         self._has_django_wrapper_middleware = any(
             isinstance(spec, (DjangoMiddleware, DjangoMiddlewareStack)) for spec in self._middleware
         )
+        _validate_async_error_formatter_middleware(self._error_formatter_is_async, self._middleware)
 
         # Logging configuration (opt-in, setup happens at server startup)
         self._enable_logging = enable_logging
@@ -2308,6 +2343,9 @@ class BoltAPI:
             # Preserve normalized middleware layers in handler metadata for runtime execution.
             meta["_router_middleware"] = router_middleware
             meta["_route_middleware"] = route_middleware
+            _validate_async_error_formatter_middleware(
+                self._error_formatter_is_async, [*router_middleware, *route_middleware]
+            )
             meta["_has_route_python_middleware"] = any(
                 not isinstance(spec, dict) for spec in [*router_middleware, *route_middleware]
             )
@@ -2354,6 +2392,7 @@ class BoltAPI:
 
             # Sync dispatch bypass requires no awaits in the request flow.
             # Revocation handlers are awaited, so opt out when configured.
+            # An async error formatter is awaited in _dispatch, so opt out too.
             can_sync_dispatch = (
                 "_sync_executor" in meta
                 and not meta["_has_route_python_middleware"]
@@ -2361,6 +2400,7 @@ class BoltAPI:
                 and not self._has_django_middleware
                 and not self._emit_signals
                 and not revocation_handlers
+                and not self._error_formatter_is_async
                 and meta["_session_guard_check"] is None
             )
             middleware_meta["can_sync_dispatch"] = can_sync_dispatch
@@ -2368,7 +2408,10 @@ class BoltAPI:
             # flow with no real await.
             python_specs = [spec for spec in self._middleware if self._is_python_middleware_spec(spec)]
             can_lane_dispatch = (
-                not meta["is_async"]
+                # A formatter may be an ordinary def that returns an awaitable.
+                # Such a result must be awaited on the worker loop, never on a lane.
+                self._error_formatter is None
+                and not meta["is_async"]
                 and not meta["injector_is_async"]
                 and bool(python_specs)
                 and all(
@@ -2377,6 +2420,9 @@ class BoltAPI:
                 )
                 and not meta["_has_route_python_middleware"]
                 and not self._emit_signals
+                # An async error formatter awaits in _dispatch. A coroutine may
+                # not suspend on a request lane.
+                and not self._error_formatter_is_async
                 and not revocation_handlers
             )
             meta["can_lane_dispatch"] = can_lane_dispatch
@@ -3361,13 +3407,20 @@ class BoltAPI:
         return execute
 
     def _handle_http_exception(self, he: HTTPException, request: Any) -> Response:
-        """Handle HTTPException and return response."""
+        """Handle HTTPException and return response.
+
+        With an async formatter, the result is a coroutine. The caller must
+        await it, and get the response.
+        """
         try:
             # Without a formatter, go straight to the handler: handle_exception
             # first reads the Django DEBUG setting, which an HTTPException does not use.
             if self._error_formatter is None:
                 return _wire_from_error_parts(*http_exception_handler(he))
-            return _wire_from_error_parts(*handle_exception_with_formatter(self._error_formatter, he, request))
+            parts = handle_exception_with_formatter(self._error_formatter, he, request)
+            if inspect.isawaitable(parts):
+                return _wire_error_parts_async(parts)
+            return _wire_from_error_parts(*parts)
         except Exception as error:
             self._log_error_response_failure(request, error)
             raise
@@ -3388,7 +3441,19 @@ class BoltAPI:
         """
         if self._error_formatter is None:
             return None
-        return _script_prefix.sync_entry(functools.partial(render_core_error, self._error_formatter), script_prefix)
+        renderer = functools.partial(render_core_error, self._error_formatter)
+        if script_prefix is None:
+            return renderer
+
+        async def render(*args: Any, **kwargs: Any) -> Any:
+            result = renderer(*args, **kwargs)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        # The formatter body may not run until Rust awaits its result. Keep the
+        # prefix in that task, not only around creation of the coroutine.
+        return _script_prefix.async_entry(render, script_prefix)
 
     def _rust_websocket_routes(self, script_prefix: str | None = None) -> list[tuple[str, int, Callable, Any]]:
         """Return the WebSocket routes in the form of ``_core.register_websocket_routes``.
@@ -3452,7 +3517,10 @@ class BoltAPI:
             # Without a formatter, the handler reads the Django DEBUG setting.
             if self._error_formatter is None:
                 return _wire_from_error_parts(*handle_exception(e))
-            return _wire_from_error_parts(*handle_exception_with_formatter(self._error_formatter, e, request))
+            parts = handle_exception_with_formatter(self._error_formatter, e, request)
+            if inspect.isawaitable(parts):
+                return _wire_error_parts_async(parts)
+            return _wire_from_error_parts(*parts)
         except Exception as error:
             self._log_error_response_failure(request, error)
             raise
@@ -3482,7 +3550,33 @@ class BoltAPI:
         except Exception as failure:
             # Bolt logged the failure. ``_dispatch`` gives it to Rust, as for a route with no middleware.
             raise _ErrorResponseFailure(failure) from failure
+        if inspect.isawaitable(wire):
+            close = getattr(wire, "close", None)
+            if callable(close):
+                close()
+            failure = TypeError("An awaitable error formatter result requires the asynchronous Django middleware path.")
+            self._log_error_response_failure(request, failure)
+            raise _ErrorResponseFailure(failure) from failure
         return MiddlewareResponse.from_tuple(wire)
+
+    async def _chain_error_response_async(
+        self, handler: Callable, meta: dict[str, Any], error: Exception, request: Any
+    ) -> MiddlewareResponse:
+        """Return a middleware error response, awaiting an async formatter when needed."""
+        if isinstance(error, _ErrorResponseFailure):
+            raise error
+        try:
+            if isinstance(error, HTTPException):
+                wire = await self._resolve_error_response(self._handle_http_exception(error, request))
+            else:
+                if isinstance(error, LaneAffinityError):
+                    handler_id = next(key for key, value in self._handler_meta.items() if value is meta)
+                    self._describe_lane_affinity_error(error, handler, handler_id)
+                _drop_broken_connections_after_error()
+                wire = await self._resolve_error_response(self._handle_generic_exception(error, request=request))
+            return MiddlewareResponse.from_tuple(wire)
+        except Exception as failure:
+            raise _ErrorResponseFailure(failure) from failure
 
     @staticmethod
     def _is_python_middleware_spec(middleware_spec: Any) -> bool:
@@ -3667,7 +3761,8 @@ class BoltAPI:
                 if rejection is not None:
                     if isinstance(rejection, HTTPException):
                         # The error format of the API, as for an HTTPException of the handler.
-                        return MiddlewareResponse.from_tuple(self._handle_http_exception(rejection, req))
+                        response = await self._resolve_error_response(self._handle_http_exception(rejection, req))
+                        return MiddlewareResponse.from_tuple(response)
                     return rejection
                 return await self._execute_handler_as_middleware_response(handler, req, meta)
 
@@ -3716,6 +3811,7 @@ class BoltAPI:
             if cached_executor is None:
                 # Django middleware calls this for an exception of the handler.
                 meta["_chain_error_response"] = functools.partial(self._chain_error_response, handler, meta)
+                meta["_chain_error_response_async"] = functools.partial(self._chain_error_response_async, handler, meta)
                 cached_executor = self._build_route_executor(handler, meta)
                 self._route_executor_cache[key] = cached_executor
 
@@ -3891,7 +3987,7 @@ class BoltAPI:
             return await meta["_handler_executor"](handler, request)
 
         except HTTPException as he:
-            return self._handle_http_exception(he, request)
+            return await self._resolve_error_response(self._handle_http_exception(he, request))
         except _ErrorResponseFailure as failure:
             raise failure.error from None
         except Exception as e:
@@ -3900,7 +3996,7 @@ class BoltAPI:
             # A handler that ran the ORM inline on this thread may have left
             # a dead connection behind; drop it so the next request reconnects.
             _drop_broken_connections_after_error()
-            return self._handle_generic_exception(e, request=request)
+            return await self._resolve_error_response(self._handle_generic_exception(e, request=request))
         finally:
             # Auto-cleanup UploadFiles to prevent resource leaks
             # Only runs for handlers with file uploads (optimization: skip for 95%+ of requests)
@@ -3958,12 +4054,12 @@ class BoltAPI:
             return meta["_sync_executor"](handler, request)
 
         except HTTPException as he:
-            return self._handle_http_exception(he, request)
+            return _defer_awaitable_response(self._handle_http_exception(he, request))
         except Exception as e:
             # A handler that ran the ORM inline on this thread may have left
             # a dead connection behind; drop it so the next request reconnects.
             _drop_broken_connections_after_error()
-            return self._handle_generic_exception(e, request=request)
+            return _defer_awaitable_response(self._handle_generic_exception(e, request=request))
         finally:
             # A handler that ran the ORM inline on this thread holds a pooled
             # connection. An idle worker thread must not keep a pool slot.
@@ -3986,9 +4082,18 @@ class BoltAPI:
         try:
             return await serialize_queryset(result, meta)
         except HTTPException as he:
-            return self._handle_http_exception(he, request)
+            return await self._resolve_error_response(self._handle_http_exception(he, request))
         except Exception as e:
-            return self._handle_generic_exception(e, request=request)
+            return await self._resolve_error_response(self._handle_generic_exception(e, request=request))
+
+    async def _resolve_error_response(self, response: Response) -> Response:
+        """Await a response that comes from an async error formatter.
+
+        A sync formatter gives the response directly.
+        """
+        if inspect.isawaitable(response):
+            return await response
+        return response
 
     def _register_openapi_routes(self, *, middleware: list[Any] | None = None) -> None:
         """Register OpenAPI documentation routes.
@@ -4126,6 +4231,31 @@ class BoltAPI:
         route of ``app``. The other endpoints join ``mount_path`` and their own path.
         """
         child_formatter = app._error_formatter
+        if child_formatter is not None and self._error_formatter not in (None, child_formatter):
+            raise ValueError(
+                "The mounted API sets a different error_formatter. Set the same error_formatter on both APIs, or on one."
+            )
+
+        # Validate the effective formatter against every middleware layer before
+        # copying any child state. A route retains the API that owns its Python
+        # middleware, including when that API is nested under another mount.
+        candidate_formatter = child_formatter if child_formatter is not None else self._error_formatter
+        candidate_formatter_is_async = is_async_formatter(candidate_formatter)
+        # Global middleware must be checked even when neither API has routes;
+        # otherwise an empty mount can adopt an incompatible formatter.
+        _validate_async_error_formatter_middleware(candidate_formatter_is_async, self._middleware)
+        for mounted_meta in (*self._handler_meta.values(), *app._handler_meta.values()):
+            middleware_api = mounted_meta.get("_middleware_api")
+            owner_middleware = middleware_api._middleware if middleware_api is not None else ()
+            _validate_async_error_formatter_middleware(
+                candidate_formatter_is_async,
+                [
+                    *self._middleware,
+                    *owner_middleware,
+                    *mounted_meta.get("_router_middleware", ()),
+                    *mounted_meta.get("_route_middleware", ()),
+                ],
+            )
 
         # Prepare MCP definitions before mutating the parent. A mounted child
         # is removed from global discovery below, so its MCP endpoints must be
@@ -4235,9 +4365,19 @@ class BoltAPI:
         for source_lifespan in app._source_lifespans:
             if source_lifespan not in self._source_lifespans:
                 self._source_lifespans.append(source_lifespan)
-        # Last, so that a mount that raises does not change the formatter.
+        # Assign the formatter only after all compatibility checks and mount
+        # preparation have succeeded.
         if child_formatter is not None:
             self._error_formatter = child_formatter
+            self._error_formatter_is_async = candidate_formatter_is_async
+        if self._error_formatter is not None:
+            # A sync wrapper can return an awaitable even when it is not
+            # declared async. Keep every mounted route off request lanes; the
+            # ordinary sync-dispatch path defers such error results to WorkerLoop.
+            for middleware_meta in self._handler_middleware.values():
+                middleware_meta["can_lane_dispatch"] = False
+                if self._error_formatter_is_async:
+                    middleware_meta["can_sync_dispatch"] = False
 
     def _served_at(self, prefixes: Sequence[str]) -> BoltAPI:
         """Return an API that serves the routes of this API under each URLconf prefix.

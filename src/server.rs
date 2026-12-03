@@ -1110,6 +1110,9 @@ fn bind_listener(
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
 
+    // Windows has no SO_REUSEPORT. The flag reads as unused there.
+    #[cfg(target_os = "windows")]
+    let _ = use_reuse_port;
     // Only set SO_REUSEPORT when explicitly requested (multi-process mode)
     #[cfg(not(target_os = "windows"))]
     if use_reuse_port {

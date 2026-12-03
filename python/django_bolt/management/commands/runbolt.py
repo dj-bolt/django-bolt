@@ -31,10 +31,12 @@ from django_bolt.api import (
     BoltAPI,
     _routes_and_native_routes,
     _validate_asgi_mount_conflicts,
+    _validate_async_error_formatter_middleware,
     _validate_mcp_mount_conflicts,
     serve_with_lifespan,
 )
 from django_bolt.concurrency import close_connections_and_pools
+from django_bolt.error_handlers import is_async_formatter
 from django_bolt.middleware.compression import compression_setting
 from django_bolt.middleware.middleware import refuse_unread_route_config
 from django_bolt.workers import MIB, WORKER_BOOT_ERROR, WorkerSupervisor
@@ -1564,6 +1566,37 @@ class Command(BaseCommand):
                 "The APIs set different error_formatter values. Set the same error_formatter on each API, or on one."
             )
         merged._error_formatter = formatters[0] if formatters else None
+        merged._error_formatter_is_async = merged._error_formatter is not None and is_async_formatter(
+            merged._error_formatter
+        )
+        if merged._error_formatter is not None:
+            # The server uses one formatter for every merged route. Check the
+            # middleware that each route actually retains, including middleware
+            # from an API that did not declare the formatter itself.
+            _validate_async_error_formatter_middleware(
+                merged._error_formatter_is_async,
+                apis[0][1]._middleware,
+            )
+            for _, api in apis:
+                for middleware_meta in api._handler_meta.values():
+                    middleware_api = middleware_meta.get("_middleware_api") or api
+                    _validate_async_error_formatter_middleware(
+                        merged._error_formatter_is_async,
+                        [
+                            *middleware_api._middleware,
+                            *middleware_meta.get("_router_middleware", ()),
+                            *middleware_meta.get("_route_middleware", ()),
+                        ],
+                    )
+
+            # A formatter can return an awaitable even when it is a regular
+            # def. Such a result must leave the request lane before it awaits.
+            # Only a declared async formatter also disables sync dispatch;
+            # sync wrappers use the deferred WorkerLoop response path.
+            for middleware_meta in merged._handler_middleware.values():
+                middleware_meta["can_lane_dispatch"] = False
+                if merged._error_formatter_is_async:
+                    middleware_meta["can_sync_dispatch"] = False
 
         # A request that matches no route belongs to no API. It gets the route
         # of the first API: its middleware and its access-log filter, as the

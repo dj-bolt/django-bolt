@@ -722,7 +722,7 @@ async def _answer_exception(request: Request, exception: Exception) -> HttpRespo
                     response = await hook(django_request, exception)
                 if response is not None:
                     return _render_view_response(response)
-    return _to_django_response(_error_response(request, exception))
+    return _to_django_response(await _error_response_async(request, exception))
 
 
 def _error_response(request: Request, exception: Exception) -> MiddlewareResponse:
@@ -733,6 +733,11 @@ def _error_response(request: Request, exception: Exception) -> MiddlewareRespons
     session or to add a header. This call does not suspend, so it stays on a lane.
     """
     return request.state["_route_meta"]["_chain_error_response"](exception, request)
+
+
+async def _error_response_async(request: Request, exception: Exception) -> MiddlewareResponse:
+    """Return the API error response through its await-aware middleware chain."""
+    return await request.state["_route_meta"]["_chain_error_response_async"](exception, request)
 
 
 def _view_callback(request: Request) -> Callable | None:

@@ -222,6 +222,10 @@ fn run_command(
     tx: &tokio::sync::mpsc::UnboundedSender<WorkerLoopCommand>,
     command: WorkerLoopCommand,
 ) {
+    // The after-callback of a ready handle uses `tx` on Unix. No ready handle
+    // runs on Windows, so the read of `tx` is only on Unix.
+    #[cfg(not(unix))]
+    let _ = tx;
     match command {
         WorkerLoopCommand::Soon(handle) => {
             run_handle(py, loop_obj, &handle);

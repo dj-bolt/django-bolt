@@ -13,6 +13,8 @@ use ahash::AHashMap;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use bolt_core::error::ErrorInfo;
@@ -27,13 +29,26 @@ use crate::handler::SKIP_CORS_HEADER_NAME;
 /// The same limit as `extract_headers`.
 const MAX_HEADERS: usize = 100;
 
+/// What the Python renderer made of an error.
+///
+/// `Default` is no formatter result: Python returned None, or the formatter
+/// failed, and the default response goes out. `Ready` is a formatter result
+/// that came back at once. `Awaited` is the future of an async formatter.
+/// The GIL is dropped before this worker awaits it, so the event loop of the
+/// worker can run the formatter.
+enum Rendered {
+    Default,
+    Ready(HttpResponse),
+    Awaited(Pin<Box<dyn Future<Output = PyResult<Py<PyAny>>> + Send>>),
+}
+
 /// The response of the formatter for a framework error, or `response` itself.
 ///
 /// The formatter does not get `response` when it has no `ErrorInfo`. When the
 /// formatter fails, Python logs the failure and the default response goes out.
 #[cold]
 #[inline(never)]
-pub fn format_error_response(
+pub async fn format_error_response(
     mut response: HttpResponse,
     req: &HttpRequest,
     state: &Arc<AppState>,
@@ -44,7 +59,9 @@ pub fn format_error_response(
     let Some(info) = response.extensions_mut().remove::<ErrorInfo>() else {
         return response;
     };
-    let formatted = Python::attach(|py| -> PyResult<Option<HttpResponse>> {
+    // One GIL block: build the request, call the renderer, and check the
+    // result for an awaitable. The GIL drops after the block, before the await.
+    let rendered = Python::attach(|py| -> PyResult<Rendered> {
         let request = Py::new(py, error_request(py, req, state)?)?;
         // The skip-CORS marker is internal. The CORS middleware also finds the skip from the route.
         let headers: Vec<(&str, &str)> = response
@@ -94,24 +111,36 @@ pub fn format_error_response(
                 ),
             )?,
         };
+        // The Python renderer catches the errors of the formatter. None is the
+        // default response. An awaitable is an async formatter: this worker
+        // awaits its future on the event loop of the worker.
         if result.is_none(py) {
-            return Ok(None);
+            return Ok(Rendered::Default);
         }
-        let (status, headers, body): (u16, Vec<(String, String)>, Vec<u8>) = result.extract(py)?;
-        // Python checks the result. A wrong one here sends the default response.
-        let status = StatusCode::from_u16(status)
-            .ok()
-            .filter(|status| status.is_client_error() || status.is_server_error())
-            .ok_or_else(|| PyValueError::new_err(format!("status {status} is not an error")))?;
-        let mut builder = HttpResponse::build(status);
-        for (name, value) in headers {
-            let name =
-                HeaderName::try_from(name).map_err(|err| PyValueError::new_err(err.to_string()))?;
-            let value = HeaderValue::try_from(value)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?;
-            builder.append_header((name, value));
+        if result.bind(py).hasattr("__await__")? {
+            let locals = bolt_loop::worker_task_locals(py)?;
+            let future =
+                pyo3_async_runtimes::into_future_with_locals(&locals, result.bind(py).clone())?;
+            return Ok(Rendered::Awaited(Box::pin(future)));
         }
-        Ok(Some(builder.body(body)))
+        match formatted_response(py, result.bind(py)) {
+            Ok(Some(formatted)) => Ok(Rendered::Ready(formatted)),
+            Ok(None) => Ok(Rendered::Default),
+            Err(err) => Err(err),
+        }
+    });
+    let result = match rendered {
+        Ok(Rendered::Default) => return response,
+        Ok(Rendered::Ready(formatted)) => return formatted,
+        Ok(Rendered::Awaited(future)) => {
+            // No GIL here. The pump of the worker event loop runs the formatter.
+            future.await
+        }
+        Err(err) => Err(err),
+    };
+    let formatted = Python::attach(|py| match result {
+        Ok(value) => formatted_response(py, value.bind(py)),
+        Err(err) => Err(err),
     });
     match formatted {
         Ok(Some(formatted)) => formatted,
@@ -123,6 +152,32 @@ pub fn format_error_response(
             response
         }
     }
+}
+
+/// Build an `HttpResponse` from the parts of a formatter result.
+///
+/// Python checks the result. A wrong one here sends the default response.
+fn formatted_response(
+    _py: Python<'_>,
+    result: &Bound<'_, PyAny>,
+) -> PyResult<Option<HttpResponse>> {
+    if result.is_none() {
+        return Ok(None);
+    }
+    let (status, headers, body): (u16, Vec<(String, String)>, Vec<u8>) = result.extract()?;
+    let status = StatusCode::from_u16(status)
+        .ok()
+        .filter(|status| status.is_client_error() || status.is_server_error())
+        .ok_or_else(|| PyValueError::new_err(format!("status {status} is not an error")))?;
+    let mut builder = HttpResponse::build(status);
+    for (name, value) in headers {
+        let name =
+            HeaderName::try_from(name).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        let value =
+            HeaderValue::try_from(value).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        builder.append_header((name, value));
+    }
+    Ok(Some(builder.body(body)))
 }
 
 fn json_bytes<'py>(

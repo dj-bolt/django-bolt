@@ -13,8 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WORKER_STOP_TIMEOUT_RELOAD: Duration = Duration::from_millis(100);
 const WORKER_STOP_TIMEOUT_SHUTDOWN: Duration = Duration::from_millis(1200);
+// Unix uses the poll interval in `wait_for_child_exit`. The tests keep it too.
+#[cfg_attr(not(unix), allow(dead_code))]
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
 /// Minimal ANSI painter for supervisor log lines; no-op when stderr is not a
 /// terminal, `NO_COLOR` is set, or `TERM=dumb` (matching the Python banner).
 struct Paint {
@@ -276,6 +277,8 @@ fn spawn_worker(command: &[String], reload_count: u64) -> PyResult<Child> {
     })
 }
 
+// Unix calls this from `stop_worker`. The tests keep it on every platform.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn wait_for_child_exit(
     child: &mut Child,
     timeout: Duration,
@@ -310,6 +313,9 @@ fn stop_worker(worker: &mut Option<Child>, timeout: Duration) -> PyResult<()> {
     let Some(child) = worker.as_mut() else {
         return Ok(());
     };
+    // Unix waits `timeout` before it sends SIGKILL. Windows kills at once.
+    #[cfg(not(unix))]
+    let _ = timeout;
 
     #[cfg(unix)]
     {

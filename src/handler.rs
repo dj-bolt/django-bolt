@@ -804,7 +804,8 @@ pub async fn handle_request<const ACCESS_LOG: bool>(
     let mut access_log_route = None;
     let mut response = route_request(req, payload, state, &mut access_log_route).await;
     if kept_state.error_renderer.is_some() && response.status().as_u16() >= 400 {
-        response = crate::error_formatter::format_error_response(response, &kept_req, &kept_state);
+        response =
+            crate::error_formatter::format_error_response(response, &kept_req, &kept_state).await;
     }
     if let Some(start) = access_log_start
         && let Some(handler_id) = access_log_route
@@ -940,13 +941,13 @@ impl RustAnswer {
         clippy::result_large_err,
         reason = "the error is the response to send; the path is cold"
     )]
-    fn read(
+    async fn read(
         answer: HttpResponse,
         req: &HttpRequest,
         state: &Arc<AppState>,
     ) -> Result<Self, HttpResponse> {
         let answer = if state.error_renderer.is_some() {
-            crate::error_formatter::format_error_response(answer, req, state)
+            crate::error_formatter::format_error_response(answer, req, state).await
         } else {
             answer
         };
@@ -1571,7 +1572,7 @@ async fn route_request(
 
     // The middleware gets the answer in the form that the client would get.
     let rust_answer = match rust_answer {
-        Some(answer) => match RustAnswer::read(answer, &req, &state) {
+        Some(answer) => match RustAnswer::read(answer, &req, &state).await {
             Ok(answer) => Some(answer),
             Err(response) => return response,
         },
