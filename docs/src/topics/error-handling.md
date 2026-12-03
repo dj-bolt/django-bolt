@@ -321,7 +321,7 @@ api = BoltAPI(error_formatter=format_error)
 
 Rules for a formatter:
 
-- It must be a sync function. An `async` function raises `TypeError`.
+- It can be a sync function or an `async` function. An async formatter awaits on the event loop of the worker. On Unix, it can use the network, for example `httpx.AsyncClient`. On Windows, the worker loop does not watch file descriptors, so network awaits do not complete. Keep each formatter fast. A flood of errors competes for the GIL with the other requests.
 - It must return a status from 400 to 599. It cannot set cookies.
 - Bolt adds `error.headers` to the response. A header that the response sets wins.
 - When the formatter raises or returns a bad response, Bolt logs the problem and sends the default response.

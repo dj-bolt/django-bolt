@@ -637,6 +637,7 @@ mod tests {
         assert_eq!(header_of(&missing, "cache-control"), None);
     }
 
+    #[cfg(unix)]
     fn finder_root(location: &Path) -> FinderRoot {
         FinderRoot {
             location: location.to_path_buf(),

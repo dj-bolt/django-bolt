@@ -17,6 +17,8 @@ python/django_bolt/_core.cpython-*.so
 plan.md
 python/django_bolt/_core.abi3.so
 python/django_bolt/_core.pyd
+# Windows debug symbols of the extension module (maturin build)
+python/django_bolt/*.pdb
 .vscode/
 # Lock files (not used in this project)
 poetry.lock

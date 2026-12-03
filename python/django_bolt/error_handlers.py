@@ -6,10 +6,12 @@ structured HTTP error responses.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import logging
 import re
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from http import HTTPStatus
 from typing import Any
 
@@ -470,6 +472,28 @@ class BoltError(msgspec.Struct, frozen=True, kw_only=True):
 
 ErrorFormatter = Callable[[BoltError, Any], Any]
 
+# The result of a formatter pipeline step: the response parts, None for the
+# default response, or a coroutine that yields one of those.
+ErrorFormatResult = tuple[int, list[tuple[str, str]], bytes] | None
+
+
+def is_async_formatter(formatter: ErrorFormatter) -> bool:
+    """Check whether a formatter is an async callable.
+
+    A ``functools.partial`` of an async callable is async. So is an object
+    whose ``__call__`` is an async function.
+    """
+    target: Any = formatter
+    while isinstance(target, functools.partial):
+        target = target.func
+    if inspect.iscoroutinefunction(target):
+        return True
+    try:
+        call = type(target).__call__
+    except AttributeError:
+        return False
+    return inspect.iscoroutinefunction(call)
+
 
 class _ErrorSchema(msgspec.Struct, frozen=True):
     """The error body of a formatter, as the OpenAPI schema shows it."""
@@ -654,21 +678,57 @@ def _check_header(name: Any, value: Any) -> None:
         raise TypeError(f"error_formatter returned a value that is not valid for the header {name!r}: {value!r}")
 
 
-def render_error(
-    formatter: ErrorFormatter, error: BoltError, request: Any
-) -> tuple[int, list[tuple[str, str]], bytes] | None:
-    """Call the formatter and convert its result to (status, headers, body).
+def _format_formatter_result(result: Any, error: BoltError) -> ErrorFormatResult:
+    """Convert a formatter result to (status, headers, body), and log a failure.
 
-    A formatter that fails is logged, and the result is None. Then the caller
-    sends the default error response.
+    None means the formatter failed. Then the caller sends the default error
+    response.
     """
     try:
-        return _response_parts(formatter(error, request), error)
+        return _response_parts(result, error)
     except Exception:
         logger.exception(
             "error_formatter failed for a %d %s error. Bolt sends the default response.", error.status, error.kind
         )
         return None
+
+
+async def _format_formatter_result_async(result: Any, error: BoltError) -> ErrorFormatResult:
+    """Await an async formatter, then convert and log its result.
+
+    None means the formatter failed. Then the caller sends the default error
+    response.
+    """
+    try:
+        parts = await result
+    except Exception:
+        logger.exception(
+            "error_formatter failed for a %d %s error. Bolt sends the default response.", error.status, error.kind
+        )
+        return None
+    return _format_formatter_result(parts, error)
+
+
+def render_error(
+    formatter: ErrorFormatter, error: BoltError, request: Any
+) -> ErrorFormatResult | Coroutine[Any, Any, ErrorFormatResult]:
+    """Call the formatter and convert its result to (status, headers, body).
+
+    A formatter that fails is logged, and the result is None. Then the caller
+    sends the default error response. An async formatter returns a coroutine
+    that yields the same result. The caller must await it on the event loop
+    of the worker.
+    """
+    try:
+        result = formatter(error, request)
+    except Exception:
+        logger.exception(
+            "error_formatter failed for a %d %s error. Bolt sends the default response.", error.status, error.kind
+        )
+        return None
+    if inspect.isawaitable(result):
+        return _format_formatter_result_async(result, error)
+    return _format_formatter_result(result, error)
 
 
 def _log_formatted_error(error: BoltError) -> None:
@@ -698,21 +758,42 @@ def handle_exception_with_formatter(
     formatter: ErrorFormatter | None,
     exc: Exception,
     request: Any,
-) -> tuple[int, list[tuple[str, str]], bytes]:
+) -> ErrorFormatResult | Coroutine[Any, Any, ErrorFormatResult]:
     """Handle an exception with the formatter, or with ``handle_exception`` when there is none.
 
     An HTTPException with a typed body skips the formatter. The handler chose that body.
     An HTTPException with a status below 400, such as a redirect, also skips it.
     That response is not an error.
+    With an async formatter, the result is a coroutine. The caller must await
+    it on the event loop of the worker.
     """
     if isinstance(exc, HTTPException) and _skips_formatter(exc):
         return http_exception_handler(exc)
     if formatter is not None:
         error = bolt_error_from_exception(exc)
         parts = render_error(formatter, error, request)
+        if inspect.isawaitable(parts):
+            return _handle_exception_after_await(parts, error, exc, request)
         if parts is not None:
             _log_formatted_error(error)
             return parts
+    return handle_exception(exc, debug=None, request=request)
+
+
+async def _handle_exception_after_await(
+    parts: Any,
+    error: BoltError,
+    exc: Exception,
+    request: Any,
+) -> ErrorFormatResult:
+    """Finish the formatted result of an async formatter.
+
+    When the formatter fails, fall back to ``handle_exception``.
+    """
+    parts = await parts
+    if parts is not None:
+        _log_formatted_error(error)
+        return parts
     return handle_exception(exc, debug=None, request=request)
 
 
@@ -727,7 +808,7 @@ def render_core_error(
     request: Any,
     exception: BaseException | None,
     reason: str | None,
-) -> tuple[int, list[tuple[str, str]], bytes] | None:
+) -> ErrorFormatResult | Coroutine[Any, Any, ErrorFormatResult]:
     """Format an error response of the Rust core. Rust calls this only on an error.
 
     ``exception`` is set when a Python exception reached Rust. Then the error
@@ -735,6 +816,8 @@ def render_core_error(
     the cause of a Rust 500 for the log. The formatter does not get it. The
     result is None when the formatter fails, or for an HTTPException with a
     typed body or a status below 400. Then Rust sends its default response.
+    With an async formatter, the result is a coroutine that yields that result.
+    Rust awaits it on the event loop of the worker.
     """
     if exception is not None:
         if isinstance(exception, HTTPException) and _skips_formatter(exception):
@@ -750,9 +833,21 @@ def render_core_error(
             extra=_json.decode(extra_json) if extra_json is not None else None,
         )
     parts = render_error(formatter, error, request)
+    if inspect.isawaitable(parts):
+        return _log_reason_after_await(parts, error, reason)
+    return _log_reason(parts, error, reason)
+
+
+def _log_reason(parts: ErrorFormatResult, error: BoltError, reason: str | None) -> ErrorFormatResult:
+    """Log the server error of the formatted parts, and the reason of a Rust 500."""
     if parts is not None:
         _log_formatted_error(error)
         if reason is not None:
             # The default body told the reason, and the formatter replaced it.
             logger.error("Internal Server Error: %s", reason)
     return parts
+
+
+async def _log_reason_after_await(parts: Any, error: BoltError, reason: str | None) -> ErrorFormatResult:
+    """Finish the formatted result of an async formatter, and log it."""
+    return _log_reason(await parts, error, reason)
