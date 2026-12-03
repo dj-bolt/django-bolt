@@ -351,6 +351,8 @@ async def get_article(article_id: int) -> dict:
 A route with no `name` gets the name of its handler function, for example `"get_article"`.
 Two routes with the same explicit name and different paths raise `ImproperlyConfigured`.
 
+`Router.view()` and `Router.viewset()` also accept class-view registration options. See [Routers](class-based-views.md#routers).
+
 Put the API in your URLconf to give Django the names. Use one of the two forms below.
 
 ## Mount an API in the URLconf
