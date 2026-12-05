@@ -826,6 +826,25 @@ pub async fn handle_request<const ACCESS_LOG: bool>(
     response
 }
 
+/// Write the access-log line of a request that the entry middleware
+/// (`normalize.rs`) refused. The line goes to the logger of the no-route
+/// route, as the line of a 404.
+#[cold]
+pub(crate) fn log_refused_request(state: &AppState, req: &HttpRequest, status: u16) {
+    if state.access_loggers.is_empty() {
+        return;
+    }
+    if let Some(no_route) = state.router.no_route() {
+        write_access_log(
+            state,
+            req,
+            status,
+            std::time::Instant::now(),
+            no_route.handler_id,
+        );
+    }
+}
+
 /// The level bit and the logger method for the access-log line of `status`.
 /// The bits are those of `AccessLogger::levels`.
 #[inline]
