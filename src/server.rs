@@ -1327,7 +1327,10 @@ fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
                 Some(Err(err)) => Some((Err(err), (stream, 0))),
                 None => Some((Err(PayloadError::Incomplete(None)), (stream, 0))),
             }
-        });
+        })
+        // A reader can poll the body again after its end, as the multipart
+        // reader does. `unfold` panics on that poll, and `fuse` gives the end again.
+        .fuse();
     let mut payload: actix_web::dev::Payload = actix_web::dev::Payload::Stream {
         payload: Box::pin(body),
     };
