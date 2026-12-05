@@ -67,3 +67,21 @@ def test_access_log_has_a_line_for_each_response_of_a_route(make_server_project)
         "WARNING POST /open 405",
         "WARNING GET /no-route 404",
     ]
+
+
+@pytest.mark.server_integration
+def test_access_log_has_a_line_for_a_request_that_the_entry_checks_refuse(make_server_project):
+    """The entry middleware answers before the handler of the access log runs."""
+    project = make_server_project(
+        api_module=app_module("access_log_rejections"),
+        settings_extra=access_log_settings() + "\nBOLT_MAX_HEADER_SIZE = 100\n",
+    )
+    with project.start(startup_path="/health") as server:
+        assert server.request("GET", "/open", headers={"host": "user@evil.example"}).status_code == 400
+        assert server.request("GET", "/no-route", headers={"x-big": "a" * 101}).status_code == 431
+    lines = [line.rsplit(" ", 1)[0] for line in project.path("access.log").read_text().splitlines()]
+
+    assert [line for line in lines if "/health" not in line] == [
+        "WARNING GET /open 400",
+        "WARNING GET /no-route 431",
+    ]

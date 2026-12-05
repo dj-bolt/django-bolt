@@ -834,7 +834,7 @@ fn rejected_handshake_head(
     max_header_size: Option<usize>,
 ) -> PyResult<Option<u16>> {
     use actix_web::http::header::{HeaderMap, HeaderName};
-    use actix_web::http::{Method, Uri};
+    use actix_web::http::{Method, Uri, Version};
 
     let target_len = path.len() + query_string.map_or(0, |query| query.len() + 1);
     if exceeds_server_head_limits("GET", target_len, headers) {
@@ -857,9 +857,14 @@ fn rejected_handshake_head(
         let value = HeaderValue::from_str(value).map_err(|error| invalid(&error))?;
         head.append(name, value);
     }
-    if let Some(response) =
-        crate::normalize::check_request_head(&Method::GET, &uri, &head, max_header_size)
-    {
+    // A WebSocket handshake is an HTTP/1.1 request.
+    if let Some(response) = crate::normalize::check_request_head(
+        Version::HTTP_11,
+        &Method::GET,
+        &uri,
+        &head,
+        max_header_size,
+    ) {
         return Ok(Some(response.status().as_u16()));
     }
     if uri.authority().is_some() {
