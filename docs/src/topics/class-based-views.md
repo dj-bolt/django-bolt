@@ -395,6 +395,7 @@ Nested routers add their prefixes once.
 
 `@action` works with `@router.viewset()`.
 `@router.view()` rejects `@action`, as `@api.view()` does.
+`api.include_router()` makes the routes of the class and raises this error.
 Use a `ViewSet` for custom actions.
 
 ## See also
