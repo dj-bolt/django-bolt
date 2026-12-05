@@ -7,6 +7,7 @@
 //! document from a request, and rejects the document when it is too deep.
 
 use memchr::{memchr2, memchr2_iter};
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
@@ -62,7 +63,9 @@ pub fn depth_exceeded_at(data: &[u8], max_depth: usize) -> Option<usize> {
 
 /// Return the byte offset where the JSON document `data` goes deeper than `max_depth` levels.
 ///
-/// `data` is `bytes` or `str`. Return `None` when the document is not too deep.
+/// `data` is `bytes`, `str`, or an object with the buffer protocol, such as `bytearray`
+/// and `memoryview`. These are the types that msgspec decodes.
+/// Return `None` when the document is not too deep.
 #[pyfunction]
 pub fn json_depth_error(data: &Bound<'_, PyAny>, max_depth: usize) -> PyResult<Option<usize>> {
     if let Ok(bytes) = data.cast::<PyBytes>() {
@@ -71,10 +74,14 @@ pub fn json_depth_error(data: &Bound<'_, PyAny>, max_depth: usize) -> PyResult<O
     if let Ok(text) = data.cast::<PyString>() {
         return Ok(depth_exceeded_at(text.to_str()?.as_bytes(), max_depth));
     }
-    Err(PyTypeError::new_err(format!(
-        "a JSON document must be bytes or str, not {}",
-        data.get_type().name()?
-    )))
+    // Python code can change the bytes of a buffer, so the scan reads a copy.
+    let Ok(buffer) = PyBuffer::<u8>::get(data) else {
+        return Err(PyTypeError::new_err(format!(
+            "a JSON document must be bytes, str or a bytes-like object, not {}",
+            data.get_type().name()?
+        )));
+    };
+    Ok(depth_exceeded_at(&buffer.to_vec(data.py())?, max_depth))
 }
 
 #[cfg(test)]
