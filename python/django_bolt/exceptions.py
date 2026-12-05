@@ -3,6 +3,8 @@ from collections.abc import Sequence
 from http import HTTPStatus
 from typing import Any
 
+from ._json import invalid_utf8_error
+
 
 class BoltException(Exception):
     """Base exception class for all Django-Bolt exceptions."""
@@ -348,13 +350,18 @@ class ResponseFileNotAllowed(PermissionError):
 def parse_msgspec_decode_error(error: Exception, body_bytes: bytes) -> dict[str, Any]:
     """Parse msgspec.DecodeError to extract line/column information.
 
+    msgspec raises UnicodeDecodeError for invalid UTF-8 in a string that it
+    decodes. That error also gives a ``json_invalid`` error.
+
     Args:
-        error: The msgspec.DecodeError exception
+        error: The msgspec.DecodeError or UnicodeDecodeError exception
         body_bytes: The JSON bytes that failed to parse
 
     Returns:
         Dict with error details including line/column information
     """
+    if isinstance(error, UnicodeDecodeError):
+        error = invalid_utf8_error(body_bytes)
     error_msg = str(error)
 
     # Try to extract byte position from error message

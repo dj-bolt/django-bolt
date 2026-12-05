@@ -20,7 +20,7 @@ import types
 import unicodedata
 import uuid
 from http.cookies import SimpleCookie
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import quote
 
 import httpx
@@ -40,8 +40,9 @@ from django_bolt import BoltAPI
 from django_bolt._urlconf import join_mount_path, urlconf_mounts
 from django_bolt.auth import JWTAuthentication
 from django_bolt.auth.revocation import DjangoCacheRevocation, DjangoORMRevocation
-from django_bolt.param_functions import Cookie, Form, Query
+from django_bolt.param_functions import Body, Cookie, Form, Query
 from django_bolt.responses import JSON, FileResponse
+from django_bolt.serializers import Serializer, field_validator
 from django_bolt.testing import TestClient
 
 from . import jwt_parity
@@ -221,6 +222,52 @@ async def set_cookie_attributes(spec: CookieSpec):
     )
 
 
+class AnyData(msgspec.Struct):
+    data: Any
+
+
+class BeforeData(Serializer):
+    data: Any
+
+    @field_validator("data", mode="before")
+    @classmethod
+    def keep(cls, value):
+        return value
+
+
+@api.post("/json/any")
+def json_any(value: Annotated[Any, Body()]):
+    return {"ok": True}
+
+
+@api.post("/json/dict")
+def json_dict(value: dict):
+    return {"ok": True}
+
+
+@api.post("/json/struct")
+def json_struct(value: AnyData):
+    return {"ok": True}
+
+
+@api.post("/json/embed")
+def json_embed(data: Annotated[Any, Body(embed=True)]):
+    return {"ok": True}
+
+
+@api.post("/json/before")
+def json_before(value: BeforeData):
+    return {"ok": True}
+
+
+@api.post("/json/async")
+async def json_async(value: Annotated[Any, Body()]):
+    return {"ok": True}
+
+
+JSON_BODY_PATHS = ["/json/any", "/json/dict", "/json/struct", "/json/embed", "/json/before", "/json/async"]
+
+
 TYPED_PATHS = ["/int", "/float", "/bool", "/uuid", "/decimal", "/date", "/datetime", "/time"]
 
 
@@ -365,6 +412,43 @@ def test_a_multipart_field_of_any_bytes_matches_django(client, name, value):
     else:
         assert response.status_code == 200, response.text
         assert response.json() == django_post
+
+
+# Pieces of a JSON body: the syntax, the key of each route, and UTF-8 that is
+# valid, overlong, a surrogate, truncated or a lone continuation byte.
+JSON_BODY_PIECES = [
+    *(piece.encode() for piece in ['{"data":', "{", "}", "[", "]", '"', ":", ",", "1", "1e400", "null", "\\"]),
+    b"\xc3\xa9",
+    b"\xc0\xaf",
+    b"\xed\xa0\x80",
+    b"\xe2\x82",
+    b"\x80",
+    b"\xff",
+]
+json_bodies = st.lists(
+    st.one_of(st.sampled_from(JSON_BODY_PIECES), st.binary(min_size=1, max_size=4)), max_size=30
+).map(b"".join)
+
+
+def _is_utf8(body: bytes) -> bool:
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+@example(path="/json/any", body=b'{"data":"a\xffb"}')
+@example(path="/json/struct", body=b'{"data":{"\xed\xa0\x80":1}}')
+@example(path="/json/embed", body=b'{"data":"\xe2\x82"}')
+@given(path=st.sampled_from(JSON_BODY_PATHS), body=json_bodies)
+def test_a_json_body_of_any_bytes_answers_200_or_422(client, path, body):
+    response = client.post(path, content=body, headers={"content-type": "application/json"})
+    assert response.status_code in (200, 422), response.text
+    if path == "/json/any" and not _is_utf8(body):
+        # The route reads each byte of the body up to the first error, and RFC 8259 requires UTF-8.
+        # A number out of range before the invalid byte gives a validation error, also a 422.
+        assert response.status_code == 422
 
 
 # httpx removes the dot segments "." and "..", as a browser does.

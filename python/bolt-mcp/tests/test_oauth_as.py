@@ -198,6 +198,18 @@ def test_registration_rejects_json_nested_too_deeply():
     assert r.json()["error"] == "invalid_client_metadata"
 
 
+@pytest.mark.parametrize(
+    "body",
+    [b'{"redirect_uris": ["https://client.example.com/callback"], "client_name": "a\xffb"}', b'{"\xff": 1}'],
+)
+def test_registration_rejects_json_with_invalid_utf8(body):
+    api, _, _ = _build()
+    with TestClient(api, raise_server_exceptions=False) as client:
+        r = client.post("/oauth/register", content=body, headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"] == "invalid_client_metadata"
+
+
 # ── authorize ─────────────────────────────────────────────────────────────────--
 def test_authorize_without_session_shows_login():
     api, _, _ = _build()
