@@ -167,7 +167,7 @@ Bolt buffers the response body. Bolt sends no body for `HEAD`, 204, 205 and 304.
 Bolt does these steps:
 
 - Matches the route as it matches a Python route. The trailing slash rule, the API `prefix`, the mount path and the automatic `OPTIONS` response are the same.
-- Applies `BOLT_MAX_HEADER_SIZE` and the limit of 100 headers. A bad request gets `400`.
+- Applies `BOLT_MAX_HEADER_SIZE` when you set it. A longer header value gets `431`.
 - Reads the full body. A body larger than `BOLT_MAX_UPLOAD_SIZE` gets `413`.
 - Finds the client address and the scheme with `BOLT_TRUSTED_PROXIES`.
 - Applies the global CORS settings and compression.

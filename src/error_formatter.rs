@@ -24,9 +24,6 @@ use bolt_core::type_coercion::string_map_to_py_dict;
 
 use crate::handler::SKIP_CORS_HEADER_NAME;
 
-/// The same limit as `extract_headers`.
-const MAX_HEADERS: usize = 100;
-
 /// The response of the formatter for a framework error, or `response` itself.
 ///
 /// The formatter does not get `response` when it has no `ErrorInfo`. When the
@@ -140,13 +137,11 @@ fn json_bytes<'py>(
 /// The request for the formatter: method, path, query string and headers.
 ///
 /// The Rust core can reject a request before the request object exists, so
-/// this builds one. Headers over the size limit are left out.
+/// this builds one.
 fn error_request(py: Python<'_>, req: &HttpRequest, state: &AppState) -> PyResult<PyRequest> {
     let mut headers: AHashMap<String, String> = AHashMap::with_capacity(16);
-    for (name, value) in req.headers().iter().take(MAX_HEADERS) {
-        if let Ok(value) = value.to_str()
-            && value.len() <= state.max_header_size
-        {
+    for (name, value) in req.headers().iter() {
+        if let Ok(value) = value.to_str() {
             insert_header_line(&mut headers, name.as_str(), value);
         }
     }

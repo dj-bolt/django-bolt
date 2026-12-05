@@ -416,6 +416,7 @@ _KIND_BY_STATUS: dict[int, str] = {
     410: "gone",
     413: "payload_too_large",
     422: "validation",
+    431: "header_too_large",
     429: "rate_limited",
     500: "internal_error",
     501: "not_implemented",

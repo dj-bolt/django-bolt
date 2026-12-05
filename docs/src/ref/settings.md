@@ -73,10 +73,21 @@ Bolt reads it when it registers each route.
 
 ### BOLT_MAX_HEADER_SIZE
 
-Default: `8192`. Type: `int`, 0 or more.
+Default: not set. Type: `int`, 0 or more.
 
-The longest header value in bytes that a route reads. A longer value gets `400` with `{"detail":"Header value too large (max 8192 bytes)"}`.
-A request with more than 100 headers also gets `400`.
+The longest header value in bytes.
+Without the setting, Bolt checks no header size. The limits of actix-http apply: at most 96 headers and a request head of 128 KiB.
+A larger request head gets `431` with no body, and the server closes the connection.
+
+With the setting, Bolt checks each header value before routing, without the GIL.
+The check applies to each request: routes, ASGI mounts, WebSocket handshakes, static and media files, and paths with no route.
+A longer value gets `431` with `{"detail":"Header value too large (max 8192 bytes)"}`. The connection stays open.
+The length is in bytes, also for a value that is not ASCII.
+A value above the limits of actix-http has no effect.
+
+`DJANGO_BOLT_MAX_PARAM_LENGTH` also applies to each header and cookie that a handler declares as a parameter. A longer value gets `422`.
+It does not apply to another header, also when the handler reads it from `request.headers`. The headers of an authentication backend, such as `Authorization`, are not parameters either.
+`BOLT_MAX_HEADER_SIZE` and the limits of actix-http guard those headers.
 
 ### DJANGO_BOLT_MAX_PARAM_LENGTH
 
@@ -373,7 +384,7 @@ See [Async ORM](../topics/async-orm.md) and [Middleware](../topics/middleware.md
 
 | Variable | Type | Default | Effect |
 | --- | --- | --- | --- |
-| `DJANGO_BOLT_MAX_PARAM_LENGTH` | int, 1 to 1048576 | `8192` | Longest value in bytes of a path, query or form parameter. A longer value gets `422`. For a query or form value, the limit counts the bytes that the client sent: a query or URL-encoded value after the percent-decoding, a multipart value as it is. For a path value, the limit counts the bytes of the text. The text that the handler gets can have more bytes when the value is not UTF-8. Each bad byte becomes U+FFFD, which has three bytes, so the text can have up to three times the limit. In a URL-encoded body that is not UTF-8, a raw byte that is not ASCII becomes a Latin-1 character of two bytes. For example, a limit of `17` accepts 17 bytes `%FF` and gives a text of 51 bytes. |
+| `DJANGO_BOLT_MAX_PARAM_LENGTH` | int, 1 to 1048576 | `8192` | Longest value in bytes of a path, query or form parameter, and of a header or cookie that the handler declares with `Header()` or `Cookie()`, also in a parameter model. A longer value gets `422`. Each path and query value counts, also one that the handler does not declare. A header or cookie that the handler does not declare does not count. For a repeated header, the limit applies to the last line, which is the value that the handler gets. For a query or form value, the limit counts the bytes that the client sent: a query or URL-encoded value after the percent-decoding, a multipart value as it is. For a path value, the limit counts the bytes of the text. The text that the handler gets can have more bytes when the value is not UTF-8. Each bad byte becomes U+FFFD, which has three bytes, so the text can have up to three times the limit. In a URL-encoded body that is not UTF-8, a raw byte that is not ASCII becomes a Latin-1 character of two bytes. For example, a limit of `17` accepts 17 bytes `%FF` and gives a text of 51 bytes. |
 | `DJANGO_BOLT_MAX_SYNC_STREAMING_THREADS` | int, 1 or more | `1000` | Wins over `BOLT_MAX_SYNC_STREAMING_THREADS`. |
 | `DJANGO_BOLT_STREAM_SYNC_BATCH_SIZE` | int, 1 or more | `5` | Items that a sync generator sends in one batch. A server-sent event stream always sends 1. |
 | `DJANGO_BOLT_STREAM_CHANNEL_CAPACITY` | int, 1 or more | `32` | Chunks that wait between a generator and the response. |
