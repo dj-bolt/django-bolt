@@ -1,7 +1,7 @@
 """App under test for requests that only a raw TCP client can send.
 
 TestClient cannot send HTTP/1.0. ``/items`` reads the request body for each
-method. ``/plain`` reads nothing of the request. ``/ws`` is a WebSocket route.
+method. ``/upload`` reads a multipart body. ``/plain`` reads nothing of the request. ``/ws`` is a WebSocket route.
 The app at ``/mounted`` reads the body and sends back the method.
 ``/slow``, ``/stream`` and ``/ws/echo`` take more time than the short connection
 timeouts of the timeout tests.
@@ -10,8 +10,10 @@ timeouts of the timeout tests.
 from __future__ import annotations
 
 import asyncio
+from typing import Annotated
 
 from django_bolt import BoltAPI, Request, StreamingResponse, WebSocket
+from django_bolt.param_functions import File
 
 api = BoltAPI()
 
@@ -30,6 +32,11 @@ def plain():
 @api.post("/items")
 async def items(request: Request):
     return {"body": len(request.body)}
+
+
+@api.post("/upload")
+async def upload(files: Annotated[list[dict], File(alias="file")]):
+    return {"sizes": [file["size"] for file in files]}
 
 
 @api.websocket("/ws")
