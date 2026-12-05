@@ -233,6 +233,8 @@ Thus the idle timeout of `runbolt` must stay above the upstream idle timeout of 
 nginx keeps an upstream connection open for 60 seconds (`keepalive_timeout` in the `upstream` block). An AWS Application Load Balancer keeps it for 60 seconds.
 The default of 75 seconds is above both.
 Caddy keeps it for 2 minutes, so the Caddy example above sets `keepalive 60s`.
+Traefik keeps it for 90 seconds (`forwardingTimeouts.idleConnTimeout`). A Google Cloud Application Load Balancer keeps it for 600 seconds, and you cannot change that value.
+Behind Traefik, set `--keep-alive 100`. Behind a Google Cloud Application Load Balancer, set `--keep-alive 620`.
 When you set a longer idle timeout on the proxy, set `--keep-alive` above it.
 
 When clients connect to `runbolt` with no proxy, each idle connection holds a file descriptor for 75 seconds.
