@@ -10,6 +10,7 @@
 //! - `messages` - Message types for actor/Python communication
 //! - `actor` - Actix WebSocket actor implementation
 //! - `fragments` - Joins the fragments of a message
+//! - `frame_limit` - Refuses a frame over the size limit at its header
 //! - `router` - WebSocket route matching
 //! - `handler` - HTTP upgrade handler
 //! - `origin` - Origin check of the handshake
@@ -17,6 +18,7 @@
 pub mod actor;
 pub mod config;
 mod fragments;
+mod frame_limit;
 pub mod handler;
 pub mod messages;
 pub mod origin;

@@ -201,12 +201,13 @@ The handler gets `WebSocketDisconnect` with the same code:
 | --- | --- |
 | 1002 | A frame breaks RFC 6455. Examples are a reserved bit, an unknown opcode, an unmasked frame, a continuation frame with no message, and a new message before the last fragment. |
 | 1007 | A text message is not valid UTF-8. Bolt checks each fragment when it arrives, so it closes before the last fragment. A character that a fragment boundary cuts is valid. |
-| 1009 | A frame or a message is larger than `BOLT_WS_MAX_MESSAGE_SIZE`. The limit applies to the joined fragments. |
+| 1009 | A frame or a message is larger than `BOLT_WS_MAX_MESSAGE_SIZE`. The limit applies to the joined fragments. Bolt refuses a large frame when its header arrives, and does not read its payload. |
 
 After a protocol error or a close frame of the client, Bolt reads no more frames from the client.
 The handler first gets the messages that arrived before, then `WebSocketDisconnect`.
 Its replies to those messages go to the client before the close frame.
-Bolt sends the close frame when the handler ends, or after 1 second.
+Bolt sends the close frame when the handler reads the disconnect, when the handler ends, or after 1 second.
+A handler that got no message has no reply to send, so Bolt sends the close frame at once.
 Thus a slow handler or a handler that does not stop sending cannot keep the connection open.
 The close frame for a close frame of the client has the same code and reason.
 

@@ -2,7 +2,7 @@
 //!
 //! Handles the WebSocket connection lifecycle, heartbeat, and message forwarding.
 
-use actix::{Actor, ActorContext, AsyncContext, Handler, StreamHandler};
+use actix::{Actor, ActorContext, AsyncContext, Handler, StreamHandler, WrapFuture};
 use actix_web_actors::ws;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use super::ConnectionSlot;
 use super::config::WsConfig;
 use super::fragments::{FragmentJoiner, Joined};
-use super::messages::{SendToClient, WsMessage};
+use super::messages::{DisconnectRead, SendToClient, WsMessage};
 
 /// How often each connection polls the process-wide drain flag.
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -19,7 +19,9 @@ const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 ///
 /// In this time, the handler can reply to the messages before the close. A
 /// reply takes milliseconds, so 1 s is sufficient. A stuck handler holds the
-/// connection for 1 s at most, and a drain waits 1 s at most for it.
+/// connection for 1 s at most, and a drain waits 1 s at most for it. The wait
+/// ends when the handler reads the disconnect, because it can send no more.
+/// A handler that got no message has no reply to send, so it gets no wait.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 /// Where the connection is in its close.
@@ -53,6 +55,8 @@ pub struct WebSocketActor {
     fragments: FragmentJoiner,
     /// Where the connection is in its close
     phase: Phase,
+    /// Whether the handler got a message, and thus can have a reply to send
+    forwarded: bool,
 }
 
 impl WebSocketActor {
@@ -72,6 +76,7 @@ impl WebSocketActor {
             max_message_size: config.max_message_size,
             fragments: FragmentJoiner::new(config.max_message_size),
             phase: Phase::Open,
+            forwarded: false,
         }
     }
 
@@ -140,12 +145,27 @@ impl WebSocketActor {
         self.phase = Phase::Closing(frame);
         // Stop the frame stream. The server then discards the data that follows.
         ctx.cancel_future(ctx.handle());
-        if self
-            .to_python_tx
-            .try_send(WsMessage::Disconnect { code })
-            .is_err()
-        {
-            // The handler cannot get the disconnect, so it cannot end.
+        match self.to_python_tx.try_send(WsMessage::Disconnect { code }) {
+            Ok(()) => {}
+            // The channel is full of messages that the handler did not read.
+            // The disconnect goes behind them when the handler reads one.
+            Err(mpsc::error::TrySendError::Full(disconnect)) => {
+                let tx = self.to_python_tx.clone();
+                ctx.spawn(
+                    async move {
+                        let _ = tx.send(disconnect).await;
+                    }
+                    .into_actor(self),
+                );
+            }
+            // The handler ended, so it sends no reply.
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.finish_close(ctx);
+                return;
+            }
+        }
+        if !self.forwarded {
+            // The handler got no message, so it has no reply to send.
             self.finish_close(ctx);
             return;
         }
@@ -167,6 +187,7 @@ impl WebSocketActor {
 
     /// Give a complete message to the Python handler.
     fn forward(&mut self, ctx: &mut ws::WebsocketContext<Self>, message: WsMessage) {
+        self.forwarded = true;
         // Close the connection if the channel fails.
         if let Err(e) = self.to_python_tx.try_send(message) {
             self.close_on_channel_error(
@@ -221,6 +242,15 @@ impl Handler<SendToClient> for WebSocketActor {
             }
             _ => {}
         }
+    }
+}
+
+/// The handler read the disconnect: a closing connection sends its close frame now.
+impl Handler<DisconnectRead> for WebSocketActor {
+    type Result = ();
+
+    fn handle(&mut self, _msg: DisconnectRead, ctx: &mut Self::Context) {
+        self.finish_close(ctx);
     }
 }
 
@@ -524,6 +554,89 @@ mod tests {
             frames,
             vec![(OpCode::Close, close_payload(1009, "Message too large"))]
         );
+    }
+
+    #[test]
+    fn a_full_channel_keeps_the_replies_and_the_disconnect() {
+        // 16 messages fill the channel. The close has no place in it.
+        let mut input = BytesMut::new();
+        for _ in 0..16 {
+            input.extend_from_slice(&client_frame(OpCode::Text, b"m", 0));
+        }
+        input.extend_from_slice(&client_frame(OpCode::Close, &close_payload(4000, "bye"), 0));
+        let codes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = codes.clone();
+        let (frames, elapsed) = run(input, move |addr, mut rx| async move {
+            while let Some(message) = rx.recv().await {
+                match message {
+                    WsMessage::Text(text) => {
+                        addr.send(SendToClient(WsMessage::SendText(text)))
+                            .await
+                            .unwrap();
+                    }
+                    WsMessage::Disconnect { code } => {
+                        seen.borrow_mut().push(code);
+                        let _ = addr.send(DisconnectRead).await;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+        let (last, replies) = frames.split_last().unwrap();
+        assert_eq!(replies.len(), 16);
+        assert_eq!(*last, (OpCode::Close, close_payload(4000, "bye")));
+        assert_eq!(*codes.borrow(), vec![4000]);
+        assert!(elapsed < CLOSE_GRACE, "{elapsed:?}");
+    }
+
+    #[test]
+    fn a_handler_that_got_no_message_gets_no_grace_time() {
+        let input = client_frame(OpCode::Close, &close_payload(1000, ""), 0);
+        let (frames, elapsed) = run(input, |addr, _rx| async move {
+            // The handler sends and never reads.
+            while addr
+                .send(SendToClient(WsMessage::SendText("tick".to_string())))
+                .await
+                .is_ok()
+            {
+                actix_web::rt::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        assert_eq!(
+            frames.last(),
+            Some(&(OpCode::Close, close_payload(1000, "")))
+        );
+        assert!(elapsed < CLOSE_GRACE / 2, "{elapsed:?}");
+    }
+
+    #[test]
+    fn the_close_goes_when_the_handler_reads_the_disconnect() {
+        let mut input = client_frame(OpCode::Text, b"one", 0);
+        input.extend_from_slice(&client_frame(OpCode::Close, &close_payload(1000, ""), 0));
+        let (frames, elapsed) = run(input, |addr, mut rx| async move {
+            while let Some(message) = rx.recv().await {
+                match message {
+                    WsMessage::Text(text) => {
+                        addr.send(SendToClient(WsMessage::SendText(text)))
+                            .await
+                            .unwrap();
+                    }
+                    _ => break,
+                }
+            }
+            // `receive` tells the actor, then the handler works for a long time.
+            let _ = addr.send(DisconnectRead).await;
+            actix_web::rt::time::sleep(Duration::from_secs(5)).await;
+        });
+        assert_eq!(
+            frames,
+            vec![
+                (OpCode::Text, b"one".to_vec()),
+                (OpCode::Close, close_payload(1000, "")),
+            ]
+        );
+        assert!(elapsed < CLOSE_GRACE / 2, "{elapsed:?}");
     }
 
     #[test]

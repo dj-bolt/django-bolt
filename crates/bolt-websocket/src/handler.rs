@@ -9,7 +9,7 @@ use actix_web::http::header::{
 use actix_web::{HttpRequest, HttpResponse, web};
 use actix_web_actors::ws;
 use ahash::AHashMap;
-use bolt_core::cookies::cookie_pairs;
+use bolt_core::cookies::last_cookie_pairs;
 use futures_util::FutureExt;
 use once_cell::sync::OnceCell;
 use pyo3::prelude::*;
@@ -34,7 +34,8 @@ use bolt_core::validation::{AuthGuardResult, validate_auth_and_guards};
 
 use super::actor::WebSocketActor;
 use super::config::WsConfig;
-use super::messages::{SendToClient, WsMessage};
+use super::frame_limit::FrameLimit;
+use super::messages::{DisconnectRead, SendToClient, WsMessage};
 use super::origin;
 use super::{ACTIVE_WS_CONNECTIONS, ConnectionSlot};
 
@@ -270,7 +271,8 @@ fn build_scope(
     // Add cookies
     let cookies_dict = PyDict::new(py);
     if let Some(cookie_str) = headers.get("cookie") {
-        for (key, value) in cookie_pairs(cookie_str) {
+        // A name can occur two times. The handler gets the last value, as in HTTP.
+        for (key, value) in last_cookie_pairs(cookie_str) {
             set_declared_item(
                 py,
                 &cookies_dict,
@@ -544,6 +546,10 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                         Ok(dict.unbind())
                     }),
                     Some(WsMessage::Disconnect { code }) => Python::attach(|py| {
+                        // The handler can send no more, so a closing actor does not wait for it.
+                        if let Some(addr) = state.actor_addr.get() {
+                            addr.do_send(DisconnectRead);
+                        }
                         let dict = PyDict::new(py);
                         dict.set_item("type", "websocket.disconnect")?;
                         dict.set_item("code", code)?;
@@ -995,6 +1001,8 @@ pub async fn handle_websocket_upgrade(
                     })
                 })
                 .transpose()?;
+            // The codec buffers a whole frame before it checks the size. `FrameLimit` checks the header.
+            let stream = FrameLimit::new(stream, config.max_message_size);
             let (addr, mut resp) = ws::WsResponseBuilder::new(actor, &req, stream)
                 .frame_size(config.max_message_size)
                 .start_with_addr()
