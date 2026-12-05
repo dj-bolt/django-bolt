@@ -984,6 +984,44 @@ pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
     Ok(JwtKeySource::Jwks(keys))
 }
 
+/// The "keys" array of a JWK Set: a JSON object with a "keys" array.
+///
+/// A derived struct also reads a JSON array, so this type reads only an
+/// object. It skips each other member and does not build its value. The last
+/// "keys" member wins, as in the Python check before a refresh.
+struct JwkSetMembers(Vec<serde_json::Value>);
+
+impl<'de> Deserialize<'de> for JwkSetMembers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JwkSetVisitor;
+
+        impl<'de> Visitor<'de> for JwkSetVisitor {
+            type Value = JwkSetMembers;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JWK Set object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut keys = None;
+                while let Some(name) = map.next_key::<Cow<'de, str>>()? {
+                    if name == "keys" {
+                        keys = Some(map.next_value::<serde_json::Value>()?);
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                match keys {
+                    Some(serde_json::Value::Array(members)) => Ok(JwkSetMembers(members)),
+                    _ => Err(de::Error::custom("it has no 'keys' array")),
+                }
+            }
+        }
+
+        deserializer.deserialize_map(JwkSetVisitor)
+    }
+}
+
 /// Build a `kid -> DecodingKey` map from a JWKS JSON document.
 ///
 /// A document that is not a JWK Set is an error. A JWK Set with no usable
@@ -1000,13 +1038,8 @@ pub fn build_jwks_key_source(jwks_json: &str) -> Result<JwtKeySource, String> {
 /// filter applies alone, so `use` "sig" with `key_ops` ["encrypt"] is
 /// skipped.
 fn jwks_keys(jwks_json: &str) -> Result<HashMap<String, DecodingKey>, String> {
-    // A JWK Set is a JSON object with a "keys" array. A derived struct also
-    // reads a JSON array, so read the object as a map.
-    let mut set: serde_json::Map<String, serde_json::Value> = serde_json::from_str(jwks_json)
+    let JwkSetMembers(members) = serde_json::from_str(jwks_json)
         .map_err(|e| format!("Invalid JWKS document for JWT auth: {}", e))?;
-    let Some(serde_json::Value::Array(members)) = set.remove("keys") else {
-        return Err("Invalid JWKS document for JWT auth: it has no 'keys' array".to_string());
-    };
     let mut keys = HashMap::new();
     for member in members {
         // jsonwebtoken reads a null "use" or "key_ops" as an absent member,
@@ -2463,6 +2496,38 @@ mod tests {
             let error = build_jwks_key_source(document).unwrap_err();
             assert!(error.contains("no usable keys"), "{error}");
         }
+    }
+
+    #[test]
+    fn jwks_keys_does_not_read_the_other_members_of_the_document() {
+        // serde_json cannot hold these values. A JWK Set can have other
+        // members (RFC 7517, section 5), and Bolt does not use them.
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for other in ["1e999", deep.as_str()] {
+            for document in [
+                format!(r#"{{"keys":[{GOOD_JWK}],"other":{other}}}"#),
+                format!(r#"{{"other":{other},"keys":[{GOOD_JWK}]}}"#),
+            ] {
+                let keys = jwks_keys(&document).unwrap();
+                assert_eq!(keys.keys().collect::<Vec<_>>(), ["good"], "{document}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_keys_member_of_a_jwks_document_wins() {
+        // Python reads the document in the same way before a refresh.
+        let good = format!("[{GOOD_JWK}]");
+        for (first, last, usable) in [
+            ("[]", good.as_str(), true),
+            (r#""x""#, good.as_str(), true),
+            (good.as_str(), "[]", false),
+        ] {
+            let document = format!(r#"{{"keys":{first},"keys":{last}}}"#);
+            assert_eq!(jwks_keys(&document).unwrap().len(), usize::from(usable));
+        }
+        let document = format!(r#"{{"keys":{good},"keys":"x"}}"#);
+        assert!(jwks_keys(&document).is_err());
     }
 
     #[test]
