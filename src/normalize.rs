@@ -159,12 +159,14 @@ fn too_many_headers() -> HttpResponse {
     HttpResponse::build(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE).finish()
 }
 
-/// Send `response` through the error formatter of the app.
+/// Send `response` through the error formatter of the app, and write its
+/// access-log line.
 #[cold]
 fn reject(request: ServiceRequest, mut response: HttpResponse) -> ServiceResponse<BoxBody> {
     if let Some(state) = request.app_data::<web::Data<Arc<AppState>>>() {
         response =
             crate::error_formatter::format_error_response(response, request.request(), state);
+        crate::handler::log_refused_request(state, request.request(), response.status().as_u16());
     }
     request.into_response(response)
 }
