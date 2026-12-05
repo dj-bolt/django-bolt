@@ -920,6 +920,44 @@ async def test_websocket_undeclared_header_or_cookie_over_max_param_length_passe
 
 
 @pytest.mark.asyncio
+async def test_websocket_repeated_cookie_name_gives_the_last_value(injection_api):
+    """A handshake checks and gives the last value of a cookie name, as an HTTP route does."""
+    headers = {"Cookie": f"session={'x' * 8193}; session=last"}
+    async with WebSocketTestClient(injection_api, "/ws/inject/cookie", headers=headers) as ws:
+        response = await ws.receive_json()
+        assert response == {"session_id": "last", "theme": "light"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["日本", "hello world"])
+async def test_websocket_query_string_that_a_client_encodes_opens(value):
+    """A browser percent-encodes these characters. The test client takes them as they are."""
+    api = BoltAPI()
+
+    @api.websocket("/ws/q")
+    async def handler(websocket: WebSocket, q: str):
+        await websocket.accept()
+        await websocket.send_text(q)
+
+    async with WebSocketTestClient(api, "/ws/q", query_string=f"q={value}") as ws:
+        assert await ws.receive_text() == value
+
+
+@pytest.mark.asyncio
+async def test_websocket_target_that_the_server_cannot_parse_is_rejected_with_400():
+    api = BoltAPI()
+
+    @api.websocket("/ws/q")
+    async def handler(websocket: WebSocket):
+        await websocket.accept()
+
+    with pytest.raises(HandshakeRejected) as rejected:
+        async with WebSocketTestClient(api, "/ws/q", query_string="q=<a>\\"):
+            pass
+    assert rejected.value.status_code == 400
+
+
+@pytest.mark.asyncio
 async def test_websocket_invalid_typed_query_rejects_upgrade(injection_api):
     """Test a bad typed query value rejects the upgrade and names the parameter."""
     with pytest.raises(ValueError, match="Query parameter 'limit': Invalid integer 'abc'"):
