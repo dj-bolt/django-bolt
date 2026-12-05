@@ -206,7 +206,8 @@ The handler gets `WebSocketDisconnect` with the same code:
 After a protocol error or a close frame of the client, Bolt reads no more frames from the client.
 The handler first gets the messages that arrived before, then `WebSocketDisconnect`.
 Its replies to those messages go to the client before the close frame.
-Bolt sends the close frame when the handler ends, or after 1 second.
+Bolt sends the close frame when the handler reads the disconnect, when the handler ends, or after 1 second.
+A handler that got no message has no reply to send, so Bolt sends the close frame at once.
 Thus a slow handler or a handler that does not stop sending cannot keep the connection open.
 The close frame for a close frame of the client has the same code and reason.
 
