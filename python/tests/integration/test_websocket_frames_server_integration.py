@@ -305,3 +305,32 @@ def test_the_reply_to_a_message_goes_before_the_close_of_a_frame_over_the_limit(
     send_in_one_write(websocket, encode(TEXT, b"one"), oversized_frame_header(BINARY))
     assert next_frame(websocket) == (TEXT, b"one")
     assert_closed(server, websocket, conn, 1009)
+
+
+@pytest.mark.server_integration
+def test_a_handler_that_never_reads_gets_no_grace_time(server):
+    """The handler got no message, so it has no reply to send. The close echo goes at once."""
+    websocket, _conn = connect(server, "/ws/push")
+    with closing(websocket):
+        assert next_frame(websocket) == (TEXT, b"tick")
+        start = time.monotonic()
+        websocket._send_frame(CLOSE, (1000).to_bytes(2, "big"))
+        while (frame := next_frame(websocket)) == (TEXT, b"tick"):
+            pass
+        assert frame == (CLOSE, (1000).to_bytes(2, "big"))
+        assert time.monotonic() - start < CLOSE_GRACE / 2
+        assert_connection_ends(websocket)
+
+
+@pytest.mark.server_integration
+def test_the_close_does_not_wait_for_the_work_of_the_handler_after_its_disconnect(server):
+    """A handler that read the disconnect can send no more, so the close echo goes at once."""
+    websocket, _conn = connect(server, "/ws/cleanup")
+    with closing(websocket):
+        websocket._send_frame(TEXT, b"one")
+        assert next_frame(websocket) == (TEXT, b"one")
+        start = time.monotonic()
+        websocket._send_frame(CLOSE, (1000).to_bytes(2, "big"))
+        assert next_frame(websocket) == (CLOSE, (1000).to_bytes(2, "big"))
+        assert time.monotonic() - start < CLOSE_GRACE / 2
+        assert_connection_ends(websocket)

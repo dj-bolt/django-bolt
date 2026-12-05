@@ -4,6 +4,8 @@
 the client leaves, the handler keeps its close code, and ``/closes/{conn}`` returns it.
 ``/ws/slow`` replies after a time longer than the close grace time of the server.
 ``/ws/stream`` sends text frames with no end after the first message.
+``/ws/push`` sends text frames and never reads. ``/ws/cleanup`` reads to the
+disconnect, then works for a time longer than the close grace time.
 """
 
 from __future__ import annotations
@@ -61,3 +63,21 @@ async def stream(websocket: WebSocket):
     while True:
         await websocket.send_text("tick")
         await asyncio.sleep(0.01)
+
+
+@api.websocket("/ws/push")
+async def push(websocket: WebSocket):
+    await websocket.accept()
+    while True:
+        await websocket.send_text("tick")
+        await asyncio.sleep(0.01)
+
+
+@api.websocket("/ws/cleanup")
+async def cleanup(websocket: WebSocket):
+    await websocket.accept()
+    try:
+        while True:
+            await websocket.send_text(await websocket.receive_text())
+    except WebSocketDisconnect:
+        await asyncio.sleep(3)

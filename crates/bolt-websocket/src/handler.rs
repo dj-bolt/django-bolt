@@ -35,7 +35,7 @@ use bolt_core::validation::{AuthGuardResult, validate_auth_and_guards};
 use super::actor::WebSocketActor;
 use super::config::WsConfig;
 use super::frame_limit::FrameLimit;
-use super::messages::{SendToClient, WsMessage};
+use super::messages::{DisconnectRead, SendToClient, WsMessage};
 use super::origin;
 use super::{ACTIVE_WS_CONNECTIONS, ConnectionSlot};
 
@@ -546,6 +546,10 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                         Ok(dict.unbind())
                     }),
                     Some(WsMessage::Disconnect { code }) => Python::attach(|py| {
+                        // The handler can send no more, so a closing actor does not wait for it.
+                        if let Some(addr) = state.actor_addr.get() {
+                            addr.do_send(DisconnectRead);
+                        }
                         let dict = PyDict::new(py);
                         dict.set_item("type", "websocket.disconnect")?;
                         dict.set_item("code", code)?;
