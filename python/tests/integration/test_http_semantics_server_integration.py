@@ -136,6 +136,22 @@ def test_a_request_with_upgrade_that_is_no_handshake_is_an_http_request(
     assert reply_body == expected
 
 
+def test_a_multipart_request_with_upgrade_is_an_http_request(make_server_project):
+    """The multipart reader reads the body again after its end. The worker must not stop."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    body = (
+        b'--XX\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n'
+        b"Content-Type: text/plain\r\n\r\nhello\r\n--XX--\r\n"
+    )
+    head = b"Upgrade: websocket\r\nContent-Type: multipart/form-data; boundary=XX\r\nContent-Length: %d\r\n" % len(body)
+    with project.start() as server:
+        reply = _send(server, b"POST /upload HTTP/1.1\r\nHost: %s\r\n%s\r\n%s" % (server.host.encode(), head, body))
+        after = _http11(server, b"GET", b"/plain")
+    assert _split(reply)[0] == b"HTTP/1.1 200 OK", reply[:300]
+    assert _split(reply)[2] == b'{"sizes":[5]}'
+    assert _split(after)[0] == b"HTTP/1.1 200 OK", after[:300]
+
+
 @pytest.mark.parametrize(
     "extra",
     [b"", b"Origin: https://a.example\r\nAccess-Control-Request-Method: POST\r\n"],
