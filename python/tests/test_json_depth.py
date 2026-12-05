@@ -159,3 +159,16 @@ def test_model_validate_json_rejects_a_document_deeper_than_the_limit():
     assert BeforeField.model_validate_json(in_object("data", MAX_JSON_DEPTH)).data is not None
     with pytest.raises(msgspec.DecodeError, match=f"more than {MAX_JSON_DEPTH} levels"):
         BeforeField.model_validate_json(in_object("data", MAX_JSON_DEPTH + 1))
+
+
+@pytest.mark.parametrize("buffer", [bytes, bytearray, memoryview], ids=lambda kind: kind.__name__)
+def test_model_validate_json_reads_each_bytes_like_object(buffer):
+    """msgspec decodes `bytearray` and `memoryview`, so the depth check must read them too."""
+    # More bytes than MAX_JSON_DEPTH, so that the depth check scans the document.
+    shallow = b'{"data": [' + b"1," * MAX_JSON_DEPTH + b"1]}"
+    assert len(BeforeField.model_validate_json(buffer(shallow)).data) == MAX_JSON_DEPTH + 1
+    at_limit = in_object("data", MAX_JSON_DEPTH).encode()
+    assert BeforeField.model_validate_json(buffer(at_limit)).data is not None
+    too_deep = in_object("data", MAX_JSON_DEPTH + 1).encode()
+    with pytest.raises(msgspec.DecodeError, match=f"more than {MAX_JSON_DEPTH} levels"):
+        BeforeField.model_validate_json(buffer(too_deep))
