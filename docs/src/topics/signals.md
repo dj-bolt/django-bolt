@@ -95,6 +95,7 @@ A 404, a 405, a 401 or a 403 of Rust goes through Python when the route has Pyth
 | Authentication or a guard refuses the request (401, 403). | Both when the route has middleware. Else none. |
 | A rate limit refuses the request (429). | None |
 | A CORS preflight, or an automatic `OPTIONS` response. | None |
+| `OPTIONS *`, or a method that Bolt cannot route (501). | None |
 | A path or query value has the wrong type (422). | None |
 | A static file or a media file. | None |
 | A WebSocket connection. | None |
