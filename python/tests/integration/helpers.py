@@ -901,13 +901,15 @@ def attempt_ws_upgrade(
 
     Unlike `SimpleWebSocketClient`, this captures the full response (including
     the error body) so a *rejected* upgrade can be inspected rather than
-    asserting a 101 handshake.
+    asserting a 101 handshake. A `Host` in *headers* takes the place of the
+    address of the server.
     """
     key = base64.b64encode(secrets.token_bytes(16)).decode()
+    has_host = any(name.lower() == "host" for name in headers or {})
     request = "\r\n".join(
         [
             f"GET {path} HTTP/1.1",
-            f"Host: {host}:{port}",
+            *([] if has_host else [f"Host: {host}:{port}"]),
             "Upgrade: websocket",
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {key}",

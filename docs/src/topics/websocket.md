@@ -125,6 +125,8 @@ A value that does not convert refuses the handshake with `400`.
 For example, `/ws/articles/abc/presence` gets `400`, and the handler does not run.
 A value that fails a check of its parameter gets `400` too, before `accept()`.
 Examples are an item of a `list[int]`, a `Query(ge=1)` limit and a field of a parameter model.
+A value over [`DJANGO_BOLT_MAX_PARAM_LENGTH`](../ref/settings.md#environment-variables) gets `400` too.
+The limit applies to each path and query value, and to each header and cookie that the handler declares.
 
 A route matches the request path with and without a trailing slash.
 Thus `/live` and `/live/` are one route, and a second route at that path stops the startup.

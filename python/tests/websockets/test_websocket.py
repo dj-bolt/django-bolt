@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import re
 import time
 from typing import Annotated
 
@@ -885,6 +886,75 @@ async def test_websocket_invalid_typed_cookie_rejects_upgrade(injection_api):
     with pytest.raises(ValueError, match="Cookie 'page'"):
         async with WebSocketTestClient(injection_api, "/ws/inject/typed", headers=headers):
             pass
+
+
+TOO_LONG = "Parameter too long: 8193 bytes (max 8192 bytes)"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "headers", "detail"),
+    [
+        ("/ws/inject/header", {"Authorization": "x" * 8193}, f"Header 'authorization': {TOO_LONG}"),
+        ("/ws/inject/cookie", {"Cookie": f"session={'x' * 8193}"}, f"Cookie 'session': {TOO_LONG}"),
+        ("/ws/inject/typed", {"X-Count": "1" * 8193}, f"Header 'x-count': {TOO_LONG}"),
+        ("/ws/inject/typed", {"X-Count": "1", "Cookie": f"page={'1' * 8193}"}, f"Cookie 'page': {TOO_LONG}"),
+    ],
+)
+async def test_websocket_declared_header_or_cookie_over_max_param_length_rejects_upgrade(
+    injection_api, path, headers, detail
+):
+    """DJANGO_BOLT_MAX_PARAM_LENGTH checks each declared header and cookie, also a string, as for an HTTP route."""
+    with pytest.raises(ValueError, match=f"^{re.escape(detail)}$"):
+        async with WebSocketTestClient(injection_api, path, headers=headers):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_websocket_undeclared_header_or_cookie_over_max_param_length_passes(injection_api):
+    """DJANGO_BOLT_MAX_PARAM_LENGTH does not check a header or cookie that the handler does not declare."""
+    headers = {"X-Big": "x" * 9000, "Cookie": f"big={'x' * 9000}; session=s"}
+    async with WebSocketTestClient(injection_api, "/ws/inject/cookie", headers=headers) as ws:
+        response = await ws.receive_json()
+        assert response == {"session_id": "s", "theme": "light"}
+
+
+@pytest.mark.asyncio
+async def test_websocket_repeated_cookie_name_gives_the_last_value(injection_api):
+    """A handshake checks and gives the last value of a cookie name, as an HTTP route does."""
+    headers = {"Cookie": f"session={'x' * 8193}; session=last"}
+    async with WebSocketTestClient(injection_api, "/ws/inject/cookie", headers=headers) as ws:
+        response = await ws.receive_json()
+        assert response == {"session_id": "last", "theme": "light"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["日本", "hello world"])
+async def test_websocket_query_string_that_a_client_encodes_opens(value):
+    """A browser percent-encodes these characters. The test client takes them as they are."""
+    api = BoltAPI()
+
+    @api.websocket("/ws/q")
+    async def handler(websocket: WebSocket, q: str):
+        await websocket.accept()
+        await websocket.send_text(q)
+
+    async with WebSocketTestClient(api, "/ws/q", query_string=f"q={value}") as ws:
+        assert await ws.receive_text() == value
+
+
+@pytest.mark.asyncio
+async def test_websocket_target_that_the_server_cannot_parse_is_rejected_with_400():
+    api = BoltAPI()
+
+    @api.websocket("/ws/q")
+    async def handler(websocket: WebSocket):
+        await websocket.accept()
+
+    with pytest.raises(HandshakeRejected) as rejected:
+        async with WebSocketTestClient(api, "/ws/q", query_string="q=<a>\\"):
+            pass
+    assert rejected.value.status_code == 400
 
 
 @pytest.mark.asyncio

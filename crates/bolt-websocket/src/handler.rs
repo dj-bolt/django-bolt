@@ -9,7 +9,7 @@ use actix_web::http::header::{
 use actix_web::{HttpRequest, HttpResponse, web};
 use actix_web_actors::ws;
 use ahash::AHashMap;
-use bolt_core::cookies::cookie_pairs;
+use bolt_core::cookies::last_cookie_pairs;
 use futures_util::FutureExt;
 use once_cell::sync::OnceCell;
 use pyo3::prelude::*;
@@ -270,7 +270,8 @@ fn build_scope(
     // Add cookies
     let cookies_dict = PyDict::new(py);
     if let Some(cookie_str) = headers.get("cookie") {
-        for (key, value) in cookie_pairs(cookie_str) {
+        // A name can occur two times. The handler gets the last value, as in HTTP.
+        for (key, value) in last_cookie_pairs(cookie_str) {
             set_declared_item(
                 py,
                 &cookies_dict,

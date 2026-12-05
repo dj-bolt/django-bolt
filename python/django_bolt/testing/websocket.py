@@ -184,17 +184,20 @@ class WebSocketTestClient:
                 _core.destroy_test_app(self._app_id)
             self._app_id = None
 
-    def _find_handler_via_rust(self) -> tuple[bool, bool, int, Callable, dict[str, Any], dict[str, Any]]:
+    def _find_handler_via_rust(self) -> tuple[bool, int, Callable, dict[str, Any], dict[str, Any]]:
         """Find WebSocket handler and build scope via Rust.
 
-        Routes through Rust for path matching, auth, and guard evaluation.
+        Routes through Rust for the checks of the request head, path matching,
+        auth, and guard evaluation.
 
         Returns:
-            Tuple of (found, is_asgi_mount, handler_id, handler, path_params, scope)
+            Tuple of (is_asgi_mount, handler_id, handler, path_params, scope)
 
         Raises:
-            HandshakeRejected: With status 404 when no WebSocket route and no
-                mounted app matches the path, as on the server
+            HandshakeRejected: With the status of the server when it refuses the
+                handshake before the upgrade: 400 for an invalid Host or a target
+                that names another host, 431 for a head over a header limit, 404
+                when no WebSocket route and no mounted app matches the path
             PermissionError: If guards fail
         """
         app_id = self._get_or_create_app_id()
@@ -206,7 +209,7 @@ class WebSocketTestClient:
             headers_list.append(("sec-websocket-protocol", ", ".join(self.subprotocols)))
 
         try:
-            found, is_asgi_mount, handler_id, handler, path_params, scope = _core.handle_test_websocket(
+            rejected, is_asgi_mount, handler_id, handler, path_params, scope = _core.handle_test_websocket(
                 app_id,
                 self.path,
                 headers_list,
@@ -216,9 +219,9 @@ class WebSocketTestClient:
             # Re-raise permission errors from Rust
             raise PermissionError(f"WebSocket connection denied: {e}") from e
 
-        if not found:
-            # The server refuses the handshake with 404, and opens no connection.
-            raise HandshakeRejected(404)
+        if rejected is not None:
+            # The server answers the handshake with this status, and opens no connection.
+            raise HandshakeRejected(rejected)
 
         # Convert path_params from Rust dict to Python dict
         path_params_dict = dict(path_params) if path_params else {}
@@ -226,7 +229,7 @@ class WebSocketTestClient:
         # Convert scope from Rust dict to Python dict
         scope_dict = dict(scope) if scope else {}
 
-        return found, is_asgi_mount, handler_id, handler, path_params_dict, scope_dict
+        return is_asgi_mount, handler_id, handler, path_params_dict, scope_dict
 
     def _handshake_decided(self) -> bool:
         """Whether the handler accepted, refused or failed the handshake."""
@@ -328,7 +331,6 @@ class WebSocketTestClient:
     async def _enter(self) -> WebSocketTestClient:
         # Use Rust for path matching, auth, and guard evaluation
         (
-            _found,
             is_asgi_mount,
             handler_id,
             handler,

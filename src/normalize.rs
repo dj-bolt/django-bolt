@@ -109,7 +109,7 @@ where
 /// The answer to a request head that fails a check, or None when it passes.
 ///
 /// The checks are the header size limit when it is set, the `Host` value and
-/// the request target.
+/// the request target. `TestClient` runs them on a WebSocket handshake too.
 #[inline]
 pub fn check_request_head(
     version: Version,
