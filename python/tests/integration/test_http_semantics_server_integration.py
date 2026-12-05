@@ -1,6 +1,7 @@
 """A real server answers requests that TestClient cannot send.
 
-TestClient skips the parser of actix-http. These tests send raw bytes to runbolt.
+TestClient sends no HTTP/1.0. It also skips the parser of actix-http. These
+tests send raw bytes to runbolt.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ from .apps import app_module
 from .helpers import SimpleWebSocketClient
 
 pytestmark = pytest.mark.server_integration
+
+_UPGRADE = b"Connection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
 
 
 def _send(server, raw: bytes) -> bytes:
@@ -40,6 +43,112 @@ def _split(reply: bytes) -> tuple[bytes, dict[bytes, bytes], bytes]:
         name, _, value = line.partition(b":")
         headers[name.strip().lower()] = value.strip()
     return status, headers, body
+
+
+@pytest.mark.parametrize("path", [b"/items", b"/nowhere", b"/mounted/x", b"/ws"])
+def test_http10_request_ignores_the_upgrade_header(make_server_project, path):
+    """RFC 9110 section 7.8: a server ignores Upgrade in an HTTP/1.0 request.
+
+    The request gets the answer of the same request with no Upgrade, also on a
+    WebSocket route. The body of the request is empty, so no read waits for EOF.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        plain = _send(server, b"GET %s HTTP/1.0\r\n\r\n" % path)
+        upgrade = _send(server, b"GET %s HTTP/1.0\r\n%s\r\n" % (path, _UPGRADE))
+    assert not _split(plain)[0].endswith(b"101 Switching Protocols"), plain[:200]
+    assert _split(upgrade)[0] == _split(plain)[0], upgrade[:300]
+    assert _split(upgrade)[2] == _split(plain)[2], upgrade[:300]
+
+
+def test_http11_upgrade_on_a_websocket_route_still_switches(make_server_project):
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server, socket.create_connection((server.host, server.port), timeout=5) as sock:
+        sock.sendall(b"GET /ws HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (server.host.encode(), _UPGRADE))
+        reply = sock.recv(65536)
+    assert reply.startswith(b"HTTP/1.1 101 Switching Protocols"), reply[:200]
+
+
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [
+        (b"/nowhere", b"404 Not Found"),
+        # A GET route at the path does not take the handshake.
+        (b"/plain", b"404 Not Found"),
+        # The mounted app returns before it accepts.
+        (b"/mounted/x", b"403 Forbidden"),
+    ],
+)
+def test_http11_upgrade_with_no_websocket_route_gets_a_status_and_a_close(make_server_project, path, status):
+    """RFC 6455 section 4.2.2: the server refuses the handshake with an HTTP status, and sends no 101.
+
+    The request has no ``Connection: close``. The server closes the connection, so no read waits.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _send(server, b"GET %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (path, server.host.encode(), _UPGRADE))
+    status_line, headers, _body = _split(reply)
+    assert status_line == b"HTTP/1.1 " + status, reply[:300]
+    assert headers[b"connection"] == b"close"
+
+
+def test_http11_upgrade_with_a_trailing_slash_finds_the_websocket_route(make_server_project):
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server, socket.create_connection((server.host, server.port), timeout=5) as sock:
+        sock.sendall(b"GET /ws/ HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (server.host.encode(), _UPGRADE))
+        reply = sock.recv(65536)
+    assert reply.startswith(b"HTTP/1.1 101 Switching Protocols"), reply[:200]
+
+
+@pytest.mark.parametrize(
+    ("request_line", "headers", "body", "expected"),
+    [
+        # Not a handshake: a POST.
+        (b"POST /items HTTP/1.1", _UPGRADE + b"Content-Length: 3\r\n", b"abc", b'{"body":3}'),
+        # Not a handshake: no `Connection: upgrade`.
+        (b"GET /items HTTP/1.1", b"Upgrade: websocket\r\n", b"", b'{"body":0}'),
+        (b"POST /items HTTP/1.1", b"Upgrade: websocket\r\nContent-Length: 3\r\n", b"abc", b'{"body":3}'),
+        # actix-http reads a chunked body itself, so this connection could stay open.
+        (
+            b"POST /items HTTP/1.1",
+            b"Upgrade: websocket\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
+            b"3\r\nabc\r\n0\r\n\r\n",
+            b'{"body":3}',
+        ),
+        (b"POST /items HTTP/1.0", _UPGRADE + b"Content-Length: 3\r\n", b"abc", b'{"body":3}'),
+        (b"POST /mounted/x HTTP/1.1", _UPGRADE + b"Content-Length: 3\r\n", b"abc", b"POST"),
+    ],
+    ids=["post", "get-no-connection-upgrade", "post-no-connection-upgrade", "chunked", "http10-post", "mount"],
+)
+def test_a_request_with_upgrade_that_is_no_handshake_is_an_http_request(
+    make_server_project, request_line, headers, body, expected
+):
+    """RFC 9110 section 7.8: the server ignores Upgrade. The body has its declared length.
+
+    actix-http reads such a body up to EOF. The server closes the connection after the response, so no read waits.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _send(server, b"%s\r\nHost: %s\r\n%s\r\n%s" % (request_line, server.host.encode(), headers, body))
+    status_line, _headers, reply_body = _split(reply)
+    assert status_line.endswith(b" 200 OK"), reply[:300]
+    assert reply_body == expected
+
+
+def test_a_multipart_request_with_upgrade_is_an_http_request(make_server_project):
+    """The multipart reader reads the body again after its end. The worker must not stop."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    body = (
+        b'--XX\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n'
+        b"Content-Type: text/plain\r\n\r\nhello\r\n--XX--\r\n"
+    )
+    head = b"Upgrade: websocket\r\nContent-Type: multipart/form-data; boundary=XX\r\nContent-Length: %d\r\n" % len(body)
+    with project.start() as server:
+        reply = _send(server, b"POST /upload HTTP/1.1\r\nHost: %s\r\n%s\r\n%s" % (server.host.encode(), head, body))
+        after = _http11(server, b"GET", b"/plain")
+    assert _split(reply)[0] == b"HTTP/1.1 200 OK", reply[:300]
+    assert _split(reply)[2] == b'{"sizes":[5]}'
+    assert _split(after)[0] == b"HTTP/1.1 200 OK", after[:300]
 
 
 # The connection timeouts. The tests set 1 s, so no test waits for the defaults of 5 s and 75 s.

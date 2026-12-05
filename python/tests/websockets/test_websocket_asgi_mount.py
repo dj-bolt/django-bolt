@@ -10,7 +10,7 @@ import pytest
 from django.test import override_settings
 
 from django_bolt import BoltAPI, WebSocket
-from django_bolt.testing import WebSocketTestClient
+from django_bolt.testing import HandshakeRejected, WebSocketTestClient
 
 
 async def echo_app(scope, receive, send):
@@ -158,9 +158,10 @@ async def test_registered_route_wins_over_mount(api):
 
 @pytest.mark.asyncio
 async def test_unmatched_path_still_raises(api):
-    with pytest.raises(ValueError, match="No WebSocket handler found"):
+    with pytest.raises(HandshakeRejected) as rejected:
         async with WebSocketTestClient(api, "/nowhere"):
             pass
+    assert rejected.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -169,9 +170,10 @@ async def test_django_mount_does_not_take_websocket_connections():
     api = BoltAPI()
     api.mount_django("/django")
 
-    with pytest.raises(ValueError, match="No WebSocket handler found"):
+    with pytest.raises(HandshakeRejected) as rejected:
         async with WebSocketTestClient(api, "/django/ws"):
             pass
+    assert rejected.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -184,9 +186,10 @@ async def test_websocket_mount_wins_over_root_django_mount():
         await ws.send_text("hello")
         assert await ws.receive_text() == "echo:hello"
 
-    with pytest.raises(ValueError, match="No WebSocket handler found"):
+    with pytest.raises(HandshakeRejected) as rejected:
         async with WebSocketTestClient(api, "/other"):
             pass
+    assert rejected.value.status_code == 404
 
 
 @pytest.mark.asyncio

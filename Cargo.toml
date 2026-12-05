@@ -108,11 +108,9 @@ jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
 
 [dependencies]
-actix = { workspace = true }
 actix-http = { workspace = true }
 actix-multipart = { workspace = true }
 actix-web = { workspace = true }
-actix-web-actors = { workspace = true }
 ahash = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }

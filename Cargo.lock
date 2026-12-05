@@ -928,11 +928,9 @@ dependencies = [
 name = "django-bolt"
 version = "0.13.0"
 dependencies = [
- "actix",
  "actix-http",
  "actix-multipart",
  "actix-web",
- "actix-web-actors",
  "ahash",
  "bolt-asgi",
  "bolt-core",

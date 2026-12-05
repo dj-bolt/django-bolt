@@ -25,7 +25,7 @@ import pytest
 from django_bolt import BoltAPI, WebSocket
 from django_bolt.auth import IsAuthenticated, JWTAuthentication, Requires
 from django_bolt.param_functions import Cookie, Header, Query
-from django_bolt.testing import ConnectionClosed, TestClient, WebSocketTestClient
+from django_bolt.testing import ConnectionClosed, HandshakeRejected, TestClient, WebSocketTestClient
 from django_bolt.websocket import CloseCode
 
 # Test secret for JWT tokens
@@ -306,9 +306,10 @@ async def test_websocket_route_has_the_api_prefix_and_documents_its_auth():
     async with WebSocketTestClient(api, "/api/ws/open") as ws:
         assert await ws.receive_text() == "open"
 
-    with pytest.raises(ValueError, match="No WebSocket handler found"):
+    with pytest.raises(HandshakeRejected) as rejected:
         async with WebSocketTestClient(api, "/ws/open"):
             pass
+    assert rejected.value.status_code == 404
 
     api._register_openapi_routes()
     with TestClient(api) as client:

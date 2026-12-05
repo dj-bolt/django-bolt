@@ -41,6 +41,8 @@ A WebSocket handler must be an `async def` function.
 ## Accept the connection
 
 A connection starts with an HTTP request: the handshake.
+The handshake needs HTTP/1.1.
+Bolt ignores the upgrade headers of an HTTP/1.0 request, as RFC 9110 section 7.8 says, and sends an HTTP answer.
 Bolt runs the rate limit, the Origin check, the authentication and the guards before the handler starts.
 The handler then decides the handshake:
 
@@ -127,6 +129,13 @@ Examples are an item of a `list[int]`, a `Query(ge=1)` limit and a field of a pa
 A route matches the request path with and without a trailing slash.
 Thus `/live` and `/live/` are one route, and a second route at that path stops the startup.
 [Routes that stop the startup](routing.md#routes-that-stop-the-startup) gives each such error.
+
+A handshake to a path with no WebSocket route goes to a mounted ASGI app that takes WebSocket connections. See [ASGI mounts](asgi-mounts.md#serve-websocket-connections-from-a-mount).
+With no such app, the server refuses the handshake with `404` and closes the connection. It sends no `101`.
+An HTTP route at the path does not change this: a `GET` route does not take WebSocket connections.
+A request with `Upgrade: websocket` that is not a handshake is an HTTP request. Examples are a `POST`, a request with no `Connection: upgrade`, and an HTTP/1.0 request.
+The server ignores the `Upgrade` header for such a request, and closes the connection after the response.
+
 A WebSocket has no request body, so a body, form or file parameter is not available.
 
 The `WebSocket` object also has these attributes: `path`, `path_info`, `query_params`, `headers`, `cookies`, `path_params`, `subprotocols`, `client` and `state`.
@@ -443,6 +452,7 @@ Each receive method waits 5 seconds by default. Give `timeout=` to change it.
 | --- | --- |
 | The handler closes the connection | `ConnectionClosed` on the next receive, with `code` and `reason` |
 | The handler refuses the handshake | `HandshakeRejected` at `async with`, with `status_code` |
+| No WebSocket route and no mounted app matches the path | `HandshakeRejected` at `async with`, with `status_code` 404 |
 | The authentication, a guard or the Origin check refuses the handshake | `PermissionError` at `async with` |
 | A request value does not convert or fails its check, or the handler raises `RequestValidationError` before `accept()` (the server answers `400`) | `ValueError` at `async with`, with the detail of the server |
 | The handler raises before `accept()` | That exception at `async with` |
