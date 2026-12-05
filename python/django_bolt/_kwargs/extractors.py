@@ -22,6 +22,7 @@ from django.db.models.query import ModelIterable
 
 from .._core import parse_text_items
 from .._field_marker import _FieldMarker
+from .._json import check_json_depth
 from .._serializer_before import RAW_VALIDATED, before_plan, run_before_validators
 from .._serializer_input import ignore_read_only_input, read_only_input_extractor
 from ..concurrency import run_in_orm_executor
@@ -1430,6 +1431,7 @@ def _build_embedded_body_extractor(annotation: Any, key: str, default: Any) -> C
         if has_default and not body_bytes:
             return default
         try:
+            check_json_depth(body_bytes)
             return decode(body_bytes).value
         except msgspec.ValidationError:
             # The error handler makes the 422. ValidationError is a subclass of DecodeError.
@@ -1446,6 +1448,7 @@ def _build_before_body_extractor(annotation: Any, plan: Callable) -> Callable:
 
     def extract(body_bytes: bytes) -> Any:
         try:
+            check_json_depth(body_bytes)
             raw = msgspec.json.decode(body_bytes)
         except msgspec.DecodeError as e:
             raise RequestValidationError(
@@ -1475,6 +1478,7 @@ def _build_body_extractor(annotation: Any) -> Callable:
 
         def extract(body_bytes: bytes) -> Any:
             try:
+                check_json_depth(body_bytes)
                 return decoder.decode(body_bytes)
             except msgspec.ValidationError:
                 # Re-raise ValidationError as-is (field validation errors handled by error_handlers.py)
@@ -1491,6 +1495,7 @@ def _build_body_extractor(annotation: Any) -> Callable:
         # Fallback to generic msgspec decode
         def extract(body_bytes: bytes) -> Any:
             try:
+                check_json_depth(body_bytes)
                 return msgspec.json.decode(body_bytes, type=annotation)
             except msgspec.ValidationError:
                 # Re-raise ValidationError as-is (field validation errors handled by error_handlers.py)

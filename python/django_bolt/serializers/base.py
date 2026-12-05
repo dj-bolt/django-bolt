@@ -1533,6 +1533,7 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
 
         Raises:
             RequestValidationError: If validation fails (with all errors collected)
+            msgspec.DecodeError: If the JSON is malformed or deeper than ``MAX_JSON_DEPTH`` levels
 
         Example:
             json_str = '{"id": 1, "name": "  John  ", "email": "JOHN@EXAMPLE.COM"}'
@@ -1547,6 +1548,7 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
             finally:
                 INPUT_MODE.reset(token)
 
+        _json.check_json_depth(json_data)
         if cls.__before_plan__ is not None and not RAW_VALIDATED.get():
             plan = cls._get_before_plan()
             if plan is not None:

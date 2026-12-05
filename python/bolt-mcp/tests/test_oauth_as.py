@@ -27,6 +27,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 
 from django_bolt import BoltAPI, Requires
+from django_bolt._json import MAX_JSON_DEPTH
 from django_bolt.auth import IsAuthenticated, JWTAuthentication
 from django_bolt.responses import Redirect
 from django_bolt.testing import TestClient
@@ -185,6 +186,16 @@ def test_registration_rejects_missing_redirect_uris():
         r = client.post("/oauth/register", json={"client_name": "no-redirects"})
     assert r.status_code == 400
     assert r.json()["error"] == "invalid_redirect_uri"
+
+
+def test_registration_rejects_json_nested_too_deeply():
+    depth = MAX_JSON_DEPTH + 1
+    body = f'{{"redirect_uris": ["{REDIRECT_URI}"], "extra": {"[" * depth}{"]" * depth}}}'
+    api, _, _ = _build()
+    with TestClient(api) as client:
+        r = client.post("/oauth/register", content=body.encode(), headers={"Content-Type": "application/json"})
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_client_metadata"
 
 
 # ── authorize ─────────────────────────────────────────────────────────────────--

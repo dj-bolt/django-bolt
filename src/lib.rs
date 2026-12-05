@@ -79,6 +79,7 @@ fn _core(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::pg::LibpqConnection>()?;
     m.add_class::<bolt_core::metadata::GuardCheck>()?;
     m.add_function(wrap_pyfunction!(bolt_core::lane::stop_idle_lanes, m)?)?;
+    m.add_function(wrap_pyfunction!(bolt_core::json::json_depth_error, m)?)?;
     m.add_function(wrap_pyfunction!(
         bolt_core::type_coercion::parse_text_items,
         m
