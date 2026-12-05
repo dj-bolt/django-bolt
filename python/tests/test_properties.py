@@ -28,6 +28,7 @@ import httpx
 import jwt
 import msgspec
 import pytest
+from django.core.handlers.asgi import ASGIRequest
 from django.core.handlers.wsgi import WSGIRequest
 from django.http import HttpResponse, QueryDict
 from django.http.cookie import parse_cookie
@@ -54,6 +55,11 @@ api = BoltAPI()
 @api.get("/selected-cookie")
 def selected_cookie(a: Annotated[str, Cookie()] = "missing"):
     return {"a": a}
+
+
+@api.get("/meta")
+def meta_headers(request):
+    return {key: value for key, value in request.META.items() if key.startswith("HTTP_P")}
 
 
 @api.get("/query")
@@ -699,6 +705,27 @@ def test_an_accepted_datetime_keeps_its_fields(client, hour, minute, second, zon
         return
     returned = datetime.datetime.fromisoformat(response.json()["v"])
     assert (returned.hour, returned.minute, returned.second) == (hour, minute, second)
+
+
+# Header names that differ only in `-` and `_`. Each starts with `p`, so they
+# do not meet the headers that the test client adds.
+header_name_sets = st.lists(st.text(alphabet="ab-_", min_size=1, max_size=4).map("p".__add__), unique=True, max_size=8)
+
+
+@given(names=header_name_sets)
+def test_meta_headers_match_django(client, names):
+    """A name with `_` never changes the value of a META key, as in Django's ``ASGIRequest``."""
+    lines = [(name, str(index)) for index, name in enumerate(names)]
+    response = client.get("/meta", headers=lines)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/meta",
+        "query_string": b"",
+        "headers": [(name.encode(), value.encode()) for name, value in lines],
+    }
+    django_meta = ASGIRequest(scope, io.BytesIO()).META
+    assert response.json() == {key: value for key, value in django_meta.items() if key.startswith("HTTP_P")}
 
 
 # Pieces of a Host value: the bytes of each host form, and bytes that no host has.
