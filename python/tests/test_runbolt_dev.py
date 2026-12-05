@@ -123,6 +123,7 @@ def test_build_display_url_preserves_bind_host_outside_dev_mode():
         (["--workers", "513"], "--workers must be at most 512, got 513"),
         (["--backlog", "-1"], "--backlog must be at least 0, got -1"),
         (["--keep-alive", "-1"], "--keep-alive must be at least 0, got -1"),
+        (["--client-request-timeout", "-1"], "--client-request-timeout must be at least 0, got -1"),
         (["--max-rss", "-1"], "--max-rss must be at least 0, got -1"),
         (["--workers-lifetime", "-1"], "--workers-lifetime must be at least 0, got -1"),
         (["--workers-kill-timeout", "-1"], "--workers-kill-timeout must be at least 0, got -1"),

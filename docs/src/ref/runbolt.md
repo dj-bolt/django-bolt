@@ -10,7 +10,7 @@ It is the development server and the production server.
 ```bash
 python manage.py runbolt [--host HOST] [--port PORT] [--processes N] [--workers N]
                          [--dev] [--reload-dir PATH] [--no-admin] [--skip-checks]
-                         [--backlog N] [--keep-alive SECONDS]
+                         [--backlog N] [--keep-alive SECONDS] [--client-request-timeout SECONDS]
                          [--max-rss MIB] [--workers-lifetime SECONDS]
                          [--respawn-failed-workers] [--workers-kill-timeout SECONDS]
 ```
@@ -30,7 +30,8 @@ For a guide to production use, see [Deployment](../topics/deployment.md).
 | `--no-admin` | flag | off | none |
 | `--skip-checks` | flag | off | none |
 | `--backlog` | int, 0 or more | `1024` | `DJANGO_BOLT_BACKLOG` (set by `runbolt`) |
-| `--keep-alive` | int, 0 or more | no timeout | `DJANGO_BOLT_KEEP_ALIVE` |
+| `--keep-alive` | int, 0 or more | `75` | `DJANGO_BOLT_KEEP_ALIVE` |
+| `--client-request-timeout` | int, 0 or more | `5` | `DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT` |
 | `--max-rss` | int, 0 or more | `0` (off) | none |
 | `--workers-lifetime` | int, 0 or more | `0` (off) | none |
 | `--respawn-failed-workers` | flag | off | none |
@@ -101,9 +102,19 @@ The kernel limit `net.core.somaxconn` can make the real queue smaller.
 
 ### --keep-alive
 
-The time in seconds that an idle HTTP/1.1 connection stays open.
-`0` closes each connection after its response.
-Without the option, `runbolt` reads `DJANGO_BOLT_KEEP_ALIVE`. Without both, the server sets no timeout, and an idle connection stays open until the client or the OS closes it.
+The time in seconds that an idle HTTP/1.1 connection stays open after its last response. The server then closes it with no response.
+`0` turns the timeout off. An idle connection then stays open until the client or the OS closes it.
+Without the option, `runbolt` reads `DJANGO_BOLT_KEEP_ALIVE`. Without both, the timeout is 75 seconds.
+Behind a proxy that keeps its upstream connections open, the value must stay above the idle timeout of the proxy. See [Set the connection timeouts](../topics/deployment.md#set-the-connection-timeouts).
+
+### --client-request-timeout
+
+The time in seconds that a client has to send a complete request head: the request line and the headers.
+The time starts at the first byte of the request. After the time, the client gets `408 Request Timeout`, and the server closes the connection.
+A new connection that sends no byte in this time closes with no response.
+The timeout stops when the head is complete. It does not apply to the body, the response or WebSocket traffic.
+`0` turns the timeout off.
+Without the option, `runbolt` reads `DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT`. Without both, the timeout is 5 seconds.
 
 ### --max-rss
 
