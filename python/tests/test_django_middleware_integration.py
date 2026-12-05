@@ -29,6 +29,7 @@ from django.contrib.sessions.middleware import SessionMiddleware
 from django.core.exceptions import PermissionDenied
 from django.http import FileResponse as DjangoFileResponse
 from django.http import HttpResponse, StreamingHttpResponse
+from django.middleware.clickjacking import XFrameOptionsMiddleware
 from django.middleware.common import CommonMiddleware
 from django.middleware.csrf import _does_token_match
 from django.template import RequestContext, Template
@@ -1864,8 +1865,10 @@ class TestCSRFMiddleware:
 
 @pytest.mark.skipif(CSP is None, reason="Django 5.2 has no CSP middleware")
 class TestContentSecurityPolicyMiddleware:
-    def test_csp_nonce_reaches_templates(self, settings):
-        """The CSP context processor must see the nonce set by Django middleware."""
+    CSP_MIDDLEWARE = "django.middleware.csp.ContentSecurityPolicyMiddleware"
+
+    @pytest.fixture(autouse=True)
+    def csp_settings(self, settings):
         settings.SECURE_CSP = {
             "default-src": [CSP.SELF],
             "script-src": [CSP.SELF, CSP.NONCE],
@@ -1887,21 +1890,57 @@ class TestContentSecurityPolicyMiddleware:
             }
         ]
 
-        api = BoltAPI(django_middleware=["django.middleware.csp.ContentSecurityPolicyMiddleware"])
-
-        @api.get("/csp-nonce")
-        async def csp_nonce_route(request):
-            return render(request, "csp_nonce.html")
-
-        with TestClient(api) as client:
-            response = client.get("/csp-nonce")
-
+    @staticmethod
+    def assert_template_nonce_is_header_nonce(response):
         csp = response.headers.get("content-security-policy", "")
         body_match = re.search(r'nonce="([^"]+)"', response.text)
         header_match = re.search(r"'nonce-([^']+)'", csp)
         assert body_match is not None
         assert header_match is not None
         assert body_match.group(1) == header_match.group(1)
+
+    def test_csp_nonce_reaches_templates(self):
+        """The CSP context processor must see the nonce set by Django middleware."""
+        api = BoltAPI(django_middleware=[self.CSP_MIDDLEWARE])
+
+        @api.get("/csp-nonce")
+        async def csp_nonce_route(request):
+            return render(request, "csp_nonce.html")
+
+        @api.get("/csp-nonce-sync")
+        def csp_nonce_sync_route(request):
+            return render(request, "csp_nonce.html")
+
+        with TestClient(api) as client:
+            self.assert_template_nonce_is_header_nonce(client.get("/csp-nonce"))
+            self.assert_template_nonce_is_header_nonce(client.get("/csp-nonce-sync"))
+
+    def test_csp_nonce_stays_behind_an_inner_django_middleware_wrapper(self):
+        """An inner DjangoMiddleware wrapper has its own Django request, with no nonce."""
+        api = BoltAPI(
+            django_middleware=[self.CSP_MIDDLEWARE],
+            middleware=[DjangoMiddleware(XFrameOptionsMiddleware)],
+        )
+
+        @api.get("/csp-nonce")
+        async def csp_nonce_route(request):
+            return render(request, "csp_nonce.html")
+
+        with TestClient(api) as client:
+            self.assert_template_nonce_is_header_nonce(client.get("/csp-nonce"))
+
+    def test_no_nonce_in_the_header_when_the_handler_does_not_read_it(self):
+        """The nonce is lazy. Django sends it only after a read."""
+        api = BoltAPI(django_middleware=[self.CSP_MIDDLEWARE])
+
+        @api.get("/no-nonce")
+        async def no_nonce_route(request):
+            return {"ok": True}
+
+        with TestClient(api) as client:
+            response = client.get("/no-nonce")
+
+        assert response.headers["content-security-policy"] == "default-src 'self'; script-src 'self'"
 
 
 # =============================================================================

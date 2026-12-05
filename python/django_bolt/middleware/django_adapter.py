@@ -187,10 +187,6 @@ _STANDARD_REQUEST_ATTRS = frozenset(
         "csrf_cookie_needs_reset",
     )
 )
-# Private Django attributes that views and context processors read. PyRequest
-# resolves unknown attributes from state, so copying them needs no Rust change.
-_FORWARDED_PRIVATE_REQUEST_ATTRS = frozenset(("_csp_nonce",))
-_MISSING_REQUEST_ATTR = object()
 
 
 async def _run_request_affine(call: Callable, request: Request, *, allow_loop_reads: bool = False) -> Response:
@@ -1628,6 +1624,12 @@ def _sync_request_attributes(django_request: HttpRequest, bolt_request: Request)
     if messages is not None:
         bolt_request.state["_messages"] = messages
 
+    # Sync the lazy nonce of ContentSecurityPolicyMiddleware (Django 6.0).
+    # The ``csp`` context processor reads it. The middleware reads the same object for the header.
+    csp_nonce = getattr(django_request, "_csp_nonce", None)
+    if csp_nonce is not None:
+        bolt_request.state["_csp_nonce"] = csp_nonce
+
     # Sync other common middleware attributes to state (use getattr pattern)
     csrf_processing_done = getattr(django_request, "csrf_processing_done", None)
     if csrf_processing_done is not None:
@@ -1636,13 +1638,6 @@ def _sync_request_attributes(django_request: HttpRequest, bolt_request: Request)
     csrf_cookie_needs_reset = getattr(django_request, "csrf_cookie_needs_reset", None)
     if csrf_cookie_needs_reset is not None:
         bolt_request.state["csrf_cookie_needs_reset"] = csrf_cookie_needs_reset
-
-    for name in _FORWARDED_PRIVATE_REQUEST_ATTRS:
-        value = getattr(django_request, name, _MISSING_REQUEST_ATTR)
-        if value is _MISSING_REQUEST_ATTR:
-            bolt_request.state.pop(name, None)
-        else:
-            bolt_request.state[name] = value
 
     # Copy custom middleware attributes, such as the ``tenant`` of
     # django-tenants. An async handler can then read them on any thread.
