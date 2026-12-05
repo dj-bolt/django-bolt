@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bolt_asgi::asgi_mounts::validate_and_sort_asgi_mounts;
-use bolt_core::cookies::cookie_pairs;
+use bolt_core::cookies::last_cookie_pairs;
 use bolt_core::metadata::{RateLimitKey, RouteMetadata, RouteMetadataStore};
 use bolt_core::middleware::compression::CompressionMiddleware;
 use bolt_core::middleware::cors::CorsMiddleware;
@@ -799,6 +799,28 @@ pub fn test_request(
     })
 }
 
+/// The target as a browser sends it: a space, a control character and a byte
+/// that is not ASCII are percent-encoded.
+///
+/// A test gives the path and the query string as text. The route gets them
+/// as they are.
+fn client_encoded(target: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write;
+
+    if target.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return std::borrow::Cow::Borrowed(target);
+    }
+    let mut encoded = String::with_capacity(target.len() + 16);
+    for byte in target.bytes() {
+        if byte.is_ascii_graphic() {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    std::borrow::Cow::Owned(encoded)
+}
+
 /// The status of the server for a handshake head that fails the checks before
 /// routing, or None when the head passes.
 ///
@@ -822,9 +844,10 @@ fn rejected_handshake_head(
         Some(query) => format!("{path}?{query}"),
         None => path.clone(),
     };
-    let uri = Uri::try_from(target.as_str()).map_err(|error| {
-        pyo3::exceptions::PyValueError::new_err(format!("Invalid request URI {target:?}: {error}"))
-    })?;
+    // The server answers 400 to a target that it cannot parse.
+    let Ok(uri) = Uri::try_from(client_encoded(&target).as_ref()) else {
+        return Ok(Some(400));
+    };
     let mut head = HeaderMap::new();
     for (name, value) in headers {
         let invalid = |error: &dyn std::fmt::Display| {
@@ -1144,7 +1167,8 @@ pub fn handle_test_websocket(
     // Parse cookies
     let cookies_dict = pyo3::types::PyDict::new(py);
     if let Some(cookie_str) = header_map.get("cookie") {
-        for (key, value) in cookie_pairs(cookie_str) {
+        // A name can occur two times. The handler gets the last value, as in HTTP.
+        for (key, value) in last_cookie_pairs(cookie_str) {
             set_declared_item(
                 py,
                 &cookies_dict,
