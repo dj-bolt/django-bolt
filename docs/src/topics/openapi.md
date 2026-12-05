@@ -438,7 +438,7 @@ Bolt gets the URL of a static file from the static files storage of Django. Thus
 
 Bolt builds the favicon URL one time, when the server starts. With `ManifestStaticFilesStorage`, a static file that is not in the manifest stops startup with `ValueError`. Run `collectstatic` before you start the server. A `favicon` that is not a `str` raises `TypeError` when you make the `OpenAPIConfig`.
 
-Under `FORCE_SCRIPT_NAME`, Django adds the script name to a `STATIC_URL` that is a path. Bolt does not add the script name to a `favicon` path that starts with `/`.
+Under `FORCE_SCRIPT_NAME`, Django adds the script name to a `STATIC_URL` without a leading slash, such as `static/`. Bolt does not add the script name to a `favicon` value that is a URL.
 
 A render plugin with its own `favicon` argument keeps that favicon. The argument of a plugin is an HTML `<link>` tag, and Bolt writes it to the page unchanged:
 
