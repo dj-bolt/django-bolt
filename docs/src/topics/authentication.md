@@ -405,6 +405,7 @@ A key set with no usable key stops the startup.
 A later fetch can give a key set with no usable key, for example when the provider withdraws its keys.
 Then Bolt removes the last keys, logs an error, and refuses each token with 401.
 The next fetch that gives a usable key makes authentication work again. With no key, each token can start a fetch, but only one in 30 seconds.
+Each route has its own copy of the key set, also when routes share one `JWTAuthentication`. Thus each route fetches the key set and removes its keys on its own, and the 30 seconds apply to each route.
 
 `oidc_issuer="https://auth.example.com"` reads the issuer, the key set URL and the algorithms from the OpenID Connect discovery document. It needs `audience`.
 `jwks={...}` gives the key set directly, for tests or for a server with no network access.
