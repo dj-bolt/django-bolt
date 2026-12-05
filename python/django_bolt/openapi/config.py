@@ -270,8 +270,22 @@ class OpenAPIConfig:
         ```
     """
 
+    favicon: str | None = field(default=None)
+    """The favicon of the docs pages: a URL, or the name of a static file.
+
+    A value that starts with ``/``, ``http://`` or ``https://`` is a URL, and
+    Bolt uses it as it is. Each other value is the name of a static file. Bolt
+    gets its URL from the static files storage of Django one time, at startup.
+    ``None`` or an empty string gives the Django-Bolt favicon.
+
+    A render plugin with its own ``favicon`` argument keeps that favicon.
+    """
+
     def __post_init__(self) -> None:
         """Initialize default render plugin if none provided."""
+        if self.favicon is not None and not isinstance(self.favicon, str):
+            raise TypeError(f"OpenAPIConfig.favicon must be a str, got {type(self.favicon).__name__} {self.favicon!r}.")
+
         if not self.render_plugins:
             self.render_plugins = [
                 SwaggerRenderPlugin(path="/"),

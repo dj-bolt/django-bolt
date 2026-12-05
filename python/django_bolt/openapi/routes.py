@@ -14,7 +14,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.urls import get_script_prefix
 
 from django_bolt.openapi.config import DefaultServers
-from django_bolt.openapi.plugins import JsonRenderPlugin, YamlRenderPlugin
+from django_bolt.openapi.plugins import JsonRenderPlugin, YamlRenderPlugin, _default_favicon, favicon_link
 from django_bolt.openapi.schema_generator import SchemaGenerator
 from django_bolt.responses import HTML, JSON, PlainText
 
@@ -76,6 +76,13 @@ class OpenAPIRouteRegistrar:
                 "parameter. Disable them with OpenAPIConfig(enabled=False), or mount the API under a prefix "
                 "without a parameter."
             )
+
+        # Build the favicon tag one time. A plugin with its own favicon keeps it.
+        if self.api._openapi_config.favicon:
+            link = favicon_link(self.api._openapi_config.favicon)
+            for plugin in self.api._openapi_config.render_plugins:
+                if plugin.favicon == _default_favicon:
+                    plugin.favicon = link
 
         # Always register JSON endpoint
         json_plugin = JsonRenderPlugin()

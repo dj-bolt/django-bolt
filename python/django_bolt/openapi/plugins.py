@@ -3,9 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from html import escape
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
 
-from django.conf import settings
 from django.contrib.staticfiles.storage import staticfiles_storage
 
 from .. import _json
@@ -32,47 +30,17 @@ __all__ = (
 
 _favicon_url = "https://cdn.jsdelivr.net/gh/FarhanAliRaza/django-bolt@master/docs/favicon.png"
 _default_favicon = f"<link rel='icon' type='image/png' href='{_favicon_url}'>"
-_favicon_setting = "OPENAPI_FAVICON"
-_favicon_media_types = {
-    "ico": "image/x-icon",
-    "jpeg": "image/jpeg",
-    "jpg": "image/jpeg",
-    "png": "image/png",
-    "svg": "image/svg+xml",
-    "webp": "image/webp",
-}
 _default_style = "<style>body { margin: 0; padding: 0 }</style>"
 
 
-def _is_direct_url(value: str) -> bool:
-    """Return True when a favicon setting is already a URL."""
-    return value.startswith(("/", "//", "http://", "https://"))
+def favicon_link(favicon: str) -> str:
+    """Build the HTML ``<link>`` tag of ``OpenAPIConfig.favicon``.
 
-
-def _favicon_link(url: str) -> str:
-    """Build an escaped icon link for a favicon URL."""
-    filename = urlparse(url).path.rsplit("/", 1)[-1]
-    _, dot, extension = filename.rpartition(".")
-    media_type = _favicon_media_types.get(extension.lower()) if dot else None
-    type_attribute = f' type="{media_type}"' if media_type else ""
-    return f'<link rel="icon"{type_attribute} href="{escape(url, quote=True)}">'
-
-
-def _resolve_favicon_html(override: str | None) -> str:
-    """Resolve the icon link from an override, settings, or the fallback."""
-    if override is not None:
-        return override
-
-    configured = getattr(settings, _favicon_setting, None)
-    if configured is None:
-        return _default_favicon
-    if not isinstance(configured, str):
-        raise TypeError(f"{_favicon_setting} must be a string")
-    if not configured:
-        return _default_favicon
-
-    url = configured if _is_direct_url(configured) else staticfiles_storage.url(configured)
-    return _favicon_link(url)
+    A value that starts with ``/``, ``http://`` or ``https://`` is a URL.
+    Each other value is the name of a static file.
+    """
+    url = favicon if favicon.startswith(("/", "http://", "https://")) else staticfiles_storage.url(favicon)
+    return f'<link rel="icon" href="{escape(url)}">'
 
 
 class OpenAPIRenderPlugin(ABC):
@@ -83,7 +51,7 @@ class OpenAPIRenderPlugin(ABC):
         *,
         path: str | list[str],
         media_type: str = "text/html; charset=utf-8",
-        favicon: str | None = None,
+        favicon: str = _default_favicon,
         style: str = _default_style,
     ) -> None:
         """Initialize the OpenAPI UI render plugin.
@@ -93,29 +61,14 @@ class OpenAPIRenderPlugin(ABC):
                 Each path gets a leading slash and loses its trailing slash,
                 as openapi_config.path does. Thus "swagger" is "/swagger".
             media_type: Media type for the response.
-            favicon: HTML <link> tag for the favicon. When None, Bolt reads
-                ``OPENAPI_FAVICON`` and uses its logo as fallback.
+            favicon: HTML <link> tag for the favicon.
             style: Base styling of the html body.
         """
         paths = [path] if isinstance(path, str) else path
         self.paths = ["/" + item.strip("/") for item in paths]
         self.media_type = media_type
-        self._favicon_override = favicon
-        self._favicon: str | None = None
+        self.favicon = favicon
         self.style = style
-
-    @property
-    def favicon(self) -> str:
-        """Return the icon link, resolved on first use."""
-        if self._favicon is None:
-            self._favicon = _resolve_favicon_html(self._favicon_override)
-        return self._favicon
-
-    @favicon.setter
-    def favicon(self, value: str | None) -> None:
-        """Set an explicit icon link and clear the cached value."""
-        self._favicon_override = value
-        self._favicon = None
 
     @staticmethod
     def render_json(openapi_schema: dict[str, Any]) -> str:
