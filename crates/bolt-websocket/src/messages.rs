@@ -19,6 +19,11 @@ pub enum WsMessage {
     Close { code: u16, reason: String },
 }
 
+/// The handler read the disconnect. It can send no more messages.
+#[derive(Message)]
+#[rtype(result = "()")]
+pub struct DisconnectRead;
+
 /// Actix message for sending data to client
 #[derive(Message)]
 #[rtype(result = "()")]

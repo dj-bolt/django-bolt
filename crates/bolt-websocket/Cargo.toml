@@ -9,10 +9,12 @@ description = "WebSocket routing and actor handling for django-bolt"
 
 [dependencies]
 actix = { workspace = true }
+actix-http = { workspace = true }
 actix-web = { workspace = true }
 actix-web-actors = { workspace = true }
 ahash = { workspace = true }
 futures-util = { workspace = true }
+log = { workspace = true }
 matchit = { workspace = true }
 once_cell = { workspace = true }
 pyo3 = { workspace = true }
@@ -22,3 +24,6 @@ tokio = { workspace = true }
 urlencoding = { workspace = true }
 bolt-core = { workspace = true }
 bolt-loop = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
