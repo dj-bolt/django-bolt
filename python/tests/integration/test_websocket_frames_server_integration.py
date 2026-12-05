@@ -274,3 +274,34 @@ def test_a_handler_that_sends_with_no_end_is_cut_off_at_the_grace_time(server):
         assert (frame[0], frame[1][:2]) == (CLOSE, (1002).to_bytes(2, "big"))
         assert CLOSE_GRACE - 0.1 <= elapsed < CLOSE_GRACE + 1
         assert_connection_ends(websocket)
+
+
+def oversized_frame_header(opcode: int) -> bytes:
+    """The header of a masked frame of 1 TiB, with no payload."""
+    return bytes([0x80 | opcode, 0x80 | 127]) + (1 << 40).to_bytes(8, "big") + b"mask"
+
+
+@pytest.mark.server_integration
+@pytest.mark.parametrize("opcode", [TEXT, BINARY, CONTINUATION])
+def test_frame_over_the_limit_closes_with_1009_before_its_payload_arrives(server, opcode):
+    """The server does not buffer the payload of a frame that its header puts over the limit."""
+    websocket, conn = connect(server)
+    send_in_one_write(websocket, oversized_frame_header(opcode), b"x" * 1000)
+    assert_closed(server, websocket, conn, 1009)
+
+
+@pytest.mark.server_integration
+def test_frame_over_the_limit_with_a_header_in_small_writes_closes_with_1009(server):
+    websocket, conn = connect(server)
+    for byte in oversized_frame_header(BINARY):
+        send_in_one_write(websocket, bytes([byte]))
+        time.sleep(0.01)
+    assert_closed(server, websocket, conn, 1009)
+
+
+@pytest.mark.server_integration
+def test_the_reply_to_a_message_goes_before_the_close_of_a_frame_over_the_limit(server):
+    websocket, conn = connect(server)
+    send_in_one_write(websocket, encode(TEXT, b"one"), oversized_frame_header(BINARY))
+    assert next_frame(websocket) == (TEXT, b"one")
+    assert_closed(server, websocket, conn, 1009)
