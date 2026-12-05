@@ -990,28 +990,19 @@ pub fn start_server(
                         // visibility) is data on each `ScopeConfig`.
                         app = app.configure(|cfg| configure_file_scopes(cfg, &app_state));
 
-                        // Each other request with `Upgrade: websocket`: a handshake
-                        // with no WebSocket route, or an HTTP request that has the
-                        // header. The file scopes above read no body, so they keep
-                        // their requests.
-                        let upgrade_route = web::route()
-                            .guard(actix_web::guard::fn_guard(has_websocket_upgrade_header));
-                        app = app.route(
-                            "/{path:.*}",
-                            if access_log_enabled {
-                                upgrade_route.to(upgrade_request_handler::<true>)
-                            } else {
-                                upgrade_route.to(upgrade_request_handler::<false>)
-                            },
-                        );
-
-                        // Default service handles all unmatched HTTP requests.
+                        // The default service takes each request that no WebSocket
+                        // route and no file scope took. It sends a request with
+                        // `Upgrade: websocket` to `upgrade_request_handler`: a
+                        // handshake with no WebSocket route, or an HTTP request that
+                        // has the header. A catch-all route with a guard would do
+                        // the same, but Actix would then match its pattern against
+                        // the path of each request.
                         // Granian pattern: select handler variant at registration time.
-                        // handle_request::<false> has zero access-logging instructions (compiler eliminated).
+                        // serve_request::<false> has zero access-logging instructions (compiler eliminated).
                         if access_log_enabled {
-                            app.default_service(web::to(handle_request::<true>))
+                            app.default_service(web::to(serve_request::<true>))
                         } else {
-                            app.default_service(web::to(handle_request::<false>))
+                            app.default_service(web::to(serve_request::<false>))
                         }
                     })
                     .keep_alive(keep_alive)
@@ -1204,17 +1195,35 @@ fn connection_timeouts(
 /// Return true when the request has `Upgrade: websocket`, with any method.
 ///
 /// actix-http reads the body of such a request up to EOF, unless the body is
-/// chunked. The default service would wait for that EOF. The guard has the
-/// same test as actix-http.
-fn has_websocket_upgrade_header(ctx: &actix_web::guard::GuardContext) -> bool {
-    ctx.head()
-        .headers()
+/// chunked. `handle_request` would wait for that EOF. The test is the same
+/// test as in actix-http.
+#[inline]
+fn has_websocket_upgrade_header(headers: &actix_web::http::header::HeaderMap) -> bool {
+    headers
         .get_all(actix_web::http::header::UPGRADE)
         .any(|value| {
             value
                 .to_str()
                 .is_ok_and(|value| value.trim().eq_ignore_ascii_case("websocket"))
         })
+}
+
+/// The default service: serve a request that no WebSocket route and no file
+/// scope took.
+///
+/// A request with no `Upgrade: websocket` pays one header lookup here. The
+/// future of the other requests is in a box, so it adds no size to this one.
+async fn serve_request<const ACCESS_LOG: bool>(
+    req: HttpRequest,
+    payload: web::Payload,
+    state: web::Data<Arc<AppState>>,
+) -> HttpResponse {
+    if has_websocket_upgrade_header(req.headers()) {
+        return Box::pin(upgrade_request_handler::<ACCESS_LOG>(req, payload, state))
+            .await
+            .unwrap_or_else(HttpResponse::from_error);
+    }
+    handle_request::<ACCESS_LOG>(req, payload, state).await
 }
 
 /// Handler for WebSocket upgrade requests
