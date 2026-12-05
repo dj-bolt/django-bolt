@@ -34,6 +34,7 @@ use bolt_core::validation::{AuthGuardResult, validate_auth_and_guards};
 
 use super::actor::WebSocketActor;
 use super::config::WsConfig;
+use super::frame_limit::FrameLimit;
 use super::messages::{SendToClient, WsMessage};
 use super::origin;
 use super::{ACTIVE_WS_CONNECTIONS, ConnectionSlot};
@@ -996,6 +997,8 @@ pub async fn handle_websocket_upgrade(
                     })
                 })
                 .transpose()?;
+            // The codec buffers a whole frame before it checks the size. `FrameLimit` checks the header.
+            let stream = FrameLimit::new(stream, config.max_message_size);
             let (addr, mut resp) = ws::WsResponseBuilder::new(actor, &req, stream)
                 .frame_size(config.max_message_size)
                 .start_with_addr()
