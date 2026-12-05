@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 use actix_web::body::BoxBody;
 use actix_web::dev::{Service, ServiceRequest, ServiceResponse, Transform};
 use actix_web::http::header::{HOST, HeaderMap};
-use actix_web::http::{Method, Uri};
+use actix_web::http::{Method, StatusCode, Uri, Version};
 use actix_web::middleware::{NormalizePath, TrailingSlash};
 use actix_web::{Error, HttpResponse, web};
 use bolt_core::request_pipeline::{is_valid_host, target_names_host};
@@ -83,6 +83,7 @@ where
 
     fn call(&self, request: ServiceRequest) -> Self::Future {
         if let Some(response) = check_request_head(
+            request.version(),
             request.method(),
             request.uri(),
             request.headers(),
@@ -111,6 +112,7 @@ where
 /// the request target. `TestClient` runs them on a WebSocket handshake too.
 #[inline]
 pub fn check_request_head(
+    version: Version,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
@@ -123,11 +125,21 @@ pub fn check_request_head(
     {
         return Some(responses::error_431(limit));
     }
+    // actix-http has its limit of 96 headers for HTTP/1 only.
+    if version == Version::HTTP_2 && headers.len() > MAX_HEADERS {
+        return Some(too_many_headers());
+    }
     // RFC 9112, section 3.2: a server must answer 400 to an invalid
     // `Host`. actix-http answers 400 to an HTTP/1.1 request with no
     // `Host` or with two. An HTTP/1.0 request can have no `Host`.
-    let host = headers.get(HOST).map(|host| host.as_bytes());
+    let mut hosts = headers.get_all(HOST);
+    let host = hosts.next().map(|host| host.as_bytes());
     if host.is_some_and(|host| !is_valid_host(host)) {
+        return Some(responses::error_400_invalid_host());
+    }
+    // An HTTP/2 request can have two `Host` lines. Django reads the last
+    // one, so the checks of the first one are not sufficient.
+    if hosts.next().is_some() {
         return Some(responses::error_400_invalid_host());
     }
     // An origin-form target has no authority. The authority form of
@@ -138,12 +150,74 @@ pub fn check_request_head(
     None
 }
 
-/// Send `response` through the error formatter of the app.
+/// The most headers of a request, as in actix-http for HTTP/1.
+const MAX_HEADERS: usize = 96;
+
+/// The answer of actix-http to a head with too many headers: 431 with no body.
+#[cold]
+fn too_many_headers() -> HttpResponse {
+    HttpResponse::build(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE).finish()
+}
+
+/// Send `response` through the error formatter of the app, and write its
+/// access-log line.
 #[cold]
 fn reject(request: ServiceRequest, mut response: HttpResponse) -> ServiceResponse<BoxBody> {
     if let Some(state) = request.app_data::<web::Data<Arc<AppState>>>() {
         response =
             crate::error_formatter::format_error_response(response, request.request(), state);
+        crate::handler::log_refused_request(state, request.request(), response.status().as_u16());
     }
     request.into_response(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::test::TestRequest;
+
+    fn status(request: TestRequest) -> Option<StatusCode> {
+        let request = request.to_http_request();
+        check_request_head(
+            request.version(),
+            request.method(),
+            request.uri(),
+            request.headers(),
+            None,
+        )
+        .map(|response| response.status())
+    }
+
+    /// HTTP/2 has no limit of one `Host`, and Django reads the last value.
+    #[test]
+    fn a_request_with_two_host_values_gets_400() {
+        let hosts = |first: &'static str, second: &'static str| {
+            TestRequest::get()
+                .version(Version::HTTP_2)
+                .append_header(("host", first))
+                .append_header(("host", second))
+        };
+        for (first, second) in [
+            ("good.example", "good.example"),
+            ("good.example", "user@evil.example"),
+            ("user@evil.example", "good.example"),
+        ] {
+            assert_eq!(status(hosts(first, second)), Some(StatusCode::BAD_REQUEST));
+        }
+    }
+
+    /// actix-http has the limit of 96 headers for HTTP/1 only.
+    #[test]
+    fn an_http2_request_can_have_96_headers_and_not_97() {
+        let request = |count: usize| {
+            (0..count).fold(TestRequest::get().version(Version::HTTP_2), |request, i| {
+                request.append_header((format!("x-h{i}"), "v"))
+            })
+        };
+        assert_eq!(status(request(96)), None);
+        assert_eq!(
+            status(request(97)),
+            Some(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE)
+        );
+    }
 }
