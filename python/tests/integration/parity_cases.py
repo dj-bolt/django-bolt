@@ -273,6 +273,12 @@ WEBSOCKET_CASES = [
         headers={"Cookie": f"session={'x' * 8193}"},
         status=400,
     ),
+    # A name can occur two times. The last value counts, as in HTTP and in Django.
+    WebSocketParityCase(
+        id="ws-repeated-cookie-name-checks-the-last-value-only",
+        path="/ws/declared",
+        headers={"Cookie": f"session={'x' * 8193}; session=ok"},
+    ),
     WebSocketParityCase(
         id="ws-undeclared-header-over-max-param-length-passes",
         path="/ws/declared",
