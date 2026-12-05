@@ -246,14 +246,17 @@ def _diff(left, right, path=""):
     return out
 
 
-def _api_snapshot(base: str) -> dict:
-    api = BoltAPI()
+LANE = {"django_middleware": ["django.middleware.common.CommonMiddleware"]}
+
+
+def _api_snapshot(base: str, options: dict) -> dict:
+    api = BoltAPI(**options)
     _define(api, base)
     return _snapshot(api, base)
 
 
-def _router_snapshot(base: str, shape: str) -> dict:
-    api = BoltAPI()
+def _router_snapshot(base: str, shape: str, options: dict) -> dict:
+    api = BoltAPI(**options)
     if shape == "flat":
         router = Router()
         _define(router, base)
@@ -278,10 +281,19 @@ def _router_snapshot(base: str, shape: str) -> dict:
 
 
 @pytest.mark.parametrize("shape", ["flat", "prefix", "nested", "include_prefix"])
-def test_router_class_views_equal_api_class_views(shape):
+@pytest.mark.parametrize("options", [{}, LANE], ids=["plain", "django_middleware"])
+def test_router_class_views_equal_api_class_views(shape, options):
     base = "/v1/shop"
-    left = _api_snapshot(base)
-    right = _router_snapshot(base, shape)
+    left = _api_snapshot(base, options)
+    right = _router_snapshot(base, shape, options)
+    dispatch = {
+        route["route"]: (route["middleware"]["can_sync_dispatch"], route["middleware"]["can_lane_dispatch"])
+        for route in right["routes"]
+    }
+    # A sync method keeps sync dispatch, or lane dispatch behind Django middleware.
+    assert dispatch["POST /v1/shop/hello/{hid}"] == ((False, True) if options else (True, False))
+    assert dispatch["GET /v1/shop/widgets/sync_ping"] == ((False, True) if options else (True, False))
+    assert dispatch["GET /v1/shop/widgets"] == (False, False)
     assert len(left["routes"]) == 22
     differences = _diff(left, right)
     assert not differences, "\n".join(differences)

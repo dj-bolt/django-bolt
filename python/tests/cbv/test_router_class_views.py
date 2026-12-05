@@ -2,6 +2,7 @@ import pytest
 
 from django_bolt import APIView, BoltAPI, Router, ViewSet, action
 from django_bolt.auth import APIKeyAuthentication, IsAuthenticated
+from django_bolt.middleware import Middleware
 from django_bolt.pagination import PageNumberPagination, paginate
 from django_bolt.testing import TestClient
 
@@ -325,3 +326,49 @@ def test_one_router_in_two_apis_and_one_class_with_two_registrations():
         with TestClient(api) as client:
             assert client.get("/r/a/1").json() == {"lookup": "pk", "params": {"pk": "1"}}
             assert client.get("/r/b/x").json() == {"lookup": "slug", "params": {"slug": "x"}}
+
+
+def test_router_middleware_runs_for_each_route_of_a_class_view():
+    class ParentMiddleware(Middleware):
+        async def process_request(self, request):
+            response = await self.get_response(request)
+            response.headers["x-order"] = "parent"
+            return response
+
+    class ChildMiddleware(Middleware):
+        async def process_request(self, request):
+            response = await self.get_response(request)
+            response.headers["x-child"] = "yes"
+            return response
+
+    parent = Router(prefix="/p", middleware=[ParentMiddleware])
+    child = Router(prefix="/c", middleware=[ChildMiddleware])
+    parent.include_router(child)
+
+    @child.view("/hello")
+    class HelloView(APIView):
+        def get(self, request):
+            return {"hello": 1}
+
+    @child.viewset("/things")
+    class ThingViewSet(ViewSet):
+        async def list(self, request):
+            return []
+
+        @action(methods=["GET"], detail=False)
+        def ping(self, request):
+            return {"ping": 1}
+
+    api = BoltAPI()
+    api.include_router(parent)
+
+    @api.get("/plain")
+    async def plain():
+        return {}
+
+    with TestClient(api) as client:
+        for path in ("/p/c/hello", "/p/c/things", "/p/c/things/ping"):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert (response.headers.get("x-order"), response.headers.get("x-child")) == ("parent", "yes")
+        assert "x-order" not in client.get("/plain").headers
