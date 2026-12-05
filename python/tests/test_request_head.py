@@ -234,6 +234,14 @@ def test_an_invalid_host_gets_400_on_each_path(client, path, value):
     assert response.json() == {"detail": "Invalid Host header"}
 
 
+@pytest.mark.parametrize("values", [("good.example", "user@evil.example"), ("user@evil.example", "good.example")])
+def test_two_host_values_get_400(client, values):
+    """HTTP/2 has no limit of one Host. Django reads the last value, so each value must be valid."""
+    response = client.get("/plain", headers=[("Host", value) for value in values])
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid Host header"}
+
+
 @pytest.mark.parametrize(
     "value",
     ["example.com", "example.com:8080", "my_service:8000", "127.0.0.1", "[::1]:8000", "xn--bcher-kva.example"],
