@@ -354,7 +354,49 @@ Override `get_serializer_class(action=None)` to choose a serializer at run time.
 
 Bolt names each route of a ViewSet `<base>-<action>`. The base is the `name` argument of `api.viewset()`, or the class name. For example, `ArticleViewSet-list` and `ArticleViewSet-publish`. The routes of an `APIView` get the class name, or the `name` argument. See [Routing](routing.md) for reverse lookups.
 
-Bolt has no router objects for ViewSets, as Django REST Framework has. `api.viewset()` makes the routes. A `Router` holds function routes only.
+## Routers
+
+Register the same view classes on a `Router`. Include the router in a `BoltAPI` once.
+
+```python
+from django_bolt import BoltAPI, Router, action
+from django_bolt.views import APIView, ViewSet
+
+api = BoltAPI()
+users_router = Router(prefix="/users", tags=["users"])
+
+@users_router.view("/{user_id}")
+class UserView(APIView):
+    async def get(self, request, user_id: int):
+        return {"id": user_id}
+
+@users_router.viewset("", name="user")
+class UserViewSet(ViewSet):
+    async def list(self, request):
+        return [{"id": 1}]
+
+    @action(methods=["POST"], detail=True)
+    async def activate(self, request, pk: int):
+        return {"activated": pk}
+
+api.include_router(users_router)
+```
+
+This creates:
+
+- `GET /users/{user_id}` from `UserView`
+- `GET /users` from `UserViewSet.list`
+- `POST /users/{pk}/activate` from `@action`
+
+`Router.view()` accepts `name`, `methods`, `guards`, `auth`, `status_code`, `tags`, `include_in_schema`, `validate_response`, and `deprecated`.
+`Router.viewset()` accepts `name`, `guards`, `auth`, `status_code`, `lookup_field`, `tags`, `include_in_schema`, `validate_response`, and `deprecated`.
+Router middleware applies to the generated routes. Router auth and guards are fallbacks used only when neither the registration nor the view class sets them. Router tags are used when the registration does not set tags; an action's own tags take precedence.
+Nested routers add their prefixes once.
+
+`@action` works with `@router.viewset()`.
+`@router.view()` rejects `@action`, as `@api.view()` does.
+`api.include_router()` makes the routes of the class and raises this error.
+Use a `ViewSet` for custom actions.
 
 ## See also
 

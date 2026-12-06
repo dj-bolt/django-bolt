@@ -99,7 +99,7 @@ from .openapi import (
 from .openapi.routes import OpenAPIRouteRegistrar
 from .pagination import extract_pagination_item_type, paginate
 from .responses import JSON as _JSONResponse
-from .router import Router, _leading_slash
+from .router import CLASS_VIEW, CLASS_VIEWSET, Router, _leading_slash
 from .serialization import (
     _BODY_BYTES,
     _RESPONSE_META_EMPTY,
@@ -1419,6 +1419,7 @@ class BoltAPI:
         tags: list[str] | None = None,
         include_in_schema: bool | None = None,
         deprecated: bool = False,
+        _router_defaults: dict[str, Any] | None = None,
     ):
         """
         Register a class-based view as a decorator.
@@ -1466,8 +1467,9 @@ class BoltAPI:
             else:
                 # Validate requested methods are implemented
                 if not methods:
+                    owner = "api" if _router_defaults is None else "router"
                     raise ValueError(
-                        f"methods of @api.view() is empty, so {view_cls.__name__} would have no route. "
+                        f"methods of @{owner}.view() is empty, so {view_cls.__name__} would have no route. "
                         "Leave out methods to register each method that the class implements."
                     )
                 methods_to_register = [m.lower() for m in methods]
@@ -1511,7 +1513,8 @@ class BoltAPI:
                 # When unnamed, fall back to the verbatim class name and mark it
                 # non-explicit so it can't collide-error with an explicit route.
                 view_name = name if name is not None else view_cls.__name__
-                route_decorator = self._route_decorator(
+                route_decorator = self._class_route_decorator(
+                    _router_defaults,
                     method_upper,
                     path,
                     name=view_name,
@@ -1538,6 +1541,7 @@ class BoltAPI:
                 lookup_field=None,
                 base_name=None,
                 include_in_schema=merged_include_in_schema,
+                router_defaults=_router_defaults,
             )
 
             return view_cls
@@ -1557,6 +1561,7 @@ class BoltAPI:
         tags: list[str] | None = None,
         include_in_schema: bool | None = None,
         deprecated: bool = False,
+        _router_defaults: dict[str, Any] | None = None,
     ):
         """
         Register a ViewSet with automatic CRUD route generation as a decorator.
@@ -1732,7 +1737,8 @@ class BoltAPI:
 
                 # Generated names are non-explicit so they don't shadow or
                 # collide-error with explicitly named routes.
-                route_decorator = self._route_decorator(
+                route_decorator = self._class_route_decorator(
+                    _router_defaults,
                     http_method,
                     route_path,
                     name=route_name,
@@ -1763,6 +1769,7 @@ class BoltAPI:
                 status_code=status_code,
                 validate_response=validate_response,
                 tags=tags,
+                router_defaults=_router_defaults,
             )
 
             return viewset_cls
@@ -1781,7 +1788,7 @@ class BoltAPI:
         try:
             view_instance = viewset_cls()
             return view_instance.get_serializer_class(action_name)
-        except (AttributeError, TypeError, ValueError):
+        except (AttributeError, LookupError, TypeError, ValueError):
             return _RESPONSE_MODEL_UNSET
         finally:
             _current_action.reset(token)
@@ -1801,6 +1808,7 @@ class BoltAPI:
         status_code: int | None = None,
         validate_response: bool | None = None,
         tags: list[str] | None = None,
+        router_defaults: dict[str, Any] | None = None,
     ):
         """
         Scan a ViewSet class for custom action methods and register them.
@@ -1821,6 +1829,7 @@ class BoltAPI:
             status_code: Default status code from the registration call
             validate_response: Response validation switch from the registration call
             tags: Tags from the registration call
+            router_defaults: Values of the router of the class, or None
         """
         view_kwargs = view_kwargs or {}
 
@@ -1845,10 +1854,11 @@ class BoltAPI:
             if isinstance(attr, ActionHandler):
                 # Validate that we have base_path for auto-generation
                 if base_path is None:
+                    owner = "api" if router_defaults is None else "router"
                     raise ValueError(
                         f"Custom action {view_cls.__name__}.{name} uses @action decorator, "
-                        f"but ViewSet was registered with api.view() instead of api.viewset(). "
-                        f"Use api.viewset() for automatic action path generation."
+                        f"but ViewSet was registered with {owner}.view() instead of {owner}.viewset(). "
+                        f"Use {owner}.viewset() for automatic action path generation."
                     )
 
                 # Extract the unbound function from the ActionHandler
@@ -1951,7 +1961,8 @@ class BoltAPI:
 
                     # An explicit @action(name=...) is user-intended, so the route
                     # is explicit even when the viewset base name was derived.
-                    decorator = self._route_decorator(
+                    decorator = self._class_route_decorator(
+                        router_defaults,
                         http_method,
                         action_path,
                         name=action_route_name,
@@ -1968,6 +1979,21 @@ class BoltAPI:
                         deprecated=attr.deprecated or deprecated,
                     )
                     decorator(custom_action_handler)
+
+    def _class_route_decorator(
+        self, router_defaults: dict[str, Any] | None, method: str, path: str, **options: Any
+    ) -> Callable:
+        """Make the route decorator for one route of a class view.
+
+        For a class on a router, the auth, guards and tags of the router apply
+        when the registration, the class and the `@action` do not set them.
+        """
+        if router_defaults is not None:
+            for key in ("auth", "guards", "tags"):
+                if options[key] is None:
+                    options[key] = router_defaults[key]
+            options["_router_middleware"] = router_defaults["middleware"]
+        return self._route_decorator(method, path, **options)
 
     def _route_decorator(
         self,
@@ -4435,6 +4461,21 @@ class BoltAPI:
             route_guards = route_meta.pop("guards", None)
             route_tags = route_meta.pop("tags", None)
             route_router_middleware = route_meta.pop("_router_middleware", [])
+
+            # The API makes the routes of a class view, with the full path.
+            if method in (CLASS_VIEW, CLASS_VIEWSET):
+                register = self.view if method == CLASS_VIEW else self.viewset
+                register(
+                    full_path,
+                    **route_meta["_class_options"],
+                    _router_defaults={
+                        "auth": route_auth,
+                        "guards": route_guards,
+                        "tags": route_tags,
+                        "middleware": route_router_middleware,
+                    },
+                )(handler)
+                continue
 
             # Register route with merged settings and preserved router middleware.
             if method.upper() not in _HTTP_METHODS:

@@ -22,6 +22,12 @@ def _leading_slash(path: str) -> str:
     return path if not path or path.startswith("/") else "/" + path
 
 
+# The method of a class-view record. `BoltAPI.include_router` makes the routes
+# of the class, with the full path, as `api.view` and `api.viewset` do.
+CLASS_VIEW = "VIEW"
+CLASS_VIEWSET = "VIEWSET"
+
+
 class Router:
     """
     Router for grouping routes with common configuration.
@@ -192,6 +198,84 @@ class Router:
 
         return dec
 
+    def view(
+        self,
+        path: str,
+        *,
+        name: str | None = None,
+        methods: list[str] | None = None,
+        guards: list[Any] | None = None,
+        auth: list["AuthenticationBackend"] | None = None,
+        status_code: int | None = None,
+        validate_response: bool | None = None,
+        tags: list[str] | None = None,
+        include_in_schema: bool | None = None,
+        deprecated: bool = False,
+    ):
+        """Register an `APIView` subclass on this router.
+
+        The options are the options of `api.view()`. The router keeps the class.
+        `api.include_router()` makes the routes, as `api.view()` does. The auth,
+        guards and tags of the router apply when the registration and the class
+        do not set them.
+        """
+        options = {
+            "name": name,
+            "methods": methods,
+            "guards": guards,
+            "auth": auth,
+            "status_code": status_code,
+            "validate_response": validate_response,
+            "tags": tags,
+            "include_in_schema": include_in_schema,
+            "deprecated": deprecated,
+        }
+
+        def dec(view_cls: type) -> type:
+            self._add(CLASS_VIEW, _leading_slash(path), view_cls, _class_options=options)
+            return view_cls
+
+        return dec
+
+    def viewset(
+        self,
+        path: str,
+        *,
+        name: str | None = None,
+        guards: list[Any] | None = None,
+        auth: list["AuthenticationBackend"] | None = None,
+        status_code: int | None = None,
+        validate_response: bool | None = None,
+        lookup_field: str = "pk",
+        tags: list[str] | None = None,
+        include_in_schema: bool | None = None,
+        deprecated: bool = False,
+    ):
+        """Register a `ViewSet` subclass on this router.
+
+        The options are the options of `api.viewset()`. The router keeps the
+        class. `api.include_router()` makes the routes, as `api.viewset()` does.
+        The auth, guards and tags of the router apply when the registration,
+        the class and the `@action` do not set them.
+        """
+        options = {
+            "name": name,
+            "guards": guards,
+            "auth": auth,
+            "status_code": status_code,
+            "validate_response": validate_response,
+            "lookup_field": lookup_field,
+            "tags": tags,
+            "include_in_schema": include_in_schema,
+            "deprecated": deprecated,
+        }
+
+        def dec(viewset_cls: type) -> type:
+            self._add(CLASS_VIEWSET, _leading_slash(path), viewset_cls, _class_options=options)
+            return viewset_cls
+
+        return dec
+
     def include_router(
         self,
         router: "Router",
@@ -232,7 +316,8 @@ class Router:
         Args:
             skip: Child routers to leave out, with their own children.
 
-        Returns list of (method, path, handler, meta) tuples.
+        Returns list of (method, path, handler, meta) tuples. A class view is
+        one tuple. Its method is "VIEW" or "VIEWSET" and its handler is the class.
         """
         routes = []
         for method, path, handler, meta in self._routes:
