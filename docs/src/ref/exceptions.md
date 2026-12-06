@@ -222,7 +222,9 @@ An `HTTPException` gets the kind of its status: `not_acceptable` (406), `conflic
 def formatter(error: BoltError, request) -> Response | JSON | PlainText | HTML: ...
 ```
 
-- It must be a sync function. `BoltAPI` raises `TypeError` for an async function.
+- It is a sync function or an async function. Bolt reads the kind one time, when the API gets the formatter.
+- These forms are async: an `async def` function, a `functools.partial` of one, and an object with an `async def` `__call__`. A function that `inspect.markcoroutinefunction` marks is also async.
+- A sync function that returns a coroutine gives the default response, and Bolt logs the problem.
 - The response must have a status from 400 to 599. It cannot set cookies. Each header name and value must be a `str`.
 - When the formatter raises or returns a response that is not valid, Bolt logs the problem and sends the default response.
 - For an error of the Rust layer, `request.method`, `request.path`, `request.headers` and `request.get_full_path()` work. `request.query` is empty.
