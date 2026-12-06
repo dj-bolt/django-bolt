@@ -375,6 +375,21 @@ def test_generator_defaults_shared_across_parameters_share_materialization_memo(
     assert response.json() == {"first": [1, 2], "second": [1, 2]}
 
 
+def test_materialized_generator_default_applies_to_every_route_of_a_handler():
+    api = BoltAPI()
+    shared = (value for value in (1, 2))
+
+    async def handler(value: Annotated[Any, Query()] = shared):
+        return {"value": value}
+
+    api.get("/first")(handler)
+    api.get("/second")(handler)
+
+    with TestClient(api) as client:
+        assert client.get("/first").json() == {"value": [1, 2]}
+        assert client.get("/second").json() == {"value": [1, 2]}
+
+
 def test_generator_default_is_shared_across_routes_using_same_handler():
     api = BoltAPI()
 

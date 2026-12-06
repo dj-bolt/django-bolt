@@ -221,8 +221,13 @@ def _check_field_type(fn: Callable, field: FieldDefinition) -> None:
     )
 
 
-def _signature_with_materialized_defaults(fn: Callable, sig: inspect.Signature) -> inspect.Signature:
-    """Share one-shot iterator defaults across every route registered for a handler."""
+def _signature_with_materialized_defaults(
+    fn: Callable, sig: inspect.Signature
+) -> tuple[inspect.Signature, tuple[str, ...]]:
+    """Share one-shot iterator defaults across every route registered for a handler.
+
+    Returns the materialized signature and the parameters whose default changed.
+    """
     owner = getattr(fn, "__func__", fn)
     cache_owner = owner
     try:
@@ -262,14 +267,24 @@ def _signature_with_materialized_defaults(fn: Callable, sig: inspect.Signature) 
             continue
 
         cached = cache.get(parameter.name)
+        changed = False
         if cached is not None and cached[0] is original:
             materialized = cached[1]
             memo[id(original)] = (original, materialized)
+            changed = True
+        elif cached is not None and cached[1] is original:
+            # A later route of the same handler sees the signature that the
+            # first one published, which already holds the materialized value.
+            # The callable's own default still holds the one-shot iterator.
+            materialized = original
+            memo[id(cached[0])] = cached
+            changed = True
         else:
             materialized = _materialize_iterator_default(original, _memo=memo)
             if materialized is not original:
                 cache[parameter.name] = (original, materialized)
-        if materialized is not original:
+                changed = True
+        if changed:
             changed_parameters.append(parameter.name)
         parameters.append(parameter.replace(default=materialized))
 
@@ -302,7 +317,7 @@ def _signature_with_materialized_defaults(fn: Callable, sig: inspect.Signature) 
                 f"affected parameter(s): {', '.join(changed_parameters)}."
             ) from exc
 
-    return materialized_sig
+    return materialized_sig, tuple(changed_parameters)
 
 
 def compile_binder(fn: Callable, http_method: str, path: str) -> HandlerMetadata:
@@ -328,7 +343,7 @@ def compile_binder(fn: Callable, http_method: str, path: str) -> HandlerMetadata
         TypeError: If GET/HEAD/DELETE/OPTIONS handlers have body parameters,
             or a parameter has a type that Bolt cannot build from its source
     """
-    sig = _signature_with_materialized_defaults(fn, inspect.signature(fn))
+    sig, materialized_defaults = _signature_with_materialized_defaults(fn, inspect.signature(fn))
     # Get the correct namespace for resolving string annotations (from __future__ import annotations).
     # The wrapper of a class-based view is made in views.py, but its annotations come from the user's module.
     globalns = annotation_globals(fn)
@@ -347,6 +362,11 @@ def compile_binder(fn: Callable, http_method: str, path: str) -> HandlerMetadata
         # Static route detection: routes without path params can use O(1) lookup
         "is_static_route": len(path_params) == 0,
     }
+    if materialized_defaults:
+        # Rust prebinding omits a missing optional argument so that the
+        # callable's own default applies. That default is still the one-shot
+        # iterator, not the materialized value, so the injector must bind it.
+        meta["materialized_defaults"] = materialized_defaults
 
     # Quick path: single parameter that looks like request
     params = list(sig.parameters.values())
