@@ -6,7 +6,6 @@ import enum
 import http.client
 import inspect
 import re
-import reprlib
 import uuid
 from collections.abc import Callable
 from dataclasses import is_dataclass, replace
@@ -16,7 +15,6 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_
 import msgspec
 from django.conf import settings as django_settings
 
-from .. import _json
 from .._serializer_input import any_serializer
 from ..datastructures import UploadFile
 from ..pagination import CursorPagination, LimitOffsetPagination, PageNumberPagination, PaginationBase
@@ -57,15 +55,7 @@ if TYPE_CHECKING:
     from ..api import BoltAPI
     from .config import OpenAPIConfig
 
-__all__ = ("ComponentNameCollisionError", "OpenAPISchemaError", "OpenAPIStrictError", "SchemaGenerator")
-
-
-class OpenAPISchemaError(ValueError):
-    """A route gives the schema a value that JSON cannot encode.
-
-    A default or an example of a parameter goes into the schema as it is. The
-    message names the route, the handler with its file and line, and the value.
-    """
+__all__ = ("ComponentNameCollisionError", "OpenAPIStrictError", "SchemaGenerator")
 
 
 class OpenAPIStrictError(ValueError):
@@ -368,33 +358,6 @@ def _build_union_examples(response_type: Any) -> dict[str, Example] | None:
     return examples or None
 
 
-# The text of a value in an error message. It is short for a large value, and
-# it does not fail when the __repr__ of the value fails.
-_VALUE_REPR = reprlib.Repr(maxstring=200, maxother=200)
-
-
-def _json_value(value: Any, name: str) -> Any:
-    """Return ``value`` for the schema. Raise ``OpenAPISchemaError`` when JSON cannot encode it."""
-    try:
-        _json.encode(value)
-    except (TypeError, ValueError, RecursionError, msgspec.MsgspecError) as exc:
-        raise OpenAPISchemaError(
-            f"The {name} is {_VALUE_REPR.repr(value)}. JSON cannot encode this value: {exc}"
-        ) from exc
-    return value
-
-
-def _route_error(error: OpenAPISchemaError, method: str, path: str, handler: Any) -> OpenAPISchemaError:
-    """Add the route and the handler, with its file and line, to a schema error."""
-    # The wrapper of a class-based view has the method of the user in __wrapped__.
-    fn = inspect.unwrap(handler)
-    label = f"{fn.__module__}.{getattr(fn, '__qualname__', None) or type(fn).__qualname__}"
-    code = getattr(fn, "__code__", None)
-    if code is not None:
-        label = f"{label} ({code.co_filename}:{code.co_firstlineno})"
-    return OpenAPISchemaError(f"OpenAPI schema of {method} {path}, handler {label}: {error}")
-
-
 class SchemaGenerator:
     """Generate OpenAPI schema from BoltAPI routes."""
 
@@ -463,15 +426,15 @@ class SchemaGenerator:
             return arms[0]
         return cls._with_default(arms[0], schema.default)
 
-    def _form_field_schema(self, annotation: Any, marker: Any, default: Any, name: str) -> Schema | Reference:
+    def _form_field_schema(self, annotation: Any, marker: Any, default: Any) -> Schema | Reference:
         """The schema of one form field, with the description and the default of its marker."""
         schema = self._type_to_schema(annotation, null_arm=False)
         if isinstance(schema, Schema) and marker and marker.description:
             schema = replace(schema, description=marker.description)
         if isinstance(schema, Schema) and marker and marker.example is not None:
-            schema = replace(schema, examples=[_json_value(marker.example, f"example of the {name}")])
+            schema = replace(schema, examples=[marker.example])
         if default not in (inspect.Parameter.empty, None):
-            schema = self._with_default(schema, _json_value(default, f"default of the {name}"))
+            schema = self._with_default(schema, default)
         return schema
 
     @classmethod
@@ -710,9 +673,7 @@ class SchemaGenerator:
                 field_required = True
 
         if has_default:
-            field_schema = self._with_default(
-                field_schema, _json_value(default, f"default of the field {field.name!r}")
-            )
+            field_schema = self._with_default(field_schema, default)
             field_required = False
         elif field.default_factory in (list, dict, set, bytearray):
             # Mutable-default fields carry their default on ``field.default_factory``
@@ -788,16 +749,13 @@ class SchemaGenerator:
                 paths[path] = PathItem()
 
             # Create operation
-            try:
-                operation = self._create_operation(
-                    handler=handler,
-                    method=method,
-                    path=path,
-                    meta=meta,
-                    handler_id=handler_id,
-                )
-            except OpenAPISchemaError as exc:
-                raise _route_error(exc, method, path, handler) from exc
+            operation = self._create_operation(
+                handler=handler,
+                method=method,
+                path=path,
+                meta=meta,
+                handler_id=handler_id,
+            )
 
             # Collect tags from operation
             operation.operation_id = self._unique_operation_id(operation.operation_id)
@@ -825,15 +783,12 @@ class SchemaGenerator:
                 paths[ws_path] = PathItem()
 
             # Create WebSocket operation (as GET with upgrade)
-            try:
-                operation = self._create_websocket_operation(
-                    handler=handler,
-                    path=ws_path,
-                    meta=meta,
-                    handler_id=handler_id,
-                )
-            except OpenAPISchemaError as exc:
-                raise _route_error(exc, "WEBSOCKET", ws_path, handler) from exc
+            operation = self._create_websocket_operation(
+                handler=handler,
+                path=ws_path,
+                meta=meta,
+                handler_id=handler_id,
+            )
 
             # Collect tags from operation
             operation.operation_id = self._unique_operation_id(operation.operation_id)
@@ -1213,7 +1168,7 @@ class SchemaGenerator:
                 # An empty default must stay valid for the schema, so it sets no minimum.
                 schema = replace(schema, min_items=None if _is_empty_sequence(default) else 1, max_items=1)
             if default not in (inspect.Parameter.empty, None):
-                schema = replace(schema, default=_json_value(default, f"default of the {param_in} parameter {alias!r}"))
+                schema = replace(schema, default=default)
 
             marker = field.param
             parameter = Parameter(
@@ -1223,9 +1178,7 @@ class SchemaGenerator:
                 schema=schema,
                 description=marker.description if marker and marker.description else f"Parameter {alias}",
                 deprecated=bool(marker and marker.deprecated),
-                example=_json_value(marker.example, f"example of the {param_in} parameter {alias!r}")
-                if marker
-                else None,
+                example=marker.example if marker else None,
             )
             parameters.append(parameter)
 
@@ -1327,9 +1280,7 @@ class SchemaGenerator:
                                 required.append(sub_name)
                         continue
 
-                    field_schema = self._form_field_schema(
-                        annotation, field.param, default, f"{field.source} parameter {name!r}"
-                    )
+                    field_schema = self._form_field_schema(annotation, field.param, default)
                     if field.source == "file":
                         field_schema = self._file_part_schema(field_schema)
                     else:
@@ -1366,10 +1317,11 @@ class SchemaGenerator:
             # The body comes from a dependency or from a ViewSet action.
             marker = None
 
-        example = _json_value(marker.example, f"example of the body parameter {body_param!r}") if marker else None
         return RequestBody(
             description=marker.description if marker and marker.description else f"Request body for {body_param}",
-            content={"application/json": OpenAPIMediaType(schema=schema, example=example)},
+            content={
+                "application/json": OpenAPIMediaType(schema=schema, example=marker.example if marker else None),
+            },
             required=body_required,
         )
 
@@ -1380,14 +1332,10 @@ class SchemaGenerator:
         schema = self._type_to_schema(_body_schema_type(field), register_component=True)
         has_default = field.default is not inspect.Parameter.empty
         if has_default and field.default is not None:
-            schema = self._with_default(schema, _json_value(field.default, f"default of the body parameter {key!r}"))
+            schema = self._with_default(schema, field.default)
         required = not has_default and not is_optional(field.annotation)
         wrapper = Schema(type="object", properties={key: schema}, required=[key] if required else None)
-        example = (
-            {key: _json_value(marker.example, f"example of the body parameter {key!r}")}
-            if marker.example is not None
-            else None
-        )
+        example = {key: marker.example} if marker.example is not None else None
         return RequestBody(
             description=marker.description or f"Request body for {field.name}",
             content={"application/json": OpenAPIMediaType(schema=wrapper, example=example)},

@@ -1,4 +1,4 @@
-"""A value that JSON cannot encode gives a schema error with the route, the handler and the parameter."""
+"""The docs leave out a value that JSON cannot encode. A warning names the route, the handler and the value."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import enum
 import inspect
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
@@ -17,7 +18,6 @@ import pytest
 
 from django_bolt import BoltAPI, Depends
 from django_bolt.openapi import OpenAPIConfig
-from django_bolt.openapi.schema_generator import OpenAPISchemaError, SchemaGenerator
 from django_bolt.params import Body, Form, Header, Query
 from django_bolt.testing import TestClient
 
@@ -108,53 +108,128 @@ def body_example(api: BoltAPI) -> None:
 
 
 BAD_ROUTES = [
-    (query_default, "GET /items/{item_slug}", "default of the query parameter 'kind'"),
-    (header_default, "GET /items", "default of the header parameter 'x-kind'"),
-    (form_default, "POST /items", "default of the form parameter 'kind'"),
-    (embedded_body_default, "POST /items", "default of the body parameter 'kind'"),
-    (body_struct_field_default, "POST /items", "default of the field 'hook'"),
-    (query_model_field_default, "GET /items", "default of the field 'order'"),
-    (dependency_parameter_default, "GET /items", "default of the query parameter 'limit'"),
-    (query_example, "GET /items", "example of the query parameter 'kind'"),
-    (body_example, "POST /items", "example of the body parameter 'item'"),
+    (query_default, "GET /items/{item_slug}: ", "the default of the query parameter 'kind'"),
+    (header_default, "GET /items: ", "the default of the header parameter 'x-kind'"),
+    (form_default, "POST /items: ", "the default of the field 'kind'"),
+    (embedded_body_default, "POST /items: ", "the default of the field 'kind'"),
+    (query_model_field_default, "GET /items: ", "the default of the query parameter 'order'"),
+    (dependency_parameter_default, "GET /items: ", "the default of the query parameter 'limit'"),
+    (query_example, "GET /items: ", "the example of the query parameter 'kind'"),
+    (body_example, "POST /items: ", "the example at #/paths/~1items/post/requestBody"),
 ]
+
+
+def find(node: Any, wanted: Any) -> bool:
+    """True when ``wanted`` is a key or a value in a JSON document."""
+    if isinstance(node, dict):
+        return any(key == wanted or find(value, wanted) for key, value in node.items())
+    if isinstance(node, list):
+        return any(find(value, wanted) for value in node)
+    return node == wanted
 
 
 @pytest.mark.parametrize(("register", "route", "value"), BAD_ROUTES, ids=[case[0].__name__ for case in BAD_ROUTES])
 @pytest.mark.parametrize("url", ["/docs", "/docs/openapi.json", "/docs/openapi.yaml"])
-def test_docs_error_names_the_route_the_handler_and_the_value(
+def test_docs_load_and_a_warning_names_the_route_the_handler_and_the_value(
     register: Callable[[BoltAPI], None], route: str, value: str, url: str, caplog: pytest.LogCaptureFixture
 ):
     api = make_api()
     register(api)
 
-    with caplog.at_level(logging.ERROR), TestClient(api, raise_server_exceptions=False) as client:
+    with caplog.at_level(logging.WARNING, logger="django_bolt.openapi"), TestClient(api) as client:
         response = client.get(url)
 
-    message = "".join(record.getMessage() for record in caplog.records)
-    assert response.status_code == 500
-    assert "OpenAPISchemaError" in message
-    assert route in message
-    assert f"{register.__name__}.<locals>.bad_route" in message
+    assert response.status_code == 200
+    records = [record for record in caplog.records if record.name == "django_bolt.openapi"]
+    assert records
+    assert {record.levelno for record in records} == {logging.WARNING}
+    message = records[0].getMessage()
+    assert message.startswith(route)
+    assert f"handler {register.__name__}.<locals>.bad_route" in message
     # The file and the line of the handler, which is in the body of ``register``.
     line = int(re.search(r"test_openapi_diagnostics\.py:(\d+)", message).group(1))
     lines, first = inspect.getsourcelines(register)
     assert first < line < first + len(lines)
     assert value in message
-    assert "function dependency" in message
-    assert "Unsupported type: <class 'function'>" in message
+    assert "JSON cannot encode a value of the type function." in message
 
 
-def test_schema_generator_raises_the_schema_error_with_its_cause():
+def test_schema_without_the_value_keeps_the_rest_of_the_parameter():
     api = make_api()
-    query_default(api)
+    header_default(api)
 
-    with pytest.raises(OpenAPISchemaError) as exc_info:
-        SchemaGenerator(api, api._openapi_config).generate()
+    with TestClient(api) as client:
+        document = client.get("/docs/openapi.json").json()
 
-    assert "GET /items/{item_slug}" in str(exc_info.value)
-    assert isinstance(exc_info.value.__cause__, OpenAPISchemaError)
-    assert isinstance(exc_info.value.__cause__.__cause__, TypeError)
+    (parameter,) = document["paths"]["/items"]["get"]["parameters"]
+    assert parameter["name"] == "x-kind"
+    assert parameter["in"] == "header"
+    assert "default" not in parameter["schema"]
+
+
+def test_warning_names_a_struct_field_and_its_schema(caplog: pytest.LogCaptureFixture):
+    api = make_api()
+    body_struct_field_default(api)
+
+    with caplog.at_level(logging.WARNING, logger="django_bolt.openapi"), TestClient(api) as client:
+        document = client.get("/docs/openapi.json").json()
+
+    # A component is not in one route, so the warning names the schema and the field.
+    (message,) = [record.getMessage() for record in caplog.records if record.name == "django_bolt.openapi"]
+    assert "the default of the field 'hook' at #/components/schemas/Item/properties/hook/default" in message
+    assert "default" not in document["components"]["schemas"]["Item"]["properties"]["hook"]
+    assert document["components"]["schemas"]["Item"]["properties"]["name"] == {"type": "string"}
+
+
+def test_each_value_gives_one_warning_for_the_life_of_the_schema(caplog: pytest.LogCaptureFixture):
+    api = make_api()
+
+    @api.get("/first")
+    async def first(kind: Annotated[Any, Query()] = dependency):
+        return {}
+
+    @api.get("/second")
+    async def second(kind: Annotated[Any, Query(example=dependency)] = 1):
+        return {}
+
+    with caplog.at_level(logging.WARNING, logger="django_bolt.openapi"), TestClient(api) as client:
+        for url in ("/docs/openapi.json", "/docs", "/docs/openapi.yaml", "/docs/openapi.json"):
+            assert client.get(url).status_code == 200
+
+    starts = Counter(record.getMessage().split(": ")[0] for record in caplog.records)
+    assert starts == {"GET /first": 1, "GET /second": 1}
+
+
+def test_valid_schema_gives_no_warning(caplog: pytest.LogCaptureFixture):
+    api = make_api()
+
+    @api.get("/items")
+    async def items(page: int = 1, price: Decimal = Decimal("1.50"), color: Color = Color.RED):
+        return {}
+
+    with caplog.at_level(logging.WARNING, logger="django_bolt.openapi"), TestClient(api) as client:
+        assert client.get("/docs/openapi.json").status_code == 200
+
+    assert [record for record in caplog.records if record.name == "django_bolt.openapi"] == []
+
+
+def test_the_default_of_the_user_does_not_change():
+    api = make_api()
+    default = {"keep": 1, "hook": dependency}
+
+    @api.get("/items")
+    async def items(kind: Annotated[Any, Query()] = default):
+        return {"keys": sorted(kind)}
+
+    with TestClient(api) as client:
+        document = client.get("/docs/openapi.json").json()
+        response = client.get("/items")
+
+    # The docs keep the part that JSON can encode. The handler gets the complete default.
+    (parameter,) = document["paths"]["/items"]["get"]["parameters"]
+    assert parameter["schema"]["default"] == {"keep": 1}
+    assert default == {"keep": 1, "hook": dependency}
+    assert response.json() == {"keys": ["hook", "keep"]}
 
 
 def test_route_with_a_bad_default_still_serves_requests():
@@ -168,7 +243,7 @@ def test_route_with_a_bad_default_still_serves_requests():
     assert response.json() == {"item_slug": "example"}
 
 
-def test_hidden_route_with_a_bad_default_does_not_break_the_docs():
+def test_hidden_route_with_a_bad_default_gives_no_warning(caplog: pytest.LogCaptureFixture):
     api = make_api()
 
     @api.get("/hidden", include_in_schema=False)
@@ -179,11 +254,12 @@ def test_hidden_route_with_a_bad_default_does_not_break_the_docs():
     async def shown(page: int = 1):
         return {}
 
-    with TestClient(api) as client:
+    with caplog.at_level(logging.WARNING, logger="django_bolt.openapi"), TestClient(api) as client:
         response = client.get("/docs/openapi.json")
 
     assert response.status_code == 200
     assert list(response.json()["paths"]) == ["/shown"]
+    assert [record for record in caplog.records if record.name == "django_bolt.openapi"] == []
 
 
 def test_bolt_depends_default_is_not_a_schema_value():
@@ -200,28 +276,25 @@ def test_bolt_depends_default_is_not_a_schema_value():
     assert "parameters" not in response.json()["paths"]["/items"]["get"]
 
 
-def test_defaults_that_json_can_encode_stay_as_they_are():
+class BadRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError("no repr")
+
+
+@pytest.mark.parametrize("default", [BadRepr(), [*range(100_000), dependency]], ids=["repr_raises", "long_repr"])
+def test_warning_is_short_for_each_value(default: Any, caplog: pytest.LogCaptureFixture):
     api = make_api()
 
     @api.get("/items")
-    async def items(
-        mode: str = "classic",
-        page: int = 1,
-        tags: Annotated[list[str], Query()] = ("a", "b"),
-        color: Color = Color.RED,
-        price: Decimal = Decimal("1.50"),
-    ):
+    async def bad_route(kind: Annotated[Any, Query()] = default):
         return {}
 
-    generated = SchemaGenerator(api, api._openapi_config).generate().to_schema()
-    in_memory = {p["name"]: p["schema"]["default"] for p in generated["paths"]["/items"]["get"]["parameters"]}
-    with TestClient(api) as client:
-        served = client.get("/docs/openapi.json").json()
-    in_document = {p["name"]: p["schema"]["default"] for p in served["paths"]["/items"]["get"]["parameters"]}
+    with caplog.at_level(logging.WARNING, logger="django_bolt.openapi"), TestClient(api) as client:
+        assert client.get("/docs/openapi.json").status_code == 200
 
-    # The check does not change the value in the schema.
-    assert in_memory == {"mode": "classic", "page": 1, "tags": ("a", "b"), "color": "red", "price": Decimal("1.50")}
-    assert in_document == {"mode": "classic", "page": 1, "tags": ["a", "b"], "color": "red", "price": "1.50"}
+    (message,) = [record.getMessage() for record in caplog.records if record.name == "django_bolt.openapi"]
+    assert "the default of the query parameter 'kind'" in message
+    assert len(message) < 1000
 
 
 def test_registration_leaves_an_iterator_default_to_the_handler():
@@ -236,28 +309,6 @@ def test_registration_leaves_an_iterator_default_to_the_handler():
 
     # Registration does not read the default. The handler gets the generator with its items.
     assert response.json() == {"q": [1, 2]}
-
-
-class BadRepr:
-    def __repr__(self) -> str:
-        raise RuntimeError("no repr")
-
-
-@pytest.mark.parametrize("default", [BadRepr(), [*range(100_000), dependency]], ids=["repr_raises", "long_repr"])
-def test_schema_error_message_is_short_for_each_value(default: Any):
-    api = make_api()
-
-    @api.get("/items")
-    async def bad_route(kind: Annotated[Any, Query()] = default):
-        return {}
-
-    with pytest.raises(OpenAPISchemaError) as exc_info:
-        SchemaGenerator(api, api._openapi_config).generate()
-
-    message = str(exc_info.value)
-    assert "GET /items" in message
-    assert "default of the query parameter 'kind'" in message
-    assert len(message) < 1000
 
 
 def test_registration_does_not_change_the_function_of_the_user():

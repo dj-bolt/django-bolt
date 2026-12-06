@@ -233,6 +233,19 @@ This applies to a field, to a return annotation such as `-> Annotated[Author, ms
 
 For a Bolt `Serializer`, use `field(description=...)`. See [Serializers](serializers.md).
 
+### Defaults and examples that are not JSON values
+
+The schema shows the default and the example of a parameter or a field as JSON.
+A value such as an instance of your own class has no JSON form.
+The docs leave such a value out, and the rest of the parameter stays in the schema.
+The logger `django_bolt.openapi` gives one warning for each value when Bolt builds the schema:
+
+```text
+GET /items: handler list_items (/app/api.py:12): the OpenAPI schema leaves out the default of the query parameter 'sort' at #/paths/~1items/get/parameters/0/schema/default. JSON cannot encode a value of the type SortOrder.
+```
+
+The handler still gets its default. To show the default in the docs, use a value that JSON can encode.
+
 ## Document responses
 
 The return annotation of the handler is the schema of the success response. `response_model` does the same and wins over the annotation. `status_code` sets the status of the success response. The default is 200.

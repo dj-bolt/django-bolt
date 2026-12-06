@@ -7,12 +7,14 @@ This module handles the registration of OpenAPI documentation routes
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from django.core.exceptions import ImproperlyConfigured
 from django.urls import get_script_prefix
 
+from django_bolt import _json
 from django_bolt.openapi.config import DefaultServers
 from django_bolt.openapi.plugins import JsonRenderPlugin, YamlRenderPlugin
 from django_bolt.openapi.schema_generator import SchemaGenerator
@@ -20,6 +22,52 @@ from django_bolt.responses import HTML, JSON, PlainText
 
 if TYPE_CHECKING:
     from django_bolt.api import BoltAPI
+
+logger = logging.getLogger("django_bolt.openapi")
+
+_DROPPED = object()
+_HTTP_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace", "query"})
+
+
+def _without_unencodable(node: Any, path: tuple[Any, ...], dropped: list[tuple[tuple[Any, ...], Any]]) -> Any:
+    """Return a copy of ``node`` without the values that JSON cannot encode.
+
+    Each dropped value goes into ``dropped`` with its path in the schema.
+    The copy keeps a default of the user unchanged: the handler still gets it.
+    """
+    if isinstance(node, dict):
+        result = {}
+        for key, value in node.items():
+            kept = _without_unencodable(value, (*path, key), dropped)
+            if kept is not _DROPPED:
+                result[key] = kept
+        return result
+    if isinstance(node, list):
+        items = [_without_unencodable(value, (*path, index), dropped) for index, value in enumerate(node)]
+        return [item for item in items if item is not _DROPPED]
+    if node is None or isinstance(node, (str, int, float)):
+        return node
+    try:
+        _json.encode(node)
+    except TypeError:
+        dropped.append((path, node))
+        return _DROPPED
+    return node
+
+
+def _describe_dropped(schema: dict[str, Any], path: tuple[Any, ...]) -> str:
+    """Name a dropped value: its keyword, then the parameter or the field that holds it."""
+    keyword = next((key for key in reversed(path) if key in ("default", "example", "examples")), "value")
+    owner = ""
+    node: Any = schema
+    for index, key in enumerate(path[:-1]):
+        node = node[key]
+        if key == "properties":
+            owner = f" of the field {path[index + 1]!r}"
+        elif isinstance(node, dict) and "name" in node and "in" in node:
+            owner = f" of the {node['in']} parameter {node['name']!r}"
+    pointer = "/".join(str(key).replace("~", "~0").replace("/", "~1") for key in path)
+    return f"the {keyword}{owner} at #/{pointer}"
 
 
 class OpenAPIRouteRegistrar:
@@ -137,9 +185,44 @@ class OpenAPIRouteRegistrar:
         if self.api._openapi_schema is None:
             generator = SchemaGenerator(self.api, self.api._openapi_config)
             openapi = generator.generate()
-            self.api._openapi_schema = openapi.to_schema()
+            self.api._openapi_schema = self._encodable_schema(openapi.to_schema())
 
         return self.api._openapi_schema
+
+    def _encodable_schema(self, schema: dict[str, Any]) -> dict[str, Any]:
+        """Return a schema that JSON can encode.
+
+        A default or an example can be a value that JSON cannot encode. The docs
+        pages then leave the value out, and a warning names its route and handler.
+        """
+        try:
+            _json.encode(schema)
+        except TypeError:
+            dropped: list[tuple[tuple[Any, ...], Any]] = []
+            cleaned = _without_unencodable(schema, (), dropped)
+            # A different cause, such as a dict key that JSON cannot encode, stays an error.
+            _json.encode(cleaned)
+        else:
+            return schema
+
+        handlers = {(path, method.lower()): handler for method, path, _, handler in self.api._routes}
+        for path, value in dropped:
+            route = ""
+            if len(path) > 2 and path[0] == "paths" and path[2] in _HTTP_METHODS:
+                route = f"{path[2].upper()} {path[1]}: "
+                handler = handlers.get((path[1], path[2]))
+                if handler is not None:
+                    code = getattr(handler, "__code__", None)
+                    name = getattr(handler, "__qualname__", repr(handler))
+                    where = f" ({code.co_filename}:{code.co_firstlineno})" if code is not None else ""
+                    route = f"{route}handler {name}{where}: "
+            logger.warning(
+                "%sthe OpenAPI schema leaves out %s. JSON cannot encode a value of the type %s.",
+                route,
+                _describe_dropped(schema, path),
+                type(value).__qualname__,
+            )
+        return cleaned
 
     def _served_schema(self) -> dict[str, Any]:
         """The schema for a docs request.
