@@ -27,11 +27,12 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connections
 from django.db.backends.signals import connection_created
+from django.urls import get_script_prefix, set_script_prefix
 
 # A hop copies the context with _script_prefix.copy_context() or makes one with
 # new_context(). They are the functions of contextvars until a server or a client
 # with FORCE_SCRIPT_NAME starts. Then the context also gets the script prefix of the caller.
-from . import _script_prefix
+from . import _core, _script_prefix
 
 logger = logging.getLogger(__name__)
 
@@ -536,6 +537,49 @@ def drive_on_lane[T](coro: Coroutine[object, object, T]) -> T:
     raise RuntimeError(
         "A coroutine suspended on a request lane. Lane dispatch supports request flows with no await only."
     )
+
+
+async def _await_with_prefix[T](
+    script_prefix: str, coro_fn: Callable[..., Coroutine[object, object, T]], args: tuple[object, ...]
+) -> T:
+    # The task runs on the thread of the loop. That thread does not see the prefix of the caller.
+    if script_prefix != "/":
+        set_script_prefix(script_prefix)
+    return await coro_fn(*args)
+
+
+# Built once. ``AsyncToSync`` keeps no state of a call.
+_run_and_wait = AsyncToSync(_await_with_prefix)
+
+
+def run_on_worker_loop[T](coro_fn: Callable[..., Coroutine[object, object, T]], *args: object) -> T:
+    """Run ``coro_fn(*args)`` on a worker loop, and block the calling thread until it ends.
+
+    The calling thread must have no running event loop. It is a request lane,
+    or the thread of a sync Django middleware. The work is a task of an event
+    loop that runs already, so no call starts a loop or a thread.
+
+    ``AsyncToSync`` makes the task and waits for it. During the wait, the
+    calling thread runs the thread-sensitive work of the task, for example an
+    async ORM call. Thus that work stays on the lane of the request.
+
+    A lane that runs a complete request has no parent loop. Its task runs on
+    the shared worker loop, which serves each thread with no loop of its own.
+    A thread that an event loop called uses that loop, as ``async_to_sync`` does.
+    """
+    script_prefix = get_script_prefix()
+    if not _thread_state.active:
+        return _run_and_wait(script_prefix, coro_fn, args)
+    threadlocal = SyncToAsync.threadlocal
+    parent_loop = getattr(threadlocal, "main_event_loop", None)
+    parent_pid = getattr(threadlocal, "main_event_loop_pid", None)
+    threadlocal.main_event_loop = _core.thread_worker_loop()
+    threadlocal.main_event_loop_pid = os.getpid()
+    try:
+        return _run_and_wait(script_prefix, coro_fn, args)
+    finally:
+        threadlocal.main_event_loop = parent_loop
+        threadlocal.main_event_loop_pid = parent_pid
 
 
 def open_lane_request() -> None:

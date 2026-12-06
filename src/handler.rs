@@ -49,6 +49,7 @@ use bolt_core::validation::{
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::error_formatter::{Formatted, format_error_response, format_without_await, render_args};
 use crate::response_body::AttachedBytes;
 
 /// Result of the unified dispatch block.
@@ -793,31 +794,74 @@ pub async fn handle_request<const ACCESS_LOG: bool>(
     if !ACCESS_LOG && state.error_renderer.is_none() {
         return route_request(req, payload, state, &mut None).await;
     }
-    // ACCESS_LOG: the compiler removes the timer when ACCESS_LOG=false (const generic).
-    let access_log_start = if ACCESS_LOG {
-        Some(std::time::Instant::now())
-    } else {
-        None
+    // An async formatter that suspends gives the rest of this function as one
+    // future. Each value of the request ends with this block, so only that
+    // future is alive in the await below. A value that was borrowed keeps its
+    // place in the future of this function until its scope ends. Thus the
+    // future of this function has the size that it has with no such await.
+    let suspended: Pin<Box<dyn Future<Output = HttpResponse>>> = {
+        // ACCESS_LOG: the compiler removes the timer when ACCESS_LOG=false (const generic).
+        let access_log_start = if ACCESS_LOG {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+        let kept_req = req.clone();
+        let kept_state = state.clone();
+        let mut access_log_route = None;
+        let response = route_request(req, payload, state, &mut access_log_route).await;
+        if kept_state.error_renderer.is_none() || response.status().as_u16() < 400 {
+            log_access(
+                &kept_state,
+                &kept_req,
+                &response,
+                access_log_start,
+                access_log_route,
+            );
+            return response;
+        }
+        match format_error_response(response, &kept_req, &kept_state) {
+            Formatted::Ready(response) => {
+                log_access(
+                    &kept_state,
+                    &kept_req,
+                    &response,
+                    access_log_start,
+                    access_log_route,
+                );
+                return response;
+            }
+            Formatted::Pending(pending) => Box::pin(async move {
+                let response = pending.await;
+                log_access(
+                    &kept_state,
+                    &kept_req,
+                    &response,
+                    access_log_start,
+                    access_log_route,
+                );
+                response
+            }),
+        }
     };
-    let kept_req = req.clone();
-    let kept_state = state.clone();
-    let mut access_log_route = None;
-    let mut response = route_request(req, payload, state, &mut access_log_route).await;
-    if kept_state.error_renderer.is_some() && response.status().as_u16() >= 400 {
-        response = crate::error_formatter::format_error_response(response, &kept_req, &kept_state);
-    }
-    if let Some(start) = access_log_start
-        && let Some(handler_id) = access_log_route
+    suspended.await
+}
+
+/// Write the access-log line of `response`, when the access log is on and the
+/// response is for a Bolt route.
+#[inline]
+fn log_access(
+    state: &AppState,
+    req: &HttpRequest,
+    response: &HttpResponse,
+    start: Option<std::time::Instant>,
+    route: Option<usize>,
+) {
+    if let Some(start) = start
+        && let Some(handler_id) = route
     {
-        write_access_log(
-            &kept_state,
-            &kept_req,
-            response.status().as_u16(),
-            start,
-            handler_id,
-        );
+        write_access_log(state, req, response.status().as_u16(), start, handler_id);
     }
-    response
 }
 
 /// The level bit and the logger method for the access-log line of `status`.
@@ -926,27 +970,40 @@ fn answer_headers(map: &actix_web::http::header::HeaderMap) -> (String, Vec<(Str
 }
 
 /// A response that Rust gave before the handler, read for the Python middleware.
-struct RustAnswer {
-    status: u16,
-    content_type: String,
-    headers: Vec<(String, String)>,
-    body: Bytes,
+enum RustAnswer {
+    Parts {
+        status: u16,
+        content_type: String,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+    },
+    /// An answer that Python formats: `(wire, arguments)`. See `RustAnswer::read`.
+    Unformatted(Py<PyAny>),
 }
 
 impl RustAnswer {
     /// Read the parts of `answer`. With an error formatter, the middleware gets
     /// the formatted response, as the client would without middleware.
+    ///
+    /// An async formatter that can suspend does not run here: this function
+    /// cannot wait for it. The innermost layer of the middleware chain awaits
+    /// that formatter. For that layer, the answer is the wire and the
+    /// arguments of the error renderer.
     #[expect(
         clippy::result_large_err,
         reason = "the error is the response to send; the path is cold"
     )]
     fn read(
-        answer: HttpResponse,
+        mut answer: HttpResponse,
         req: &HttpRequest,
         state: &Arc<AppState>,
     ) -> Result<Self, HttpResponse> {
-        let answer = if state.error_renderer.is_some() {
-            crate::error_formatter::format_error_response(answer, req, state)
+        let mut unformatted = None;
+        let answer = if state.error_renderer_awaits {
+            unformatted = answer.extensions_mut().remove::<error::ErrorInfo>();
+            answer
+        } else if state.error_renderer.is_some() {
+            format_without_await(answer, req, state)
         } else {
             answer
         };
@@ -962,33 +1019,65 @@ impl RustAnswer {
                 ));
             }
         };
-        Ok(Self {
-            status,
-            content_type,
-            headers,
-            body,
+        let Some(info) = unformatted else {
+            return Ok(Self::Parts {
+                status,
+                content_type,
+                headers,
+                body,
+            });
+        };
+        Python::attach(|py| {
+            let arguments = render_args(py, status, &headers, &info, req, state)?;
+            let wire = answer_wire(py, status, content_type, headers, &body)?;
+            let answer = (wire, arguments).into_pyobject(py)?;
+            Ok(Self::Unformatted(answer.into_any().unbind()))
+        })
+        .map_err(|err| {
+            Python::attach(|py| {
+                handle_python_error(py, err, req.path(), req.method().as_str(), state.debug)
+            })
         })
     }
 
-    /// The ResponseWireV1 of the answer: `(status, meta, 0, body)`. An empty
-    /// content type means none.
+    /// The answer for the middleware chain: its ResponseWireV1, or the
+    /// `(wire, arguments)` of an answer that Python formats.
     fn into_wire(self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let headers = if self.headers.is_empty() {
-            py.None()
-        } else {
-            self.headers.into_pyobject(py)?.into_any().unbind()
-        };
-        let meta = (
-            pyo3::intern!(py, "octetstream"),
-            self.content_type,
-            headers,
-            py.None(),
-        );
-        Ok((self.status, meta, 0u8, PyBytes::new(py, &self.body))
-            .into_pyobject(py)?
-            .into_any()
-            .unbind())
+        match self {
+            Self::Parts {
+                status,
+                content_type,
+                headers,
+                body,
+            } => Ok(answer_wire(py, status, content_type, headers, &body)?
+                .into_any()
+                .unbind()),
+            Self::Unformatted(answer) => Ok(answer),
+        }
     }
+}
+
+/// The ResponseWireV1 of an answer: `(status, meta, 0, body)`. An empty
+/// content type means none.
+fn answer_wire<'py>(
+    py: Python<'py>,
+    status: u16,
+    content_type: String,
+    headers: Vec<(String, String)>,
+    body: &[u8],
+) -> PyResult<Bound<'py, PyTuple>> {
+    let headers = if headers.is_empty() {
+        py.None()
+    } else {
+        headers.into_pyobject(py)?.into_any().unbind()
+    };
+    let meta = (
+        pyo3::intern!(py, "octetstream"),
+        content_type,
+        headers,
+        py.None(),
+    );
+    (status, meta, 0u8, PyBytes::new(py, body)).into_pyobject(py)
 }
 
 /// Route one request. `access_log_route` becomes the handler id of the route

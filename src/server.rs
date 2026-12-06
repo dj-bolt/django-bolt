@@ -779,6 +779,7 @@ pub fn start_server(
     if error_renderer.is_some() {
         bolt_core::error::enable_error_info();
     }
+    let error_renderer_awaits = bolt_core::error::renderer_awaits(py, error_renderer.as_ref())?;
     // runbolt configured Python logging before this call.
     crate::logging::install(py)?;
 
@@ -937,6 +938,7 @@ pub fn start_server(
         media_files_config: config.media_files_config,
         access_loggers,
         error_renderer,
+        error_renderer_awaits,
         script_name: config.script_name,
     });
 

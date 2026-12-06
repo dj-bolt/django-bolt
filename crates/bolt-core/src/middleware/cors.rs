@@ -302,6 +302,7 @@ mod tests {
                 media_files_config: None,
                 access_loggers: Vec::new(),
                 error_renderer: None,
+                error_renderer_awaits: false,
                 script_name: None,
             })
         })

@@ -647,30 +647,64 @@ impl WorkerDispatchResolver {
     }
 }
 
+/// A task of a worker loop that `start` made.
+pub struct StartedTask(tokio::sync::oneshot::Receiver<PyResult<Py<PyAny>>>);
+
+impl StartedTask {
+    /// The result, when the task has ended. A task that did not suspend has
+    /// ended when `start` returns.
+    pub fn try_result(&mut self) -> Option<PyResult<Py<PyAny>>> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        match self.0.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Closed) => Some(Err(resolver_dropped())),
+        }
+    }
+
+    /// Wait for the end of the task.
+    pub async fn result(self) -> PyResult<Py<PyAny>> {
+        self.0.await.unwrap_or_else(|_| Err(resolver_dropped()))
+    }
+}
+
+fn resolver_dropped() -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err("worker dispatch resolver dropped without a result")
+}
+
+/// Start `dispatch(request)` as a task of the loop of this thread. The task
+/// runs on this thread until its first suspension.
+pub fn start(py: Python<'_>, dispatch: Py<PyAny>, request: Py<PyAny>) -> PyResult<StartedTask> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let resolver = Py::new(
+        py,
+        WorkerDispatchResolver {
+            tx: std::sync::Mutex::new(Some(tx)),
+        },
+    )?;
+    let start = get_worker_fn(py, &WORKER_DISPATCH_START, "worker_dispatch_start")?;
+    let worker_loop = current_loop(py)?;
+    start.call1(py, (dispatch, request, worker_loop.loop_obj(), resolver))?;
+    Ok(StartedTask(rx))
+}
+
 /// Deliberate: if the caller's future is dropped (client disconnect), the
 /// Python task is NOT cancelled — it runs to completion and its result is
 /// discarded, consistent with tasks being allowed to outlive responses.
 pub async fn dispatch(dispatch: Py<PyAny>, request: Py<PyAny>) -> PyResult<Py<PyAny>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    Python::attach(|py| {
-        let resolver = Py::new(
-            py,
-            WorkerDispatchResolver {
-                tx: std::sync::Mutex::new(Some(tx)),
-            },
-        )?;
-        let start = get_worker_fn(py, &WORKER_DISPATCH_START, "worker_dispatch_start")?;
-        let worker_loop = current_loop(py)?;
-        start.call1(py, (dispatch, request, worker_loop.loop_obj(), resolver))?;
-        Ok::<_, PyErr>(())
-    })?;
+    let task = Python::attach(|py| start(py, dispatch, request))?;
+    task.result().await
+}
 
-    match rx.await {
-        Ok(result) => result,
-        Err(_) => Err(pyo3::exceptions::PyRuntimeError::new_err(
-            "worker dispatch resolver dropped without a result",
-        )),
-    }
+/// The worker loop of the calling thread, for Python. A thread with no bound
+/// loop gets the shared loop. A thread that is not in a Tokio runtime, for
+/// example a request lane, starts the shared loop in the runtime of the process.
+#[pyfunction]
+pub fn thread_worker_loop(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    let _runtime = tokio::runtime::Handle::try_current()
+        .is_err()
+        .then(|| pyo3_async_runtimes::tokio::get_runtime().enter());
+    Ok(current_loop(py)?.loop_obj().clone_ref(py))
 }
 
 /// Holds the asyncio Task created by `worker_dispatch_start_cancellable` so a

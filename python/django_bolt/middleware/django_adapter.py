@@ -722,7 +722,11 @@ async def _answer_exception(request: Request, exception: Exception) -> HttpRespo
                     response = await hook(django_request, exception)
                 if response is not None:
                     return _render_view_response(response)
-    return _to_django_response(_error_response(request, exception))
+    # An async formatter that can suspend is awaited here. On a lane, its sync call waits.
+    on_loop = request.state["_route_meta"]["_chain_error_response_on_loop"]
+    if on_loop is None or in_lane_mode():
+        return _to_django_response(_error_response(request, exception))
+    return _to_django_response(await on_loop(exception, request))
 
 
 def _error_response(request: Request, exception: Exception) -> MiddlewareResponse:

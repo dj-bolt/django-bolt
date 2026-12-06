@@ -7,7 +7,12 @@ exceptions). Each test checks the HTTP response that a client gets.
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import functools
+import inspect
 import logging
+import threading
 from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Annotated
@@ -19,16 +24,19 @@ from bolt_mcp import MCP, mount_mcp
 from django.core.exceptions import DisallowedHost, PermissionDenied
 from django.core.management.base import CommandError
 from django.db.models import QuerySet
+from django.urls import get_script_prefix
+from django.utils.deprecation import MiddlewareMixin
 from django.utils.safestring import SafeString
 from msgspec import Meta
 
-from django_bolt import BoltAPI
-from django_bolt.auth import AllowAny, IsAuthenticated, JWTAuthentication
+from django_bolt import BoltAPI, UploadFile
+from django_bolt.auth import AllowAny, APIKeyAuthentication, IsAuthenticated, JWTAuthentication
+from django_bolt.concurrency import in_lane_mode
 from django_bolt.error_handlers import BoltError, problem_details
 from django_bolt.exceptions import HTTPException, RequestValidationError, ResponseValidationError
 from django_bolt.management.commands.runbolt import Command
-from django_bolt.middleware import rate_limit, skip_middleware
-from django_bolt.param_functions import Form
+from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack, rate_limit, skip_middleware
+from django_bolt.param_functions import File, Form
 from django_bolt.responses import HTML, JSON, FileResponse, PlainText, Response
 from django_bolt.serializers import Serializer
 from django_bolt.testing import TestClient
@@ -93,6 +101,10 @@ def _routes(api: BoltAPI) -> BoltAPI:
     @api.get("/conflict")
     async def conflict() -> dict:
         raise HTTPException(409, "Already exists", headers={"X-Reason": "dup"}, extra={"id": 3})
+
+    @api.get("/conflict-sync")
+    def conflict_sync() -> dict:
+        raise HTTPException(409, "Already exists", extra={"id": 4})
 
     @api.get("/crash")
     async def crash() -> dict:
@@ -1077,20 +1089,495 @@ def test_error_formatter_must_be_callable():
         BoltAPI(error_formatter="problem_details")
 
 
+# --- An async formatter ------------------------------------------------------
+
+_seen: contextvars.ContextVar[str] = contextvars.ContextVar("seen", default="unset")
+# The thread of each call of ``_async_record``, and whether that thread ran a request as a lane.
+_formatter_threads: list[tuple[int, bool]] = []
+
+
+async def _async_record(error: BoltError, request) -> JSON:
+    """An async formatter with no await. It ends in one step."""
+    _formatter_threads.append((threading.get_ident(), in_lane_mode()))
+    return _record(error, request)
+
+
+async def _suspending_record(error: BoltError, request) -> JSON:
+    """An async formatter that gives control to the event loop."""
+    await asyncio.sleep(0)
+    await asyncio.sleep(0.001)
+    return _record(error, request)
+
+
+async def _orm_record(error: BoltError, request) -> JSON:
+    """An async formatter that reads the database."""
+    count = await Article.objects.acount()
+    response = _record(error, request)
+    response.headers["x-articles"] = str(count)
+    return response
+
+
 class _AsyncFormatter:
     async def __call__(self, error: BoltError, request) -> JSON:
-        return JSON({}, status_code=error.status)
+        await asyncio.sleep(0)
+        return _record(error, request)
 
 
-async def _async_formatter(error: BoltError, request) -> JSON:
-    return JSON({}, status_code=error.status)
+def _marked_formatter(error: BoltError, request):
+    return _suspending_record(error, request)
 
 
-@pytest.mark.parametrize("formatter", [_async_formatter, _AsyncFormatter()], ids=["function", "instance"])
-def test_error_formatter_must_not_be_async(formatter):
-    """Rust calls the formatter on an error path that cannot await."""
-    with pytest.raises(TypeError, match="error_formatter"):
-        BoltAPI(error_formatter=formatter)
+inspect.markcoroutinefunction(_marked_formatter)
+
+
+async def _labelled_record(label: str, error: BoltError, request) -> JSON:
+    response = _record(error, request)
+    response.headers["x-label"] = label
+    return response
+
+
+_ASYNC_FORMS = {
+    "function": _async_record,
+    "suspends": _suspending_record,
+    "instance": _AsyncFormatter(),
+    "marked": _marked_formatter,
+    "partial": functools.partial(_labelled_record, "one"),
+}
+
+
+@pytest.fixture(params=["function", "suspends"])
+def async_recorded(request):
+    with TestClient(_routes(BoltAPI(error_formatter=_ASYNC_FORMS[request.param])), raise_server_exceptions=False) as c:
+        yield c
+
+
+@pytest.mark.parametrize("form", sorted(_ASYNC_FORMS))
+def test_each_form_of_an_async_formatter_formats_python_and_rust_errors(form):
+    with TestClient(_routes(BoltAPI(error_formatter=_ASYNC_FORMS[form]))) as client:
+        conflict = client.get("/conflict")
+        missing = client.get("/nowhere")
+
+    assert conflict.status_code == 409
+    assert conflict.json()["kind"] == "conflict"
+    assert conflict.json()["detail"] == "Already exists"
+    assert missing.status_code == 404
+    assert missing.json()["kind"] == "not_found"
+    if form == "partial":
+        assert conflict.headers["x-label"] == "one"
+        assert missing.headers["x-label"] == "one"
+
+
+def test_async_formatter_formats_an_http_exception_of_a_sync_and_an_async_route(async_recorded):
+    assert async_recorded.get("/conflict").json()["kind"] == "conflict"
+    sync_conflict = async_recorded.get("/conflict-sync")
+    assert sync_conflict.status_code == 409
+    assert sync_conflict.json()["extra"] == {"id": 4}
+    assert sync_conflict.json()["exception"] == "HTTPException"
+
+
+@pytest.mark.parametrize("path", ["/crash", "/crash-sync"])
+def test_async_formatter_formats_an_unhandled_exception(async_recorded, path, caplog):
+    with caplog.at_level(logging.ERROR, logger="django_bolt"):
+        response = async_recorded.get(path)
+
+    assert response.status_code == 500
+    assert response.json()["kind"] == "internal_error"
+    assert response.json()["exception"] == "RuntimeError"
+    assert "boom" not in response.text
+
+
+def test_async_formatter_formats_the_errors_of_the_rust_core(async_recorded):
+    missing = async_recorded.get("/nowhere", headers={"x-probe": "p"})
+    assert (missing.status_code, missing.json()["kind"]) == (404, "not_found")
+    assert missing.json()["probe"] == "p"
+    assert missing.json()["path"] == "/nowhere"
+
+    wrong_method = async_recorded.post("/conflict")
+    assert (wrong_method.status_code, wrong_method.json()["kind"]) == (405, "method_not_allowed")
+
+    invalid = async_recorded.get("/items/not-a-uuid")
+    assert (invalid.status_code, invalid.json()["kind"]) == (422, "validation")
+    assert invalid.json()["errors"][0]["loc"] == ["path", "item_id"]
+
+    private = async_recorded.get("/private")
+    assert (private.status_code, private.json()["kind"]) == (401, "not_authenticated")
+    assert private.headers["www-authenticate"] == "Bearer"
+
+    assert async_recorded.get("/limited").status_code == 200
+    limited = async_recorded.get("/limited")
+    assert (limited.status_code, limited.json()["kind"]) == (429, "rate_limited")
+    assert limited.headers["retry-after"] == str(limited.json()["extra"]["retry_after"])
+
+
+@pytest.mark.parametrize("form", ["function", "suspends"])
+def test_async_formatter_formats_an_exception_that_reaches_rust(form, caplog):
+    api = BoltAPI(error_formatter=_ASYNC_FORMS[form])
+
+    @api.get("/escape")
+    def escape() -> dict:
+        raise _Escapes("out")
+
+    with TestClient(api, raise_server_exceptions=False) as client, caplog.at_level(logging.ERROR):
+        response = client.get("/escape")
+
+    assert response.status_code == 500
+    assert response.json()["kind"] == "internal_error"
+    assert response.json()["exception"] == "_Escapes"
+
+
+def test_typed_http_exception_body_skips_an_async_formatter():
+    api = BoltAPI(error_formatter=_suspending_record)
+
+    @api.get("/typed")
+    async def typed():
+        raise HTTPException(409, body=Conflict(code="taken"))
+
+    @api.get("/typed-sync")
+    def typed_sync():
+        raise HTTPException(409, body=Conflict(code="taken"))
+
+    with TestClient(api) as client:
+        assert client.get("/typed").json() == {"code": "taken"}
+        assert client.get("/typed-sync").json() == {"code": "taken"}
+
+
+# --- An async formatter that suspends, on each dispatch path ------------------
+
+
+class _TenantMiddleware(MiddlewareMixin):
+    """A sync Django middleware. It keeps the tenant in a thread-local, as django-tenants does."""
+
+    def process_request(self, request):
+        _tenant.name = "acme"
+        _seen.set("in-middleware")
+
+    def process_response(self, request, response):
+        response["X-Tenant"] = getattr(_tenant, "name", "lost")
+        response["X-Status-Seen"] = str(response.status_code)
+        _tenant.name = None
+        return response
+
+
+_tenant = threading.local()
+
+_KEY_AUTH = [APIKeyAuthentication(api_keys={"secret"}, header="x-api-key")]
+
+
+def _dispatch_api(formatter, middleware=None) -> BoltAPI:
+    """An API with a route for each dispatch path: async, sync, and sync with a QuerySet."""
+    api = BoltAPI(error_formatter=formatter, middleware=middleware or [])
+
+    @api.get("/ok")
+    def ok(request):
+        return {"ok": True}
+
+    @api.get("/ok-async")
+    async def ok_async(request):
+        return {"ok": True}
+
+    @api.get("/async")
+    async def async_route(request):
+        await asyncio.sleep(0)
+        raise HTTPException(409, "Taken")
+
+    @api.get("/trivial")
+    async def trivial_route(request):
+        raise HTTPException(409, "Taken")
+
+    @api.get("/sync")
+    def sync_route(request):
+        raise HTTPException(409, "Taken")
+
+    @api.get("/sync-crash")
+    def sync_crash(request):
+        raise RuntimeError("boom")
+
+    @api.get("/private", auth=_KEY_AUTH, guards=[IsAuthenticated()])
+    def private(request):
+        return {"ok": True}
+
+    return api
+
+
+_MIDDLEWARE_LAYOUTS = {
+    "wrapper": lambda: [DjangoMiddleware(_TenantMiddleware)],
+    "stack": lambda: [DjangoMiddlewareStack([_TenantMiddleware])],
+}
+
+
+def _flags(api: BoltAPI) -> dict[str, tuple[bool, bool]]:
+    """The compiled dispatch flags of each route: (can_sync_dispatch, can_lane_dispatch)."""
+    return {
+        f"{method} {path}": (
+            api._handler_middleware[handler_id]["can_sync_dispatch"],
+            api._handler_middleware[handler_id]["can_lane_dispatch"],
+        )
+        for method, path, handler_id, _ in api._routes
+    }
+
+
+@pytest.mark.parametrize("layout", [None, "wrapper", "stack"])
+def test_a_formatter_does_not_change_the_dispatch_of_a_route(layout):
+    def make(formatter):
+        return _dispatch_api(formatter, _MIDDLEWARE_LAYOUTS[layout]() if layout else None)
+
+    without = _flags(make(None))
+
+    assert _flags(make(_record)) == without
+    assert _flags(make(_async_record)) == without
+    assert _flags(make(_suspending_record)) == without
+    assert _flags(make(_marked_formatter)) == without
+    # The routes of this API use each dispatch path, so the check is not empty.
+    if layout is None:
+        assert without["GET /sync"] == (True, False)
+        assert without["GET /async"] == (False, False)
+    else:
+        assert without["GET /sync"] == (False, True)
+        assert without["GET /async"] == (False, False)
+
+
+def test_a_formatter_does_not_change_the_dispatch_of_a_mounted_or_a_merged_route():
+    def child(formatter):
+        return _dispatch_api(formatter)
+
+    def mounted(formatter):
+        parent = BoltAPI()
+        parent.mount("/child", child(formatter))
+        return _flags(parent)
+
+    def merged(formatter):
+        return _flags(Command().merge_apis([("a.api", child(formatter)), ("b.api", _api_with_route("/b"))]))
+
+    assert mounted(_suspending_record) == mounted(_record) == mounted(None)
+    assert merged(_suspending_record) == merged(_record) == merged(None)
+
+
+@pytest.mark.parametrize("path", ["/async", "/trivial", "/sync"])
+def test_a_formatter_that_suspends_formats_the_error_of_each_dispatch_path(path):
+    with TestClient(_dispatch_api(_suspending_record), raise_server_exceptions=False) as client:
+        response = client.get(path)
+        crash = client.get("/sync-crash") if path == "/sync" else None
+        assert client.get("/ok").json() == {"ok": True}
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Taken"
+    assert response.json()["exception"] == "HTTPException"
+    if crash is not None:
+        assert crash.status_code == 500
+        assert crash.json()["kind"] == "internal_error"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("path", ["/async", "/sync", "/nowhere", "/private"])
+def test_a_formatter_that_reads_the_database_formats_the_error_of_each_dispatch_path(path):
+    Article.objects.create(title="a", content="c", author="x")
+
+    with TestClient(_dispatch_api(_orm_record)) as client:
+        response = client.get(path)
+
+    assert response.status_code in (401, 404, 409)
+    assert response.headers["x-articles"] == "1"
+    assert response.json()["status"] == response.status_code
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("formatter", [_suspending_record, _orm_record], ids=["sleep", "orm"])
+@pytest.mark.parametrize("layout", ["wrapper", "stack"])
+@pytest.mark.parametrize(
+    ("path", "status"),
+    [("/sync", 409), ("/sync-crash", 500), ("/async", 409), ("/private", 401), ("/nowhere", 404)],
+)
+def test_a_formatter_that_suspends_behind_sync_django_middleware(formatter, layout, path, status):
+    """A sync route runs on a request lane. The lane waits for the formatter, and the middleware gets the response."""
+    Article.objects.create(title="a", content="c", author="x")
+
+    with TestClient(_dispatch_api(formatter, _MIDDLEWARE_LAYOUTS[layout]()), raise_server_exceptions=False) as client:
+        response = client.get(path)
+        again = client.get(path)
+        assert client.get("/ok").json() == {"ok": True}
+
+    for answer in (response, again):
+        assert answer.status_code == status, answer.text
+        assert answer.json()["status"] == status
+        # process_response got the formatted response, on the thread of process_request.
+        assert answer.headers["x-status-seen"] == str(status)
+        assert answer.headers["x-tenant"] == "acme"
+        if formatter is _orm_record:
+            assert answer.headers["x-articles"] == "1"
+
+
+@pytest.mark.parametrize("layout", ["wrapper", "stack"])
+def test_an_async_formatter_with_no_await_runs_on_the_lane_of_the_request(layout):
+    """Such a formatter ends in one step, so it needs no event loop and no other thread."""
+    handler_threads = []
+    api = BoltAPI(error_formatter=_async_record, middleware=_MIDDLEWARE_LAYOUTS[layout]())
+
+    @api.get("/sync")
+    def sync_route(request):
+        handler_threads.append((threading.get_ident(), in_lane_mode()))
+        raise HTTPException(409, "Taken")
+
+    _formatter_threads.clear()
+    with TestClient(api) as client:
+        response = client.get("/sync")
+
+    assert response.status_code == 409
+    assert response.json()["kind"] == "conflict"
+    assert handler_threads[0][1] is True
+    assert _formatter_threads == handler_threads
+
+
+def test_an_async_formatter_with_no_await_runs_on_the_thread_of_a_sync_route():
+    handler_threads = []
+    api = BoltAPI(error_formatter=_async_record)
+
+    @api.get("/sync")
+    def sync_route(request):
+        handler_threads.append((threading.get_ident(), in_lane_mode()))
+        raise HTTPException(409, "Taken")
+
+    _formatter_threads.clear()
+    with TestClient(api) as client:
+        assert client.get("/sync").status_code == 409
+
+    assert handler_threads[0][1] is False
+    assert _formatter_threads == handler_threads
+
+
+async def _context_formatter(error: BoltError, request) -> JSON:
+    before = _seen.get()
+    await asyncio.sleep(0)
+    return JSON({"before": before, "after": _seen.get()}, status_code=error.status)
+
+
+@pytest.mark.parametrize("layout", [None, "wrapper"])
+@pytest.mark.parametrize("path", ["/async", "/sync"])
+def test_the_context_variables_of_the_request_are_visible_in_an_async_formatter(layout, path):
+    api = BoltAPI(error_formatter=_context_formatter, middleware=_MIDDLEWARE_LAYOUTS[layout]() if layout else [])
+
+    @api.get("/async")
+    async def async_route(request):
+        _seen.set("in-handler")
+        await asyncio.sleep(0)
+        raise HTTPException(409, "Taken")
+
+    @api.get("/sync")
+    def sync_route(request):
+        _seen.set("in-handler")
+        raise HTTPException(409, "Taken")
+
+    with TestClient(api) as client:
+        first = client.get(path)
+        second = client.get("/nowhere")
+
+    assert first.json() == {"before": "in-handler", "after": "in-handler"}
+    assert second.json()["before"] == second.json()["after"]
+    if (layout, path) != (None, "/sync"):
+        # A request with a task or a lane of its own has its own context.
+        assert second.json()["before"] in ("unset", "in-middleware")
+
+
+async def _prefix_formatter(error: BoltError, request) -> JSON:
+    before = get_script_prefix()
+    await asyncio.sleep(0)
+    return JSON({"before": before, "after": get_script_prefix()}, status_code=error.status)
+
+
+@pytest.mark.parametrize("layout", [None, "wrapper"])
+@pytest.mark.parametrize("path", ["/async", "/sync", "/nowhere", "/private"])
+def test_an_async_formatter_keeps_the_script_prefix(settings, layout, path):
+    settings.FORCE_SCRIPT_NAME = "/prefix"
+    api = _dispatch_api(_prefix_formatter, _MIDDLEWARE_LAYOUTS[layout]() if layout else None)
+
+    with TestClient(api) as client:
+        response = client.get(path)
+
+    assert response.json() == {"before": "/prefix/", "after": "/prefix/"}
+
+
+def _returns_a_coroutine(error: BoltError, request):
+    return _async_record(error, request)
+
+
+@pytest.mark.parametrize("path", ["/sync", "/async", "/nowhere"])
+def test_a_plain_function_that_returns_a_coroutine_gives_the_default_response(path, caplog):
+    """Bolt reads the kind of the formatter one time. It does not look for a coroutine on each error."""
+    with (
+        TestClient(_dispatch_api(_returns_a_coroutine)) as client,
+        caplog.at_level(logging.ERROR, logger="django_bolt"),
+    ):
+        response = client.get(path)
+
+    assert response.json() == {"detail": "Not Found" if path == "/nowhere" else "Taken"}
+    records = [record for record in caplog.records if "error_formatter" in record.getMessage()]
+    assert len(records) == 1
+    assert "inspect.markcoroutinefunction" in str(records[0].exc_info[1])
+
+
+async def _async_raises(error: BoltError, request) -> JSON:
+    raise ValueError("formatter bug")
+
+
+async def _async_raises_late(error: BoltError, request) -> JSON:
+    await asyncio.sleep(0)
+    raise ValueError("formatter bug")
+
+
+async def _async_wrong_type(error: BoltError, request):
+    await asyncio.sleep(0)
+    return {"not": "a response"}
+
+
+@pytest.mark.parametrize(
+    ("formatter", "reason"),
+    [
+        (_async_raises, "formatter bug"),
+        (_async_raises_late, "formatter bug"),
+        (_async_wrong_type, "must return Response"),
+    ],
+    ids=["raises", "raises-late", "wrong-type"],
+)
+@pytest.mark.parametrize("layout", [None, "wrapper"])
+@pytest.mark.parametrize("path", ["/sync", "/async", "/nowhere", "/private"])
+def test_an_async_formatter_that_fails_logs_and_sends_the_default_error(formatter, reason, layout, path, caplog):
+    api = _dispatch_api(formatter, _MIDDLEWARE_LAYOUTS[layout]() if layout else None)
+
+    with TestClient(api) as client, caplog.at_level(logging.ERROR, logger="django_bolt"):
+        response = client.get(path)
+
+    detail = {"/nowhere": "Not Found", "/private": "Authentication required"}.get(path, "Taken")
+    assert response.json() == {"detail": detail}
+    records = [record for record in caplog.records if "error_formatter failed" in record.getMessage()]
+    assert len(records) == 1
+    assert reason in str(records[0].exc_info[1])
+
+
+def test_mount_with_an_async_formatter_formats_the_errors_of_both_apis():
+    parent = BoltAPI()
+
+    @parent.get("/parent")
+    def parent_route(request):
+        raise HTTPException(409, "Parent")
+
+    parent.mount("/child", _dispatch_api(_suspending_record))
+
+    with TestClient(parent) as client:
+        assert client.get("/parent").json()["detail"] == "Parent"
+        assert client.get("/parent").json()["kind"] == "conflict"
+        assert client.get("/child/sync").json()["kind"] == "conflict"
+        assert client.get("/child/async").json()["kind"] == "conflict"
+        assert client.get("/nowhere").json()["kind"] == "not_found"
+
+
+def test_merge_with_an_async_formatter_formats_the_errors_of_each_api():
+    merged = Command().merge_apis(
+        [("a.api", _dispatch_api(None)), ("b.api", _api_with_route("/b", _suspending_record))]
+    )
+
+    with TestClient(merged) as client:
+        assert client.get("/sync").json()["kind"] == "conflict"
+        assert client.get("/async").json()["kind"] == "conflict"
+        assert client.get("/nowhere").json()["kind"] == "not_found"
 
 
 # --- runbolt merges the APIs of a project -----------------------------------
@@ -1167,3 +1654,49 @@ def test_merge_rejects_two_different_formatters():
                 ("b.api", _api_with_route("/b", _record)),
             ]
         )
+
+
+_read_uploads: list[UploadFile] = []
+
+
+def _read_upload_sync(error: BoltError, request) -> JSON:
+    upload = request.state["_upload_files"][0]
+    _read_uploads.append(upload)
+    upload.raw_file.seek(0)
+    return JSON({"upload": upload.raw_file.read().decode()}, status_code=error.status)
+
+
+async def _read_upload_after_a_suspend(error: BoltError, request) -> JSON:
+    await asyncio.sleep(0)
+    upload = request.state["_upload_files"][0]
+    _read_uploads.append(upload)
+    await upload.seek(0)
+    return JSON({"upload": (await upload.read()).decode()}, status_code=error.status)
+
+
+@pytest.mark.parametrize("formatter", [_read_upload_sync, _read_upload_after_a_suspend])
+@pytest.mark.parametrize("path", ["/sync", "/sync-crash", "/async"])
+def test_a_formatter_reads_the_upload_of_the_request(formatter, path):
+    """The uploads stay open for the formatter, and Bolt closes them after it."""
+    _read_uploads.clear()
+    api = BoltAPI(error_formatter=formatter)
+
+    @api.post("/sync")
+    def sync_route(file: Annotated[UploadFile, File()]):
+        raise HTTPException(409, "Taken")
+
+    @api.post("/sync-crash")
+    def sync_crash(file: Annotated[UploadFile, File()]):
+        raise RuntimeError("boom")
+
+    @api.post("/async")
+    async def async_route(file: Annotated[UploadFile, File()]):
+        await asyncio.sleep(0)
+        raise HTTPException(409, "Taken")
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.post(path, files={"file": ("a.txt", b"12345678", "text/plain")})
+
+    assert response.status_code == (500 if path == "/sync-crash" else 409)
+    assert response.json() == {"upload": "12345678"}
+    assert [upload.raw_file.closed for upload in _read_uploads] == [True]
