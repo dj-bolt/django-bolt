@@ -6,6 +6,7 @@ structured HTTP error responses.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import re
 import traceback
@@ -622,6 +623,13 @@ def _response_parts(response: Any, error: BoltError) -> tuple[int, list[tuple[st
     elif isinstance(response, Response):
         content_type, body = response.media_type, _render_response_body(response.content, response.media_type)
     else:
+        if inspect.iscoroutine(response):
+            # Bolt reads the kind of the formatter one time, when the API gets it.
+            response.close()
+            raise TypeError(
+                "error_formatter returned a coroutine, but it is not an async function. "
+                "Make it an `async def`, or mark it with inspect.markcoroutinefunction."
+            )
         raise TypeError(f"error_formatter must return Response, JSON, PlainText or HTML, not {type(response).__name__}")
     if getattr(response, "_cookies", None):
         raise TypeError("error_formatter cannot set cookies on an error response")
@@ -665,10 +673,25 @@ def render_error(
     try:
         return _response_parts(formatter(error, request), error)
     except Exception:
-        logger.exception(
-            "error_formatter failed for a %d %s error. Bolt sends the default response.", error.status, error.kind
-        )
+        _log_formatter_failure(error)
         return None
+
+
+async def render_error_async(
+    formatter: ErrorFormatter, error: BoltError, request: Any
+) -> tuple[int, list[tuple[str, str]], bytes] | None:
+    """The form of ``render_error`` for an async formatter that can suspend."""
+    try:
+        return _response_parts(await formatter(error, request), error)
+    except Exception:
+        _log_formatter_failure(error)
+        return None
+
+
+def _log_formatter_failure(error: BoltError) -> None:
+    logger.exception(
+        "error_formatter failed for a %d %s error. Bolt sends the default response.", error.status, error.kind
+    )
 
 
 def _log_formatted_error(error: BoltError) -> None:
@@ -716,6 +739,60 @@ def handle_exception_with_formatter(
     return handle_exception(exc, debug=None, request=request)
 
 
+async def handle_exception_with_async_formatter(
+    formatter: ErrorFormatter,
+    exc: Exception,
+    request: Any,
+) -> tuple[int, list[tuple[str, str]], bytes]:
+    """The form of ``handle_exception_with_formatter`` for an async formatter that can suspend."""
+    if isinstance(exc, HTTPException) and _skips_formatter(exc):
+        return http_exception_handler(exc)
+    error = bolt_error_from_exception(exc)
+    parts = await render_error_async(formatter, error, request)
+    if parts is not None:
+        _log_formatted_error(error)
+        return parts
+    return handle_exception(exc, debug=None, request=request)
+
+
+def _core_error(
+    status: int,
+    kind: str,
+    detail: str,
+    errors_json: bytes | None,
+    extra_json: bytes | None,
+    headers: list[tuple[str, str]],
+    exception: BaseException | None,
+) -> BoltError | None:
+    """Describe an error response of the Rust core. None means that the formatter does not get it.
+
+    ``exception`` is set when a Python exception reached Rust. Then the error
+    comes from the exception, as for an error in ``_dispatch``.
+    """
+    if exception is not None:
+        if isinstance(exception, HTTPException) and _skips_formatter(exception):
+            return None
+        return bolt_error_from_exception(exception)
+    return BoltError(
+        status=status,
+        kind=kind,
+        detail=detail,
+        errors=_json.decode(errors_json) if errors_json is not None else [],
+        headers=dict(headers),
+        extra=_json.decode(extra_json) if extra_json is not None else None,
+    )
+
+
+def _log_core_error(parts: Any, error: BoltError, reason: str | None) -> Any:
+    """Log a formatted error of the Rust core, and return ``parts``."""
+    if parts is not None:
+        _log_formatted_error(error)
+        if reason is not None:
+            # The default body told the reason, and the formatter replaced it.
+            logger.error("Internal Server Error: %s", reason)
+    return parts
+
+
 def render_core_error(
     formatter: ErrorFormatter,
     status: int,
@@ -730,29 +807,27 @@ def render_core_error(
 ) -> tuple[int, list[tuple[str, str]], bytes] | None:
     """Format an error response of the Rust core. Rust calls this only on an error.
 
-    ``exception`` is set when a Python exception reached Rust. Then the error
-    comes from the exception, as for an error in ``_dispatch``. ``reason`` tells
-    the cause of a Rust 500 for the log. The formatter does not get it. The
-    result is None when the formatter fails, or for an HTTPException with a
-    typed body or a status below 400. Then Rust sends its default response.
+    ``reason`` tells the cause of a Rust 500 for the log. The formatter does
+    not get it. The result is None when the formatter fails, or for an
+    HTTPException with a typed body or a status below 400. Then Rust sends its
+    default response.
     """
-    if exception is not None:
-        if isinstance(exception, HTTPException) and _skips_formatter(exception):
-            return None
-        error = bolt_error_from_exception(exception)
-    else:
-        error = BoltError(
-            status=status,
-            kind=kind,
-            detail=detail,
-            errors=_json.decode(errors_json) if errors_json is not None else [],
-            headers=dict(headers),
-            extra=_json.decode(extra_json) if extra_json is not None else None,
-        )
-    parts = render_error(formatter, error, request)
-    if parts is not None:
-        _log_formatted_error(error)
-        if reason is not None:
-            # The default body told the reason, and the formatter replaced it.
-            logger.error("Internal Server Error: %s", reason)
-    return parts
+    error = _core_error(status, kind, detail, errors_json, extra_json, headers, exception)
+    if error is None:
+        return None
+    return _log_core_error(render_error(formatter, error, request), error, reason)
+
+
+async def render_core_error_async(
+    formatter: ErrorFormatter, arguments: tuple[Any, ...]
+) -> tuple[int, list[tuple[str, str]], bytes] | None:
+    """The form of ``render_core_error`` for an async formatter that can suspend.
+
+    ``arguments`` holds the arguments of ``render_core_error`` after the
+    formatter. Rust starts this as a task of the worker loop.
+    """
+    status, kind, detail, errors_json, extra_json, headers, request, exception, reason = arguments
+    error = _core_error(status, kind, detail, errors_json, extra_json, headers, exception)
+    if error is None:
+        return None
+    return _log_core_error(await render_error_async(formatter, error, request), error, reason)

@@ -250,6 +250,8 @@ pub struct TestAppState {
     pub rate_limiters: Arc<RateLimiters>,
     /// The error renderer of the API, as `start_server` gets it.
     pub error_renderer: Option<Py<PyAny>>,
+    /// See `AppState::error_renderer_awaits`.
+    pub error_renderer_awaits: bool,
 }
 
 /// Rate-limit buckets that several test apps share. The WebSocket test client
@@ -329,6 +331,7 @@ pub fn create_test_app(
     if error_renderer.is_some() {
         bolt_core::error::enable_error_info();
     }
+    let error_renderer_awaits = bolt_core::error::renderer_awaits(py, error_renderer.as_ref())?;
     crate::logging::install(py)?;
     // Without read_django_settings, the CORS, static and media settings are not
     // read at all, so their warnings do not show either.
@@ -363,6 +366,7 @@ pub fn create_test_app(
             None => Arc::new(RateLimiters::new(ipv6_prefix)),
         },
         error_renderer,
+        error_renderer_awaits,
     };
 
     registry().insert(id, Arc::new(RwLock::new(app)));
@@ -609,6 +613,7 @@ pub fn test_request(
                         compression,
                         rate_limiters,
                         error_renderer,
+                        error_renderer_awaits,
                     ) = {
                         let state = app_state.read();
                         let (dispatch, error_renderer) = Python::attach(|py| {
@@ -627,6 +632,7 @@ pub fn test_request(
                             state.global_compression_config.clone(),
                             state.rate_limiters.clone(),
                             error_renderer,
+                            state.error_renderer_awaits,
                         )
                     };
                     let max_payload_size = config.max_payload_size;
@@ -659,6 +665,7 @@ pub fn test_request(
                         media_files_config: config.media_files_config,
                         access_loggers: Vec::new(),
                         error_renderer,
+                        error_renderer_awaits,
                         script_name: config.script_name,
                     });
 
@@ -1134,6 +1141,7 @@ mod tests {
             global_compression_config: None,
             rate_limiters: Arc::default(),
             error_renderer: None,
+            error_renderer_awaits: false,
         };
         registry().insert(id, Arc::new(RwLock::new(app)));
         id
