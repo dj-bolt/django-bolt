@@ -1382,6 +1382,8 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
             raw = msgspec.json.decode(json_data)
         except UnicodeDecodeError as error:
             raise _json.invalid_utf8_error(json_data) from error
+        except RecursionError as error:
+            raise _json.too_deep_error(error) from error
         data = run_before_validators(plan, raw)
         token = RAW_VALIDATED.set(True)
         try:
@@ -1537,8 +1539,8 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
 
         Raises:
             RequestValidationError: If validation fails (with all errors collected)
-            msgspec.DecodeError: If the JSON is malformed, has invalid UTF-8, or is deeper
-                than ``MAX_JSON_DEPTH`` levels
+            msgspec.DecodeError: If the JSON is malformed, has invalid UTF-8, or has too
+                many nested levels
 
         Example:
             json_str = '{"id": 1, "name": "  John  ", "email": "JOHN@EXAMPLE.COM"}'
@@ -1553,7 +1555,6 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
             finally:
                 INPUT_MODE.reset(token)
 
-        _json.check_json_depth(json_data)
         if cls.__before_plan__ is not None and not RAW_VALIDATED.get():
             plan = cls._get_before_plan()
             if plan is not None:
@@ -1563,6 +1564,8 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
             return msgspec.json.decode(json_data, type=cls)
         except UnicodeDecodeError as error:
             raise _json.invalid_utf8_error(json_data) from error
+        except RecursionError as error:
+            raise _json.too_deep_error(error) from error
         except MsgspecValidationError as e:
             # Check if the error was caused by our validators (RequestValidationError)
             # msgspec wraps exceptions from __post_init__ in ValidationError
@@ -1572,7 +1575,7 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
             # Try to parse JSON first to get dict, then collect errors field-by-field
             try:
                 data = msgspec.json.decode(json_data)
-            except (msgspec.DecodeError, UnicodeDecodeError):
+            except (msgspec.DecodeError, UnicodeDecodeError, RecursionError):
                 # JSON is malformed, re-raise original validation error
                 raise e from e
 

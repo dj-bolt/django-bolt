@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from http import HTTPStatus
 from typing import Any
 
-from ._json import invalid_utf8_error
+from ._json import invalid_utf8_error, too_deep_error
 
 
 class BoltException(Exception):
@@ -351,10 +351,11 @@ def parse_msgspec_decode_error(error: Exception, body_bytes: bytes) -> dict[str,
     """Parse msgspec.DecodeError to extract line/column information.
 
     msgspec raises UnicodeDecodeError for invalid UTF-8 in a string that it
-    decodes. That error also gives a ``json_invalid`` error.
+    decodes. That error also gives a ``json_invalid`` error. So does the
+    RecursionError of msgspec for a document with too many nested levels.
 
     Args:
-        error: The msgspec.DecodeError or UnicodeDecodeError exception
+        error: The msgspec.DecodeError, UnicodeDecodeError or RecursionError exception
         body_bytes: The JSON bytes that failed to parse
 
     Returns:
@@ -362,6 +363,8 @@ def parse_msgspec_decode_error(error: Exception, body_bytes: bytes) -> dict[str,
     """
     if isinstance(error, UnicodeDecodeError):
         error = invalid_utf8_error(body_bytes)
+    elif isinstance(error, RecursionError):
+        error = too_deep_error(error)
     error_msg = str(error)
 
     # Try to extract byte position from error message

@@ -35,8 +35,6 @@ from uuid import UUID
 
 import msgspec
 
-from ._core import json_depth_error
-
 # Default type encoders for non-JSON-native types
 # Maps type -> encoder function
 DEFAULT_TYPE_ENCODERS: dict[type, Callable[[Any], Any]] = {
@@ -118,28 +116,20 @@ def default_serializer(value: Any) -> Any:
     raise TypeError(f"Unsupported type: {type(value)!r}")
 
 
-# The maximum nesting depth of a JSON document from a request. Jackson uses the same limit,
-# and Python code that walks a value with recursion stops at about 1000 levels.
-# msgspec uses one C call for each level. Deeper documents can overflow the 2 MiB
-# stack of a worker thread, and the process stops with SIGSEGV.
-MAX_JSON_DEPTH = 1000
+def too_deep_error(error: RecursionError) -> msgspec.DecodeError:
+    """Return the DecodeError for a JSON document with too many nested levels.
 
-
-def check_json_depth(data: bytes | str) -> None:
-    """Make sure that the JSON document `data` has no more than `MAX_JSON_DEPTH` levels.
-
-    Call this function before msgspec decodes a document from a request.
-    A document shorter than the limit cannot be too deep, so it costs only `len()`.
-    Rust does the scan of a longer document. Brackets in strings do not count.
+    msgspec uses one C call for each level of nested arrays and objects. Python
+    stops that recursion with RecursionError before the stack of the thread is
+    full. Rust sets the limit of each Bolt thread (see `recursion.rs`).
 
     Raises:
-        msgspec.DecodeError: If the document is too deep. The message gives the byte
-            position, as the message of a malformed document does.
+        RecursionError: `error`, if it does not come from the msgspec decoder.
+            Then the recursion is in the code of a validator or a hook.
     """
-    if len(data) > MAX_JSON_DEPTH:
-        position = json_depth_error(data, MAX_JSON_DEPTH)
-        if position is not None:
-            raise msgspec.DecodeError(f"JSON is nested too deeply: more than {MAX_JSON_DEPTH} levels (byte {position})")
+    if not str(error).endswith("while deserializing an object"):
+        raise error
+    return msgspec.DecodeError("JSON is nested too deeply")
 
 
 # Module-level singleton encoder/decoder instances (Litestar pattern).
@@ -176,13 +166,14 @@ def decode(value: bytes | str) -> Any:
 
     Raises:
         msgspec.DecodeError: If decoding fails, the document has invalid UTF-8, or the document
-            is deeper than `MAX_JSON_DEPTH`
+            has too many nested levels
     """
-    check_json_depth(value)
     try:
         return _DECODER.decode(value)
     except UnicodeDecodeError as error:
         raise invalid_utf8_error(value) from error
+    except RecursionError as error:
+        raise too_deep_error(error) from error
 
 
 def invalid_utf8_error(data: bytes) -> msgspec.DecodeError:
@@ -202,4 +193,4 @@ def invalid_utf8_error(data: bytes) -> msgspec.DecodeError:
     return msgspec.DecodeError("JSON is malformed: invalid UTF-8")
 
 
-__all__ = ["encode", "decode", "check_json_depth", "MAX_JSON_DEPTH", "DEFAULT_TYPE_ENCODERS", "default_serializer"]
+__all__ = ["encode", "decode", "DEFAULT_TYPE_ENCODERS", "default_serializer"]

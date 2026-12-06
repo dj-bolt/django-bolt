@@ -15,6 +15,7 @@ pub mod lane;
 pub mod metadata;
 pub mod middleware;
 pub mod permissions;
+pub mod recursion;
 pub mod request;
 pub mod request_pipeline;
 pub mod response_builder;

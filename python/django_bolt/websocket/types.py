@@ -195,7 +195,7 @@ class WebSocket:
 
         Raises:
             msgspec.DecodeError: If the JSON is malformed, has invalid UTF-8, or
-                has more than ``MAX_JSON_DEPTH`` levels
+                has too many nested levels
         """
         if mode == "text":
             data = await self.receive_text()

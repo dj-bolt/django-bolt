@@ -669,7 +669,7 @@ class CursorPagination(PaginationBase):
             data = _json.decode(base64.b64decode(cursor.translate(_URL_SAFE_TO_STANDARD)))
         except ValueError:
             # ValueError includes binascii.Error, UnicodeError and msgspec.DecodeError.
-            # JSON with too many levels also raises msgspec.DecodeError.
+            # `_json.decode` raises msgspec.DecodeError for JSON with too many levels.
             return None, None
         if not isinstance(data, dict):
             return None, None

@@ -233,9 +233,10 @@ async def preview(article: ArticleIn | None = None) -> dict:
     return {"has_article": article is not None}
 ```
 
-A JSON body can have up to 1000 levels of nested arrays and objects.
-A deeper body gets a 422 with the error type `json_invalid`, before the handler runs.
-The same limit applies to `WebSocket.receive_json()` and `Serializer.model_validate_json()`. They raise `msgspec.DecodeError`.
+A JSON body can have 1000 levels of nested arrays and objects on each supported Python version.
+A body with many thousands of levels gets a 422 with the error type `json_invalid`, before the handler runs.
+The limit is about 2000 levels on Python 3.12 and 3.13. On later versions, the limit is the stack size of the thread.
+`WebSocket.receive_json()` and `Serializer.model_validate_json()` raise `msgspec.DecodeError` for such a document.
 
 ### Read a JSON object with no fixed fields
 

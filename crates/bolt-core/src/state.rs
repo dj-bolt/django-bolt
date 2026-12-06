@@ -216,6 +216,8 @@ pub fn pin_python_thread_state() {
         }
         // Creates (and caches) a thread state for this thread; GIL held after.
         let _gstate = pyo3::ffi::PyGILState_Ensure();
+        // A deep JSON body must get `RecursionError` before the stack of this thread is full.
+        crate::recursion::limit_c_recursion(pyo3::ffi::PyThreadState_Get());
         // Release the GIL but keep the thread state alive and registered.
         let tstate = pyo3::ffi::PyEval_SaveThread();
         PINNED_TSTATE.with(|c| c.set(tstate));

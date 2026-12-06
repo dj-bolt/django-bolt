@@ -27,7 +27,6 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 
 from django_bolt import BoltAPI, Requires
-from django_bolt._json import MAX_JSON_DEPTH
 from django_bolt.auth import IsAuthenticated, JWTAuthentication
 from django_bolt.responses import Redirect
 from django_bolt.testing import TestClient
@@ -189,7 +188,7 @@ def test_registration_rejects_missing_redirect_uris():
 
 
 def test_registration_rejects_json_nested_too_deeply():
-    depth = MAX_JSON_DEPTH + 1
+    depth = 100_000
     body = f'{{"redirect_uris": ["{REDIRECT_URI}"], "extra": {"[" * depth}{"]" * depth}}}'
     api, _, _ = _build()
     with TestClient(api) as client:
