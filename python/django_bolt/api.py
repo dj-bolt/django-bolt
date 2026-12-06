@@ -1467,8 +1467,9 @@ class BoltAPI:
             else:
                 # Validate requested methods are implemented
                 if not methods:
+                    owner = "api" if _router_defaults is None else "router"
                     raise ValueError(
-                        f"methods of @api.view() is empty, so {view_cls.__name__} would have no route. "
+                        f"methods of @{owner}.view() is empty, so {view_cls.__name__} would have no route. "
                         "Leave out methods to register each method that the class implements."
                     )
                 methods_to_register = [m.lower() for m in methods]

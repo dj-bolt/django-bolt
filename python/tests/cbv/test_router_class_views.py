@@ -174,8 +174,28 @@ def test_router_view_rejects_empty_methods_when_the_api_includes_the_router():
         async def get(self, request):
             return {}
 
-    with pytest.raises(ValueError, match="methods.*empty"):
+    with pytest.raises(ValueError, match=r"methods of @router\.view\(\) is empty"):
         BoltAPI().include_router(router)
+
+
+def test_router_view_ignores_a_private_action_as_api_view_does():
+    def define(reg):
+        @reg.view("/things")
+        class ThingView(APIView):
+            async def get(self, request):
+                return {}
+
+            @action(methods=["GET"], detail=False)
+            async def _extra(self, request):
+                return {}
+
+    direct = BoltAPI()
+    define(direct)
+    router = Router()
+    define(router)
+    api = BoltAPI()
+    api.include_router(router)
+    assert _routes(api) == _routes(direct) == ["GET /things"]
 
 
 def test_router_viewset_keeps_the_trailing_slash_of_the_full_path():
