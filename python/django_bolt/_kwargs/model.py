@@ -36,7 +36,7 @@ from ..typing import (
     unwrap_optional,
 )
 from ..websocket import WebSocket as WebSocketType
-from .extractors import create_extractor_for_field
+from .extractors import _materialize_iterator_default, create_extractor_for_field
 from .runtime import extract_path_params
 
 # Positional parameter kinds — resolved ONCE at registration. Injector plans
@@ -221,6 +221,105 @@ def _check_field_type(fn: Callable, field: FieldDefinition) -> None:
     )
 
 
+def _signature_with_materialized_defaults(
+    fn: Callable, sig: inspect.Signature
+) -> tuple[inspect.Signature, tuple[str, ...]]:
+    """Share one-shot iterator defaults across every route registered for a handler.
+
+    Returns the materialized signature and the parameters whose default changed.
+    """
+    owner = getattr(fn, "__func__", fn)
+    cache_owner = owner
+    try:
+        cache = cache_owner.__bolt_materialized_defaults__
+    except AttributeError:
+        cache = None
+    if cache is None:
+        try:
+            cache = {}
+            cache_owner.__bolt_materialized_defaults__ = cache
+        except (AttributeError, TypeError):
+            # Callable instances with __slots__ cannot store attributes. Their
+            # Python __call__ function is shared by instances and can own the
+            # cache because its signature defaults are shared too.
+            cache_owner = type(fn).__call__
+            if cache_owner is not None:
+                try:
+                    cache = cache_owner.__bolt_materialized_defaults__
+                except AttributeError:
+                    cache = None
+                if cache is None:
+                    cache = {}
+                    try:
+                        cache_owner.__bolt_materialized_defaults__ = cache
+                    except (AttributeError, TypeError):
+                        cache_owner = None
+            else:
+                cache = {}
+
+    parameters = []
+    memo: dict[int, tuple[Any, Any]] = {}
+    changed_parameters: list[str] = []
+    for parameter in sig.parameters.values():
+        original = parameter.default
+        if original is inspect.Parameter.empty:
+            parameters.append(parameter)
+            continue
+
+        cached = cache.get(parameter.name)
+        changed = False
+        if cached is not None and cached[0] is original:
+            materialized = cached[1]
+            memo[id(original)] = (original, materialized)
+            changed = True
+        elif cached is not None and cached[1] is original:
+            # A later route of the same handler sees the signature that the
+            # first one published, which already holds the materialized value.
+            # The callable's own default still holds the one-shot iterator.
+            materialized = original
+            memo[id(cached[0])] = cached
+            changed = True
+        else:
+            materialized = _materialize_iterator_default(original, _memo=memo)
+            if materialized is not original:
+                cache[parameter.name] = (original, materialized)
+                changed = True
+        if changed:
+            changed_parameters.append(parameter.name)
+        parameters.append(parameter.replace(default=materialized))
+
+    materialized_sig = sig.replace(parameters=parameters)
+
+    # Do not publish an unchanged signature: api.py uses the presence of
+    # __signature__ to decide whether static request analysis is trustworthy.
+    if changed_parameters:
+        if cache_owner is None:
+            callable_name = getattr(fn, "__qualname__", None) or type(fn).__qualname__
+            raise TypeError(
+                f"Cannot cache materialized defaults for callable {callable_name!r}; "
+                f"affected parameter(s): {', '.join(changed_parameters)}."
+            )
+        try:
+            owner_sig = inspect.signature(cache_owner)
+            defaults_by_name = {parameter.name: parameter.default for parameter in materialized_sig.parameters.values()}
+            owner_parameters = [
+                parameter.replace(default=defaults_by_name[parameter.name])
+                if parameter.name in defaults_by_name
+                else parameter
+                for parameter in owner_sig.parameters.values()
+            ]
+            published_sig = owner_sig.replace(parameters=owner_parameters)
+            cache_owner.__signature__ = published_sig
+        except (AttributeError, TypeError, ValueError) as exc:
+            callable_name = getattr(fn, "__qualname__", None) or type(fn).__qualname__
+            raise TypeError(
+                f"Cannot publish materialized signature for callable {callable_name!r}; "
+                f"affected parameter(s): {', '.join(changed_parameters)}."
+            ) from exc
+
+    return materialized_sig, tuple(changed_parameters)
+
+
 def compile_binder(fn: Callable, http_method: str, path: str) -> HandlerMetadata:
     """
     Compile parameter binding metadata for a handler function.
@@ -244,7 +343,7 @@ def compile_binder(fn: Callable, http_method: str, path: str) -> HandlerMetadata
         TypeError: If GET/HEAD/DELETE/OPTIONS handlers have body parameters,
             or a parameter has a type that Bolt cannot build from its source
     """
-    sig = inspect.signature(fn)
+    sig, materialized_defaults = _signature_with_materialized_defaults(fn, inspect.signature(fn))
     # Get the correct namespace for resolving string annotations (from __future__ import annotations).
     # The wrapper of a class-based view is made in views.py, but its annotations come from the user's module.
     globalns = annotation_globals(fn)
@@ -263,6 +362,11 @@ def compile_binder(fn: Callable, http_method: str, path: str) -> HandlerMetadata
         # Static route detection: routes without path params can use O(1) lookup
         "is_static_route": len(path_params) == 0,
     }
+    if materialized_defaults:
+        # Rust prebinding omits a missing optional argument so that the
+        # callable's own default applies. That default is still the one-shot
+        # iterator, not the materialized value, so the injector must bind it.
+        meta["materialized_defaults"] = materialized_defaults
 
     # Quick path: single parameter that looks like request
     params = list(sig.parameters.values())
