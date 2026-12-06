@@ -14,7 +14,6 @@ from django.core.exceptions import ImproperlyConfigured
 from django.urls import get_script_prefix
 
 from django_bolt.openapi.config import DefaultServers
-from django_bolt.openapi.diagnostics import _json_safe_copy, _SafeSchemaDict, assert_json_safe
 from django_bolt.openapi.plugins import JsonRenderPlugin, YamlRenderPlugin
 from django_bolt.openapi.schema_generator import SchemaGenerator
 from django_bolt.responses import HTML, JSON, PlainText
@@ -138,9 +137,7 @@ class OpenAPIRouteRegistrar:
         if self.api._openapi_schema is None:
             generator = SchemaGenerator(self.api, self.api._openapi_config)
             openapi = generator.generate()
-            schema = _SafeSchemaDict(_json_safe_copy(openapi.to_schema()))
-            assert_json_safe(schema)
-            self.api._openapi_schema = schema
+            self.api._openapi_schema = openapi.to_schema()
 
         return self.api._openapi_schema
 
@@ -155,7 +152,7 @@ class OpenAPIRouteRegistrar:
         if isinstance(self.api._openapi_config.servers, DefaultServers):
             script_name = get_script_prefix().rstrip("/")
             if script_name and schema.get("servers") == [{"url": "/"}]:
-                return _SafeSchemaDict({**schema, "servers": [{"url": script_name}]})
+                return {**schema, "servers": [{"url": script_name}]}
         return schema
 
     def _schema_url(self, schema_url: str) -> str:

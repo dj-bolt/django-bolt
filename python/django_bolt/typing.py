@@ -87,9 +87,6 @@ class HandlerMetadata(TypedDict, total=False):
     sig: inspect.Signature
     """Function signature"""
 
-    materialized_defaults: tuple[str, ...]
-    """Parameters whose one-shot iterator default was materialized at registration"""
-
     fields: list[FieldDefinition]
     """List of parameter field definitions"""
 

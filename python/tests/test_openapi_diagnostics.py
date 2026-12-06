@@ -1,427 +1,274 @@
+"""A value that JSON cannot encode gives a schema error with the route, the handler and the parameter."""
+
 from __future__ import annotations
 
+import asyncio
+import enum
 import inspect
 import logging
-from collections import namedtuple
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated, Any
-from uuid import UUID
 
 import msgspec
 import pytest
 
-from django_bolt import BoltAPI, Depends, _json
-from django_bolt._kwargs.extractors import _materialize_iterator_default
-from django_bolt._kwargs.model import compile_binder
-from django_bolt.openapi import OpenAPIConfig, SwaggerRenderPlugin
-from django_bolt.openapi.diagnostics import (
-    OpenAPISchemaError,
-    _json_safe_copy,
-    assert_json_safe,
-    find_unsupported_value,
-)
-from django_bolt.openapi.plugins import YamlRenderPlugin
-from django_bolt.openapi.routes import OpenAPIRouteRegistrar
-from django_bolt.openapi.schema_generator import SchemaGenerator, _checked_schema_default
-from django_bolt.params import Form, Query
+from django_bolt import BoltAPI, Depends
+from django_bolt.openapi import OpenAPIConfig
+from django_bolt.openapi.schema_generator import OpenAPISchemaError, SchemaGenerator
+from django_bolt.params import Body, Form, Header, Query
 from django_bolt.testing import TestClient
 
 
 @dataclass(frozen=True)
 class ForeignDepends:
+    """A dependency marker of a different framework. Bolt does not resolve it."""
+
     dependency: Callable[..., Any]
-
-
-@dataclass(frozen=True)
-class Options:
-    mode: str = "classic"
 
 
 def dependency() -> int:
     return 1
 
 
-class ParameterModel(msgspec.Struct):
-    value: int = ForeignDepends(dependency)
+class Color(enum.Enum):
+    RED = "red"
 
 
-def api_with_bad_default() -> BoltAPI:
-    api = BoltAPI(openapi_config=OpenAPIConfig(title="Diagnostics", version="1", path="/docs"))
+class Item(msgspec.Struct):
+    name: str
+    hook: Any = dependency
 
+
+class Filters(msgspec.Struct):
+    order: Any = dependency
+
+
+def make_api() -> BoltAPI:
+    return BoltAPI(openapi_config=OpenAPIConfig(title="Diagnostics", version="1", path="/docs"))
+
+
+def query_default(api: BoltAPI) -> None:
     @api.get("/items/{item_slug}")
-    async def item_detail(item_slug: str, kind: int = ForeignDepends(dependency)):
+    async def bad_route(item_slug: str, kind: int = ForeignDepends(dependency)):
         return {"item_slug": item_slug}
 
-    return api
+
+def header_default(api: BoltAPI) -> None:
+    @api.get("/items")
+    async def bad_route(x_kind: Annotated[str, Header()] = dependency):
+        return {}
 
 
-def test_openapi_reports_unsupported_parameter_default_with_route_context():
-    with pytest.raises(OpenAPISchemaError) as exc_info:
-        SchemaGenerator(api_with_bad_default(), OpenAPIConfig(title="Diagnostics", version="1")).generate()
-
-    message = str(exc_info.value)
-    assert "item_detail" in message
-    assert "GET /items/{item_slug}" in message
-    assert "parameter 'kind'" in message
-    assert "source=query" in message
-    assert "schema.default.dependency" in message
-    assert "function" in message
+def form_default(api: BoltAPI) -> None:
+    @api.post("/items")
+    async def bad_route(kind: Annotated[str, Form()] = dependency):
+        return {}
 
 
-def test_incompatible_default_does_not_change_request_handling():
-    with TestClient(api_with_bad_default()) as client:
-        response = client.get("/items/example")
-
-    assert response.status_code == 200
-    assert response.json() == {"item_slug": "example"}
+def embedded_body_default(api: BoltAPI) -> None:
+    @api.post("/items")
+    async def bad_route(kind: Annotated[int, Body(embed=True)] = dependency):
+        return {}
 
 
-@pytest.mark.parametrize(
-    ("url", "prefix"),
-    [
-        ("/docs", "Failed to render OpenAPI UI"),
-        ("/docs/openapi.json", "Failed to generate OpenAPI JSON schema"),
-    ],
-)
-def test_docs_endpoints_report_route_context(url: str, prefix: str, caplog: pytest.LogCaptureFixture):
-    api = api_with_bad_default()
-    api._register_openapi_routes()
+def body_struct_field_default(api: BoltAPI) -> None:
+    @api.post("/items")
+    async def bad_route(item: Item):
+        return {}
+
+
+def query_model_field_default(api: BoltAPI) -> None:
+    @api.get("/items")
+    async def bad_route(filters: Annotated[Filters, Query()]):
+        return {}
+
+
+def dependency_parameter_default(api: BoltAPI) -> None:
+    async def pager(limit: int = dependency):
+        return limit
+
+    @api.get("/items")
+    async def bad_route(page: int = Depends(pager)):
+        return {}
+
+
+def query_example(api: BoltAPI) -> None:
+    @api.get("/items")
+    async def bad_route(kind: Annotated[int, Query(example=dependency)] = 1):
+        return {}
+
+
+def body_example(api: BoltAPI) -> None:
+    @api.post("/items")
+    async def bad_route(item: Annotated[dict, Body(example=dependency)]):
+        return {}
+
+
+BAD_ROUTES = [
+    (query_default, "GET /items/{item_slug}", "default of the query parameter 'kind'"),
+    (header_default, "GET /items", "default of the header parameter 'x-kind'"),
+    (form_default, "POST /items", "default of the form parameter 'kind'"),
+    (embedded_body_default, "POST /items", "default of the body parameter 'kind'"),
+    (body_struct_field_default, "POST /items", "default of the field 'hook'"),
+    (query_model_field_default, "GET /items", "default of the field 'order'"),
+    (dependency_parameter_default, "GET /items", "default of the query parameter 'limit'"),
+    (query_example, "GET /items", "example of the query parameter 'kind'"),
+    (body_example, "POST /items", "example of the body parameter 'item'"),
+]
+
+
+@pytest.mark.parametrize(("register", "route", "value"), BAD_ROUTES, ids=[case[0].__name__ for case in BAD_ROUTES])
+@pytest.mark.parametrize("url", ["/docs", "/docs/openapi.json", "/docs/openapi.yaml"])
+def test_docs_error_names_the_route_the_handler_and_the_value(
+    register: Callable[[BoltAPI], None], route: str, value: str, url: str, caplog: pytest.LogCaptureFixture
+):
+    api = make_api()
+    register(api)
 
     with caplog.at_level(logging.ERROR), TestClient(api, raise_server_exceptions=False) as client:
         response = client.get(url)
 
     message = "".join(record.getMessage() for record in caplog.records)
     assert response.status_code == 500
-    assert prefix in message
-    assert "GET /items/{item_slug}" in message
-    assert "parameter 'kind'" in message
-    assert "source=query" in message
+    assert "OpenAPISchemaError" in message
+    assert route in message
+    assert f"{register.__name__}.<locals>.bad_route" in message
+    # The file and the line of the handler, which is in the body of ``register``.
+    line = int(re.search(r"test_openapi_diagnostics\.py:(\d+)", message).group(1))
+    lines, first = inspect.getsourcelines(register)
+    assert first < line < first + len(lines)
+    assert value in message
+    assert "function dependency" in message
+    assert "Unsupported type: <class 'function'>" in message
 
 
-def test_bolt_depends_is_not_reported_as_unsupported_default():
-    api = BoltAPI()
+def test_schema_generator_raises_the_schema_error_with_its_cause():
+    api = make_api()
+    query_default(api)
+
+    with pytest.raises(OpenAPISchemaError) as exc_info:
+        SchemaGenerator(api, api._openapi_config).generate()
+
+    assert "GET /items/{item_slug}" in str(exc_info.value)
+    assert isinstance(exc_info.value.__cause__, OpenAPISchemaError)
+    assert isinstance(exc_info.value.__cause__.__cause__, TypeError)
+
+
+def test_route_with_a_bad_default_still_serves_requests():
+    api = make_api()
+    query_default(api)
+
+    with TestClient(api) as client:
+        response = client.get("/items/example")
+
+    assert response.status_code == 200
+    assert response.json() == {"item_slug": "example"}
+
+
+def test_hidden_route_with_a_bad_default_does_not_break_the_docs():
+    api = make_api()
+
+    @api.get("/hidden", include_in_schema=False)
+    async def hidden(kind: Annotated[Any, Query()] = dependency):
+        return {}
+
+    @api.get("/shown")
+    async def shown(page: int = 1):
+        return {}
+
+    with TestClient(api) as client:
+        response = client.get("/docs/openapi.json")
+
+    assert response.status_code == 200
+    assert list(response.json()["paths"]) == ["/shown"]
+
+
+def test_bolt_depends_default_is_not_a_schema_value():
+    api = make_api()
 
     @api.get("/items")
     async def items(value: int = Depends(dependency)):
         return {"value": value}
 
-    schema = SchemaGenerator(api, OpenAPIConfig(title="Diagnostics", version="1")).generate().to_schema()
+    with TestClient(api) as client:
+        response = client.get("/docs/openapi.json")
 
-    assert "/items" in schema["paths"]
+    assert response.status_code == 200
+    assert "parameters" not in response.json()["paths"]["/items"]["get"]
 
 
-def test_json_safe_defaults_are_unchanged():
+def test_defaults_that_json_can_encode_stay_as_they_are():
+    api = make_api()
+
+    @api.get("/items")
+    async def items(
+        mode: str = "classic",
+        page: int = 1,
+        tags: Annotated[list[str], Query()] = ("a", "b"),
+        color: Color = Color.RED,
+        price: Decimal = Decimal("1.50"),
+    ):
+        return {}
+
+    generated = SchemaGenerator(api, api._openapi_config).generate().to_schema()
+    in_memory = {p["name"]: p["schema"]["default"] for p in generated["paths"]["/items"]["get"]["parameters"]}
+    with TestClient(api) as client:
+        served = client.get("/docs/openapi.json").json()
+    in_document = {p["name"]: p["schema"]["default"] for p in served["paths"]["/items"]["get"]["parameters"]}
+
+    # The check does not change the value in the schema.
+    assert in_memory == {"mode": "classic", "page": 1, "tags": ("a", "b"), "color": "red", "price": Decimal("1.50")}
+    assert in_document == {"mode": "classic", "page": 1, "tags": ["a", "b"], "color": "red", "price": "1.50"}
+
+
+def test_registration_leaves_an_iterator_default_to_the_handler():
     api = BoltAPI()
 
     @api.get("/items")
-    async def items(mode: str = "classic", page: int = 1):
-        return {"mode": mode, "page": page}
-
-    schema = SchemaGenerator(api, OpenAPIConfig(title="Diagnostics", version="1")).generate().to_schema()
-    parameters = schema["paths"]["/items"]["get"]["parameters"]
-    defaults = {parameter["name"]: parameter["schema"].get("default") for parameter in parameters}
-
-    assert defaults == {"mode": "classic", "page": 1}
-
-
-def test_json_safe_dataclass_default_is_accepted():
-    assert assert_json_safe(Options()) is None
-
-
-def test_openapi_render_json_reports_schema_path():
-    schema = {
-        "openapi": "3.1.0",
-        "info": {"title": "Diagnostics", "version": "1"},
-        "paths": {
-            "/items": {
-                "get": {
-                    "parameters": [
-                        {
-                            "name": "value",
-                            "in": "query",
-                            "schema": {"default": {"dependency": lambda: None}},
-                        }
-                    ]
-                }
-            }
-        },
-    }
-
-    with pytest.raises(OpenAPISchemaError) as exc_info:
-        SwaggerRenderPlugin().render_json(schema)
-
-    message = str(exc_info.value)
-    assert "$.paths['/items'].get.parameters[0].schema.default.dependency" in message
-    assert "function" in message
-
-
-def test_unsupported_dictionary_key_reports_containing_dictionary_path():
-    schema = {"value": {(1, 2): "value"}}
-
-    bad = find_unsupported_value(schema)
-    assert bad == ("$.value", (1, 2))
-
-    with pytest.raises(OpenAPISchemaError) as exc_info:
-        assert_json_safe(schema)
-
-    assert "$.value" in str(exc_info.value)
-    assert "tuple" in str(exc_info.value)
-
-
-def test_json_safe_copy_reuses_materialized_values_for_shared_iterator_examples():
-    shared = (value for value in (1, 2))
-
-    copied = _json_safe_copy({"first": shared, "second": shared})
-
-    assert copied["first"] == [1, 2]
-    assert copied["second"] == [1, 2]
-    assert copied["first"] is copied["second"]
-
-
-def test_find_unsupported_value_does_not_consume_raw_generator():
-    values = (value for value in (1, 2))
-
-    bad = find_unsupported_value(values)
-
-    assert bad is not None
-    assert bad[0] == "$"
-    assert bad[1] is values
-    assert next(values) == 1
-
-
-def test_generator_default_is_not_consumed_by_validation():
-    api = BoltAPI(openapi_config=OpenAPIConfig(title="Diagnostics", version="1", path="/docs"))
-
-    @api.get("/items")
-    async def item_detail(q: list[int] = (x for x in (1, 2))):
-        return {"item_slug": "example"}
-
-    schema = OpenAPIRouteRegistrar(api)._get_schema()
-    rendered = _json.encode(schema).decode("utf-8")
-
-    assert '"default":[1,2]' in rendered
-
-
-def test_generator_default_remains_available_to_requests_after_schema_generation():
-    api = BoltAPI(openapi_config=OpenAPIConfig(title="Diagnostics", version="1", path="/docs"))
-
-    @api.get("/items")
-    async def item(q: list[int] = (x for x in (1, 2))):
-        return {"q": q}
-
-    OpenAPIRouteRegistrar(api)._get_schema()
+    async def items(q: Annotated[Any, Query()] = (number for number in (1, 2))):
+        return {"q": list(q)}
 
     with TestClient(api) as client:
         response = client.get("/items")
 
-    assert response.status_code == 200
+    # Registration does not read the default. The handler gets the generator with its items.
     assert response.json() == {"q": [1, 2]}
 
 
-def test_form_default_reports_handler_and_source_context():
-    api = BoltAPI()
-
-    @api.post("/items")
-    async def item(value: Annotated[str, Form()] = ForeignDepends(dependency)):
-        return {}
-
-    with pytest.raises(OpenAPISchemaError) as exc_info:
-        SchemaGenerator(api, OpenAPIConfig(title="Diagnostics", version="1")).generate()
-
-    message = str(exc_info.value)
-    assert "item" in message
-    assert "POST /items" in message
-    assert "parameter 'value'" in message
-    assert "source=form" in message
-    assert "schema.default.dependency" in message
+class BadRepr:
+    def __repr__(self) -> str:
+        raise RuntimeError("no repr")
 
 
-def test_parameter_model_default_reports_handler_and_source_context():
-    api = BoltAPI()
+@pytest.mark.parametrize("default", [BadRepr(), [*range(100_000), dependency]], ids=["repr_raises", "long_repr"])
+def test_schema_error_message_is_short_for_each_value(default: Any):
+    api = make_api()
 
     @api.get("/items")
-    async def item(query: Annotated[ParameterModel, Query()]):
+    async def bad_route(kind: Annotated[Any, Query()] = default):
         return {}
 
     with pytest.raises(OpenAPISchemaError) as exc_info:
-        SchemaGenerator(api, OpenAPIConfig(title="Diagnostics", version="1")).generate()
+        SchemaGenerator(api, api._openapi_config).generate()
 
     message = str(exc_info.value)
-    assert "item" in message
     assert "GET /items" in message
-    assert "parameter 'value'" in message
-    assert "source=query" in message
-    assert "schema.default.dependency" in message
+    assert "default of the query parameter 'kind'" in message
+    assert len(message) < 1000
 
 
-def test_namedtuple_default_keeps_its_type_for_request_handling():
-    Point = namedtuple("Point", "x")
+def test_registration_does_not_change_the_function_of_the_user():
     api = BoltAPI()
 
-    @api.get("/point")
-    async def point(value: Annotated[Any, Query()] = Point(7)):
-        return {"x": value.x}
+    async def items(q: Annotated[Any, Query()] = (number for number in (1, 2))):
+        return {"q": list(q)}
 
-    with TestClient(api) as client:
-        response = client.get("/point")
+    before = dict(vars(items))
+    api.get("/items")(items)
 
-    assert response.status_code == 200
-    assert response.json() == {"x": 7}
-
-
-def test_cyclic_list_default_does_not_recurse_during_registration():
-    default: list[Any] = []
-    default.append(default)
-    api = BoltAPI()
-
-    @api.get("/cycle")
-    async def cycle(value: list[Any] = default):
-        return {}
-
-    with pytest.raises(OpenAPISchemaError) as exc_info:
-        OpenAPIRouteRegistrar(api)._get_schema()
-
-    message = str(exc_info.value)
-    assert "GET /cycle" in message
-    assert "parameter 'value'" in message
-
-
-def test_iterator_materialization_memo_retains_source_identity():
-    memo: dict[int, tuple[Any, Any]] = {}
-    first = iter((1,))
-    first_result = _materialize_iterator_default(first, memo)
-    first_entry = memo[id(first)]
-
-    assert first_entry[0] is first
-    assert first_entry[1] is first_result
-
-    second = iter((2,))
-    second_result = _materialize_iterator_default(second, memo)
-    assert second_result == [2]
-    assert second_result != first_result
-
-
-def test_slotted_callable_dependency_can_be_compiled():
-    class SlottedDependency:
-        __slots__ = ()
-
-        def __call__(self, value: int = 1):
-            return value
-
-    metadata = compile_binder(SlottedDependency(), "GET", "/dependency")
-    assert metadata is not None
-
-
-def test_compile_binder_does_not_publish_unchanged_signature():
-    async def handler(value: int = 1):
-        return value
-
-    compile_binder(handler, "GET", "/items")
-    assert not hasattr(handler, "__signature__")
-
-
-def test_assert_json_safe_reports_cyclic_dictionary_without_rejecting_shared_references():
-    schema: dict[str, Any] = {}
-    schema["self"] = schema
-
-    with pytest.raises(OpenAPISchemaError, match=r"\$\.self"):
-        assert_json_safe(schema)
-
-    shared: list[int] = [1, 2]
-    assert_json_safe([shared, shared])
-
-
-def test_checked_schema_default_rejects_nested_iterator_without_consuming_it():
-    values = iter((1, 2))
-
-    async def handler():
-        return {}
-
-    with pytest.raises(OpenAPISchemaError, match="one-shot iterator"):
-        _checked_schema_default(
-            (object(), values),
-            handler=handler,
-            method="GET",
-            path="/items",
-            alias="value",
-            source="query",
-        )
-
-    assert next(values) == 1
-
-
-def test_generator_defaults_shared_across_parameters_share_materialization_memo():
-    api = BoltAPI()
-    shared = (value for value in (1, 2))
-
-    async def handler(
-        first: Annotated[Any, Query()] = shared,
-        second: Annotated[Any, Query()] = shared,
-    ):
-        return {"first": first, "second": second}
-
-    api.get("/shared")(handler)
-
-    parameters = inspect.signature(handler).parameters
-    assert parameters["first"].default is parameters["second"].default
-    assert parameters["first"].default == [1, 2]
-
-    with TestClient(api) as client:
-        response = client.get("/shared")
-
-    assert response.status_code == 200
-    assert response.json() == {"first": [1, 2], "second": [1, 2]}
-
-
-def test_materialized_generator_default_applies_to_every_route_of_a_handler():
-    api = BoltAPI()
-    shared = (value for value in (1, 2))
-
-    async def handler(value: Annotated[Any, Query()] = shared):
-        return {"value": value}
-
-    api.get("/first")(handler)
-    api.get("/second")(handler)
-
-    with TestClient(api) as client:
-        assert client.get("/first").json() == {"value": [1, 2]}
-        assert client.get("/second").json() == {"value": [1, 2]}
-
-
-def test_generator_default_is_shared_across_routes_using_same_handler():
-    api = BoltAPI()
-
-    async def shared(q: list[int] = (value for value in (1, 2))):
-        return {"q": q}
-
-    api.get("/first")(shared)
-    api.get("/second")(shared)
-
-    # Schema generation inspects the handler signature separately from the
-    # request binder, so it must see the same materialized default.
-    assert inspect.signature(shared).parameters["q"].default == [1, 2]
-
-    with TestClient(api) as client:
-        first = client.get("/first")
-        second = client.get("/second")
-
-    assert first.json() == {"q": [1, 2]}
-    assert second.json() == {"q": [1, 2]}
-
-
-def test_yaml_render_normalizes_decimal_and_uuid_values():
-    yaml = pytest.importorskip("yaml")
-    plugin = YamlRenderPlugin(path="/openapi.yaml")
-    schema = {
-        "decimal": Decimal("12.50"),
-        "uuid": UUID("12345678-1234-5678-1234-567812345678"),
-    }
-
-    rendered = plugin.render(schema, "/openapi.json")
-
-    assert yaml.safe_load(rendered) == {
-        "decimal": "12.50",
-        "uuid": "12345678-1234-5678-1234-567812345678",
-    }
+    # Bolt adds only its own route config. It sets no signature and keeps the default.
+    assert set(vars(items)) - set(before) <= {"__bolt_unread_config__"}
+    assert asyncio.run(items()) == {"q": [1, 2]}
