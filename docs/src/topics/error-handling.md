@@ -366,7 +366,7 @@ A sync function that returns a coroutine is not async. Bolt logs the problem and
 A formatter does not change the speed of a request that has no error.
 A sync formatter has the lowest cost for an error.
 An `async def` formatter with no `await`, `async for` or `async with` has the same cost. Bolt runs it in one step, on the thread of the request, with no event loop.
-A formatter with an `await` runs as a task of the event loop.
+Each other async formatter runs as a task of the event loop.
 A sync route with Django middleware runs on its own thread, with no event loop. That thread waits while the event loop runs the formatter. The async ORM calls of the formatter run on that thread.
 
 ## See also

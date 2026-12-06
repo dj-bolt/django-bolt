@@ -3435,6 +3435,29 @@ class BoltAPI:
             self._log_error_response_failure(request, failure)
             raise
 
+    def _defer_error_response(self, error: Exception, request: Any, meta: dict[str, Any]) -> Callable:
+        """Return the call that Rust runs on the worker loop for the error of a sync dispatch.
+
+        The sync dispatch closes the uploads of the request when it returns.
+        The formatter runs later, and it can read an upload. Thus this call
+        takes the uploads from the request state, and the deferred call closes them.
+        """
+        if not meta["has_file_uploads"]:
+            return functools.partial(self._error_response_on_loop, error)
+        return functools.partial(self._error_response_with_uploads, error, request.state.pop("_upload_files", ()))
+
+    async def _error_response_with_uploads(self, error: Exception, uploads: Sequence[Any], request: Any) -> Response:
+        """Run ``_error_response_on_loop`` with the uploads open, then close them."""
+        if uploads:
+            request.state["_upload_files"] = uploads
+        try:
+            return await self._error_response_on_loop(error, request)
+        finally:
+            for upload in uploads:
+                # The guard keeps the response if a file fails to flush.
+                with suppress(Exception):  # pragma: no mutate
+                    upload.close_sync()
+
     async def _format_rust_answer(self, wire: Response, arguments: tuple[Any, ...]) -> Response:
         """Return the formatted form of an answer of Rust, or ``wire`` when the formatter gives none.
 
@@ -4086,7 +4109,7 @@ class BoltAPI:
             # This thread cannot wait for an async formatter that can suspend.
             # Rust runs the returned call on the worker loop, as for a QuerySet.
             if self._await_formatter is not None:
-                return functools.partial(self._error_response_on_loop, he)
+                return self._defer_error_response(he, request, meta)
             return self._handle_http_exception(he, request)
         except Exception as e:
             # A handler that ran the ORM inline on this thread may have left
@@ -4094,7 +4117,7 @@ class BoltAPI:
             _drop_broken_connections_after_error()
             if self._await_formatter is not None:
                 self._record_server_exception(e, request)
-                return functools.partial(self._error_response_on_loop, e)
+                return self._defer_error_response(e, request, meta)
             return self._handle_generic_exception(e, request=request)
         finally:
             # A handler that ran the ORM inline on this thread holds a pooled

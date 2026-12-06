@@ -29,14 +29,14 @@ from django.utils.deprecation import MiddlewareMixin
 from django.utils.safestring import SafeString
 from msgspec import Meta
 
-from django_bolt import BoltAPI
+from django_bolt import BoltAPI, UploadFile
 from django_bolt.auth import AllowAny, APIKeyAuthentication, IsAuthenticated, JWTAuthentication
 from django_bolt.concurrency import in_lane_mode
 from django_bolt.error_handlers import BoltError, problem_details
 from django_bolt.exceptions import HTTPException, RequestValidationError, ResponseValidationError
 from django_bolt.management.commands.runbolt import Command
 from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack, rate_limit, skip_middleware
-from django_bolt.param_functions import Form
+from django_bolt.param_functions import File, Form
 from django_bolt.responses import HTML, JSON, FileResponse, PlainText, Response
 from django_bolt.serializers import Serializer
 from django_bolt.testing import TestClient
@@ -1654,3 +1654,49 @@ def test_merge_rejects_two_different_formatters():
                 ("b.api", _api_with_route("/b", _record)),
             ]
         )
+
+
+_read_uploads: list[UploadFile] = []
+
+
+def _read_upload_sync(error: BoltError, request) -> JSON:
+    upload = request.state["_upload_files"][0]
+    _read_uploads.append(upload)
+    upload.raw_file.seek(0)
+    return JSON({"upload": upload.raw_file.read().decode()}, status_code=error.status)
+
+
+async def _read_upload_after_a_suspend(error: BoltError, request) -> JSON:
+    await asyncio.sleep(0)
+    upload = request.state["_upload_files"][0]
+    _read_uploads.append(upload)
+    await upload.seek(0)
+    return JSON({"upload": (await upload.read()).decode()}, status_code=error.status)
+
+
+@pytest.mark.parametrize("formatter", [_read_upload_sync, _read_upload_after_a_suspend])
+@pytest.mark.parametrize("path", ["/sync", "/sync-crash", "/async"])
+def test_a_formatter_reads_the_upload_of_the_request(formatter, path):
+    """The uploads stay open for the formatter, and Bolt closes them after it."""
+    _read_uploads.clear()
+    api = BoltAPI(error_formatter=formatter)
+
+    @api.post("/sync")
+    def sync_route(file: Annotated[UploadFile, File()]):
+        raise HTTPException(409, "Taken")
+
+    @api.post("/sync-crash")
+    def sync_crash(file: Annotated[UploadFile, File()]):
+        raise RuntimeError("boom")
+
+    @api.post("/async")
+    async def async_route(file: Annotated[UploadFile, File()]):
+        await asyncio.sleep(0)
+        raise HTTPException(409, "Taken")
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.post(path, files={"file": ("a.txt", b"12345678", "text/plain")})
+
+    assert response.status_code == (500 if path == "/sync-crash" else 409)
+    assert response.json() == {"upload": "12345678"}
+    assert [upload.raw_file.closed for upload in _read_uploads] == [True]
