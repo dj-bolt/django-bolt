@@ -3445,15 +3445,33 @@ class BoltAPI:
         if script_prefix is None:
             return renderer
 
-        async def render(*args: Any, **kwargs: Any) -> Any:
-            result = renderer(*args, **kwargs)
-            if inspect.isawaitable(result):
-                return await result
-            return result
+        if self._error_formatter_is_async:
 
-        # The formatter body may not run until Rust awaits its result. Keep the
-        # prefix in that task, not only around creation of the coroutine.
-        return _script_prefix.async_entry(render, script_prefix)
+            async def render_async(*args: Any, **kwargs: Any) -> Any:
+                result = renderer(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    return await result
+                return result
+
+            # The formatter body may not run until Rust awaits its result. Keep
+            # the prefix in that task, not only around creation of the coroutine.
+            return _script_prefix.async_entry(render_async, script_prefix)
+
+        def render_sync(*args: Any, **kwargs: Any) -> Any:
+            result = renderer(*args, **kwargs)
+            if not inspect.isawaitable(result):
+                return result
+
+            async def await_result() -> Any:
+                return await result
+
+            # A sync wrapper can return an awaitable. The coroutine runs in a
+            # task of its own, so it sets the prefix there.
+            return _script_prefix.async_entry(await_result, script_prefix)()
+
+        # A sync formatter runs on the thread that Rust calls, so Django's
+        # thread state, such as its cache backends, stays with that thread.
+        return _script_prefix.sync_entry(render_sync, script_prefix)
 
     def _rust_websocket_routes(self, script_prefix: str | None = None) -> list[tuple[str, int, Callable, Any]]:
         """Return the WebSocket routes in the form of ``_core.register_websocket_routes``.

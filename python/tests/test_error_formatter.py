@@ -1570,7 +1570,7 @@ def test_merge_disables_lanes_for_sync_wrapped_awaitable_formatter():
     lane_api = BoltAPI(middleware=[DjangoMiddleware(_SyncOnlyDjangoMiddleware)])
 
     @lane_api.get("/lane")
-    async def lane_route() -> dict:
+    def lane_route() -> dict:
         return {}
 
     sync_api = BoltAPI()
