@@ -290,6 +290,9 @@ With `BOLT_TRUSTED_PROXIES = ["127.0.0.1"]`:
 Rate limits with `key="ip"` and the scheme of a mounted Django app, such as the admin, use the same values.
 Without this setting, all clients behind the proxy share one rate-limit bucket.
 
+A request target with a host, such as `GET http://a.example/path`, must name the host and port of the `Host` header.
+Otherwise the request gets `400`. Thus a proxy that routes by the target and Django see the same host.
+
 You do not need Django's `SECURE_PROXY_SSL_HEADER`.
 That setting trusts the header from every peer. If you set it, make sure that the proxy replaces the header of the client, as `proxy_set_header` does.
 

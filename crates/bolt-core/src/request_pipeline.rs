@@ -10,6 +10,7 @@
 // nothing, because a call writes only the `Ok` value.
 #![allow(clippy::result_large_err)]
 
+use actix_web::http::Uri;
 use actix_web::http::header::HeaderValue;
 use actix_web::{HttpRequest, HttpResponse};
 use ahash::{AHashMap, AHashSet};
@@ -415,6 +416,177 @@ pub fn header_str(value: &HeaderValue) -> Option<&str> {
     // ASCII is valid UTF-8. A second UTF-8 check cost about 100 instructions
     // for each header of a request.
     Some(unsafe { std::str::from_utf8_unchecked(bytes) })
+}
+
+/// Whether `value` is a valid `Host` field value: `uri-host [ ":" port ]`.
+///
+/// RFC 9110, section 7.2, and RFC 3986, section 3.2.2, give the grammar. A
+/// `uri-host` is a bracketed IPv6 address, an `IPvFuture` literal, or a
+/// `reg-name` (this includes an IPv4 address). The port has digits only, and
+/// it can be empty. Two rules are stricter than RFC 3986:
+///
+/// - An empty host is not valid. An `http` URI with an empty host is not
+///   valid (RFC 9110, section 4.2.1), and Bolt serves `http` URIs only.
+/// - A `,` is not valid. RFC 9110, section 5.3, joins two field lines of one
+///   name with `,`, so `a, b` is two `Host` lines. No DNS name has a `,`.
+///
+/// RFC 9112, section 3.2: a server must answer `400` to an invalid `Host`.
+pub fn is_valid_host(value: &[u8]) -> bool {
+    if let Some(literal) = value.strip_prefix(b"[") {
+        let Some(end) = literal.iter().position(|&byte| byte == b']') else {
+            return false;
+        };
+        return is_ip_literal(&literal[..end]) && is_port(&literal[end + 1..]);
+    }
+    // Most hosts are reg-name bytes up to the end or up to `:`. One pass
+    // finds the first other byte. A reg-name has no `:`, so it starts the port.
+    let end = value
+        .iter()
+        .position(|&byte| !REG_NAME[byte as usize])
+        .unwrap_or(value.len());
+    match value.get(end) {
+        None => end > 0,
+        Some(b':') => end > 0 && is_port(&value[end..]),
+        Some(b'%') => {
+            let colon = value
+                .iter()
+                .position(|&byte| byte == b':')
+                .unwrap_or(value.len());
+            is_reg_name(&value[..colon]) && is_port(&value[colon..])
+        }
+        Some(_) => false,
+    }
+}
+
+/// Whether the request target names the host of the `Host` value.
+///
+/// RFC 9112, section 3.2.2: an absolute-form target such as
+/// `http://a.example/path` has an authority. Django and a mounted app read the
+/// host from `Host`, and Bolt routes by the path. Thus a target and a `Host`
+/// that name two hosts give two views of one request. Such a request fails.
+/// A target with no authority passes. An authority that is not a valid host
+/// fails, also one with userinfo (`user@host`). With no `Host` (HTTP/1.0),
+/// nothing disagrees, so the request passes. `host` must be a valid host.
+pub fn target_names_host(uri: &Uri, host: Option<&[u8]>) -> bool {
+    let Some(authority) = uri.authority() else {
+        return true;
+    };
+    let authority = authority.as_str().as_bytes();
+    if !is_valid_host(authority) {
+        return false;
+    }
+    host.is_none_or(|host| same_authority(uri.scheme_str().unwrap_or(""), authority, host))
+}
+
+/// Whether two valid hosts name the same host and port.
+///
+/// RFC 3986, section 6.2.3: the host does not change with case, and an empty
+/// port or the default port of the scheme is the same as no port. Bolt has no
+/// TLS, so the scheme of the target gives the default port: 80 for `http` and
+/// 443 for `https`. The ports are compared as text, so `080` is not `80`.
+fn same_authority(scheme: &str, target: &[u8], host: &[u8]) -> bool {
+    let default_port: &[u8] = match scheme {
+        "http" => b"80",
+        "https" => b"443",
+        _ => b"",
+    };
+    let (target_host, target_port) = split_host_port(target);
+    let (host, port) = split_host_port(host);
+    target_host.eq_ignore_ascii_case(host)
+        && explicit_port(target_port, default_port) == explicit_port(port, default_port)
+}
+
+/// The port, or None when it is empty or the default port.
+fn explicit_port<'a>(port: &'a [u8], default_port: &[u8]) -> Option<&'a [u8]> {
+    (!port.is_empty() && port != default_port).then_some(port)
+}
+
+/// Split a valid host into the host and the digits of the port. The port is
+/// empty when the value has none.
+fn split_host_port(value: &[u8]) -> (&[u8], &[u8]) {
+    let end = if value.first() == Some(&b'[') {
+        value
+            .iter()
+            .position(|&byte| byte == b']')
+            .map_or(value.len(), |bracket| bracket + 1)
+    } else {
+        value
+            .iter()
+            .position(|&byte| byte == b':')
+            .unwrap_or(value.len())
+    };
+    let (host, rest) = value.split_at(end);
+    (host, rest.strip_prefix(b":").unwrap_or(rest))
+}
+
+/// Whether `rest` is empty or `:` and digits: the optional port after a host.
+#[inline]
+fn is_port(rest: &[u8]) -> bool {
+    match rest {
+        [] => true,
+        [b':', digits @ ..] => digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+/// The bytes of a reg-name other than `%`: unreserved and sub-delims of
+/// RFC 3986, without `,`.
+const REG_NAME: [bool; 256] = {
+    let mut table = [false; 256];
+    let allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+;=";
+    let mut index = 0;
+    while index < allowed.len() {
+        table[allowed[index] as usize] = true;
+        index += 1;
+    }
+    table
+};
+
+/// Whether `host` is a non-empty reg-name: allowed bytes and `%` with two hex digits.
+#[inline]
+fn is_reg_name(host: &[u8]) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < host.len() {
+        let byte = host[index];
+        if byte == b'%' {
+            match host.get(index + 1..index + 3) {
+                Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                    index += 3;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        if !REG_NAME[byte as usize] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether `literal`, the text in the brackets, is an IPv6 address or an
+/// `IPvFuture` literal: `"v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )`.
+fn is_ip_literal(literal: &[u8]) -> bool {
+    if let Some(future) = literal
+        .strip_prefix(b"v")
+        .or_else(|| literal.strip_prefix(b"V"))
+    {
+        let Some(dot) = future.iter().position(|&byte| byte == b'.') else {
+            return false;
+        };
+        let (version, rest) = (&future[..dot], &future[dot + 1..]);
+        return !version.is_empty()
+            && version.iter().all(u8::is_ascii_hexdigit)
+            && !rest.is_empty()
+            && rest
+                .iter()
+                .all(|&byte| byte == b':' || byte == b',' || REG_NAME[byte as usize]);
+    }
+    std::str::from_utf8(literal).is_ok_and(|text| text.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
 /// Extract headers from request with validation
@@ -924,6 +1096,188 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_valid_host_passes() {
+        for host in [
+            "example.com",
+            "example.com:8080",
+            "EXAMPLE.com:",
+            "localhost",
+            "127.0.0.1:8000",
+            "my_service:8000",
+            "xn--bcher-kva.example",
+            "a-b.c~d",
+            "%41bc",
+            "!$&'()*+;=",
+            "[::1]",
+            "[::1]:443",
+            "[2001:db8::7]:80",
+            "[::ffff:192.0.2.1]",
+            "[v1.fe:80::1]",
+            "1",
+        ] {
+            assert!(is_valid_host(host.as_bytes()), "{host:?} must pass");
+        }
+    }
+
+    #[test]
+    fn an_invalid_host_fails() {
+        for host in [
+            "",
+            "user@example.com",
+            "example.com/path",
+            "example.com, other.example",
+            "example.com,other.example",
+            "example.com:80, other.example",
+            "example.com:8o",
+            "example.com:80:80",
+            "exa mple.com",
+            "example.com?x",
+            "example.com#x",
+            "exa\\mple.com",
+            "%4",
+            "%zz",
+            "[::1",
+            "::1",
+            "[::1]x",
+            "[::1]:8o",
+            "[]",
+            "[example.com]",
+            "[fe80::1%25eth0]",
+            "[v.x]",
+            "[v1.]",
+            ":80",
+            "\"example.com\"",
+            "<script>",
+        ] {
+            assert!(!is_valid_host(host.as_bytes()), "{host:?} must fail");
+        }
+    }
+
+    /// RFC 3986 `uri-host [ ":" port ]` with the two stricter rules of
+    /// `is_valid_host`, written as a regular expression.
+    fn host_grammar() -> regex::bytes::Regex {
+        let unreserved = r"A-Za-z0-9\-._~";
+        let sub_delims = r"!$&'()*+;="; // without ","
+        let reg_name = format!(r"(?:[{unreserved}{sub_delims}]|%[0-9A-Fa-f]{{2}})+");
+        let ip_future = format!(r"[vV][0-9A-Fa-f]+\.[{unreserved}{sub_delims},:]+");
+        let ip_literal = format!(r"\[(?:[0-9A-Fa-f:.]+|{ip_future})\]");
+        regex::bytes::Regex::new(&format!(r"\A(?:{reg_name}|{ip_literal})(?::[0-9]*)?\z")).unwrap()
+    }
+
+    proptest! {
+        /// The validator agrees with the grammar. An IPv6 literal must also
+        /// parse as an IPv6 address, which the expression cannot say.
+        #[test]
+        fn is_valid_host_follows_the_grammar(
+            value in prop::collection::vec(
+                prop_oneof![
+                    6 => prop::sample::select(b"az09.-_~%:[]v@/,; !=\"#?\\\t".to_vec()),
+                    1 => any::<u8>(),
+                ],
+                0..24,
+            ),
+        ) {
+            let grammar = host_grammar().is_match(&value);
+            let ipv6_ok = match value.iter().position(|&byte| byte == b']') {
+                Some(end) if value.first() == Some(&b'[') && !matches!(value.get(1), Some(b'v' | b'V')) => {
+                    std::str::from_utf8(&value[1..end])
+                        .is_ok_and(|text| text.parse::<std::net::Ipv6Addr>().is_ok())
+                }
+                _ => true,
+            };
+            prop_assert_eq!(is_valid_host(&value), grammar && ipv6_ok, "{:?}", String::from_utf8_lossy(&value));
+        }
+
+        /// Each valid reg-name with a port passes.
+        #[test]
+        fn a_reg_name_with_a_port_passes(
+            name in "[A-Za-z0-9._~!$&'()*+;=-]{1,40}",
+            port in proptest::option::of(0u32..100_000),
+        ) {
+            let host = match port {
+                Some(port) => format!("{name}:{port}"),
+                None => name,
+            };
+            prop_assert!(is_valid_host(host.as_bytes()), "{:?}", host);
+        }
+    }
+
+    /// Whether the request with this target and `Host` passes the check.
+    fn target_passes(target: &str, host: Option<&str>) -> bool {
+        target_names_host(&target.parse::<Uri>().unwrap(), host.map(str::as_bytes))
+    }
+
+    #[test]
+    fn an_absolute_form_target_must_name_the_host_of_host() {
+        // No authority: the origin form and the asterisk form.
+        assert!(target_passes("/path", Some("a.example")));
+        assert!(target_passes("*", Some("a.example")));
+        for (target, host) in [
+            ("http://a.example/p", "a.example"),
+            ("http://A.Example/p", "a.EXAMPLE"),
+            ("http://a.example:80/p", "a.example"),
+            ("http://a.example/p", "a.example:80"),
+            ("http://a.example:/p", "a.example"),
+            ("http://a.example/p", "a.example:"),
+            ("https://a.example:443/p", "a.example"),
+            ("https://a.example/p", "a.example:443"),
+            ("http://a.example:8000/p", "a.example:8000"),
+            ("http://[::1]:8000/p", "[::1]:8000"),
+            ("http://[::1]/p", "[::1]:80"),
+        ] {
+            assert!(target_passes(target, Some(host)), "{target} {host}");
+        }
+        for (target, host) in [
+            ("http://b.example/p", "a.example"),
+            ("http://a.example:8000/p", "a.example"),
+            ("http://a.example/p", "a.example:8000"),
+            ("http://a.example:443/p", "a.example"),
+            ("https://a.example:80/p", "a.example"),
+            ("http://a.example:080/p", "a.example:80"),
+            ("http://user@a.example/p", "a.example"),
+            ("http://[::1]/p", "[::2]"),
+            ("http://a.example/p", "a.example.evil"),
+        ] {
+            assert!(!target_passes(target, Some(host)), "{target} {host}");
+        }
+        // HTTP/1.0 with no Host: nothing disagrees with a valid target.
+        assert!(target_passes("http://a.example/p", None));
+        assert!(!target_passes("http://user@a.example/p", None));
+    }
+
+    proptest! {
+        /// A target passes only when it names the host and port of `Host`:
+        /// the same host in any case, and the same port, where an empty port
+        /// and the default port of the scheme are no port. A target with
+        /// userinfo never passes.
+        #[test]
+        fn a_target_passes_only_with_the_host_and_port_of_host(
+            https in any::<bool>(),
+            userinfo in any::<bool>(),
+            target in (0usize..3, any::<bool>(), 0usize..6),
+            host in (0usize..3, any::<bool>(), 0usize..6),
+        ) {
+            const NAMES: [&str; 3] = ["a.example", "b.example", "[::1]"];
+            const PORTS: [Option<&str>; 6] =
+                [None, Some(""), Some("80"), Some("443"), Some("8000"), Some("080")];
+            let render = |(name, upper, port): (usize, bool, usize)| {
+                let name = if upper { NAMES[name].to_uppercase() } else { NAMES[name].to_owned() };
+                PORTS[port].map_or(name.clone(), |port| format!("{name}:{port}"))
+            };
+            let (scheme, default_port) = if https { ("https", "443") } else { ("http", "80") };
+            let port_of = |port: usize| PORTS[port].filter(|p| !p.is_empty() && *p != default_port);
+            let same = target.0 == host.0 && port_of(target.2) == port_of(host.2);
+            let user = if userinfo { "user@" } else { "" };
+            let uri: Uri = format!("{scheme}://{user}{}/p", render(target)).parse().unwrap();
+            prop_assert_eq!(
+                target_names_host(&uri, Some(render(host).as_bytes())),
+                same && !userinfo,
+                "{} {}", uri, render(host)
+            );
+        }
     }
 
     fn request_with_headers(count: usize) -> HttpRequest {

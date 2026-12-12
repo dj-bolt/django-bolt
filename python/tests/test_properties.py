@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import decimal
 import io
+import ipaddress
 import itertools
 import re
 import sys
@@ -30,6 +31,7 @@ import pytest
 from django.core.handlers.wsgi import WSGIRequest
 from django.http import HttpResponse, QueryDict
 from django.http.cookie import parse_cookie
+from django.http.request import host_validation_re
 from django.test import override_settings
 from django.urls import include, reverse
 from django.urls import path as django_path
@@ -697,6 +699,45 @@ def test_an_accepted_datetime_keeps_its_fields(client, hour, minute, second, zon
         return
     returned = datetime.datetime.fromisoformat(response.json()["v"])
     assert (returned.hour, returned.minute, returned.second) == (hour, minute, second)
+
+
+# Pieces of a Host value: the bytes of each host form, and bytes that no host has.
+HOST_PIECES = [*"aZ09.-_~:[]", "::1", "v1.", "%41", "%4", *'@/,;!=%?#\\"<']
+host_values = st.lists(st.sampled_from(HOST_PIECES), min_size=1, max_size=12).map("".join)
+
+
+def _is_ipv6_literal_or_not_bracketed(value: str) -> bool:
+    if not value.startswith("["):
+        return True
+    address = value[1:].partition("]")[0]
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return False
+    return True
+
+
+@given(value=host_values)
+@example(value="my_service:8000")
+@example(value="[::1]:8000")
+@example(value="example.com:")
+def test_a_host_that_django_accepts_passes(client, value):
+    """Bolt passes each Host that Django's ``get_host()`` accepts, and refuses a value with a byte that no host has.
+
+    The one exception is a bracketed text that is not an IPv6 address, such as
+    ``[:.]``. Django's regex accepts it. Bolt gives 400. Bolt also passes some
+    hosts that Django refuses, for example ``my_service``. Then
+    ``ALLOWED_HOSTS`` and ``get_host()`` refuse them, as before.
+    """
+    status = client.get("/query", headers={"Host": value}).status_code
+    django_accepts = host_validation_re.fullmatch(value.lower()) is not None
+    event(f"django {'accepts' if django_accepts else 'refuses'}, bolt {status}")
+    if django_accepts and _is_ipv6_literal_or_not_bracketed(value):
+        assert status == 200
+    elif any(char in value for char in '@/,?#\\"<'):
+        # No host has these bytes, so both refuse: Django with DisallowedHost.
+        assert status == 400
+    assert status in (200, 400)
 
 
 # Pieces of a raw Cookie header: separators, spaces, quotes, and escapes.
