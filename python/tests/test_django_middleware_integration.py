@@ -51,7 +51,13 @@ from django_bolt.middleware.django_adapter import _is_django_builtin_middleware,
 from django_bolt.middleware_response import MiddlewareResponse
 from django_bolt.param_functions import Cookie, Header
 from django_bolt.responses import HTML, JSON, FileResponse, PlainText, Redirect, Response, StreamingResponse
+from django_bolt.shortcuts import render
 from django_bolt.testing import TestClient
+
+try:
+    from django.utils.csp import CSP
+except ImportError:  # Django 5.2 has no CSP support.
+    CSP = None
 
 
 # Define at module level to avoid issues with `from __future__ import annotations`
@@ -1854,6 +1860,109 @@ class TestCSRFMiddleware:
             )
 
         assert response.status_code == 400
+
+
+def test_nested_middleware_can_read_and_remove_a_custom_nonce():
+    nonce = object()
+
+    class SetNonce(MiddlewareMixin):
+        def process_request(self, request):
+            assert not hasattr(request, "_csp_nonce")
+            request._csp_nonce = nonce
+
+    class ClearNonce(MiddlewareMixin):
+        def process_request(self, request):
+            assert request._csp_nonce is nonce
+            del request._csp_nonce
+            assert not hasattr(request, "_csp_nonce")
+            with pytest.raises(AttributeError):
+                del request._csp_nonce
+
+    api = BoltAPI(middleware=[DjangoMiddlewareStack([SetNonce]), DjangoMiddlewareStack([ClearNonce])])
+
+    @api.get("/clear")
+    async def check(request):
+        return {"present": "_csp_nonce" in request.state}
+
+    with TestClient(api) as client:
+        assert client.get("/clear").json() == {"present": False}
+
+
+def test_django_request_defaults_without_csp():
+    class InspectRequest(MiddlewareMixin):
+        def process_request(self, request):
+            assert request.resolver_match is None
+            assert request.method == "GET"
+            assert request.path == request.path_info == "/defaults"
+            assert request.GET["item"] == "one"
+            assert request.COOKIES["flavor"] == "vanilla"
+            assert request.content_type == ""
+            assert request.content_params == {}
+            assert not request.POST and not request.FILES
+            assert not hasattr(request, "_csp_nonce")
+
+    api = BoltAPI(middleware=[DjangoMiddleware(InspectRequest)])
+
+    @api.get("/defaults")
+    async def defaults(request):
+        return {"present": "_csp_nonce" in request.state}
+
+    with TestClient(api) as client:
+        response = client.get("/defaults?item=one", headers={"Cookie": "flavor=vanilla"})
+        assert response.json() == {"present": False}
+
+
+@pytest.mark.skipif(CSP is None, reason="Django 5.2 has no CSP middleware")
+class TestContentSecurityPolicyMiddleware:
+    @pytest.mark.parametrize(
+        "inner_middleware",
+        [
+            pytest.param([], id="standalone"),
+            pytest.param([DjangoMiddleware(CommonMiddleware)], id="inner-wrapper"),
+            pytest.param([DjangoMiddlewareStack([CommonMiddleware])], id="inner-stack"),
+        ],
+    )
+    def test_csp_nonce_reaches_templates(self, settings, inner_middleware):
+        """The CSP context processor must see the nonce set by Django middleware."""
+        settings.SECURE_CSP = {
+            "default-src": [CSP.SELF],
+            "script-src": [CSP.SELF, CSP.NONCE],
+        }
+        settings.TEMPLATES = [
+            {
+                "BACKEND": "django.template.backends.django.DjangoTemplates",
+                "DIRS": [],
+                "APP_DIRS": False,
+                "OPTIONS": {
+                    "context_processors": ["django.template.context_processors.csp"],
+                    "loaders": [
+                        (
+                            "django.template.loaders.locmem.Loader",
+                            {"csp_nonce.html": '<script nonce="{{ csp_nonce }}">window.x = 1;</script>'},
+                        )
+                    ],
+                },
+            }
+        ]
+
+        api = BoltAPI(
+            django_middleware=["django.middleware.csp.ContentSecurityPolicyMiddleware"],
+            middleware=inner_middleware,
+        )
+
+        @api.get("/csp-nonce")
+        async def csp_nonce_route(request):
+            return render(request, "csp_nonce.html")
+
+        with TestClient(api) as client:
+            response = client.get("/csp-nonce")
+
+        csp = response.headers.get("content-security-policy", "")
+        body_match = re.search(r'nonce="([^"]+)"', response.text)
+        header_match = re.search(r"'nonce-([^']+)'", csp)
+        assert body_match is not None
+        assert header_match is not None
+        assert body_match.group(1) == header_match.group(1)
 
 
 # =============================================================================

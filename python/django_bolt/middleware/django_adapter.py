@@ -69,10 +69,35 @@ try:
         sets both to empty values. A multipart form needs a parse.
         """
 
-        def __init__(self):
-            super().__init__()
-            del self._post, self._files
+        __slots__ = ("_bolt_state",)
+
+        def __init__(self, state: dict[str, Any]):
+            # Like WSGIRequest, skip HttpRequest's empty GET, POST, FILES,
+            # COOKIES and META. _to_django_request fills the request directly
+            # and the properties below parse POST and FILES on first access.
+            self._bolt_state = state
+            self.resolver_match = None
             self._read_started = False
+
+        # Each stack can create its own HttpRequest. Share Django's lazy nonce
+        # through Bolt state without scanning for it on every middleware hop.
+        @property
+        def _csp_nonce(self):
+            try:
+                return self._bolt_state["_csp_nonce"]
+            except KeyError:
+                raise AttributeError("_csp_nonce") from None
+
+        @_csp_nonce.setter
+        def _csp_nonce(self, value):
+            self._bolt_state["_csp_nonce"] = value
+
+        @_csp_nonce.deleter
+        def _csp_nonce(self):
+            try:
+                del self._bolt_state["_csp_nonce"]
+            except KeyError:
+                raise AttributeError("_csp_nonce") from None
 
         def _get_scheme(self) -> str:
             # The scheme of the Bolt request, as WSGIRequest reads it from the
@@ -1450,7 +1475,7 @@ def _to_django_request(request: Request) -> HttpRequest:
     - Reuse empty dicts/QueryDicts where possible
     - Use direct attribute assignment (faster than setattr)
     """
-    django_request = _BoltHttpRequest()
+    django_request = _BoltHttpRequest(request.state)
 
     # Copy basic attributes (direct assignment is faster)
     django_request.method = request.method
@@ -1483,7 +1508,7 @@ def _to_django_request(request: Request) -> HttpRequest:
         django_request.GET = _get_empty_querydict()  # Reuse singleton (no allocation)
 
     # Store body for raw access
-    body = request.body if request.body else b""
+    body = request.body or b""
     django_request._body = body
     # An empty body needs a stream too, so request.read() gives b"" as in Django.
     django_request._stream = io.BytesIO(body)
