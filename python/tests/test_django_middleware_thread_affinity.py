@@ -192,6 +192,19 @@ def _ident_after(start: threading.Event) -> int:
     return threading.get_ident()
 
 
+class _IdleLaneMiddleware:
+    """Dual-mode async middleware: allocates a lane without running any sync hook before or after the handler."""
+
+    sync_capable = True
+    async_capable = True
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    async def __call__(self, request):
+        return await self.get_response(request)
+
+
 def test_the_next_request_takes_the_lane_of_a_request_with_no_pending_call():
     """An async request with no pending call gives its lane back before the response.
 
@@ -199,8 +212,8 @@ def test_the_next_request_takes_the_lane_of_a_request_with_no_pending_call():
     same lane all the same, and the lane runs its call after the close.
     """
     resume = threading.Event()
-    # A sync middleware hook would take a lane before the handler starts.
-    api = BoltAPI(middleware=[DjangoMiddlewareStack([_AsyncOnlyHeaderMiddleware])])
+    # A request-phase sync hook would take a lane before the handler starts.
+    api = BoltAPI(middleware=[DjangoMiddlewareStack([_IdleLaneMiddleware])])
 
     @api.get("/first")
     async def first():
@@ -239,7 +252,7 @@ def test_a_lane_that_runs_an_abandoned_call_goes_to_no_other_request():
     takes a different lane and does not wait for the call.
     """
     finish = threading.Event()
-    api = BoltAPI(middleware=[DjangoMiddlewareStack([_AsyncOnlyHeaderMiddleware])])
+    api = BoltAPI(middleware=[DjangoMiddlewareStack([_IdleLaneMiddleware])])
 
     def wait_for_finish() -> None:
         finish.wait(_ABANDONED_CALL_SECONDS)

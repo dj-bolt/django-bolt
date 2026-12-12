@@ -112,6 +112,7 @@ dev = [
     "django-allauth>=65.19", # session login through allauth, read by Bolt routes
     "redis>=5.0", # Django RedisCache for the shared revocation store tests (`-m redis`)
     "hypothesis>=6.140",
+    "sentry-sdk>=3.0.1", # the query spans of the loop reads (`just test-pg`)
 ]
 docs = [
     "zensical",
