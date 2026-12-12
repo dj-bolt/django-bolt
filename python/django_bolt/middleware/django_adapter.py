@@ -958,6 +958,9 @@ class DjangoMiddlewareStack:
         "_response_phase_conditional_async",  # Non-lane executor hop used only when a checker returns True
         "_hooks",  # The layer hooks of the stack, or None. See _pack_hooks.
         "_compatibility_chain",  # Correctness-first mixed hook/call-only path
+        "_request_hooks",
+        "_view_hooks",
+        "_response_hooks",
         "_ordered_hook_middleware",  # Hook middleware in declared order
         "_needs_lane",
         "_allow_loop_reads_with_lane",
@@ -997,6 +1000,7 @@ class DjangoMiddlewareStack:
         self._hooks = None
         self._compatibility_chain = None
         self._ordered_hook_middleware = []
+        self._request_hooks = self._view_hooks = self._response_hooks = ()
         lane_classes = [mw for mw in middleware_classes if _middleware_needs_lane(mw)]
         self._needs_lane = bool(lane_classes)
         self._allow_loop_reads_with_lane = bool(lane_classes) and all(
@@ -1095,10 +1099,18 @@ class DjangoMiddlewareStack:
         # A third-party hook can block, so it needs a thread hop. One hop
         # then runs all hooks of a phase, the Django built-in ones too.
         entries = self._ordered_hook_middleware
+        # Keep the original positions for a response that ends the request phase early.
+        self._request_hooks = tuple(
+            (i, hook) for i, entry in enumerate(entries, 1) if (hook := entry["raw_process_request"]) is not None
+        )
+        self._view_hooks = tuple(hook for entry in entries if (hook := entry["raw_process_view"]) is not None)
+        self._response_hooks = tuple(
+            (i, hook) for i, entry in enumerate(entries, 1) if (hook := entry["raw_process_response"]) is not None
+        )[::-1]
         if self._thirdparty_hook_middleware:
-            if any(e["raw_process_request"] or e["raw_process_view"] for e in entries):
+            if self._request_hooks or self._view_hooks:
                 self._request_phase_async = sync_to_async(self._run_request_phase, thread_sensitive=self._needs_lane)
-            if any(e["raw_process_response"] for e in entries):
+            if self._response_hooks:
                 self._response_phase_async = sync_to_async(self._run_response_phase, thread_sensitive=self._needs_lane)
         else:
             checkers = tuple(
@@ -1149,38 +1161,26 @@ class DjangoMiddlewareStack:
         Return the short-circuit response, if one exists, and the count of
         middleware that the request entered.
         """
-        entries = self._ordered_hook_middleware
-        entered = 0
-        for entry in entries:
-            entered += 1
-            hook = entry["raw_process_request"]
-            if hook is not None:
-                response = hook(django_request)
-                if response is not None:
-                    return response, entered
+        for position, hook in self._request_hooks:
+            response = hook(django_request)
+            if response is not None:
+                return response, position
 
-        _sync_request_attributes(django_request, request)
-        view_func = _view_callback(request)
-        ran_view_hook = False
-        if view_func is not None:
-            for entry in entries:
-                hook = entry["raw_process_view"]
-                if hook is not None:
-                    ran_view_hook = True
-                    response = hook(django_request, view_func, _EMPTY_TUPLE, _EMPTY_DICT)
-                    if response is not None:
-                        return _render_view_response(response), entered
-        if ran_view_hook:
-            # process_view can set request attributes for the handler.
+        entered = len(self._ordered_hook_middleware)
+        if self._request_hooks:
+            _sync_request_attributes(django_request, request)
+        if self._view_hooks and (view_func := _view_callback(request)) is not None:
+            for hook in self._view_hooks:
+                response = hook(django_request, view_func, _EMPTY_TUPLE, _EMPTY_DICT)
+                if response is not None:
+                    return _render_view_response(response), entered
             _sync_request_attributes(django_request, request)
         return None, entered
 
     def _run_response_phase(self, django_request: HttpRequest, django_response: HttpResponse, entered: int):
         """Run process_response of each entered middleware, in reverse order."""
-        entries = self._ordered_hook_middleware
-        for index in range(entered - 1, -1, -1):
-            hook = entries[index]["raw_process_response"]
-            if hook is not None:
+        for position, hook in self._response_hooks:
+            if position <= entered:
                 django_response = hook(django_request, django_response)
         return django_response
 
@@ -1421,6 +1421,20 @@ class DjangoMiddlewareStack:
                         else:
                             django_response = await _answer_exception(request, exc)
                     else:
+                        # No Django hook reads this response. Keep special bodies, cookies and
+                        # custom headers on the normal conversion path.
+                        if (
+                            not self._response_hooks
+                            and type(bolt_response) is MiddlewareResponse
+                            and bolt_response.status_code == 200
+                            and bolt_response._response_type == "json"
+                            and type(bolt_response.body) is bytes
+                            and bolt_response._body_kind == _BODY_BYTES
+                            and not bolt_response._raw_cookies
+                            and len(bolt_response.headers) == 1
+                            and bolt_response.headers.get("content-type") == "application/json"
+                        ):
+                            return bolt_response
                         django_response = _to_django_response(bolt_response)
                 if inline:
                     django_response = self._run_response_phase(django_request, django_response, entered)
