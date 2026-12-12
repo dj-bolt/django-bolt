@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from html import escape
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+from django.conf import settings
+from django.contrib.staticfiles.storage import staticfiles_storage
 
 from .. import _json
 
@@ -28,7 +33,49 @@ __all__ = (
 
 _favicon_url = "https://cdn.jsdelivr.net/gh/FarhanAliRaza/django-bolt@master/docs/favicon.png"
 _default_favicon = f"<link rel='icon' type='image/png' href='{_favicon_url}'>"
+_favicon_setting = "OPENAPI_FAVICON"
+_favicon_media_types = {
+    "ico": "image/x-icon",
+    "jpeg": "image/jpeg",
+    "jpg": "image/jpeg",
+    "png": "image/png",
+    "svg": "image/svg+xml",
+    "webp": "image/webp",
+}
 _default_style = "<style>body { margin: 0; padding: 0 }</style>"
+
+
+def _favicon_link(url: str) -> str:
+    """Build an escaped icon link for a favicon URL."""
+    filename = urlparse(url).path.rsplit("/", 1)[-1]
+    _, dot, extension = filename.rpartition(".")
+    media_type = _favicon_media_types.get(extension.lower()) if dot else None
+    type_attribute = f' type="{media_type}"' if media_type else ""
+    return f'<link rel="icon"{type_attribute} href="{escape(url, quote=True)}">'
+
+
+@lru_cache(maxsize=1)
+def _direct_favicon_link(configured: str) -> str | None:
+    """Cache the link for a direct URL. Storage URLs can expire."""
+    if configured.startswith(("/", "http://", "https://")):
+        return _favicon_link(configured)
+    return None
+
+
+def _resolve_favicon_html(override: str | None) -> str:
+    """Resolve the icon link from an override, settings, or the fallback."""
+    if override is not None:
+        return override
+
+    configured = getattr(settings, _favicon_setting, None)
+    if configured is None:
+        return _default_favicon
+    if not isinstance(configured, str):
+        raise TypeError(f"{_favicon_setting} must be a string")
+    if not configured:
+        return _default_favicon
+
+    return _direct_favicon_link(configured) or _favicon_link(staticfiles_storage.url(configured))
 
 
 class OpenAPIRenderPlugin(ABC):
@@ -39,7 +86,7 @@ class OpenAPIRenderPlugin(ABC):
         *,
         path: str | list[str],
         media_type: str = "text/html; charset=utf-8",
-        favicon: str = _default_favicon,
+        favicon: str | None = None,
         style: str = _default_style,
     ) -> None:
         """Initialize the OpenAPI UI render plugin.
@@ -49,14 +96,25 @@ class OpenAPIRenderPlugin(ABC):
                 Each path gets a leading slash and loses its trailing slash,
                 as openapi_config.path does. Thus "swagger" is "/swagger".
             media_type: Media type for the response.
-            favicon: HTML <link> tag for the favicon.
+            favicon: HTML <link> tag for the favicon. When None, Bolt reads
+                ``OPENAPI_FAVICON`` and uses its logo as fallback.
             style: Base styling of the html body.
         """
         paths = [path] if isinstance(path, str) else path
         self.paths = ["/" + item.strip("/") for item in paths]
         self.media_type = media_type
-        self.favicon = favicon
+        self._favicon_override = favicon
         self.style = style
+
+    @property
+    def favicon(self) -> str:
+        """Resolve the icon on each render because storage URLs can expire."""
+        return _resolve_favicon_html(self._favicon_override)
+
+    @favicon.setter
+    def favicon(self, value: str | None) -> None:
+        """Set an explicit icon link or use the project setting with None."""
+        self._favicon_override = value
 
     @staticmethod
     def render_json(openapi_schema: dict[str, Any]) -> str:
