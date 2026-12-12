@@ -411,6 +411,12 @@ def test_struct_and_plain_example_share_materialized_values():
     assert copied["plain"] == [1, 2]
 
 
+def test_yaml_render_reports_unsupported_example_path():
+    schema = {"example": {"dependency": dependency}}
+    with pytest.raises(OpenAPISchemaError, match=r"\$.example.dependency.*function"):
+        YamlRenderPlugin().render(schema, "/openapi.json")
+
+
 def test_yaml_render_normalizes_decimal_and_uuid_values():
     yaml = pytest.importorskip("yaml")
     plugin = YamlRenderPlugin(path="/openapi.yaml")

@@ -4,10 +4,8 @@ from abc import ABC, abstractmethod
 from html import escape
 from typing import TYPE_CHECKING, Any
 
-import msgspec
-
 from .. import _json
-from .diagnostics import _json_safe_copy, _SafeSchemaDict, find_unsupported_value, unsupported_json_error
+from .diagnostics import encode_schema
 
 if TYPE_CHECKING:
     pass
@@ -71,17 +69,7 @@ class OpenAPIRenderPlugin(ABC):
         Returns:
             The rendered JSON as string.
         """
-        safe_schema = openapi_schema
-        try:
-            if not isinstance(openapi_schema, _SafeSchemaDict):
-                safe_schema = _json_safe_copy(openapi_schema)
-            return _json.encode(safe_schema).decode("utf-8")
-        except (TypeError, ValueError, RecursionError, msgspec.EncodeError) as exc:
-            bad = find_unsupported_value(safe_schema)
-            if bad is None:
-                raise
-            path, bad_value = bad
-            raise unsupported_json_error(path, bad_value) from exc
+        return encode_schema(openapi_schema).decode("utf-8")
 
     @staticmethod
     def render_script_json(value: Any) -> str:
@@ -164,7 +152,7 @@ class YamlRenderPlugin(OpenAPIRenderPlugin):
         """Render OpenAPI schema as YAML."""
         if yaml is not None:
             # Match JSON rendering for types supported by msgspec but not PyYAML.
-            json_schema = msgspec.json.decode(_json.encode(openapi_schema))
+            json_schema = _json.decode(encode_schema(openapi_schema))
             return yaml.safe_dump(json_schema, default_flow_style=False)
         else:
             # Fallback to JSON if PyYAML not installed

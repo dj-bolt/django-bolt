@@ -15,6 +15,7 @@ from .. import _json
 __all__ = (
     "OpenAPISchemaError",
     "assert_json_safe",
+    "encode_schema",
     "find_unsupported_value",
     "handler_label",
     "unsupported_json_error",
@@ -199,6 +200,18 @@ def unsupported_json_error(path: str, value: Any) -> OpenAPISchemaError:
     return OpenAPISchemaError(
         f"OpenAPI schema has a value that JSON cannot encode at {path}: {type(value).__name__} {value!r}."
     )
+
+
+def encode_schema(schema: dict[str, Any]) -> bytes:
+    """Encode a schema for JSON or YAML, reporting the path of unsupported values."""
+    safe_schema = schema if isinstance(schema, _SafeSchemaDict) else _json_safe_copy(schema)
+    try:
+        return _json.encode(safe_schema)
+    except (TypeError, ValueError, RecursionError, msgspec.EncodeError) as exc:
+        bad = find_unsupported_value(safe_schema)
+        if bad is None:
+            raise
+        raise unsupported_json_error(*bad) from exc
 
 
 def assert_json_safe(value: Any) -> None:
