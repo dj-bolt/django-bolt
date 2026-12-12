@@ -11,8 +11,7 @@ import datetime
 import enum
 import inspect
 import sys
-from collections.abc import Callable, Iterator
-from copy import copy
+from collections.abc import Callable
 from functools import partial
 from typing import Annotated, Any, Literal, NamedTuple, get_args, get_origin
 
@@ -477,88 +476,6 @@ def _bytes_param_converter(target: Any, loc: str, key: str, *, items: bool | fro
             ) from None
 
     return convert
-
-
-def _materialize_iterator_default(
-    value: Any, _memo: dict[int, tuple[Any, Any]] | None = None, _active: set[int] | None = None
-) -> Any:
-    """Materialize one-shot iterators without losing container types or looping on cycles."""
-    if _memo is None:
-        _memo = {}
-    if _active is None:
-        _active = set()
-
-    identity = id(value)
-    cached = _memo.get(identity)
-    if cached is not None and cached[0] is value:
-        return cached[1]
-
-    if isinstance(value, Iterator):
-        materialized: list[Any] = []
-        # Retain the source object alongside its result: id() is only unique
-        # while that source remains alive.
-        _memo[identity] = (value, materialized)
-        materialized.extend(_materialize_iterator_default(item, _memo, _active) for item in value)
-        return materialized
-
-    if isinstance(value, list):
-        try:
-            materialized = copy(value)
-            materialized.clear()
-        except (TypeError, AttributeError):
-            materialized = []
-        _memo[identity] = (value, materialized)
-        changed = False
-        for item in value:
-            converted = _materialize_iterator_default(item, _memo, _active)
-            materialized.append(converted)
-            changed |= converted is not item
-        if not changed:
-            _memo[identity] = (value, value)
-            return value
-        return materialized
-
-    if isinstance(value, dict):
-        try:
-            materialized = copy(value)
-            materialized.clear()
-        except (TypeError, AttributeError):
-            materialized = {}
-        _memo[identity] = (value, materialized)
-        changed = False
-        for key, item in value.items():
-            converted = _materialize_iterator_default(item, _memo, _active)
-            materialized[key] = converted
-            changed |= converted is not item
-        if not changed:
-            _memo[identity] = (value, value)
-            return value
-        return materialized
-
-    if isinstance(value, tuple):
-        if identity in _active:
-            return value
-        _active.add(identity)
-        try:
-            items = [_materialize_iterator_default(item, _memo, _active) for item in value]
-        finally:
-            _active.remove(identity)
-        if all(converted is original for converted, original in zip(items, value, strict=True)):
-            _memo[identity] = (value, value)
-            return value
-        if hasattr(value, "_fields"):
-            materialized = type(value)(*items)
-        elif type(value) is tuple:
-            materialized = tuple(items)
-        else:
-            try:
-                materialized = type(value)(items)
-            except (TypeError, ValueError):
-                materialized = tuple(items)
-        _memo[identity] = (value, materialized)
-        return materialized
-
-    return value
 
 
 def _converted_extractor(key: str, annotation: Any, default: Any, convert: Callable, missing: str) -> Callable:
@@ -1615,9 +1532,6 @@ def create_extractor_for_field(field: FieldDefinition, other_keys: frozenset[str
     # An Optional type without default has the default None.
     default = None if field.default is inspect.Parameter.empty and is_optional(annotation) else field.default
     alias = field.alias
-
-    # One-shot defaults are normalized in compile_binder before FieldDefinitions
-    # are created. Do not consume or replace them independently here.
 
     # Return appropriate extractor based on source
     if source in _SINGLE_VALUE_SOURCES:

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from array import array
-from collections import UserDict, UserList, UserString, deque
-from collections.abc import ItemsView, Iterator, KeysView, Mapping, ValuesView
+from collections import UserList, UserString, deque
+from collections.abc import ItemsView, Iterable, Iterator, KeysView, Mapping, ValuesView
 from dataclasses import fields, is_dataclass
 from typing import Any
 
@@ -72,56 +72,53 @@ def _json_safe_copy(
         finally:
             _active.remove(identity)
         return materialized
-    if isinstance(value, Mapping):
-        identity = id(value)
-        if identity in _active:
-            return _CYCLE
-        _active.add(identity)
-        try:
-            return {key: _json_safe_copy(item, _active, _iterators) for key, item in value.items()}
-        finally:
-            _active.remove(identity)
-    if isinstance(value, list):
-        identity = id(value)
-        if identity in _active:
-            return _CYCLE
-        _active.add(identity)
-        try:
-            return [_json_safe_copy(item, _active, _iterators) for item in value]
-        finally:
-            _active.remove(identity)
-    if isinstance(value, tuple):
-        identity = id(value)
-        if identity in _active:
-            return _CYCLE
-        _active.add(identity)
-        try:
-            return tuple(_json_safe_copy(item, _active, _iterators) for item in value)
-        finally:
-            _active.remove(identity)
-    if isinstance(value, (deque, range, array, UserList)):
-        identity = id(value)
-        if identity in _active:
-            return _CYCLE
-        _active.add(identity)
-        try:
-            return [_json_safe_copy(item, _active, _iterators) for item in value]
-        finally:
-            _active.remove(identity)
-    if isinstance(value, UserDict):
-        return _json_safe_copy(value.data, _active, _iterators)
     if isinstance(value, UserString):
         return value.data
-    if isinstance(value, (KeysView, ValuesView, ItemsView)):
-        identity = id(value)
-        if identity in _active:
-            return _CYCLE
-        _active.add(identity)
-        try:
-            return [_json_safe_copy(item, _active, _iterators) for item in value]
-        finally:
-            _active.remove(identity)
-    return value
+    if not isinstance(
+        value, (Mapping, list, tuple, deque, range, array, UserList, KeysView, ValuesView, ItemsView, msgspec.Struct)
+    ):
+        return value
+
+    identity = id(value)
+    if identity in _active:
+        return _CYCLE
+    _active.add(identity)
+    try:
+        if isinstance(value, msgspec.Struct):
+            # Keep tags, aliases, omit_defaults and array_like as msgspec encodes them.
+            # A shallow copy avoids running user __post_init__ a second time.
+            result = value
+            for name, item in zip(value.__struct_fields__, msgspec.structs.astuple(value), strict=True):
+                copied = _json_safe_copy(item, _active, _iterators)
+                if copied is not item:
+                    if result is value:
+                        result = msgspec.Struct.__copy__(value)
+                    msgspec.structs.force_setattr(result, name, copied)
+            return result
+        if isinstance(value, Mapping):
+            return {key: _json_safe_copy(item, _active, _iterators) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return tuple(_json_safe_copy(item, _active, _iterators) for item in value)
+        return [_json_safe_copy(item, _active, _iterators) for item in value]
+    finally:
+        _active.remove(identity)
+
+
+def _schema_items(value: Any) -> Iterable[tuple[Any, Any]] | None:
+    """Visit the children of a schema value without encoding or consuming them."""
+    if isinstance(value, Mapping):
+        return value.items()
+    if isinstance(value, (list, tuple, set, frozenset, deque, range, array, UserList, KeysView, ValuesView, ItemsView)):
+        return enumerate(value)
+    if isinstance(value, msgspec.Struct):
+        items = msgspec.structs.astuple(value)
+        config = value.__struct_config__
+        if config.array_like:
+            return enumerate(items, start=int(config.tag is not None))
+        return zip(value.__struct_encode_fields__, items, strict=True)
+    if is_dataclass(value) and not isinstance(value, type):
+        return ((field.name, getattr(value, field.name)) for field in fields(value))
+    return None
 
 
 def _find_iterator(
@@ -132,47 +129,18 @@ def _find_iterator(
         return parts, value
     if _active is None:
         _active = set()
-
-    if isinstance(value, Mapping):
-        identity = id(value)
-        if identity in _active:
-            return None
-        _active.add(identity)
-        try:
-            for key, item in value.items():
-                found = _find_iterator(item, (*parts, key), _active)
-                if found is not None:
-                    return found
-        finally:
-            _active.remove(identity)
+    identity = id(value)
+    items = _schema_items(value)
+    if items is None or identity in _active:
         return None
-
-    if isinstance(value, (list, tuple, set, frozenset, deque, range, array, UserList, KeysView, ValuesView, ItemsView)):
-        identity = id(value)
-        if identity in _active:
-            return None
-        _active.add(identity)
-        try:
-            for index, item in enumerate(value):
-                found = _find_iterator(item, (*parts, index), _active)
-                if found is not None:
-                    return found
-        finally:
-            _active.remove(identity)
-        return None
-
-    if is_dataclass(value) and not isinstance(value, type):
-        identity = id(value)
-        if identity in _active:
-            return None
-        _active.add(identity)
-        try:
-            for field in fields(value):
-                found = _find_iterator(getattr(value, field.name), (*parts, field.name), _active)
-                if found is not None:
-                    return found
-        finally:
-            _active.remove(identity)
+    _active.add(identity)
+    try:
+        for key, item in items:
+            found = _find_iterator(item, (*parts, key), _active)
+            if found is not None:
+                return found
+    finally:
+        _active.remove(identity)
     return None
 
 
@@ -180,58 +148,27 @@ def _find_unsupported_value(
     value: Any, parts: tuple[Any, ...], _active: set[int] | None = None
 ) -> tuple[tuple[Any, ...], Any] | None:
     """Find the first value that the OpenAPI JSON encoder cannot encode."""
-    # The encoder consumes one-shot iterators. They must be normalized by the
-    # caller and that normalized copy retained for rendering; a diagnostic
-    # scan must never advance a request-facing iterator.
     if isinstance(value, Iterator):
         return parts, value
 
     if _active is None:
         _active = set()
-
-    if isinstance(value, Mapping):
+    items = _schema_items(value)
+    if items is not None:
         identity = id(value)
         if identity in _active:
             return parts, value
         _active.add(identity)
         try:
-            for key, item in value.items():
-                try:
-                    _json.encode({key: None})
-                except (TypeError, ValueError, RecursionError, msgspec.EncodeError):
-                    return parts, key
-                found = _find_unsupported_value(item, (*parts, key), _active)
-                if found is not None:
-                    return found
-        finally:
-            _active.remove(identity)
-        return None
-
-    if isinstance(value, (list, tuple, set, frozenset, deque, range, array, UserList, KeysView, ValuesView, ItemsView)):
-        identity = id(value)
-        if identity in _active:
-            return parts, value
-        _active.add(identity)
-        try:
-            for index, item in enumerate(value):
-                found = _find_unsupported_value(item, (*parts, index), _active)
-                if found is not None:
-                    return found
-        finally:
-            _active.remove(identity)
-        return None
-
-    if is_dataclass(value) and not isinstance(value, type):
-        identity = id(value)
-        if identity in _active:
-            return parts, value
-        _active.add(identity)
-        try:
-            for field in fields(value):
-                field_value = getattr(value, field.name)
-                if field_value is msgspec.UNSET:
+            for key, item in items:
+                if isinstance(value, Mapping):
+                    try:
+                        _json.encode({key: None})
+                    except (TypeError, ValueError, RecursionError, msgspec.EncodeError):
+                        return parts, key
+                elif item is msgspec.UNSET and (isinstance(value, msgspec.Struct) or is_dataclass(value)):
                     continue
-                found = _find_unsupported_value(field_value, (*parts, field.name), _active)
+                found = _find_unsupported_value(item, (*parts, key), _active)
                 if found is not None:
                     return found
         finally:

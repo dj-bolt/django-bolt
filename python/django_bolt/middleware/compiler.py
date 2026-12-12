@@ -341,12 +341,6 @@ def _compile_rust_arg_bindings(handler_meta: dict[str, Any]) -> list[dict[str, A
     if not fields:
         return None
 
-    # A materialized one-shot default is not the callable's own default. Rust
-    # omits a missing optional keyword so the callable's default applies, which
-    # would hand out the exhausted iterator. Let the injector bind the value.
-    if handler_meta.get("materialized_defaults"):
-        return None
-
     signature_params = handler_meta["sig"].parameters
 
     # Validate every field first; bail out entirely on anything unsupported so

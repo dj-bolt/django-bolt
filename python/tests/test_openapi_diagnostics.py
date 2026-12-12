@@ -13,7 +13,6 @@ import msgspec
 import pytest
 
 from django_bolt import BoltAPI, Depends, _json
-from django_bolt._kwargs.extractors import _materialize_iterator_default
 from django_bolt._kwargs.model import compile_binder
 from django_bolt.openapi import OpenAPIConfig, SwaggerRenderPlugin
 from django_bolt.openapi.diagnostics import (
@@ -191,33 +190,48 @@ def test_find_unsupported_value_does_not_consume_raw_generator():
     assert next(values) == 1
 
 
-def test_generator_default_is_not_consumed_by_validation():
-    api = BoltAPI(openapi_config=OpenAPIConfig(title="Diagnostics", version="1", path="/docs"))
+def test_generator_default_is_rejected_only_during_schema_generation():
+    api = BoltAPI()
+    values = (n for n in (1, 2))
 
     @api.get("/items")
-    async def item_detail(q: list[int] = (x for x in (1, 2))):
-        return {"item_slug": "example"}
+    async def item(value: Annotated[Any, Query()] = values):
+        return {"value": next(value)}
 
-    schema = OpenAPIRouteRegistrar(api)._get_schema()
-    rendered = _json.encode(schema).decode("utf-8")
+    with pytest.raises(OpenAPISchemaError, match="GET /items parameter 'value'.*one-shot iterator"):
+        OpenAPIRouteRegistrar(api)._get_schema()
 
-    assert '"default":[1,2]' in rendered
+    assert inspect.signature(item).parameters["value"].default is values
+    assert next(values) == 1
 
 
-def test_generator_default_remains_available_to_requests_after_schema_generation():
-    api = BoltAPI(openapi_config=OpenAPIConfig(title="Diagnostics", version="1", path="/docs"))
+def test_generator_default_remains_available_to_requests_after_schema_error():
+    api = BoltAPI()
 
     @api.get("/items")
-    async def item(q: list[int] = (x for x in (1, 2))):
-        return {"q": q}
+    async def item(value: Annotated[Any, Query()] = iter((1, 2))):
+        return {"value": next(value)}
 
-    OpenAPIRouteRegistrar(api)._get_schema()
+    with pytest.raises(OpenAPISchemaError, match="one-shot iterator"):
+        OpenAPIRouteRegistrar(api)._get_schema()
 
     with TestClient(api) as client:
-        response = client.get("/items")
+        assert client.get("/items").json() == {"value": 1}
+        assert client.get("/items").json() == {"value": 2}
 
-    assert response.status_code == 200
-    assert response.json() == {"q": [1, 2]}
+
+def test_excluded_route_does_not_advance_an_iterator_default():
+    api = BoltAPI()
+
+    def lazy_values():
+        pytest.fail("Bolt advanced the default before the handler ran")
+        yield 1
+
+    @api.get("/private", include_in_schema=False)
+    async def private(value: Annotated[Any, Query()] = lazy_values()):
+        return {"value": next(value)}
+
+    assert "/private" not in OpenAPIRouteRegistrar(api)._get_schema()["paths"]
 
 
 def test_form_default_reports_handler_and_source_context():
@@ -288,21 +302,6 @@ def test_cyclic_list_default_does_not_recurse_during_registration():
     assert "parameter 'value'" in message
 
 
-def test_iterator_materialization_memo_retains_source_identity():
-    memo: dict[int, tuple[Any, Any]] = {}
-    first = iter((1,))
-    first_result = _materialize_iterator_default(first, memo)
-    first_entry = memo[id(first)]
-
-    assert first_entry[0] is first
-    assert first_entry[1] is first_result
-
-    second = iter((2,))
-    second_result = _materialize_iterator_default(second, memo)
-    assert second_result == [2]
-    assert second_result != first_result
-
-
 def test_slotted_callable_dependency_can_be_compiled():
     class SlottedDependency:
         __slots__ = ()
@@ -352,63 +351,64 @@ def test_checked_schema_default_rejects_nested_iterator_without_consuming_it():
     assert next(values) == 1
 
 
-def test_generator_defaults_shared_across_parameters_share_materialization_memo():
+def test_routes_and_parameters_keep_the_original_shared_iterator():
     api = BoltAPI()
-    shared = (value for value in (1, 2))
+    values = iter((1, 2))
 
-    async def handler(
-        first: Annotated[Any, Query()] = shared,
-        second: Annotated[Any, Query()] = shared,
-    ):
-        return {"first": first, "second": second}
-
-    api.get("/shared")(handler)
-
-    parameters = inspect.signature(handler).parameters
-    assert parameters["first"].default is parameters["second"].default
-    assert parameters["first"].default == [1, 2]
-
-    with TestClient(api) as client:
-        response = client.get("/shared")
-
-    assert response.status_code == 200
-    assert response.json() == {"first": [1, 2], "second": [1, 2]}
-
-
-def test_materialized_generator_default_applies_to_every_route_of_a_handler():
-    api = BoltAPI()
-    shared = (value for value in (1, 2))
-
-    async def handler(value: Annotated[Any, Query()] = shared):
-        return {"value": value}
+    async def handler(first: Annotated[Any, Query()] = values, second: Annotated[Any, Query()] = values):
+        return {"first": next(first), "second": next(second)}
 
     api.get("/first")(handler)
     api.get("/second")(handler)
+    for path in ("/first", "/second"):
+        meta = compile_binder(handler, "GET", path)
+        assert all(field.default is values for field in meta["fields"])
+    assert not hasattr(handler, "__signature__")
+    assert next(values) == 1
 
-    with TestClient(api) as client:
-        assert client.get("/first").json() == {"value": [1, 2]}
-        assert client.get("/second").json() == {"value": [1, 2]}
+
+class Sample(msgspec.Struct, frozen=True, tag=True, rename="camel", omit_defaults=True):
+    sample_data: Any
+    extra: Any = msgspec.UNSET
 
 
-def test_generator_default_is_shared_across_routes_using_same_handler():
+def test_struct_default_reports_nested_iterator_without_consuming_it():
+    api = BoltAPI()
+    values = (n for n in (1, 2))
+    default = Sample(values)
+
+    @api.get("/sample")
+    async def sample(value: Annotated[Any, Query()] = default):
+        return {"value": next(value.sample_data)}
+
+    assert find_unsupported_value(default) == ("$.sampleData", values)
+    with pytest.raises(OpenAPISchemaError, match=r"GET /sample parameter 'value'.*schema.default.sampleData.*one-shot"):
+        OpenAPIRouteRegistrar(api)._get_schema()
+
+    assert next(values) == 1
+
+
+def test_struct_example_retains_iterator_values_across_renders():
     api = BoltAPI()
 
-    async def shared(q: list[int] = (value for value in (1, 2))):
-        return {"q": q}
+    @api.get("/sample")
+    async def sample(value: Annotated[Any, Query(example=Sample(n for n in (1, 2)))]):
+        return {"value": value}
 
-    api.get("/first")(shared)
-    api.get("/second")(shared)
+    registrar = OpenAPIRouteRegistrar(api)
+    for _ in range(2):
+        rendered = _json.decode(SwaggerRenderPlugin.render_json(registrar._get_schema()))
+        example = rendered["paths"]["/sample"]["get"]["parameters"][0]["example"]
+        assert example == {"type": "Sample", "sampleData": [1, 2]}
 
-    # Schema generation inspects the handler signature separately from the
-    # request binder, so it must see the same materialized default.
-    assert inspect.signature(shared).parameters["q"].default == [1, 2]
 
-    with TestClient(api) as client:
-        first = client.get("/first")
-        second = client.get("/second")
-
-    assert first.json() == {"q": [1, 2]}
-    assert second.json() == {"q": [1, 2]}
+def test_struct_and_plain_example_share_materialized_values():
+    values = (n for n in (1, 2))
+    original = Sample(values)
+    copied = _json_safe_copy({"struct": original, "plain": values})
+    assert original.sample_data is values
+    assert copied["struct"].sample_data is copied["plain"]
+    assert copied["plain"] == [1, 2]
 
 
 def test_yaml_render_normalizes_decimal_and_uuid_values():
