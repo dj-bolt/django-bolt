@@ -47,6 +47,7 @@ from ._kwargs import (
     compile_struct_row_readers,
     compile_struct_row_steps,
 )
+from ._kwargs.extractors import _select_values
 from ._response_dump import compile_serializer_dumper
 from ._template_response import render_template_response
 from .concurrency import run_in_orm_executor, run_orm_blocking
@@ -662,7 +663,7 @@ def _compile_serializer_values_evaluators(serializer_cls: Any) -> tuple[Any, Any
         if queryset.model in instance_models:
             return dump_instances(queryset)
         try:
-            return list(queryset.values(*field_names))
+            return list(_select_values(queryset, field_names))
         except FieldError:
             # Serializer field isn't a concrete column on this model.
             # The set only skips this values() call, which fails before it sends a query.
@@ -676,7 +677,7 @@ def _compile_serializer_values_evaluators(serializer_cls: Any) -> tuple[Any, Any
         if queryset.model in instance_models:
             return await run_in_orm_executor(dump_instances, queryset)
         try:
-            values = queryset.values(*field_names)
+            values = _select_values(queryset, field_names)
         except FieldError:
             instance_models.add(queryset.model)  # pragma: no mutate
             return await run_in_orm_executor(dump_instances, queryset)

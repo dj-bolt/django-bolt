@@ -13,12 +13,13 @@ import asyncio
 
 import msgspec
 import pytest
+from django.db.models.sql.query import Query
 
 from django_bolt import BoltAPI
 from django_bolt.middleware import middleware
 from django_bolt.testing import TestClient
 
-from .test_models import Article
+from .test_models import Article, Author, BlogPost, Tag
 from .test_request_only_dispatch import ThreadRecordingQuerySet, articles
 
 
@@ -208,3 +209,50 @@ def test_a_queryset_from_a_helper_loads_on_the_orm_pool(register):
     assert [row["title"] for row in response.json()] == ["One"]
     assert ThreadRecordingQuerySet.threads
     assert all(name.startswith("bolt_orm") for name in ThreadRecordingQuerySet.threads), ThreadRecordingQuerySet.threads
+
+
+@pytest.mark.django_db(transaction=True)
+def test_matching_values_projection_is_built_once_but_reads_fresh_rows(monkeypatch):
+    Article.objects.create(title="One", content="First", author="A")
+    projections = []
+    set_values = Query.set_values
+
+    def record(self, fields):
+        projections.append(fields)
+        return set_values(self, fields)
+
+    monkeypatch.setattr(Query, "set_values", record)
+    rows = Article.objects.values("title")
+    assert list(rows) == [{"title": "One"}]
+    Article.objects.update(title="Two")
+    api = BoltAPI()
+
+    @api.get("/articles")
+    async def listing() -> list[Row]:
+        return rows
+
+    with TestClient(api) as client:
+        response = client.get("/articles")
+    assert response.json() == [{"title": "Two"}]
+    assert projections == [("title",)]
+
+
+class TagRow(msgspec.Struct):
+    tags__name: str
+
+
+@pytest.mark.django_db(transaction=True)
+def test_filtered_relation_reselects_the_matching_join():
+    author = Author.objects.create(name="Writer", email="writer@example.org")
+    post = BlogPost.objects.create(title="One", author=author)
+    post.tags.add(Tag.objects.create(name="A"), Tag.objects.create(name="B"))
+    rows = BlogPost.objects.values("tags__name").filter(tags__name="A")
+    api = BoltAPI()
+
+    @api.get("/tags")
+    async def listing() -> list[TagRow]:
+        return rows
+
+    with TestClient(api) as client:
+        response = client.get("/tags")
+    assert response.json() == list(rows.values("tags__name"))
