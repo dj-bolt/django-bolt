@@ -243,6 +243,14 @@ Leaving the block sends a disconnect to the handler. The client waits 1 second f
 | `iter_bytes(timeout=5.0)` | An async iterator of binary messages. It stops at a close or a timeout. |
 | `iter_json(timeout=5.0)` | An async iterator of JSON messages. It stops at a close or a timeout. |
 
+The client applies `BOLT_WS_MAX_MESSAGE_SIZE` as the server does. It reads the limit from the same setting when it connects.
+The limit counts the bytes of UTF-8 of a text message, as on the wire.
+A message that is larger than the limit closes the connection with code 1009:
+
+- The handler gets the earlier messages, then `WebSocketDisconnect` with code 1009.
+- The client gets the replies to the earlier messages, then `ConnectionClosed` with code 1009 when the handler ends.
+- The client drops the messages that you send after it, as the server ignores them.
+
 ### Properties
 
 | Property | Type | Description |
@@ -256,9 +264,8 @@ Leaving the block sends a disconnect to the handler. The client waits 1 second f
 
 | Error | When |
 | --- | --- |
-| `ValueError("No WebSocket handler found for path: ...")` | No WebSocket route matches `path`. |
 | `PermissionError("WebSocket connection denied: ...")` | Authentication, a guard or the origin check refused the connection, or the token is revoked. |
-| `HandshakeRejected` | The handler returned, or raised `WebSocketException`, before `accept()`. |
+| `HandshakeRejected` | The server refuses the handshake before the upgrade, or the handler returned or raised `WebSocketException` before `accept()`. See [HandshakeRejected](#handshakerejected). |
 | `TimeoutError` | The handler did not accept or refuse within 5 seconds. A `receive*()` call got no message within its `timeout`. |
 | `ConnectionClosed` | A `receive*()` call found the connection closed. |
 | `RuntimeError("WebSocket is closed")` | You send a message after a close. |
@@ -315,7 +322,17 @@ class HandshakeRejected(Exception):
     status_code: int
 ```
 
-`WebSocketTestClient` raises it when the handler refuses the handshake. On a server, the client gets an HTTP response with `status_code` and no connection. A handler that returns or raises `WebSocketException` before `accept()` gives `403`.
+`WebSocketTestClient` raises it when the server would refuse the handshake. On a server, the client gets an HTTP response with `status_code` and no connection.
+The status codes are the same as on the server:
+
+| `status_code` | When |
+| --- | --- |
+| `400` | The `Host` header is not valid, or the target names another host than `Host`. `path` can be an absolute target, such as `http://example.com/ws`. |
+| `431` | A header value is longer than `BOLT_MAX_HEADER_SIZE`, the request has more than 96 headers, or the request head is larger than 128 KiB. |
+| `404` | No WebSocket route and no mounted app matches `path`. |
+| `403` | The handler returns or raises `WebSocketException` before `accept()`. |
+
+The checks of the first three rows run before routing, as on the server.
 
 ## ConnectionClosed
 

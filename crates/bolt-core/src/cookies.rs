@@ -7,6 +7,7 @@
 //! cookie that Django sets reads back in Bolt, and the reverse.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use cookie::{Cookie, SameSite, time};
@@ -264,6 +265,23 @@ pub fn cookie_pairs(header: &str) -> impl Iterator<Item = (&str, Cow<'_, str>)> 
     raw_cookie_pairs(header).map(|(name, value)| (name, unquote_cookie_value(value)))
 }
 
+/// The cookies of a `Cookie` header that a handler can get: the last value of
+/// each name, in the order of `cookie_pairs`.
+///
+/// Use it where each value gets a check, so that a value that the handler
+/// cannot get does not refuse the request.
+pub fn last_cookie_pairs(header: &str) -> Vec<(&str, Cow<'_, str>)> {
+    let mut pairs: Vec<(&str, &str)> = raw_cookie_pairs(header).collect();
+    let mut names = HashSet::with_capacity(pairs.len());
+    pairs.reverse();
+    pairs.retain(|(name, _)| names.insert(*name));
+    pairs.reverse();
+    pairs
+        .into_iter()
+        .map(|(name, value)| (name, unquote_cookie_value(value)))
+        .collect()
+}
+
 /// Split and trim pairs before decoding values needed by the caller.
 pub fn raw_cookie_pairs(header: &str) -> impl Iterator<Item = (&str, &str)> {
     header.split(';').filter_map(|pair| {
@@ -277,6 +295,19 @@ pub fn raw_cookie_pairs(header: &str) -> impl Iterator<Item = (&str, &str)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn last_cookie_pairs_keeps_the_last_value_of_each_name() {
+        assert_eq!(
+            last_cookie_pairs("a=1; b=2; a=3; c=\"4\"; b=5"),
+            vec![
+                ("a", Cow::Borrowed("3")),
+                ("c", Cow::Borrowed("4")),
+                ("b", Cow::Borrowed("5")),
+            ]
+        );
+        assert!(last_cookie_pairs("").is_empty());
+    }
 
     /// Latin-1 text with no control character: `format_cookie` refuses the rest.
     const COOKIE_TEXT: &str = "[^\\x00-\\x1f\\x7f\\x{100}-\\x{10ffff}]*";
