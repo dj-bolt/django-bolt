@@ -79,13 +79,13 @@ def test_native_route_body_over_the_limit_is_refused(settings, content):
 
 @pytest.mark.parametrize(
     "headers",
-    [{"x-big": "x" * 200}, {"x-big": "é".encode() * 100}, {f"x-{i}": "1" for i in range(101)}],
-    ids=["too-large", "too-large-non-ascii", "too-many"],
+    [{"x-big": "x" * 200}, {"x-big": "é".encode() * 100}],
+    ids=["too-large", "too-large-non-ascii"],
 )
-def test_native_route_applies_the_header_limits(settings, headers):
+def test_native_route_applies_the_header_limit(settings, headers):
     settings.BOLT_MAX_HEADER_SIZE = 100
     with TestClient(native_api()) as client:
-        assert client.get("/items/1", headers=headers).status_code == 400
+        assert client.get("/items/1", headers=headers).status_code == 431
 
 
 BOLT_500 = {"detail": "Internal Server Error"}

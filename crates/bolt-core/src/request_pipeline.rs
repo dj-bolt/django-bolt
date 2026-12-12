@@ -10,6 +10,7 @@
 // nothing, because a call writes only the `Ok` value.
 #![allow(clippy::result_large_err)]
 
+use actix_web::http::Uri;
 use actix_web::http::header::HeaderValue;
 use actix_web::{HttpRequest, HttpResponse};
 use ahash::{AHashMap, AHashSet};
@@ -62,34 +63,44 @@ pub fn validate_and_cache_typed_params<'t>(
     Ok((path_coerced, query_coerced))
 }
 
-/// Validate the values of one request source and pre-coerce its typed values.
+/// Validate the declared header or cookie values and pre-coerce the typed ones.
 ///
-/// `label` names the source in the 422 detail, for example "Header".
-/// The length limit applies to all values, including strings. `types` holds
-/// the non-string type hints, keyed by the name in `values`. The result holds
-/// only the coerced values. An empty result does not allocate.
-///
-/// The loop walks the smaller side: a request has many headers but a route
-/// types few of them, while path and query maps are usually small.
+/// `label` names the source in the 422 detail, for example "Header". `types`
+/// holds the type hint of each name that the route declares, also a string
+/// type hint. The length limit applies only to these values: a header or a
+/// cookie that the route does not declare does not reach a parameter. The
+/// loop does one lookup for each declared name. The result holds only the
+/// coerced values. An empty result does not allocate.
 ///
 /// The names in the result borrow from `types`, the route metadata, not from
 /// `values`. The caller can thus move the request map while it holds the result.
-///
-/// `values` can own its strings (headers, cookies) or borrow them (query).
-pub fn validate_and_cache_source<'t, K, V>(
-    values: &AHashMap<K, V>,
+pub fn validate_and_cache_source<'t>(
+    values: &AHashMap<String, String>,
     types: &'t TypeHints,
     max_length: usize,
     label: &str,
-) -> Result<CoercedValues<'t>, HttpResponse>
-where
-    K: Borrow<str> + Eq + Hash,
-    V: AsRef<str>,
-{
-    validate_source(values, types, max_length, label, None)
+) -> Result<CoercedValues<'t>, HttpResponse> {
+    let mut coerced_values = CoercedValues::new();
+    for (name, &type_hint) in types {
+        if let Some(value) = values.get(name.as_str()) {
+            // A header or cookie value is never longer than the bytes that the client sent.
+            if value.len() > max_length {
+                return Err(too_long(label, name, value.len(), max_length));
+            }
+            coerce_into(&mut coerced_values, name, value, type_hint, label)?;
+        }
+    }
+    Ok(coerced_values)
 }
 
-/// `validate_and_cache_source`, with the raw query string when `values` holds its params.
+/// Validate the values of one path or query source and pre-coerce its typed values.
+///
+/// The length limit applies to all values, including strings and keys that
+/// the route does not declare. `types` holds the non-string type hints, keyed
+/// by the name in `values`. The result holds only the coerced values.
+///
+/// The loop walks the smaller side: path and query maps are usually small.
+/// `query` holds the raw query string when `values` holds its params.
 fn validate_source<'t, K, V>(
     values: &AHashMap<K, V>,
     types: &'t TypeHints,
@@ -276,10 +287,12 @@ fn coerce_into<'t>(
     }
 }
 
-/// Coerce one value when `types` gives it a non-string type hint.
+/// Check one header or cookie value that `types` declares, and coerce a typed one.
 ///
-/// Returns `Ok(None)` for a value with no type hint or a string type hint.
-/// The error is the 422 detail text, prefixed with `label` and `name`.
+/// The length limit applies to each declared value, also a string, as in
+/// [`validate_and_cache_source`]. Returns `Ok(None)` for a value with no type
+/// hint or a string type hint. The error is the detail text, prefixed with
+/// `label` and `name`.
 #[inline]
 pub fn coerce_declared_value(
     name: &str,
@@ -289,6 +302,9 @@ pub fn coerce_declared_value(
     label: &str,
 ) -> Result<Option<CoercedValue>, String> {
     match types.get(name) {
+        Some(&TYPE_STRING) if value.len() > max_length => {
+            Err(too_long_detail(label, name, value.len(), max_length))
+        }
         Some(&type_hint) if type_hint != TYPE_STRING => coerce_param(value, type_hint, max_length)
             .map(Some)
             .map_err(|error| format!("{} '{}': {}", label, name, error)),
@@ -299,8 +315,9 @@ pub fn coerce_declared_value(
 /// Coerce one path or query value as `types` declares, and check its length.
 ///
 /// Unlike [`coerce_declared_value`], the length limit applies to all values,
-/// including strings. `query` holds the raw query string of a query value, as
-/// in [`validate_and_cache_typed_params`]. The error is the detail text.
+/// also a value that `types` does not declare. `query` holds the raw query
+/// string of a query value, as in [`validate_and_cache_typed_params`]. The
+/// error is the detail text.
 #[inline]
 pub fn coerce_param_value(
     name: &str,
@@ -328,8 +345,9 @@ pub fn coerce_param_value(
 
 /// Set `name` in a WebSocket scope dict, coerced when `types` declares it.
 ///
-/// A bad typed value is a `ValueError`, which rejects the upgrade. Values with
-/// no type hint stay strings and get no length check, as before.
+/// A declared value that is too long or a bad typed value is a `ValueError`,
+/// which rejects the upgrade. A value that `types` does not declare stays a
+/// string and gets no length check, as in HTTP.
 pub fn set_declared_item(
     py: Python<'_>,
     dict: &Bound<'_, PyDict>,
@@ -417,60 +435,207 @@ pub fn header_str(value: &HeaderValue) -> Option<&str> {
     Some(unsafe { std::str::from_utf8_unchecked(bytes) })
 }
 
-/// Extract headers from request with validation
+/// Whether `value` is a valid `Host` field value: `uri-host [ ":" port ]`.
+///
+/// RFC 9110, section 7.2, and RFC 3986, section 3.2.2, give the grammar. A
+/// `uri-host` is a bracketed IPv6 address, an `IPvFuture` literal, or a
+/// `reg-name` (this includes an IPv4 address). The port has digits only, and
+/// it can be empty. Two rules are stricter than RFC 3986:
+///
+/// - An empty host is not valid. An `http` URI with an empty host is not
+///   valid (RFC 9110, section 4.2.1), and Bolt serves `http` URIs only.
+/// - A `,` is not valid. RFC 9110, section 5.3, joins two field lines of one
+///   name with `,`, so `a, b` is two `Host` lines. No DNS name has a `,`.
+///
+/// RFC 9112, section 3.2: a server must answer `400` to an invalid `Host`.
+pub fn is_valid_host(value: &[u8]) -> bool {
+    if let Some(literal) = value.strip_prefix(b"[") {
+        let Some(end) = literal.iter().position(|&byte| byte == b']') else {
+            return false;
+        };
+        return is_ip_literal(&literal[..end]) && is_port(&literal[end + 1..]);
+    }
+    // Most hosts are reg-name bytes up to the end or up to `:`. One pass
+    // finds the first other byte. A reg-name has no `:`, so it starts the port.
+    let end = value
+        .iter()
+        .position(|&byte| !REG_NAME[byte as usize])
+        .unwrap_or(value.len());
+    match value.get(end) {
+        None => end > 0,
+        Some(b':') => end > 0 && is_port(&value[end..]),
+        Some(b'%') => {
+            let colon = value
+                .iter()
+                .position(|&byte| byte == b':')
+                .unwrap_or(value.len());
+            is_reg_name(&value[..colon]) && is_port(&value[colon..])
+        }
+        Some(_) => false,
+    }
+}
+
+/// Whether the request target names the host of the `Host` value.
+///
+/// RFC 9112, section 3.2.2: an absolute-form target such as
+/// `http://a.example/path` has an authority. Django and a mounted app read the
+/// host from `Host`, and Bolt routes by the path. Thus a target and a `Host`
+/// that name two hosts give two views of one request. Such a request fails.
+/// A target with no authority passes. An authority that is not a valid host
+/// fails, also one with userinfo (`user@host`). With no `Host` (HTTP/1.0),
+/// nothing disagrees, so the request passes. `host` must be a valid host.
+pub fn target_names_host(uri: &Uri, host: Option<&[u8]>) -> bool {
+    let Some(authority) = uri.authority() else {
+        return true;
+    };
+    let authority = authority.as_str().as_bytes();
+    if !is_valid_host(authority) {
+        return false;
+    }
+    host.is_none_or(|host| same_authority(uri.scheme_str().unwrap_or(""), authority, host))
+}
+
+/// Whether two valid hosts name the same host and port.
+///
+/// RFC 3986, section 6.2.3: the host does not change with case, and an empty
+/// port or the default port of the scheme is the same as no port. Bolt has no
+/// TLS, so the scheme of the target gives the default port: 80 for `http` and
+/// 443 for `https`. The ports are compared as text, so `080` is not `80`.
+fn same_authority(scheme: &str, target: &[u8], host: &[u8]) -> bool {
+    let default_port: &[u8] = match scheme {
+        "http" => b"80",
+        "https" => b"443",
+        _ => b"",
+    };
+    let (target_host, target_port) = split_host_port(target);
+    let (host, port) = split_host_port(host);
+    target_host.eq_ignore_ascii_case(host)
+        && explicit_port(target_port, default_port) == explicit_port(port, default_port)
+}
+
+/// The port, or None when it is empty or the default port.
+fn explicit_port<'a>(port: &'a [u8], default_port: &[u8]) -> Option<&'a [u8]> {
+    (!port.is_empty() && port != default_port).then_some(port)
+}
+
+/// Split a valid host into the host and the digits of the port. The port is
+/// empty when the value has none.
+fn split_host_port(value: &[u8]) -> (&[u8], &[u8]) {
+    let end = if value.first() == Some(&b'[') {
+        value
+            .iter()
+            .position(|&byte| byte == b']')
+            .map_or(value.len(), |bracket| bracket + 1)
+    } else {
+        value
+            .iter()
+            .position(|&byte| byte == b':')
+            .unwrap_or(value.len())
+    };
+    let (host, rest) = value.split_at(end);
+    (host, rest.strip_prefix(b":").unwrap_or(rest))
+}
+
+/// Whether `rest` is empty or `:` and digits: the optional port after a host.
+#[inline]
+fn is_port(rest: &[u8]) -> bool {
+    match rest {
+        [] => true,
+        [b':', digits @ ..] => digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+/// The bytes of a reg-name other than `%`: unreserved and sub-delims of
+/// RFC 3986, without `,`.
+const REG_NAME: [bool; 256] = {
+    let mut table = [false; 256];
+    let allowed = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+;=";
+    let mut index = 0;
+    while index < allowed.len() {
+        table[allowed[index] as usize] = true;
+        index += 1;
+    }
+    table
+};
+
+/// Whether `host` is a non-empty reg-name: allowed bytes and `%` with two hex digits.
+#[inline]
+fn is_reg_name(host: &[u8]) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    let mut index = 0;
+    while index < host.len() {
+        let byte = host[index];
+        if byte == b'%' {
+            match host.get(index + 1..index + 3) {
+                Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                    index += 3;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        if !REG_NAME[byte as usize] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Whether `literal`, the text in the brackets, is an IPv6 address or an
+/// `IPvFuture` literal: `"v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" )`.
+fn is_ip_literal(literal: &[u8]) -> bool {
+    if let Some(future) = literal
+        .strip_prefix(b"v")
+        .or_else(|| literal.strip_prefix(b"V"))
+    {
+        let Some(dot) = future.iter().position(|&byte| byte == b'.') else {
+            return false;
+        };
+        let (version, rest) = (&future[..dot], &future[dot + 1..]);
+        return !version.is_empty()
+            && version.iter().all(u8::is_ascii_hexdigit)
+            && !rest.is_empty()
+            && rest
+                .iter()
+                .all(|&byte| byte == b':' || byte == b',' || REG_NAME[byte as usize]);
+    }
+    std::str::from_utf8(literal).is_ok_and(|text| text.parse::<std::net::Ipv6Addr>().is_ok())
+}
+
+/// Extract headers from request
 /// OPTIMIZATION: HeaderName::as_str() already returns lowercase (http crate canonical form)
 /// so we skip the redundant to_ascii_lowercase() call (~50ns saved per header)
 /// OPTIMIZATION: #[inline] on hot path - called on every request
 #[inline]
-pub fn extract_headers(
-    req: &HttpRequest,
-    max_header_size: usize,
-) -> Result<AHashMap<String, String>, HttpResponse> {
-    const MAX_HEADERS: usize = 100;
+pub fn extract_headers(req: &HttpRequest) -> AHashMap<String, String> {
     let mut headers: AHashMap<String, String> = AHashMap::with_capacity(16);
-    let mut header_count = 0;
-
     for (name, value) in req.headers().iter() {
-        header_count += 1;
-        if header_count > MAX_HEADERS {
-            return Err(responses::error_400_too_many_headers());
-        }
         if let Some(v) = header_str(value) {
-            if v.len() > max_header_size {
-                return Err(responses::error_400_header_too_large(max_header_size));
-            }
             // HeaderName::as_str() returns lowercase already (http crate stores canonically)
             insert_header_line(&mut headers, name.as_str(), v);
         }
     }
-    Ok(headers)
+    headers
 }
 
-/// Validate every header but copy only repeated Cookie lines.
-pub fn extract_cookie_header(
-    req: &HttpRequest,
-    max_header_size: usize,
-) -> Result<Option<Cow<'_, str>>, HttpResponse> {
+/// The value of the Cookie header. Repeated Cookie lines are joined with `; `.
+pub fn extract_cookie_header(req: &HttpRequest) -> Option<Cow<'_, str>> {
     let mut cookie: Option<Cow<'_, str>> = None;
-    for (index, (name, value)) in req.headers().iter().enumerate() {
-        if index >= 100 {
-            return Err(responses::error_400_too_many_headers());
-        }
+    for value in req.headers().get_all(actix_web::http::header::COOKIE) {
         if let Some(value) = header_str(value) {
-            if value.len() > max_header_size {
-                return Err(responses::error_400_header_too_large(max_header_size));
-            }
-            if name == actix_web::http::header::COOKIE {
-                if let Some(joined) = cookie.as_mut() {
-                    joined.to_mut().push_str("; ");
-                    joined.to_mut().push_str(value);
-                } else {
-                    cookie = Some(Cow::Borrowed(value));
-                }
+            if let Some(joined) = cookie.as_mut() {
+                joined.to_mut().push_str("; ");
+                joined.to_mut().push_str(value);
+            } else {
+                cookie = Some(Cow::Borrowed(value));
             }
         }
     }
-    Ok(cookie)
+    cookie
 }
 
 /// Add one header line to `headers`. `name` must be lowercase.
@@ -727,21 +892,29 @@ mod tests {
             .append_header(("x-tag", "first"))
             .append_header(("x-tag", "last"))
             .to_http_request();
-        let headers = extract_headers(&request, 1024).unwrap();
+        let headers = extract_headers(&request);
         assert_eq!(headers["cookie"], "a=1; b=2; c=3");
+        assert_eq!(
+            extract_cookie_header(&request).as_deref(),
+            Some("a=1; b=2; c=3")
+        );
         // Only `Cookie` lines join. Another repeated header keeps its last line.
         assert_eq!(headers["x-tag"], "last");
     }
 
     #[test]
     fn source_coerces_only_typed_values() {
-        // Fewer types than values: the loop walks the types.
         let headers = values(&[
             ("x-count", "5"),
             ("x-debug", "yes"),
+            ("x-name", "bolt"),
             ("accept", "text/html"),
         ]);
-        let hints = types(&[("x-count", TYPE_INT), ("x-debug", TYPE_BOOL)]);
+        let hints = types(&[
+            ("x-count", TYPE_INT),
+            ("x-debug", TYPE_BOOL),
+            ("x-name", TYPE_STRING),
+        ]);
         let mut coerced = validate_and_cache_source(&headers, &hints, 64, "Header").unwrap();
         coerced.sort_by_key(|(name, _)| *name);
         assert_eq!(coerced.len(), 2);
@@ -750,14 +923,20 @@ mod tests {
     }
 
     #[test]
-    fn source_walks_values_when_types_are_more() {
-        let query = values(&[("page", "2")]);
+    fn path_and_query_walk_the_values_when_the_types_are_more() {
+        let query = crate::router::parse_query_string("page=2");
+        let none = types(&[]);
         let hints = types(&[("page", TYPE_INT), ("limit", TYPE_INT), ("q", TYPE_STRING)]);
-        let coerced = validate_and_cache_source(&query, &hints, 64, "Query parameter").unwrap();
+        let (_, coerced) = validate_and_cache_typed_params(
+            None,
+            Some(&query),
+            &mut QuerySentLens::new("page=2", 64),
+            &none,
+            &hints,
+            64,
+        )
+        .unwrap();
         assert!(matches!(coerced[..], [("page", CoercedValue::Int(2))]));
-        let bad = values(&[("limit", "x")]);
-        let response = validate_and_cache_source(&bad, &hints, 64, "Query parameter").unwrap_err();
-        assert!(detail(response).contains("Query parameter 'limit'"));
     }
 
     #[test]
@@ -780,19 +959,56 @@ mod tests {
     }
 
     #[test]
-    fn source_rejects_long_untyped_value_in_both_loop_orders() {
+    fn source_rejects_a_long_declared_value_of_each_type() {
         let long = "a".repeat(65);
-        // More values than types: the length loop runs on its own.
-        let cookies = values(&[("a", "1"), ("b", "2"), ("session", &long)]);
-        let response =
-            validate_and_cache_source(&cookies, &types(&[("a", TYPE_INT)]), 64, "Cookie")
-                .unwrap_err();
-        assert!(detail(response).contains("Cookie 'session': Parameter too long"));
-        // No more values than types: the length check runs in the value loop.
-        let single = values(&[("session", &long)]);
-        let response = validate_and_cache_source(&single, &types(&[("a", TYPE_INT)]), 64, "Cookie")
-            .unwrap_err();
-        assert!(detail(response).contains("Cookie 'session': Parameter too long"));
+        let cookies = values(&[("a", "1"), ("session", &long)]);
+        for type_hint in [TYPE_STRING, TYPE_INT] {
+            let hints = types(&[("a", TYPE_INT), ("session", type_hint)]);
+            let response = validate_and_cache_source(&cookies, &hints, 64, "Cookie").unwrap_err();
+            assert_eq!(
+                detail(response),
+                r#"{"detail":"Cookie 'session': Parameter too long: 65 bytes (max 64 bytes)"}"#
+            );
+        }
+    }
+
+    #[test]
+    fn source_does_not_check_a_value_that_the_route_does_not_declare() {
+        let long = "a".repeat(65);
+        let cookies = values(&[("a", "1"), ("big", &long)]);
+        let hints = types(&[("a", TYPE_INT)]);
+        let coerced = validate_and_cache_source(&cookies, &hints, 64, "Cookie").unwrap();
+        assert!(matches!(coerced[..], [("a", CoercedValue::Int(1))]));
+        assert!(validate_and_cache_source(&cookies, &types(&[]), 64, "Cookie").is_ok());
+    }
+
+    #[test]
+    fn path_and_query_reject_a_long_undeclared_value() {
+        let long = "a".repeat(65);
+        let none = types(&[]);
+        let path = path_values(&[("slug", &long)]);
+        let response = validate_and_cache_typed_params(
+            Some(&path),
+            None,
+            &mut QuerySentLens::new("", 64),
+            &none,
+            &none,
+            64,
+        )
+        .unwrap_err();
+        assert!(detail(response).contains("Path parameter 'slug': Parameter too long"));
+        let text = format!("other={long}");
+        let query = crate::router::parse_query_string(&text);
+        let response = validate_and_cache_typed_params(
+            None,
+            Some(&query),
+            &mut QuerySentLens::new(&text, 64),
+            &none,
+            &none,
+            64,
+        )
+        .unwrap_err();
+        assert!(detail(response).contains("Query parameter 'other': Parameter too long"));
     }
 
     #[test]
@@ -805,6 +1021,23 @@ mod tests {
         );
         assert!(
             coerce_declared_value("other", "1", &hints, 64, "Header")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn declared_value_checks_the_length_of_each_declared_name() {
+        let long = "a".repeat(65);
+        let hints = types(&[("x-name", TYPE_STRING), ("x-count", TYPE_INT)]);
+        for name in ["x-name", "x-count"] {
+            assert_eq!(
+                coerce_declared_value(name, &long, &hints, 64, "Header").unwrap_err(),
+                format!("Header '{name}': Parameter too long: 65 bytes (max 64 bytes)")
+            );
+        }
+        assert!(
+            coerce_declared_value("other", &long, &hints, 64, "Header")
                 .unwrap()
                 .is_none()
         );
@@ -902,18 +1135,11 @@ mod tests {
     }
 
     #[test]
-    fn source_accepts_a_value_of_max_length_in_both_loop_orders() {
+    fn source_accepts_a_declared_value_of_max_length() {
         let max = "a".repeat(64);
-        // More values than types.
         let cookies = values(&[("a", "1"), ("session", &max)]);
-        assert!(
-            validate_and_cache_source(&cookies, &types(&[("a", TYPE_INT)]), 64, "Cookie").is_ok()
-        );
-        // No more values than types.
-        let single = values(&[("session", &max)]);
-        assert!(
-            validate_and_cache_source(&single, &types(&[("a", TYPE_INT)]), 64, "Cookie").is_ok()
-        );
+        let hints = types(&[("a", TYPE_INT), ("session", TYPE_STRING)]);
+        assert!(validate_and_cache_source(&cookies, &hints, 64, "Cookie").is_ok());
     }
 
     #[test]
@@ -926,55 +1152,188 @@ mod tests {
         );
     }
 
-    fn request_with_headers(count: usize) -> HttpRequest {
-        (0..count)
-            .fold(actix_web::test::TestRequest::default(), |request, i| {
-                request.append_header((format!("x-h{i}"), "v"))
-            })
-            .to_http_request()
-    }
-
     #[test]
-    fn a_request_can_have_100_headers_and_not_101() {
-        let request = request_with_headers(100);
-        assert_eq!(extract_headers(&request, 1024).unwrap().len(), 100);
-        assert!(extract_cookie_header(&request, 1024).is_ok());
-
-        let request = request_with_headers(101);
-        for response in [
-            extract_headers(&request, 1024).unwrap_err(),
-            extract_cookie_header(&request, 1024).unwrap_err(),
+    fn a_valid_host_passes() {
+        for host in [
+            "example.com",
+            "example.com:8080",
+            "EXAMPLE.com:",
+            "localhost",
+            "127.0.0.1:8000",
+            "my_service:8000",
+            "xn--bcher-kva.example",
+            "a-b.c~d",
+            "%41bc",
+            "!$&'()*+;=",
+            "[::1]",
+            "[::1]:443",
+            "[2001:db8::7]:80",
+            "[::ffff:192.0.2.1]",
+            "[v1.fe:80::1]",
+            "1",
         ] {
-            assert_eq!(response.status(), 400);
-            let body = response.into_body().try_into_bytes().unwrap();
-            assert_eq!(&body[..], responses::ERROR_BODY_400_HEADERS);
+            assert!(is_valid_host(host.as_bytes()), "{host:?} must pass");
         }
     }
 
     #[test]
-    fn a_header_value_can_have_max_header_size_bytes_and_not_one_more() {
-        let max = format!("a={}", "b".repeat(14));
-        let request = actix_web::test::TestRequest::default()
-            .append_header(("cookie", max.as_str()))
-            .append_header(("x-tag", "c".repeat(16)))
-            .to_http_request();
-        assert_eq!(extract_headers(&request, 16).unwrap()["cookie"], max);
-        assert_eq!(
-            extract_cookie_header(&request, 16).unwrap().as_deref(),
-            Some(max.as_str())
-        );
+    fn an_invalid_host_fails() {
+        for host in [
+            "",
+            "user@example.com",
+            "example.com/path",
+            "example.com, other.example",
+            "example.com,other.example",
+            "example.com:80, other.example",
+            "example.com:8o",
+            "example.com:80:80",
+            "exa mple.com",
+            "example.com?x",
+            "example.com#x",
+            "exa\\mple.com",
+            "%4",
+            "%zz",
+            "[::1",
+            "::1",
+            "[::1]x",
+            "[::1]:8o",
+            "[]",
+            "[example.com]",
+            "[fe80::1%25eth0]",
+            "[v.x]",
+            "[v1.]",
+            ":80",
+            "\"example.com\"",
+            "<script>",
+        ] {
+            assert!(!is_valid_host(host.as_bytes()), "{host:?} must fail");
+        }
+    }
 
-        for over in [("cookie", format!("{max}c")), ("x-tag", "c".repeat(17))] {
-            let request = actix_web::test::TestRequest::default()
-                .append_header(over)
-                .to_http_request();
-            assert_eq!(extract_headers(&request, 16).unwrap_err().status(), 400);
-            assert_eq!(
-                extract_cookie_header(&request, 16).unwrap_err().status(),
-                400
+    /// RFC 3986 `uri-host [ ":" port ]` with the two stricter rules of
+    /// `is_valid_host`, written as a regular expression.
+    fn host_grammar() -> regex::bytes::Regex {
+        let unreserved = r"A-Za-z0-9\-._~";
+        let sub_delims = r"!$&'()*+;="; // without ","
+        let reg_name = format!(r"(?:[{unreserved}{sub_delims}]|%[0-9A-Fa-f]{{2}})+");
+        let ip_future = format!(r"[vV][0-9A-Fa-f]+\.[{unreserved}{sub_delims},:]+");
+        let ip_literal = format!(r"\[(?:[0-9A-Fa-f:.]+|{ip_future})\]");
+        regex::bytes::Regex::new(&format!(r"\A(?:{reg_name}|{ip_literal})(?::[0-9]*)?\z")).unwrap()
+    }
+
+    proptest! {
+        /// The validator agrees with the grammar. An IPv6 literal must also
+        /// parse as an IPv6 address, which the expression cannot say.
+        #[test]
+        fn is_valid_host_follows_the_grammar(
+            value in prop::collection::vec(
+                prop_oneof![
+                    6 => prop::sample::select(b"az09.-_~%:[]v@/,; !=\"#?\\\t".to_vec()),
+                    1 => any::<u8>(),
+                ],
+                0..24,
+            ),
+        ) {
+            let grammar = host_grammar().is_match(&value);
+            let ipv6_ok = match value.iter().position(|&byte| byte == b']') {
+                Some(end) if value.first() == Some(&b'[') && !matches!(value.get(1), Some(b'v' | b'V')) => {
+                    std::str::from_utf8(&value[1..end])
+                        .is_ok_and(|text| text.parse::<std::net::Ipv6Addr>().is_ok())
+                }
+                _ => true,
+            };
+            prop_assert_eq!(is_valid_host(&value), grammar && ipv6_ok, "{:?}", String::from_utf8_lossy(&value));
+        }
+
+        /// Each valid reg-name with a port passes.
+        #[test]
+        fn a_reg_name_with_a_port_passes(
+            name in "[A-Za-z0-9._~!$&'()*+;=-]{1,40}",
+            port in proptest::option::of(0u32..100_000),
+        ) {
+            let host = match port {
+                Some(port) => format!("{name}:{port}"),
+                None => name,
+            };
+            prop_assert!(is_valid_host(host.as_bytes()), "{:?}", host);
+        }
+    }
+
+    /// Whether the request with this target and `Host` passes the check.
+    fn target_passes(target: &str, host: Option<&str>) -> bool {
+        target_names_host(&target.parse::<Uri>().unwrap(), host.map(str::as_bytes))
+    }
+
+    #[test]
+    fn an_absolute_form_target_must_name_the_host_of_host() {
+        // No authority: the origin form and the asterisk form.
+        assert!(target_passes("/path", Some("a.example")));
+        assert!(target_passes("*", Some("a.example")));
+        for (target, host) in [
+            ("http://a.example/p", "a.example"),
+            ("http://A.Example/p", "a.EXAMPLE"),
+            ("http://a.example:80/p", "a.example"),
+            ("http://a.example/p", "a.example:80"),
+            ("http://a.example:/p", "a.example"),
+            ("http://a.example/p", "a.example:"),
+            ("https://a.example:443/p", "a.example"),
+            ("https://a.example/p", "a.example:443"),
+            ("http://a.example:8000/p", "a.example:8000"),
+            ("http://[::1]:8000/p", "[::1]:8000"),
+            ("http://[::1]/p", "[::1]:80"),
+        ] {
+            assert!(target_passes(target, Some(host)), "{target} {host}");
+        }
+        for (target, host) in [
+            ("http://b.example/p", "a.example"),
+            ("http://a.example:8000/p", "a.example"),
+            ("http://a.example/p", "a.example:8000"),
+            ("http://a.example:443/p", "a.example"),
+            ("https://a.example:80/p", "a.example"),
+            ("http://a.example:080/p", "a.example:80"),
+            ("http://user@a.example/p", "a.example"),
+            ("http://[::1]/p", "[::2]"),
+            ("http://a.example/p", "a.example.evil"),
+        ] {
+            assert!(!target_passes(target, Some(host)), "{target} {host}");
+        }
+        // HTTP/1.0 with no Host: nothing disagrees with a valid target.
+        assert!(target_passes("http://a.example/p", None));
+        assert!(!target_passes("http://user@a.example/p", None));
+    }
+
+    proptest! {
+        /// A target passes only when it names the host and port of `Host`:
+        /// the same host in any case, and the same port, where an empty port
+        /// and the default port of the scheme are no port. A target with
+        /// userinfo never passes.
+        #[test]
+        fn a_target_passes_only_with_the_host_and_port_of_host(
+            https in any::<bool>(),
+            userinfo in any::<bool>(),
+            target in (0usize..3, any::<bool>(), 0usize..6),
+            host in (0usize..3, any::<bool>(), 0usize..6),
+        ) {
+            const NAMES: [&str; 3] = ["a.example", "b.example", "[::1]"];
+            const PORTS: [Option<&str>; 6] =
+                [None, Some(""), Some("80"), Some("443"), Some("8000"), Some("080")];
+            let render = |(name, upper, port): (usize, bool, usize)| {
+                let name = if upper { NAMES[name].to_uppercase() } else { NAMES[name].to_owned() };
+                PORTS[port].map_or(name.clone(), |port| format!("{name}:{port}"))
+            };
+            let (scheme, default_port) = if https { ("https", "443") } else { ("http", "80") };
+            let port_of = |port: usize| PORTS[port].filter(|p| !p.is_empty() && *p != default_port);
+            let same = target.0 == host.0 && port_of(target.2) == port_of(host.2);
+            let user = if userinfo { "user@" } else { "" };
+            let uri: Uri = format!("{scheme}://{user}{}/p", render(target)).parse().unwrap();
+            prop_assert_eq!(
+                target_names_host(&uri, Some(render(host).as_bytes())),
+                same && !userinfo,
+                "{} {}", uri, render(host)
             );
         }
     }
+
     /// The JSON body of a response.
     fn json_body(response: HttpResponse) -> serde_json::Value {
         let bytes = response.into_body().try_into_bytes().unwrap();

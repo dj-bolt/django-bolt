@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 
 import pytest
 
@@ -109,14 +110,18 @@ def test_registered_route_still_wins_over_mounts(make_server_project):
 
 
 def test_django_mount_does_not_take_websocket_connections(make_server_project):
+    """Django serves HTTP only, so the server refuses the handshake with 404 and no 101."""
     project = _make_project(make_server_project)
 
-    with (
-        project.start() as server,
-        SimpleWebSocketClient(server.host, server.port, "/django/ws") as websocket,
-    ):
-        code, reason = websocket.receive_close()
+    with project.start() as server, socket.create_connection((server.host, server.port), timeout=5) as sock:
+        sock.sendall(
+            b"GET /django/ws HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n" % server.host.encode()
+        )
+        chunks = []
+        while chunk := sock.recv(65536):
+            chunks.append(chunk)
 
-    # Django serves HTTP only, so the path stays unmatched.
-    assert code == 1000
-    assert reason == "Not Found"
+    head = b"".join(chunks).partition(b"\r\n\r\n")[0].lower()
+    assert head.startswith(b"http/1.1 404 not found"), head
+    assert b"connection: close" in head

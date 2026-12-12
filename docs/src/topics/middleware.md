@@ -200,7 +200,8 @@ These responses do not go through the middleware:
 - a 429 from a rate limit. The rate limit stops a flood of requests before Python runs.
 - a 422 or a 400 from request validation, and a 413 for a large body,
 - the 308 redirect to the other slash form, and the automatic `OPTIONS` response,
-- the 204 of global CORS to a preflight for a path with no route.
+- the 204 of global CORS to a preflight for a path with no route,
+- the 204 to `OPTIONS *`, and the 501 for a method that Bolt cannot route.
 
 An API with no Python middleware and no Django middleware answers a 404, 405, 401 and 403 in Rust, with no middleware call.
 When the API has middleware, each 404 takes the GIL. Thus a scanner that sends many requests to unknown paths costs Python time.

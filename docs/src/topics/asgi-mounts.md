@@ -174,7 +174,7 @@ For an HTTP request, the scope has these values:
 | `path` | The path after the prefix, percent-decoded. `/status` gives `/`. |
 | `raw_path` | The request path as received, with the prefix and the `%XX` escapes |
 | `query_string` | The query string as bytes, without `?` |
-| `headers` | The request headers as a list of byte pairs |
+| `headers` | The request headers as a list of byte pairs, with each name as the client sent it. Django's `ASGIRequest` drops a name with `_` |
 
 `mount_django()` puts the prefix back in `path` before Django reads the scope.
 With `FORCE_SCRIPT_NAME`, `root_path` starts with the script name, and `reverse()` in the app gives the URLs of the project under the script name.
@@ -214,6 +214,7 @@ The handshake follows the app:
 - An exception before the accept gives `500`.
 
 `mount_django()` with Django's own ASGI app gets no WebSocket connections, because that app serves only HTTP.
+A handshake that no Bolt route and no mount takes gets `404`, and the server closes the connection.
 `mount_django()` with a custom app, for example a Channels `ProtocolTypeRouter`, gets them.
 Bolt does not run `auth` or guards for a mounted app. Check the user in the app.
 
@@ -222,12 +223,15 @@ Bolt does not run `auth` or guards for a mounted app. Check the user in the app.
 Bolt sends a request to a mount only when no Bolt route matches the path.
 Thus a mount cannot hide a Bolt route.
 A path of a Bolt route with another method gets `405` from Bolt. Thus in the first example, `POST /legacy/health` does not go to Django.
+A method that Bolt cannot route, for example `PROPFIND`, goes to the mount, also on the path of a Bolt route.
+`CONNECT` does not go to a mount: it gets `501`.
 
 For a request to a mount:
 
 - The global CORS settings and compression apply.
 - The `auth`, guards, `@rate_limit`, `@cors` and the middleware of a Bolt route do not run.
 - `BOLT_MAX_UPLOAD_SIZE` applies to the body. A larger body gets `413`.
+- `BOLT_MAX_HEADER_SIZE` applies when you set it. A longer header value gets `431`.
 - The app must send its response headers within `BOLT_ASGI_MOUNT_TIMEOUT` seconds. The default is 30. After that, the client gets `504`. The body can then take any time.
 - When the client leaves, the app gets `http.disconnect` from `receive()`. A later `send()` does nothing.
 

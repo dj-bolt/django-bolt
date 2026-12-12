@@ -901,13 +901,15 @@ def attempt_ws_upgrade(
 
     Unlike `SimpleWebSocketClient`, this captures the full response (including
     the error body) so a *rejected* upgrade can be inspected rather than
-    asserting a 101 handshake.
+    asserting a 101 handshake. A `Host` in *headers* takes the place of the
+    address of the server.
     """
     key = base64.b64encode(secrets.token_bytes(16)).decode()
+    has_host = any(name.lower() == "host" for name in headers or {})
     request = "\r\n".join(
         [
             f"GET {path} HTTP/1.1",
-            f"Host: {host}:{port}",
+            *([] if has_host else [f"Host: {host}:{port}"]),
             "Upgrade: websocket",
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {key}",
@@ -1030,10 +1032,11 @@ class SimpleWebSocketClient:
             chunks.extend(chunk)
         return bytes(chunks)
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
-        sock = self._require_socket()
+    @staticmethod
+    def encode_frame(opcode: int, payload: bytes, *, fin: bool = True, rsv: int = 0) -> bytes:
+        """One masked frame. ``fin=False`` makes a fragment, ``rsv`` sets the reserved bits."""
         frame = bytearray()
-        frame.append(0x80 | opcode)
+        frame.append((0x80 if fin else 0) | (rsv << 4) | opcode)
 
         payload_length = len(payload)
         mask = secrets.token_bytes(4)
@@ -1048,7 +1051,11 @@ class SimpleWebSocketClient:
 
         frame.extend(mask)
         frame.extend(payload[index] ^ mask[index % 4] for index in range(payload_length))
-        sock.sendall(frame)
+        return bytes(frame)
+
+    def _send_frame(self, opcode: int, payload: bytes, *, fin: bool = True, rsv: int = 0) -> None:
+        """Send one masked frame. ``fin=False`` sends a fragment, ``rsv`` sets the reserved bits."""
+        self._require_socket().sendall(self.encode_frame(opcode, payload, fin=fin, rsv=rsv))
 
     def _receive_frame(self) -> tuple[int, bytes]:
         header = self._recv_exact(2)

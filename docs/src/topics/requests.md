@@ -299,10 +299,20 @@ curl localhost:8000/articles/export -H "X-Api-Key: secret" -H "X-Page-Size: abc"
 
 To read all the headers, use `request.headers`. It is a `dict` with lower-case names.
 
+`request.META` has each header as `HTTP_` and the name in upper case, with `_` for each `-`.
+`META` has no header with `_` in its name, as in Django's `runserver`, gunicorn and nginx.
+Otherwise `X_Forwarded_For` from a client could replace the `X-Forwarded-For` of a proxy.
+`request.headers` keeps such a header under its own name, so it cannot replace another header.
+
 A header that the request sends more than once gives its last line. Bolt does not split a value at a comma.
 Thus a sequence type, such as `list[str]`, gives a list of one item for a header, a cookie or a path parameter.
 The OpenAPI schema of such a parameter has `maxItems: 1`.
 A default of two or more items raises `TypeError` when the route registers. This rule also applies to a sequence field of a header or cookie model.
+
+`DJANGO_BOLT_MAX_PARAM_LENGTH` (8192 bytes by default) applies to each header that the handler declares, also in a header model.
+A longer value gets `422`. For a repeated header, the limit applies to the last line.
+The limit does not apply to another header, also when the handler reads it from `request.headers`.
+[`BOLT_MAX_HEADER_SIZE`](../ref/settings.md#bolt_max_header_size) and the limits of the server guard those headers.
 
 ## Read cookies
 
@@ -318,6 +328,9 @@ async def preferences(theme: Annotated[str, Cookie()] = "light") -> dict:
 ```
 
 To read all the cookies, use `request.cookies`.
+
+`DJANGO_BOLT_MAX_PARAM_LENGTH` applies to each cookie that the handler declares. A longer value gets `422`.
+Another cookie in the same `Cookie` header gets no check.
 
 ## Read form data
 
@@ -524,6 +537,20 @@ See [Authentication](authentication.md).
 
 `request.build_absolute_uri(location=None)`, `request.scheme` and `request.is_secure()` work as in Django.
 `build_absolute_uri()` checks the host against `ALLOWED_HOSTS`. A host that is not allowed gets a 400 response.
+
+Bolt checks the syntax of the `Host` header before each request, also on a route that does not read it.
+The value must be a host name, an IPv4 address or an IPv6 address in brackets, with an optional port.
+An invalid value gets `400` with `{"detail": "Invalid Host header"}` (RFC 9112, section 3.2).
+Examples are `user@example.com`, `example.com/path`, `a, b` and an empty value.
+A host name with `_`, such as `my_service`, passes. `ALLOWED_HOSTS` still applies to it.
+
+A request target can have a host of its own, as in `GET http://example.com/path HTTP/1.1` (RFC 9112, section 3.2.2).
+Bolt routes by the path of such a target. Django and `build_absolute_uri()` read the `Host` header.
+Thus the target must name the host and port of `Host`, or the request gets `400` with `{"detail": "Invalid request target"}`.
+Case does not matter. An empty port and the default port of the scheme (80 for `http`, 443 for `https`) are the same as no port.
+The ports are compared as text, so `080` is not `80`.
+A target with a user name, such as `http://user@example.com/`, gets the same `400`.
+An HTTP/1.0 request with such a target and no `Host` passes.
 
 Bolt does not end TLS, so the scheme is `"https"` only when a trusted proxy says so.
 Set the proxies in [`BOLT_TRUSTED_PROXIES`](../ref/settings.md). Django's `SECURE_PROXY_SSL_HEADER` also applies.
