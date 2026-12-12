@@ -1,5 +1,7 @@
 """Tests for the favicon in generated OpenAPI docs."""
 
+from unittest.mock import patch
+
 import pytest
 from django.test import override_settings
 
@@ -51,6 +53,18 @@ def test_docs_resolve_static_favicon_name():
         html = _render(SwaggerRenderPlugin())
 
     assert '<link rel="icon" type="image/png" href="/assets/branding/favicon.png">' in html
+
+
+@override_settings(OPENAPI_FAVICON="branding/favicon.svg")
+def test_storage_favicon_url_is_refreshed_on_each_render():
+    plugin = SwaggerRenderPlugin()
+    first = "https://cdn.example.com/favicon.svg?signature=first"
+    second = "https://cdn.example.com/favicon.svg?signature=second"
+
+    with patch("django_bolt.openapi.plugins.staticfiles_storage") as storage:
+        storage.url.side_effect = [first, second]
+        assert f'href="{first}"' in _render(plugin)
+        assert f'href="{second}"' in _render(plugin)
 
 
 def test_docs_route_uses_favicon_setting():

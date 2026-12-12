@@ -417,7 +417,7 @@ Bolt uses these rules:
 
 - A value that starts with `http://`, `https://`, or `//` is a URL. Bolt uses it unchanged.
 - A value that starts with `/` is a root-relative URL. Bolt uses it unchanged.
-- Any other string is a static file name. Bolt calls `staticfiles_storage.url()` with that name.
+- Any other string is a static file name. Bolt calls `staticfiles_storage.url()` on each page render so storage backends can refresh expiring URLs.
 - A missing or empty value uses the django-bolt favicon.
 - A value that is not a string raises `TypeError`.
 

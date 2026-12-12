@@ -101,21 +101,17 @@ class OpenAPIRenderPlugin(ABC):
         self.paths = ["/" + item.strip("/") for item in paths]
         self.media_type = media_type
         self._favicon_override = favicon
-        self._favicon: str | None = None
         self.style = style
 
     @property
     def favicon(self) -> str:
-        """Return the icon link, resolved on first use."""
-        if self._favicon is None:
-            self._favicon = _resolve_favicon_html(self._favicon_override)
-        return self._favicon
+        """Resolve the icon on each render because storage URLs can expire."""
+        return _resolve_favicon_html(self._favicon_override)
 
     @favicon.setter
     def favicon(self, value: str | None) -> None:
-        """Set an explicit icon link and clear the cached value."""
+        """Set an explicit icon link or use the project setting with None."""
         self._favicon_override = value
-        self._favicon = None
 
     @staticmethod
     def render_json(openapi_schema: dict[str, Any]) -> str:
