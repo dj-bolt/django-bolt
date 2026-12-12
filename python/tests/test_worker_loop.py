@@ -16,7 +16,7 @@ import sys
 import pytest
 
 from django_bolt import BoltAPI
-from django_bolt._worker_loop import _with_running_loop
+from django_bolt._worker_loop import _with_running_loop, worker_sync_dispatch
 from django_bolt.testing import TestClient
 
 
@@ -198,3 +198,23 @@ def test_a_callback_that_raises_system_exit_goes_to_the_exception_handler_of_the
         {"message": "Exception in WorkerLoop callback", "exception": "SystemExit(3)", "is_the_handle": True}
     ]
     assert next_response.status_code == 200, next_response.text
+
+
+def test_sync_dispatch_restores_the_outer_loop_on_an_error():
+    outer = asyncio.new_event_loop()
+    inner = asyncio.new_event_loop()
+
+    def dispatch(request):
+        assert asyncio.get_running_loop() is inner
+        raise ValueError(request)
+
+    async def run():
+        with pytest.raises(ValueError, match="test"):
+            worker_sync_dispatch(dispatch, "test", inner)
+        assert asyncio.get_running_loop() is outer
+
+    try:
+        outer.run_until_complete(run())
+    finally:
+        inner.close()
+        outer.close()

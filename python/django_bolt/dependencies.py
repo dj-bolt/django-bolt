@@ -157,7 +157,7 @@ def dependency_needs_event_loop(
 
 
 def shared_dependencies(
-    entries: list[tuple[DependsMarker, dict[str, Any]]],
+    entries: tuple[tuple[DependsMarker, dict[str, Any]], ...],
 ) -> tuple[tuple[DependsMarker, dict[str, Any]], ...]:
     """The cached dependencies that two or more of ``entries`` need.
 
@@ -292,6 +292,8 @@ async def resolve_dependency(
             value = await dep_fn(request)
         else:
             value = dep_fn(request)
+    elif not dep_meta["_dep_arg_plan"]:
+        value = await dep_fn() if dep_meta["_is_async_dep"] else dep_fn()
     else:
         nested_values = None
         if dep_meta["_dep_nested"]:
@@ -349,6 +351,8 @@ def resolve_dependency_sync(
 
     if dep_meta["_is_request_only_dep"]:
         value = dep_fn(request)
+    elif not dep_meta["_dep_arg_plan"]:
+        value = dep_fn()
     else:
         nested_values = None
         if dep_meta["_dep_nested_sync"]:

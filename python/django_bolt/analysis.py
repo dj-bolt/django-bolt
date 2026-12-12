@@ -12,6 +12,7 @@ with ORM usage in a thread pool).
 from __future__ import annotations
 
 import ast
+import dis
 import inspect
 import sys
 import textwrap
@@ -29,6 +30,26 @@ __all__ = [
     "annotation_globals",
     "resolve_introspection_target",
 ]
+
+
+# Opcodes that let an `async def` genuinely suspend. `await` emits
+# GET_AWAITABLE, but `async for` and async comprehensions emit only
+# GET_AITER/GET_ANEXT (+ END_ASYNC_FOR) — no GET_AWAITABLE — so
+# trivially-async detection must treat those as suspension points too.
+_ASYNC_SUSPEND_OPNAMES = frozenset({"GET_AWAITABLE", "GET_AITER", "GET_ANEXT", "END_ASYNC_FOR"})
+
+
+def _never_suspends(fn: Callable) -> bool:
+    """Return whether one ``send(None)`` runs a coroutine of ``fn`` to its end.
+
+    Only an ``async def`` with no opcode that can suspend does that. A sync
+    function can return a coroutine that suspends, for example a wrapper that
+    ``inspect.markcoroutinefunction`` marks. A ``sync_to_async`` wrapper has no code.
+    """
+    code = getattr(fn, "__code__", None)
+    if code is None or not code.co_flags & inspect.CO_COROUTINE:
+        return False
+    return not any(i.opname in _ASYNC_SUSPEND_OPNAMES for i in dis.get_instructions(code))
 
 
 def resolve_introspection_target(fn: Any) -> Any:

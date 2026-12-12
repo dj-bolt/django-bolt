@@ -27,6 +27,7 @@ import contextvars
 import functools
 import inspect
 import selectors
+from asyncio.events import _get_running_loop, _set_running_loop
 
 from .concurrency import _get_default_executor
 
@@ -230,13 +231,13 @@ def make_worker_loop(scheduler):
     return WorkerLoop(scheduler)
 
 
-def _with_running_loop(loop, callback, *args):
-    previous = asyncio.events._get_running_loop()
-    asyncio.events._set_running_loop(loop)
+def _with_running_loop(loop, callback):
+    previous = _get_running_loop()
+    _set_running_loop(loop)
     try:
-        return callback(*args)
+        return callback()
     finally:
-        asyncio.events._set_running_loop(previous)
+        _set_running_loop(previous)
 
 
 def _worker_dispatch_start(dispatch, request, loop, resolver, task_sink=None):
@@ -278,7 +279,13 @@ def worker_dispatch_start_cancellable(dispatch, request, loop, resolver, task_si
 
 def worker_sync_dispatch(dispatch, request, loop):
     """Run a trivially-async sync fast path with WorkerLoop APIs available."""
-    return _with_running_loop(loop, dispatch, request)
+    # Keep this common call positional. A variadic helper allocates an argument tuple per request.
+    previous = _get_running_loop()
+    _set_running_loop(loop)
+    try:
+        return dispatch(request)
+    finally:
+        _set_running_loop(previous)
 
 
 def _resolve_task(task, resolver):
