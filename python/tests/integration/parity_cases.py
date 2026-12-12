@@ -80,7 +80,32 @@ CASES = [
         method="GET",
         path="/headers",
         headers={"X-Big": "y" * 300},
-        status=400,
+        status=431,
+    ),
+    ParityCase(
+        id="max-header-size-applies-to-a-route-that-reads-no-header",
+        settings={"BOLT_MAX_HEADER_SIZE": 200},
+        method="GET",
+        path="/plain",
+        headers={"X-Big": "y" * 300},
+        status=431,
+    ),
+    ParityCase(
+        # Bolt has no header size limit of its own by default.
+        id="a-9-kb-header-passes-by-default",
+        settings={},
+        method="GET",
+        path="/plain",
+        headers={"X-Big": "y" * 9000},
+    ),
+    ParityCase(
+        # actix-http refuses a head of more than 96 headers. TestClient does too.
+        id="more-than-96-headers-get-431",
+        settings={},
+        method="GET",
+        path="/plain",
+        headers={f"X-{index}": "1" for index in range(96)},
+        status=431,
     ),
     ParityCase(
         id="cors-preflight-server-defaults",

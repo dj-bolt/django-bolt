@@ -63,34 +63,44 @@ pub fn validate_and_cache_typed_params<'t>(
     Ok((path_coerced, query_coerced))
 }
 
-/// Validate the values of one request source and pre-coerce its typed values.
+/// Validate the declared header or cookie values and pre-coerce the typed ones.
 ///
-/// `label` names the source in the 422 detail, for example "Header".
-/// The length limit applies to all values, including strings. `types` holds
-/// the non-string type hints, keyed by the name in `values`. The result holds
-/// only the coerced values. An empty result does not allocate.
-///
-/// The loop walks the smaller side: a request has many headers but a route
-/// types few of them, while path and query maps are usually small.
+/// `label` names the source in the 422 detail, for example "Header". `types`
+/// holds the type hint of each name that the route declares, also a string
+/// type hint. The length limit applies only to these values: a header or a
+/// cookie that the route does not declare does not reach a parameter. The
+/// loop does one lookup for each declared name. The result holds only the
+/// coerced values. An empty result does not allocate.
 ///
 /// The names in the result borrow from `types`, the route metadata, not from
 /// `values`. The caller can thus move the request map while it holds the result.
-///
-/// `values` can own its strings (headers, cookies) or borrow them (query).
-pub fn validate_and_cache_source<'t, K, V>(
-    values: &AHashMap<K, V>,
+pub fn validate_and_cache_source<'t>(
+    values: &AHashMap<String, String>,
     types: &'t TypeHints,
     max_length: usize,
     label: &str,
-) -> Result<CoercedValues<'t>, HttpResponse>
-where
-    K: Borrow<str> + Eq + Hash,
-    V: AsRef<str>,
-{
-    validate_source(values, types, max_length, label, None)
+) -> Result<CoercedValues<'t>, HttpResponse> {
+    let mut coerced_values = CoercedValues::new();
+    for (name, &type_hint) in types {
+        if let Some(value) = values.get(name.as_str()) {
+            // A header or cookie value is never longer than the bytes that the client sent.
+            if value.len() > max_length {
+                return Err(too_long(label, name, value.len(), max_length));
+            }
+            coerce_into(&mut coerced_values, name, value, type_hint, label)?;
+        }
+    }
+    Ok(coerced_values)
 }
 
-/// `validate_and_cache_source`, with the raw query string when `values` holds its params.
+/// Validate the values of one path or query source and pre-coerce its typed values.
+///
+/// The length limit applies to all values, including strings and keys that
+/// the route does not declare. `types` holds the non-string type hints, keyed
+/// by the name in `values`. The result holds only the coerced values.
+///
+/// The loop walks the smaller side: path and query maps are usually small.
+/// `query` holds the raw query string when `values` holds its params.
 fn validate_source<'t, K, V>(
     values: &AHashMap<K, V>,
     types: &'t TypeHints,
@@ -589,60 +599,36 @@ fn is_ip_literal(literal: &[u8]) -> bool {
     std::str::from_utf8(literal).is_ok_and(|text| text.parse::<std::net::Ipv6Addr>().is_ok())
 }
 
-/// Extract headers from request with validation
+/// Extract headers from request
 /// OPTIMIZATION: HeaderName::as_str() already returns lowercase (http crate canonical form)
 /// so we skip the redundant to_ascii_lowercase() call (~50ns saved per header)
 /// OPTIMIZATION: #[inline] on hot path - called on every request
 #[inline]
-pub fn extract_headers(
-    req: &HttpRequest,
-    max_header_size: usize,
-) -> Result<AHashMap<String, String>, HttpResponse> {
-    const MAX_HEADERS: usize = 100;
+pub fn extract_headers(req: &HttpRequest) -> AHashMap<String, String> {
     let mut headers: AHashMap<String, String> = AHashMap::with_capacity(16);
-    let mut header_count = 0;
-
     for (name, value) in req.headers().iter() {
-        header_count += 1;
-        if header_count > MAX_HEADERS {
-            return Err(responses::error_400_too_many_headers());
-        }
         if let Some(v) = header_str(value) {
-            if v.len() > max_header_size {
-                return Err(responses::error_400_header_too_large(max_header_size));
-            }
             // HeaderName::as_str() returns lowercase already (http crate stores canonically)
             insert_header_line(&mut headers, name.as_str(), v);
         }
     }
-    Ok(headers)
+    headers
 }
 
-/// Validate every header but copy only repeated Cookie lines.
-pub fn extract_cookie_header(
-    req: &HttpRequest,
-    max_header_size: usize,
-) -> Result<Option<Cow<'_, str>>, HttpResponse> {
+/// The value of the Cookie header. Repeated Cookie lines are joined with `; `.
+pub fn extract_cookie_header(req: &HttpRequest) -> Option<Cow<'_, str>> {
     let mut cookie: Option<Cow<'_, str>> = None;
-    for (index, (name, value)) in req.headers().iter().enumerate() {
-        if index >= 100 {
-            return Err(responses::error_400_too_many_headers());
-        }
+    for value in req.headers().get_all(actix_web::http::header::COOKIE) {
         if let Some(value) = header_str(value) {
-            if value.len() > max_header_size {
-                return Err(responses::error_400_header_too_large(max_header_size));
-            }
-            if name == actix_web::http::header::COOKIE {
-                if let Some(joined) = cookie.as_mut() {
-                    joined.to_mut().push_str("; ");
-                    joined.to_mut().push_str(value);
-                } else {
-                    cookie = Some(Cow::Borrowed(value));
-                }
+            if let Some(joined) = cookie.as_mut() {
+                joined.to_mut().push_str("; ");
+                joined.to_mut().push_str(value);
+            } else {
+                cookie = Some(Cow::Borrowed(value));
             }
         }
     }
-    Ok(cookie)
+    cookie
 }
 
 /// Add one header line to `headers`. `name` must be lowercase.
@@ -899,21 +885,29 @@ mod tests {
             .append_header(("x-tag", "first"))
             .append_header(("x-tag", "last"))
             .to_http_request();
-        let headers = extract_headers(&request, 1024).unwrap();
+        let headers = extract_headers(&request);
         assert_eq!(headers["cookie"], "a=1; b=2; c=3");
+        assert_eq!(
+            extract_cookie_header(&request).as_deref(),
+            Some("a=1; b=2; c=3")
+        );
         // Only `Cookie` lines join. Another repeated header keeps its last line.
         assert_eq!(headers["x-tag"], "last");
     }
 
     #[test]
     fn source_coerces_only_typed_values() {
-        // Fewer types than values: the loop walks the types.
         let headers = values(&[
             ("x-count", "5"),
             ("x-debug", "yes"),
+            ("x-name", "bolt"),
             ("accept", "text/html"),
         ]);
-        let hints = types(&[("x-count", TYPE_INT), ("x-debug", TYPE_BOOL)]);
+        let hints = types(&[
+            ("x-count", TYPE_INT),
+            ("x-debug", TYPE_BOOL),
+            ("x-name", TYPE_STRING),
+        ]);
         let mut coerced = validate_and_cache_source(&headers, &hints, 64, "Header").unwrap();
         coerced.sort_by_key(|(name, _)| *name);
         assert_eq!(coerced.len(), 2);
@@ -922,14 +916,20 @@ mod tests {
     }
 
     #[test]
-    fn source_walks_values_when_types_are_more() {
-        let query = values(&[("page", "2")]);
+    fn path_and_query_walk_the_values_when_the_types_are_more() {
+        let query = crate::router::parse_query_string("page=2");
+        let none = types(&[]);
         let hints = types(&[("page", TYPE_INT), ("limit", TYPE_INT), ("q", TYPE_STRING)]);
-        let coerced = validate_and_cache_source(&query, &hints, 64, "Query parameter").unwrap();
+        let (_, coerced) = validate_and_cache_typed_params(
+            None,
+            Some(&query),
+            &mut QuerySentLens::new("page=2", 64),
+            &none,
+            &hints,
+            64,
+        )
+        .unwrap();
         assert!(matches!(coerced[..], [("page", CoercedValue::Int(2))]));
-        let bad = values(&[("limit", "x")]);
-        let response = validate_and_cache_source(&bad, &hints, 64, "Query parameter").unwrap_err();
-        assert!(detail(response).contains("Query parameter 'limit'"));
     }
 
     #[test]
@@ -952,19 +952,56 @@ mod tests {
     }
 
     #[test]
-    fn source_rejects_long_untyped_value_in_both_loop_orders() {
+    fn source_rejects_a_long_declared_value_of_each_type() {
         let long = "a".repeat(65);
-        // More values than types: the length loop runs on its own.
-        let cookies = values(&[("a", "1"), ("b", "2"), ("session", &long)]);
-        let response =
-            validate_and_cache_source(&cookies, &types(&[("a", TYPE_INT)]), 64, "Cookie")
-                .unwrap_err();
-        assert!(detail(response).contains("Cookie 'session': Parameter too long"));
-        // No more values than types: the length check runs in the value loop.
-        let single = values(&[("session", &long)]);
-        let response = validate_and_cache_source(&single, &types(&[("a", TYPE_INT)]), 64, "Cookie")
-            .unwrap_err();
-        assert!(detail(response).contains("Cookie 'session': Parameter too long"));
+        let cookies = values(&[("a", "1"), ("session", &long)]);
+        for type_hint in [TYPE_STRING, TYPE_INT] {
+            let hints = types(&[("a", TYPE_INT), ("session", type_hint)]);
+            let response = validate_and_cache_source(&cookies, &hints, 64, "Cookie").unwrap_err();
+            assert_eq!(
+                detail(response),
+                r#"{"detail":"Cookie 'session': Parameter too long: 65 bytes (max 64 bytes)"}"#
+            );
+        }
+    }
+
+    #[test]
+    fn source_does_not_check_a_value_that_the_route_does_not_declare() {
+        let long = "a".repeat(65);
+        let cookies = values(&[("a", "1"), ("big", &long)]);
+        let hints = types(&[("a", TYPE_INT)]);
+        let coerced = validate_and_cache_source(&cookies, &hints, 64, "Cookie").unwrap();
+        assert!(matches!(coerced[..], [("a", CoercedValue::Int(1))]));
+        assert!(validate_and_cache_source(&cookies, &types(&[]), 64, "Cookie").is_ok());
+    }
+
+    #[test]
+    fn path_and_query_reject_a_long_undeclared_value() {
+        let long = "a".repeat(65);
+        let none = types(&[]);
+        let path = path_values(&[("slug", &long)]);
+        let response = validate_and_cache_typed_params(
+            Some(&path),
+            None,
+            &mut QuerySentLens::new("", 64),
+            &none,
+            &none,
+            64,
+        )
+        .unwrap_err();
+        assert!(detail(response).contains("Path parameter 'slug': Parameter too long"));
+        let text = format!("other={long}");
+        let query = crate::router::parse_query_string(&text);
+        let response = validate_and_cache_typed_params(
+            None,
+            Some(&query),
+            &mut QuerySentLens::new(&text, 64),
+            &none,
+            &none,
+            64,
+        )
+        .unwrap_err();
+        assert!(detail(response).contains("Query parameter 'other': Parameter too long"));
     }
 
     #[test]
@@ -1074,18 +1111,11 @@ mod tests {
     }
 
     #[test]
-    fn source_accepts_a_value_of_max_length_in_both_loop_orders() {
+    fn source_accepts_a_declared_value_of_max_length() {
         let max = "a".repeat(64);
-        // More values than types.
         let cookies = values(&[("a", "1"), ("session", &max)]);
-        assert!(
-            validate_and_cache_source(&cookies, &types(&[("a", TYPE_INT)]), 64, "Cookie").is_ok()
-        );
-        // No more values than types.
-        let single = values(&[("session", &max)]);
-        assert!(
-            validate_and_cache_source(&single, &types(&[("a", TYPE_INT)]), 64, "Cookie").is_ok()
-        );
+        let hints = types(&[("a", TYPE_INT), ("session", TYPE_STRING)]);
+        assert!(validate_and_cache_source(&cookies, &hints, 64, "Cookie").is_ok());
     }
 
     #[test]
@@ -1280,55 +1310,6 @@ mod tests {
         }
     }
 
-    fn request_with_headers(count: usize) -> HttpRequest {
-        (0..count)
-            .fold(actix_web::test::TestRequest::default(), |request, i| {
-                request.append_header((format!("x-h{i}"), "v"))
-            })
-            .to_http_request()
-    }
-
-    #[test]
-    fn a_request_can_have_100_headers_and_not_101() {
-        let request = request_with_headers(100);
-        assert_eq!(extract_headers(&request, 1024).unwrap().len(), 100);
-        assert!(extract_cookie_header(&request, 1024).is_ok());
-
-        let request = request_with_headers(101);
-        for response in [
-            extract_headers(&request, 1024).unwrap_err(),
-            extract_cookie_header(&request, 1024).unwrap_err(),
-        ] {
-            assert_eq!(response.status(), 400);
-            let body = response.into_body().try_into_bytes().unwrap();
-            assert_eq!(&body[..], responses::ERROR_BODY_400_HEADERS);
-        }
-    }
-
-    #[test]
-    fn a_header_value_can_have_max_header_size_bytes_and_not_one_more() {
-        let max = format!("a={}", "b".repeat(14));
-        let request = actix_web::test::TestRequest::default()
-            .append_header(("cookie", max.as_str()))
-            .append_header(("x-tag", "c".repeat(16)))
-            .to_http_request();
-        assert_eq!(extract_headers(&request, 16).unwrap()["cookie"], max);
-        assert_eq!(
-            extract_cookie_header(&request, 16).unwrap().as_deref(),
-            Some(max.as_str())
-        );
-
-        for over in [("cookie", format!("{max}c")), ("x-tag", "c".repeat(17))] {
-            let request = actix_web::test::TestRequest::default()
-                .append_header(over)
-                .to_http_request();
-            assert_eq!(extract_headers(&request, 16).unwrap_err().status(), 400);
-            assert_eq!(
-                extract_cookie_header(&request, 16).unwrap_err().status(),
-                400
-            );
-        }
-    }
     /// The JSON body of a response.
     fn json_body(response: HttpResponse) -> serde_json::Value {
         let bytes = response.into_body().try_into_bytes().unwrap();

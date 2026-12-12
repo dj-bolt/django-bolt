@@ -557,12 +557,38 @@ pub fn register_test_middleware_metadata(
     Ok(())
 }
 
+/// The most headers that actix-http reads in a request head.
+const SERVER_MAX_HEADERS: usize = 96;
+/// The most bytes that actix-http reads of a request head: 128 KiB.
+const SERVER_MAX_HEAD: usize = 131_072;
+
+/// Whether actix-http refuses this request head with 431 and no body.
+///
+/// `TestRequest` skips the parser of actix-http, so its limits must apply
+/// here. The size is the size of the HTTP/1.1 head: the request line, each
+/// header line and the empty line. actix-http checks the size of its read
+/// buffer, so a real server can accept a head some bytes over 128 KiB.
+fn exceeds_server_head_limits(
+    method: &str,
+    target_len: usize,
+    headers: &[(String, String)],
+) -> bool {
+    let request_line = method.len() + 1 + target_len + " HTTP/1.1\r\n".len();
+    let header_lines: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + ": ".len() + value.len() + "\r\n".len())
+        .sum();
+    headers.len() > SERVER_MAX_HEADERS
+        || request_line + header_lines + "\r\n".len() > SERVER_MAX_HEAD
+}
+
 /// Run one test request through the request pipeline of `runbolt`.
 ///
 /// The request goes to the test worker of the calling thread (see
 /// `test_workers`). There, an Actix test service with the production
 /// middleware runs it:
-/// - NormalizePath middleware
+/// - the limits of the actix-http parser (`exceeds_server_head_limits`)
+/// - MergeSlashes middleware (header size limit, Host, request target)
 /// - CorsMiddleware
 /// - CompressionMiddleware
 /// - handle_request handler
@@ -583,6 +609,15 @@ pub fn test_request(
     body: Vec<u8>,
     query_string: Option<String>,
 ) -> PyResult<(u16, Vec<(String, Vec<u8>)>, Vec<u8>)> {
+    let target_len = path.len() + query_string.as_ref().map_or(0, |query| query.len() + 1);
+    if exceeds_server_head_limits(&method, target_len, &headers) {
+        // The answer of actix-http: no body, and the connection closes.
+        let headers = vec![
+            ("content-length".to_owned(), b"0".to_vec()),
+            ("connection".to_owned(), b"close".to_vec()),
+        ];
+        return Ok((431, headers, Vec::new()));
+    }
     py.detach(move || {
         // Ensure TASK_LOCALS is initialized for SSE/streaming support
         ensure_task_locals_initialized();
@@ -636,7 +671,6 @@ pub fn test_request(
                     let app_state_arc = Arc::new(AppState {
                         dispatch,
                         debug: config.debug,
-                        max_header_size: config.max_header_size,
                         max_payload_size,
                         max_param_length: config.max_param_length,
                         asgi_mount_timeout: config.asgi_mount_timeout,
@@ -669,7 +703,7 @@ pub fn test_request(
                         App::new()
                             .app_data(web::Data::new(app_state_arc.clone()))
                             .app_data(web::PayloadConfig::new(max_payload_size))
-                            .wrap(crate::normalize::MergeSlashes)
+                            .wrap(crate::normalize::MergeSlashes::new(config.max_header_size))
                             .wrap(CorsMiddleware::new())
                             .wrap(CompressionMiddleware::new())
                             .configure(|cfg| configure_file_scopes(cfg, &app_state_arc))
@@ -1107,7 +1141,7 @@ mod tests {
             dispatch: py.None(),
             config: ServerConfig {
                 debug: false,
-                max_header_size: 8192,
+                max_header_size: None,
                 max_payload_size: 1024 * 1024,
                 max_param_length: 1024,
                 asgi_mount_timeout: Duration::from_secs(30),
