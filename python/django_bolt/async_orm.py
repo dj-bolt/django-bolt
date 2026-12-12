@@ -850,7 +850,15 @@ class _Pool:
 
     def discard(self, link: _Connection) -> None:
         """Close ``link``, which is not in ``idle``. This call does not wait, so a cancelled task can make it."""
-        self.links.remove(link)
+        # During shutdown a cursor can finish on the loop while close() walks
+        # its snapshot on another thread. Only the caller that removes the
+        # connection closes it and returns its place.
+        try:
+            self.links.remove(link)
+        except ValueError:
+            if not self.closed or link.pool is not self:
+                raise
+            return
         link.close()
         self._closed_one()
 
