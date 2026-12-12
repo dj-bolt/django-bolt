@@ -3,6 +3,7 @@
 import asyncio
 import sys
 
+import msgspec
 import pytest
 import yaml
 from django.conf import settings
@@ -97,7 +98,6 @@ def test_debug_toolbar_in_docs(plugin, monkeypatch):
 
 
 def test_yaml_aliases_share_one_render_outside_the_request_loop(monkeypatch):
-
     calls = []
     dump = yaml.safe_dump
 
@@ -126,3 +126,32 @@ def test_custom_render_cannot_change_a_cached_document():
     with TestClient(api) as client:
         assert "Private" in client.get("/docs").text
         assert client.get("/docs/openapi.json").json()["info"]["title"] == "Public"
+
+
+def test_custom_render_cannot_edit_mutable_examples_in_place():
+    class Item(msgspec.Struct):
+        label: str
+
+    class Custom(SwaggerRenderPlugin):
+        def render(self, openapi_schema, schema_url):
+            example = openapi_schema["components"]["schemas"]["Demo"]["example"]
+            example["data"][:] = b"private"
+            example["item"].label = "private"
+            return super().render(openapi_schema, schema_url)
+
+    example = {"data": bytearray(b"public"), "item": Item("public")}
+    config = OpenAPIConfig(
+        title="Demo",
+        version="1",
+        render_plugins=[Custom()],
+        components=Components(schemas={"Demo": Schema(example=example)}),
+    )
+    api = BoltAPI(openapi_config=config)
+    api._register_openapi_routes()
+    with TestClient(api) as client:
+        assert "private" in client.get("/docs").text
+        document = client.get("/docs/openapi.json").json()
+    assert document["components"]["schemas"]["Demo"]["example"] == {
+        "data": "cHVibGlj",
+        "item": {"label": "public"},
+    }

@@ -90,17 +90,22 @@ def _json_safe_copy(
             _iterators[identity] = (value, materialized)
             materialized.extend(_json_safe_copy(item, _active, _iterators) for item in value)
             return materialized
+        # A custom renderer can change a buffer or a Struct in place.
+        if isinstance(value, bytearray):
+            return value.copy()
+        if isinstance(value, memoryview):
+            return memoryview(value.tobytes() if value.readonly else bytearray(value))
+        if isinstance(value, (set, frozenset)):
+            return type(value)(_json_safe_copy(item, _active, _iterators) for item in value)
         if isinstance(value, UserString):
             return value.data
         if isinstance(value, msgspec.Struct):
             # Keep tags, aliases, omit_defaults and array_like as msgspec encodes them.
             # A shallow copy avoids running user __post_init__ a second time.
-            result = value
+            result = msgspec.Struct.__copy__(value)
             for name, item in zip(value.__struct_fields__, msgspec.structs.astuple(value), strict=True):
                 copied = _json_safe_copy(item, _active, _iterators)
                 if copied is not item:
-                    if result is value:
-                        result = msgspec.Struct.__copy__(value)
                     msgspec.structs.force_setattr(result, name, copied)
             return result
         if isinstance(value, Mapping):
