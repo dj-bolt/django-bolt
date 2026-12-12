@@ -34,6 +34,7 @@ from ..typing import (
     is_upload_file_type,
     resolve_type_alias,
     unwrap_optional,
+    unwrap_response_type,
 )
 
 __all__ = [
@@ -1585,10 +1586,13 @@ def compile_response_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Cal
     QuerySet in a ``list[Struct]`` response: the async form loads it on the ORM
     executor.
     """
-    if get_origin(annotation) is list:
-        return _compile_list_coercer(annotation)
-    if is_msgspec_struct(annotation):
-        coerce = _compile_struct_coercer(annotation)
+    # Select model readers by the underlying type. Keep the full annotation
+    # for msgspec so nullability and constraints still apply.
+    body_type = unwrap_response_type(annotation)
+    if get_origin(body_type) is list:
+        return _compile_list_coercer(annotation, body_type)
+    if is_msgspec_struct(body_type):
+        coerce = _compile_struct_coercer(annotation, body_type)
     else:
         coerce = _compile_other_coercer(annotation)
 
@@ -1598,16 +1602,16 @@ def compile_response_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Cal
     return coerce, coerce_async
 
 
-def _compile_list_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
-    args = get_args(annotation)
-    item_type = args[0] if args else Any
+def _compile_list_coercer(annotation: Any, body_type: Any) -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
+    args = get_args(body_type)
+    item_type = unwrap_response_type(args[0]) if args else Any
     item_name = item_type.__name__ if isinstance(item_type, type) else repr(item_type)
     read_model = _compile_model_view(item_type) if is_msgspec_struct(item_type) else None
 
     def coerce(value: Any) -> Any:
         if not isinstance(value, (list, tuple)):
             if value is None:
-                return []
+                return [] if annotation is body_type else msgspec.convert(None, annotation)
             raise TypeError(
                 f"Response type mismatch: expected list[{item_name}], "
                 f"but handler returned {type(value).__name__}. "
@@ -2118,12 +2122,12 @@ def _relation_reader(
     return read
 
 
-def _compile_struct_coercer(annotation: type) -> Callable[[Any], Any]:
-    name = annotation.__name__
-    read_model = _compile_model_view(annotation)
+def _compile_struct_coercer(annotation: Any, struct_type: type) -> Callable[[Any], Any]:
+    name = struct_type.__name__
+    read_model = _compile_model_view(struct_type)
 
     def coerce(value: Any) -> Any:
-        if isinstance(value, annotation):
+        if isinstance(value, struct_type):
             return value
         if isinstance(value, (list, tuple)):
             raise TypeError(

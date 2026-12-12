@@ -945,6 +945,67 @@ def test_mixed_model_list_uses_defaults_in_either_order(model_first):
     assert items[0 if model_first else -1] is user
 
 
+type MaybePhoto = FlatUserWithPhoto | None
+
+
+@pytest.mark.parametrize(
+    ("response_type", "as_list"),
+    [
+        (FlatUserWithPhoto | None, False),
+        (list[FlatUserWithPhoto | None], True),
+        (list[FlatUserWithPhoto | None] | None, True),
+        (Annotated[MaybePhoto, "user"], False),
+        (list[Annotated[MaybePhoto, "user"]], True),
+    ],
+    ids=["single", "items", "optional-list", "alias", "alias-list"],
+)
+def test_nullable_struct_keeps_the_default_and_allows_null(response_type, as_list):
+    api = BoltAPI()
+
+    @api.get("/photo", response_model=response_type)
+    async def photo():
+        user = User(username="ada")
+        return [user, None] if as_list else user
+
+    @api.get("/missing", response_model=response_type)
+    async def missing():
+        return [None] if as_list else None
+
+    with TestClient(api) as client:
+        response = client.get("/photo")
+        assert response.status_code == 200, response.text
+        item = {"username": "ada", "photo_url": None}
+        assert response.json() == ([item, None] if as_list else item)
+        assert client.get("/missing").json() == ([None] if as_list else None)
+
+
+def test_nullable_struct_on_a_page_keeps_null_items():
+    api = BoltAPI()
+
+    @api.get("/page", response_model=list[FlatUserWithPhoto | None])
+    @paginate(PageNumberPagination)
+    async def page():
+        return [None, User(username="ada")]
+
+    with TestClient(api) as client:
+        response = client.get("/page")
+    assert response.status_code == 200, response.text
+    assert response.json()["items"] == [None, {"username": "ada", "photo_url": None}]
+
+
+def test_nullable_list_keeps_a_null_body():
+    api = BoltAPI()
+
+    @api.get("/users", response_model=list[FlatUserWithPhoto] | None)
+    async def users():
+        return None
+
+    with TestClient(api) as client:
+        response = client.get("/users")
+    assert response.status_code == 200, response.text
+    assert response.json() is None
+
+
 class ProfileWithPhoto(msgspec.Struct):
     user: FlatUserWithPhoto
 

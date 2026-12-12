@@ -49,6 +49,7 @@ __all__ = [
     "is_upload_file_type",
     "unwrap_optional",
     "resolve_type_alias",
+    "unwrap_response_type",
     "split_param_annotation",
     "infer_param_source",
     "reads_text_value",
@@ -345,6 +346,17 @@ def resolve_type_alias(annotation: Any) -> Any:
 
 
 # The constraint arguments of Query() and Path(), with the msgspec.Meta names.
+def unwrap_response_type(annotation: Any) -> Any:
+    """Return ``annotation`` without a ``type`` alias, ``Annotated`` metadata and ``| None``."""
+    while True:
+        resolved = unwrap_optional(resolve_type_alias(annotation))
+        if get_origin(resolved) is Annotated:
+            resolved = resolved.__origin__
+        if resolved == annotation:
+            return resolved
+        annotation = resolved
+
+
 _MARKER_CONSTRAINTS = ("gt", "ge", "lt", "le", "multiple_of", "min_length", "max_length", "pattern")
 
 # The msgspec.Meta names that the OpenAPI schema shows next to the $ref of a struct.

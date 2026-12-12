@@ -40,7 +40,7 @@ from ._kwargs import StructRelationLoader, compile_response_coercer, compile_str
 from .concurrency import run_in_orm_executor
 from .exceptions import ResponseValidationError, UnloadedRelationError
 from .middleware.middleware import note_config_decorator
-from .typing import REQUEST_PARAM_NAMES
+from .typing import REQUEST_PARAM_NAMES, unwrap_response_type
 
 __all__ = [
     "PaginationBase",
@@ -164,6 +164,7 @@ def extract_pagination_item_type(response_type: Any) -> type | None:
     Returns:
         The item type (e.g., UserSerializer), or None if not extractable
     """
+    response_type = unwrap_response_type(response_type)
     origin = get_origin(response_type)
     args = get_args(response_type)
 
@@ -900,9 +901,10 @@ def _struct_page_converter(item_type: type) -> Callable[[list[Any]], list[Any]] 
     attribute. Thus the page has the same items, and a value that does not fit
     the Struct gives the same response validation error.
     """
-    if not (isinstance(item_type, type) and issubclass(item_type, msgspec.Struct)):
+    struct_type = unwrap_response_type(item_type)
+    if not (isinstance(struct_type, type) and issubclass(struct_type, msgspec.Struct)):
         return None
-    if getattr(item_type, "__is_bolt_serializer__", False):
+    if getattr(struct_type, "__is_bolt_serializer__", False):
         return None
     coerce, _ = compile_response_coercer(list[item_type])
 
@@ -918,6 +920,7 @@ def _struct_page_converter(item_type: type) -> Callable[[list[Any]], list[Any]] 
 @cache
 def _struct_relation_loader(item_type: Any) -> StructRelationLoader | None:
     """The relation loader for a plain msgspec.Struct item type with a nested Struct, else None. Built one time per type."""
+    item_type = unwrap_response_type(item_type)
     if not (isinstance(item_type, type) and issubclass(item_type, msgspec.Struct)):
         return None
     if getattr(item_type, "__is_bolt_serializer__", False):
