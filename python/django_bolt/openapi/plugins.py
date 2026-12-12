@@ -10,6 +10,7 @@ from django.conf import settings
 from django.contrib.staticfiles.storage import staticfiles_storage
 
 from .. import _json
+from .diagnostics import encode_schema
 
 if TYPE_CHECKING:
     pass
@@ -126,7 +127,7 @@ class OpenAPIRenderPlugin(ABC):
         Returns:
             The rendered JSON as string.
         """
-        return _json.encode(openapi_schema).decode("utf-8")
+        return encode_schema(openapi_schema).decode("utf-8")
 
     @staticmethod
     def render_script_json(value: Any) -> str:
@@ -208,7 +209,9 @@ class YamlRenderPlugin(OpenAPIRenderPlugin):
     def render(self, openapi_schema: dict[str, Any], schema_url: str) -> str:
         """Render OpenAPI schema as YAML."""
         if yaml is not None:
-            return yaml.dump(openapi_schema, default_flow_style=False)
+            # Match JSON rendering for types supported by msgspec but not PyYAML.
+            json_schema = _json.decode(encode_schema(openapi_schema))
+            return yaml.safe_dump(json_schema, default_flow_style=False)
         else:
             # Fallback to JSON if PyYAML not installed
             return "# PyYAML not installed. Install with: pip install pyyaml\n" + self.render_json(openapi_schema)
