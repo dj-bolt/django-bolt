@@ -243,6 +243,14 @@ Leaving the block sends a disconnect to the handler. The client waits 1 second f
 | `iter_bytes(timeout=5.0)` | An async iterator of binary messages. It stops at a close or a timeout. |
 | `iter_json(timeout=5.0)` | An async iterator of JSON messages. It stops at a close or a timeout. |
 
+The client applies `BOLT_WS_MAX_MESSAGE_SIZE` as the server does. It reads the limit from the same setting when it connects.
+The limit counts the bytes of UTF-8 of a text message, as on the wire.
+A message that is larger than the limit closes the connection with code 1009:
+
+- The handler gets the earlier messages, then `WebSocketDisconnect` with code 1009.
+- The client gets the replies to the earlier messages, then `ConnectionClosed` with code 1009 when the handler ends.
+- The client drops the messages that you send after it, as the server ignores them.
+
 ### Properties
 
 | Property | Type | Description |

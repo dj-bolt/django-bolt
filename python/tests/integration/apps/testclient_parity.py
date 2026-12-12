@@ -9,10 +9,15 @@ from __future__ import annotations
 from typing import Annotated
 
 from django_bolt import BoltAPI, Request, WebSocket
+from django_bolt.exceptions import HTTPException
 from django_bolt.param_functions import Cookie, Header
 from django_bolt.responses import JSON
+from django_bolt.websocket import WebSocketDisconnect
 
 api = BoltAPI()
+
+# The close code that the handler of ``/ws/echo`` got, by connection id.
+ws_closes: dict[str, int] = {}
 
 
 @api.get("/health")
@@ -59,3 +64,24 @@ async def ws_declared(
 ):
     await websocket.accept()
     await websocket.close()
+
+
+@api.websocket("/ws/echo")
+async def ws_echo(websocket: WebSocket, conn: str):
+    await websocket.accept()
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("text") is not None:
+                await websocket.send_text(message["text"])
+            else:
+                await websocket.send_bytes(message["bytes"])
+    except WebSocketDisconnect as exc:
+        ws_closes[conn] = exc.code
+
+
+@api.get("/ws/closes/{conn}")
+async def ws_close_code(conn: str):
+    if conn not in ws_closes:
+        raise HTTPException(status_code=404, detail="not closed")
+    return {"code": ws_closes[conn]}

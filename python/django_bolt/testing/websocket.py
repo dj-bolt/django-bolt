@@ -124,6 +124,10 @@ class WebSocketTestClient:
         self._closed = False
         self._close_code: int | None = None
         self._accepted_subprotocol: str | None = None
+        # BOLT_WS_MAX_MESSAGE_SIZE, as the server reads it. Rust gives it at connect.
+        self._max_message_size = 0
+        # The close frame after a message over the limit. The client gets it when the handler ends.
+        self._too_large: dict[str, Any] | None = None
         self._requested_subprotocols: list[str] = []
         # The handshake decision: None on accept, an HTTP status or an error on refusal.
         self._handshake: asyncio.Future[int | BaseException | None] | None = None
@@ -191,7 +195,8 @@ class WebSocketTestClient:
         auth, and guard evaluation.
 
         Returns:
-            Tuple of (is_asgi_mount, handler_id, handler, path_params, scope)
+            Tuple of (is_asgi_mount, handler_id, handler, path_params, scope).
+            It also keeps the message size limit of the server.
 
         Raises:
             HandshakeRejected: With the status of the server when it refuses the
@@ -209,7 +214,15 @@ class WebSocketTestClient:
             headers_list.append(("sec-websocket-protocol", ", ".join(self.subprotocols)))
 
         try:
-            rejected, is_asgi_mount, handler_id, handler, path_params, scope = _core.handle_test_websocket(
+            (
+                rejected,
+                is_asgi_mount,
+                handler_id,
+                handler,
+                path_params,
+                scope,
+                self._max_message_size,
+            ) = _core.handle_test_websocket(
                 app_id,
                 self.path,
                 headers_list,
@@ -304,6 +317,9 @@ class WebSocketTestClient:
             # Close before accept refuses the handshake with 403, as on the server.
             if not self._accepted:
                 self._decide(403)
+            # After a message over the limit, the server sends its own close frame.
+            if self._too_large is not None:
+                message = self._too_large
             self._closed = True
             self._close_code = message.get("code", CloseCode.NORMAL)
 
@@ -410,7 +426,9 @@ class WebSocketTestClient:
                     await self._handler_failed(invalid)
                 else:
                     # After accept, it closes the connection with its code and reason.
-                    await self._server_to_client.put({"type": "websocket.close", "code": e.code, "reason": e.reason})
+                    await self._server_to_client.put(
+                        self._too_large or {"type": "websocket.close", "code": e.code, "reason": e.reason}
+                    )
         except Exception as e:
             await self._handler_failed(e)
         else:
@@ -419,7 +437,9 @@ class WebSocketTestClient:
             # A return after accept with no close ends the connection with 1000, as on the server.
             # The client is closed when it reads this message, after the messages before it.
             if self._accepted and not self._closed:
-                await self._server_to_client.put({"type": "websocket.close", "code": CloseCode.NORMAL})
+                await self._server_to_client.put(
+                    self._too_large or {"type": "websocket.close", "code": CloseCode.NORMAL}
+                )
 
     async def _handler_failed(self, error: Exception) -> None:
         """Record an error of the handler: a failed handshake, or a close with 1011."""
@@ -441,16 +461,15 @@ class WebSocketTestClient:
             self._handler_exception = error
         # Send disconnect on error
         if not self._closed:
-            await self._server_to_client.put(
-                {
-                    "type": "websocket.close",
-                    "code": CloseCode.INTERNAL_ERROR,
-                    # The reason that the server sends for a handler error.
-                    "reason": "Internal error",
-                }
-            )
+            close = self._too_large or {
+                "type": "websocket.close",
+                "code": CloseCode.INTERNAL_ERROR,
+                # The reason that the server sends for a handler error.
+                "reason": "Internal error",
+            }
+            await self._server_to_client.put(close)
             self._closed = True
-            self._close_code = CloseCode.INTERNAL_ERROR
+            self._close_code = close["code"]
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         """Exit async context - close connection and cleanup.
@@ -503,28 +522,40 @@ class WebSocketTestClient:
         return self._accepted_subprotocol
 
     async def send_text(self, data: str) -> None:
-        """Send a text message to the server."""
+        """Send a text message to the server.
+
+        A message over ``BOLT_WS_MAX_MESSAGE_SIZE`` bytes of UTF-8 closes the connection with 1009.
+        """
         if self._closed:
             raise RuntimeError("WebSocket is closed")
-        await self._client_to_server.put(
-            {
-                "type": "websocket.receive",
-                "text": data,
-            }
-        )
-        # Give handler time to process
-        await asyncio.sleep(0)
+        await self._send_message({"type": "websocket.receive", "text": data}, len(data.encode("utf-8")))
 
     async def send_bytes(self, data: bytes) -> None:
-        """Send a binary message to the server."""
+        """Send a binary message to the server.
+
+        A message over ``BOLT_WS_MAX_MESSAGE_SIZE`` bytes closes the connection with 1009.
+        """
         if self._closed:
             raise RuntimeError("WebSocket is closed")
-        await self._client_to_server.put(
-            {
-                "type": "websocket.receive",
-                "bytes": data,
+        await self._send_message({"type": "websocket.receive", "bytes": data}, len(data))
+
+    async def _send_message(self, message: dict[str, Any], size: int) -> None:
+        """Give a message of ``size`` bytes to the handler, as the server does."""
+        if self._too_large is not None:
+            # The server reads no more frames after a message over the limit.
+            return
+        if size > self._max_message_size:
+            # The server refuses the message. The handler gets the earlier messages,
+            # then WebSocketDisconnect with 1009. The replies to the earlier messages
+            # go to the client, then the close frame.
+            self._too_large = {
+                "type": "websocket.close",
+                "code": CloseCode.MESSAGE_TOO_BIG,
+                "reason": "Message too large",
             }
-        )
+            message = {"type": "websocket.disconnect", "code": CloseCode.MESSAGE_TOO_BIG}
+        await self._client_to_server.put(message)
+        # Give handler time to process
         await asyncio.sleep(0)
 
     async def send_json(self, data: Any, mode: str = "text") -> None:

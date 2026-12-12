@@ -16,10 +16,16 @@ from django.test import override_settings
 
 from django_bolt import BoltAPI
 from django_bolt.testing import ConnectionClosed, HandshakeRejected, WebSocketTestClient
-from tests.integration.apps import websocket_send_after_close
+from tests.integration.apps import testclient_parity, websocket_send_after_close
 from tests.integration.apps.testclient_parity import api as parity_api
 from tests.integration.apps.websocket_close_frame import api as close_frame_api
-from tests.integration.parity_cases import WEBSOCKET_CASES, WebSocketParityCase
+from tests.integration.parity_cases import (
+    WEBSOCKET_CASES,
+    WEBSOCKET_MESSAGE_CASES,
+    WEBSOCKET_MESSAGE_SETTINGS,
+    WebSocketMessageParityCase,
+    WebSocketParityCase,
+)
 
 
 @pytest.mark.asyncio
@@ -35,6 +41,35 @@ async def test_the_test_client_answers_a_handshake_as_runbolt(case: WebSocketPar
             # The client raises ValueError for a refused request value. The server answers 400.
             status = 400
     assert status == case.status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", WEBSOCKET_MESSAGE_CASES, ids=[case.id for case in WEBSOCKET_MESSAGE_CASES])
+async def test_the_test_client_applies_the_message_limit_as_runbolt(case: WebSocketMessageParityCase):
+    conn = case.id
+    testclient_parity.ws_closes.pop(conn, None)
+    with override_settings(**WEBSOCKET_MESSAGE_SETTINGS):
+        async with WebSocketTestClient(parity_api, "/ws/echo", query_string=f"conn={conn}") as ws:
+            for message in case.messages:
+                if isinstance(message, str):
+                    await ws.send_text(message)
+                else:
+                    await ws.send_bytes(message)
+            echoes = []
+            for _ in case.echoes:
+                reply = await ws.receive()
+                while reply["type"] == "websocket.accept":
+                    reply = await ws.receive()
+                echoes.append(reply["text"] if "text" in reply else reply["bytes"])
+            assert tuple(echoes) == case.echoes
+            if case.close_code is not None:
+                with pytest.raises(ConnectionClosed) as closed:
+                    await ws.receive_text()
+                assert closed.value.code == case.close_code
+                async with asyncio.timeout(5):
+                    while conn not in testclient_parity.ws_closes:
+                        await asyncio.sleep(0.01)
+                assert testclient_parity.ws_closes[conn] == case.close_code
 
 
 async def _error_of(send, message) -> str:

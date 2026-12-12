@@ -6,6 +6,7 @@ server. Both check the same expectations, so a difference on either side fails.
 
 ``WEBSOCKET_CASES`` are WebSocket handshakes. ``WebSocketTestClient`` sends
 them in ``tests/websockets/test_websocket_test_client_parity.py``.
+``WEBSOCKET_MESSAGE_CASES`` are messages after the handshake, in the same files.
 """
 
 from __future__ import annotations
@@ -283,5 +284,69 @@ WEBSOCKET_CASES = [
         id="ws-undeclared-header-over-max-param-length-passes",
         path="/ws/declared",
         headers={"X-Big": "x" * 9000, "Cookie": f"big={'x' * 9000}"},
+    ),
+]
+
+
+# The settings of the message cases. The limit is small, so a case sends little data.
+WEBSOCKET_MESSAGE_LIMIT = 64
+WEBSOCKET_MESSAGE_SETTINGS = {"BOLT_WS_MAX_MESSAGE_SIZE": WEBSOCKET_MESSAGE_LIMIT}
+
+
+@dataclass(frozen=True)
+class WebSocketMessageParityCase:
+    """Messages to ``/ws/echo`` with ``WEBSOCKET_MESSAGE_SETTINGS``, and their result.
+
+    The client gets ``echoes``. When ``close_code`` is set, the client then gets
+    a close frame with that code, and the handler gets ``WebSocketDisconnect``
+    with the same code.
+    """
+
+    id: str
+    messages: tuple[str | bytes, ...]
+    echoes: tuple[str | bytes, ...]
+    close_code: int | None = None
+
+
+WEBSOCKET_MESSAGE_CASES = [
+    WebSocketMessageParityCase(
+        id="ws-text-of-the-limit-is-echoed",
+        messages=("x" * WEBSOCKET_MESSAGE_LIMIT,),
+        echoes=("x" * WEBSOCKET_MESSAGE_LIMIT,),
+    ),
+    WebSocketMessageParityCase(
+        id="ws-text-one-byte-over-the-limit-closes-with-1009",
+        messages=("x" * (WEBSOCKET_MESSAGE_LIMIT + 1),),
+        echoes=(),
+        close_code=1009,
+    ),
+    # The limit counts the bytes of UTF-8, as on the wire. "é" is 2 bytes.
+    WebSocketMessageParityCase(
+        id="ws-text-of-the-limit-in-utf8-bytes-is-echoed",
+        messages=("é" * (WEBSOCKET_MESSAGE_LIMIT // 2),),
+        echoes=("é" * (WEBSOCKET_MESSAGE_LIMIT // 2),),
+    ),
+    WebSocketMessageParityCase(
+        id="ws-text-one-utf8-byte-over-the-limit-closes-with-1009",
+        messages=("é" * (WEBSOCKET_MESSAGE_LIMIT // 2) + "a",),
+        echoes=(),
+        close_code=1009,
+    ),
+    WebSocketMessageParityCase(
+        id="ws-bytes-of-the-limit-are-echoed",
+        messages=(b"x" * WEBSOCKET_MESSAGE_LIMIT,),
+        echoes=(b"x" * WEBSOCKET_MESSAGE_LIMIT,),
+    ),
+    WebSocketMessageParityCase(
+        id="ws-bytes-one-byte-over-the-limit-close-with-1009",
+        messages=(b"x" * (WEBSOCKET_MESSAGE_LIMIT + 1),),
+        echoes=(),
+        close_code=1009,
+    ),
+    WebSocketMessageParityCase(
+        id="ws-the-echo-of-an-earlier-message-comes-before-the-close",
+        messages=("hi", "x" * (WEBSOCKET_MESSAGE_LIMIT + 1)),
+        echoes=("hi",),
+        close_code=1009,
     ),
 ]
