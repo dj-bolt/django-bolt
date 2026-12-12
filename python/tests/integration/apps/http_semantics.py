@@ -1,8 +1,9 @@
 """App under test for requests that only a raw TCP client can send.
 
-TestClient cannot send HTTP/1.0. ``/items`` reads the request body for each
-method. ``/upload`` reads a multipart body. ``/plain`` reads nothing of the request. ``/ws`` is a WebSocket route.
-The app at ``/mounted`` reads the body and sends back the method.
+TestClient cannot send HTTP/1.0, the target ``*``, or a method that Bolt does
+not route. ``/items`` reads the request body for each method. ``/upload`` reads a multipart body. ``/plain`` reads
+nothing of the request. ``/ws`` is a WebSocket route. The app at ``/mounted``
+reads the body and sends back the method.
 ``/slow``, ``/stream`` and ``/ws/echo`` take more time than the short connection
 timeouts of the timeout tests.
 """

@@ -223,6 +223,8 @@ Bolt does not run `auth` or guards for a mounted app. Check the user in the app.
 Bolt sends a request to a mount only when no Bolt route matches the path.
 Thus a mount cannot hide a Bolt route.
 A path of a Bolt route with another method gets `405` from Bolt. Thus in the first example, `POST /legacy/health` does not go to Django.
+A method that Bolt cannot route, for example `PROPFIND`, goes to the mount, also on the path of a Bolt route.
+`CONNECT` does not go to a mount: it gets `501`.
 
 For a request to a mount:
 

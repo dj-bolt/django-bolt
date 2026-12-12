@@ -17,6 +17,7 @@ pub static ERROR_BODY_401: &[u8] = br#"{"detail":"Authentication required"}"#;
 pub static ERROR_BODY_403: &[u8] = br#"{"detail":"Permission denied"}"#;
 pub static ERROR_BODY_404: &[u8] = br#"{"detail":"Not Found"}"#;
 pub static ERROR_BODY_405: &[u8] = br#"{"detail":"Method Not Allowed"}"#;
+pub static ERROR_BODY_501: &[u8] = br#"{"detail":"Not Implemented"}"#;
 pub static ERROR_BODY_400_HEADERS: &[u8] = br#"{"detail":"Too many headers"}"#;
 pub static ERROR_BODY_413: &[u8] = br#"{"detail":"Payload too large"}"#;
 
@@ -145,6 +146,18 @@ pub fn error_405(allowed_methods: &[String]) -> HttpResponse {
         .body(ERROR_BODY_405);
     with_error_info(response, || {
         ErrorInfo::core("method_not_allowed", "Method Not Allowed")
+    })
+}
+
+/// A 501 for a method that Bolt cannot route on any path.
+///
+/// RFC 9110 section 15.6.2: a server that does not know the method answers 501.
+pub fn error_501() -> HttpResponse {
+    let response = HttpResponse::NotImplemented()
+        .content_type("application/json")
+        .body(ERROR_BODY_501);
+    with_error_info(response, || {
+        ErrorInfo::core("not_implemented", "Not Implemented")
     })
 }
 
@@ -346,6 +359,7 @@ mod tests {
             (error_403(), "forbidden", "Permission denied"),
             (error_404(), "not_found", "Not Found"),
             (error_413(), "payload_too_large", "Payload too large"),
+            (error_501(), "not_implemented", "Not Implemented"),
             (
                 error_400_too_many_headers(),
                 "bad_request",

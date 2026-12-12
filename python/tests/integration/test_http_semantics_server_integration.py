@@ -1,7 +1,8 @@
 """A real server answers requests that TestClient cannot send.
 
-TestClient sends no HTTP/1.0. It also skips the parser of actix-http. These
-tests send raw bytes to runbolt.
+TestClient sends no HTTP/1.0, no target ``*`` and no method outside the
+methods of Bolt. It also skips the parser of actix-http. These tests send raw
+bytes to runbolt.
 """
 
 from __future__ import annotations
@@ -149,6 +150,67 @@ def test_a_multipart_request_with_upgrade_is_an_http_request(make_server_project
     assert _split(reply)[0] == b"HTTP/1.1 200 OK", reply[:300]
     assert _split(reply)[2] == b'{"sizes":[5]}'
     assert _split(after)[0] == b"HTTP/1.1 200 OK", after[:300]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [b"", b"Origin: https://a.example\r\nAccess-Control-Request-Method: POST\r\n"],
+    ids=["plain", "preflight-headers"],
+)
+def test_options_asterisk_gets_204_with_the_methods_of_the_server(make_server_project, extra):
+    """RFC 9110 section 9.3.7: ``OPTIONS *`` asks about the server, not a resource."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _http11(server, b"OPTIONS", b"*", extra)
+    status, headers, body = _split(reply)
+    assert status == b"HTTP/1.1 204 No Content", reply[:300]
+    assert headers[b"allow"] == b"GET, POST, OPTIONS"
+    assert body == b""
+
+
+@pytest.mark.parametrize("method", [b"FOO", b"get", b"TRACE", b"CONNECT", b"X" * 4096])
+def test_a_method_that_bolt_cannot_route_gets_501(make_server_project, method):
+    """RFC 9110 section 15.6.2: a server that does not know the method answers 501.
+
+    A known method with no route on the path keeps 405 with ``Allow``.
+    A mounted app gets each method, as Bolt cannot route it.
+    """
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        route_path = _http11(server, method, b"/items")
+        no_path = _http11(server, method, b"/nowhere")
+        known = _http11(server, b"PUT", b"/items")
+        mounted = _http11(server, b"PROPFIND", b"/mounted/x")
+    assert _split(route_path)[0] == b"HTTP/1.1 501 Not Implemented", route_path[:300]
+    assert _split(no_path)[0] == b"HTTP/1.1 501 Not Implemented", no_path[:300]
+    assert _split(known)[0] == b"HTTP/1.1 405 Method Not Allowed", known[:300]
+    assert _split(known)[1][b"allow"] == b"GET, POST, OPTIONS"
+    assert _split(mounted)[0] == b"HTTP/1.1 200 OK", mounted[:300]
+    assert _split(mounted)[2] == b"PROPFIND"
+
+
+def test_connect_to_a_mount_gets_501_and_a_close(make_server_project):
+    """CONNECT asks for a tunnel. No mounted app gets it, and the server closes the connection."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        # No `Connection: close`: the server closes, as it reads no tunnel bytes.
+        reply = _send(server, b"CONNECT /mounted/x HTTP/1.1\r\nHost: %s\r\n\r\n" % server.host.encode())
+    assert _split(reply)[0] == b"HTTP/1.1 501 Not Implemented", reply[:300]
+
+
+def test_options_asterisk_and_501_do_not_run_the_middleware_of_the_api(make_server_project):
+    """The middleware of the API gets a 404 of Rust, but not these server-wide answers."""
+    project = make_server_project(api_module=app_module("rust_answer_middleware"))
+    with project.start(startup_path="/health") as server:
+        not_found = _split(_http11(server, b"GET", b"/no-route"))
+        asterisk = _split(_http11(server, b"OPTIONS", b"*"))
+        unknown = _split(_http11(server, b"FOO", b"/open"))
+    assert not_found[0].endswith(b" 404 Not Found")
+    assert not_found[1].get(b"x-tenant") == b"acme"
+    assert asterisk[0] == b"HTTP/1.1 204 No Content"
+    assert b"x-tenant" not in asterisk[1]
+    assert unknown[0] == b"HTTP/1.1 501 Not Implemented"
+    assert b"x-tenant" not in unknown[1]
 
 
 # The connection timeouts. The tests set 1 s, so no test waits for the defaults of 5 s and 75 s.
