@@ -1,0 +1,176 @@
+"""``BOLT_ASYNC_ORM_ON_LOOP`` with a database that the event loop cannot query.
+
+The loop connections are PostgreSQL connections. A read from another database
+must use the ORM thread pool, as with the setting off.
+``integration/test_async_orm_on_loop_postgres.py`` has the PostgreSQL tests.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from django.core.exceptions import ImproperlyConfigured
+from django.db import connection, models
+from django.db.models import QuerySet
+from django.test import override_settings
+
+from django_bolt import BoltAPI, async_orm, concurrency
+from django_bolt.testing import TestClient
+
+
+class SqliteThreadNameField(models.CharField):
+    """A field that reads as the name of the thread that built its row."""
+
+    def from_db_value(self, value: Any, expression: Any, connection: Any) -> str:
+        return threading.current_thread().name
+
+
+class SqliteLoopProbe(models.Model):
+    label = models.CharField(max_length=50)
+    built_on = SqliteThreadNameField(max_length=50, default="")
+
+    class Meta:
+        app_label = "django_bolt"
+
+
+@pytest.fixture
+def probe_table():
+    table_name = SqliteLoopProbe._meta.db_table
+    with connection.schema_editor() as schema_editor:
+        if table_name not in connection.introspection.table_names():
+            schema_editor.create_model(SqliteLoopProbe)
+    SqliteLoopProbe.objects.create(label="a")
+    try:
+        yield
+    finally:
+        SqliteLoopProbe.objects.all().delete()
+        with connection.schema_editor() as schema_editor:
+            if table_name in connection.introspection.table_names():
+                schema_editor.delete_model(SqliteLoopProbe)
+
+
+@pytest.fixture
+def on_loop():
+    """Turn the setting on for the servers of the test."""
+    with override_settings(BOLT_ASYNC_ORM_ON_LOOP=True):
+        yield
+    # A server that starts with the setting off gives Django its own methods back.
+    concurrency.check_pool_environment()
+
+
+def _api() -> BoltAPI:
+    api = BoltAPI()
+
+    @api.get("/threads")
+    async def threads():
+        return {
+            "async_for": [probe.built_on async for probe in SqliteLoopProbe.objects.all()],
+            "aget": (await SqliteLoopProbe.objects.aget(label="a")).built_on,
+        }
+
+    return api
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_sqlite_read_uses_the_orm_pool(on_loop, probe_table):
+    with TestClient(_api()) as client:
+        response = client.get("/threads")
+
+    assert response.status_code == 200, response.text
+    threads = response.json()
+    # The two reads are two calls to the pool. A pool with more than one thread can give each call its own thread.
+    assert threads["aget"].startswith("bolt_orm"), threads
+    assert len(threads["async_for"]) == 1, threads
+    assert threads["async_for"][0].startswith("bolt_orm"), threads
+
+
+@pytest.mark.parametrize("value", ["0", "many"])
+@pytest.mark.parametrize("name", ["DJANGO_BOLT_LOOP_CONNECTIONS", "DJANGO_BOLT_LOOP_PIPELINE_DEPTH"])
+def test_an_invalid_count_stops_the_server_at_startup(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+
+    with pytest.raises(ImproperlyConfigured, match=f"{name} must be an int of 1 or more"):
+        TestClient(_api())
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_a_setting_that_is_not_a_bool_stops_the_server_at_startup(value):
+    with (
+        override_settings(BOLT_ASYNC_ORM_ON_LOOP=value),
+        pytest.raises(ImproperlyConfigured, match="BOLT_ASYNC_ORM_ON_LOOP must be a bool, got "),
+    ):
+        TestClient(_api())
+    # The next server starts with the setting off.
+    concurrency.check_pool_environment()
+
+
+def test_a_server_with_the_setting_off_keeps_the_queryset_method_of_another_library(monkeypatch):
+    async def aget_of_a_library(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(QuerySet, "aget", aget_of_a_library)
+    with TestClient(_api()):
+        kept = QuerySet.__dict__["aget"]
+
+    assert kept is aget_of_a_library
+
+
+def test_deliver_finishes_pool_slot_when_waiter_is_cancelled_before_abandon():
+    """A result arriving on the same tick as task.cancel() must not raise InvalidStateError or leak in_flight."""
+    finished_calls: list[tuple[Any, int, float | None]] = []
+
+    class FakePool:
+        def finished(self, link: Any, kind: int = 0, service: float | None = None) -> None:
+            link.in_flight -= 1
+            finished_calls.append((link, kind, service))
+
+    async def run() -> None:
+        loop = asyncio.get_running_loop()
+        link = SimpleNamespace(pool=FakePool(), in_flight=1, abandoned=0)
+        stmt = async_orm._Statement(link)
+        stmt.waiter = loop.create_future()
+        stmt.pending = True
+        # Simulates task.cancel() cancelling the waiter before except CancelledError sets abandoned=True.
+        stmt.waiter.cancel()
+        assert stmt.abandoned is False
+
+        async_orm._deliver(stmt, (async_orm._Libpq.ROWS, (), []), 0.002)
+
+        assert stmt.pending is False
+        assert link.in_flight == 0
+        assert len(finished_calls) == 1
+
+    asyncio.run(run())
+
+
+def test_close_cursor_releases_both_slots_when_execute_raises():
+    """If CLOSE fails with an unexpected error, both the cursor slot and the CLOSE slot are released."""
+    finished_calls: list[Any] = []
+
+    class FakeLink:
+        closed = False
+        in_flight = 1
+        encoding = "utf-8"
+
+        def merge(self, sql: Any, params: Any) -> str:
+            raise RuntimeError("mogrify failed")
+
+        class native:
+            @staticmethod
+            def exclusive(fn: Any, *args: Any) -> Any:
+                return fn(*args)
+
+    class SubPool(async_orm._Pool):
+        def finished(self, link: Any, kind: int = 0, service: float | None = None) -> None:
+            link.in_flight -= 1
+            finished_calls.append(link)
+
+    pool = object.__new__(SubPool)
+    link = FakeLink()
+    pool.close_cursor(link, "_bolt_curs_1")
+    assert link.in_flight == 0
+    assert len(finished_calls) == 2

@@ -15,8 +15,8 @@ Django's ``reverse()`` can't see them. Include this module in your project's
 With that in place, ``django.urls.reverse``/``reverse_lazy`` and the ``{% url %}``
 template tag resolve Bolt route names natively -- converters, namespaces,
 ``args``/``kwargs`` and ``query``/``fragment`` all come from Django's own
-resolver. The registered views never run (Bolt serves these paths in Rust);
-they exist solely so Django can reverse the names.
+resolver. Bolt serves these paths in Rust. If Django calls a registered
+reverse-only view, it raises ``Http404``.
 
 Namespaces are opt-in, like Django's ``app_name``: pass ``namespace=`` to a
 ``BoltAPI`` and its routes reverse as ``reverse("<namespace>:<name>")``.
