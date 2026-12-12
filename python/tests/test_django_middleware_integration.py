@@ -4122,3 +4122,29 @@ def test_a_route_that_skips_a_django_middleware_keeps_it_for_the_other_routes():
         assert client.get("/normal").headers.get("x-tag") == "tagged"
         assert "x-tag" not in client.get("/skip").headers
         assert client.get("/normal").headers.get("x-tag") == "tagged"
+
+
+def test_request_only_hooks_need_no_django_response(monkeypatch):
+    responses = []
+    init = HttpResponse.__init__
+
+    def record(self, *args, **kwargs):
+        responses.append(self)
+        init(self, *args, **kwargs)
+
+    class RequestOnly(MiddlewareMixin):
+        def process_request(self, request):
+            request.extra = 42
+
+    api = BoltAPI(middleware=[DjangoMiddlewareStack([RequestOnly])])
+
+    @api.get("/one-way")
+    async def handler(request: Request):
+        return {"extra": request.state["extra"]}
+
+    with TestClient(api) as client:
+        monkeypatch.setattr(HttpResponse, "__init__", record)
+        response = client.get("/one-way")
+    assert response.status_code == 200
+    assert response.json() == {"extra": 42}
+    assert not responses
