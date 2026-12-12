@@ -370,7 +370,7 @@ dependencies = [
 
 [[package]]
 name = "bolt-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "actix-files",
  "actix-http",
@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "bolt-loop"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "libc",
  "once_cell",

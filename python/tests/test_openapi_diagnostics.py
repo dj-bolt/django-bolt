@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Annotated, Any
+from unittest.mock import PropertyMock
 from uuid import UUID
 
 import msgspec
@@ -415,6 +416,15 @@ def test_struct_default_reports_nested_iterator_without_consuming_it():
         OpenAPIRouteRegistrar(api)._get_schema()
 
     assert next(values) == 1
+
+
+def test_schema_survives_another_client_clearing_the_cache(monkeypatch):
+    api = BoltAPI()
+    registrar = OpenAPIRouteRegistrar(api)
+    schema = registrar._get_schema()
+    # A new TestClient clears the cache between the first read and the return.
+    monkeypatch.setattr(BoltAPI, "_openapi_schema", PropertyMock(side_effect=[schema, None]), raising=False)
+    assert registrar._get_schema() is schema
 
 
 def test_struct_example_retains_iterator_values_across_renders():
