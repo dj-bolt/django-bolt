@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bolt_asgi::asgi_mounts::validate_and_sort_asgi_mounts;
-use bolt_core::cookies::cookie_pairs;
+use bolt_core::cookies::last_cookie_pairs;
 use bolt_core::metadata::{RateLimitKey, RouteMetadata, RouteMetadataStore};
 use bolt_core::middleware::compression::CompressionMiddleware;
 use bolt_core::middleware::cors::CorsMiddleware;
@@ -561,12 +561,38 @@ pub fn register_test_middleware_metadata(
     Ok(())
 }
 
+/// The most headers that actix-http reads in a request head.
+const SERVER_MAX_HEADERS: usize = 96;
+/// The most bytes that actix-http reads of a request head: 128 KiB.
+const SERVER_MAX_HEAD: usize = 131_072;
+
+/// Whether actix-http refuses this request head with 431 and no body.
+///
+/// `TestRequest` skips the parser of actix-http, so its limits must apply
+/// here. The size is the size of the HTTP/1.1 head: the request line, each
+/// header line and the empty line. actix-http checks the size of its read
+/// buffer, so a real server can accept a head some bytes over 128 KiB.
+fn exceeds_server_head_limits(
+    method: &str,
+    target_len: usize,
+    headers: &[(String, String)],
+) -> bool {
+    let request_line = method.len() + 1 + target_len + " HTTP/1.1\r\n".len();
+    let header_lines: usize = headers
+        .iter()
+        .map(|(name, value)| name.len() + ": ".len() + value.len() + "\r\n".len())
+        .sum();
+    headers.len() > SERVER_MAX_HEADERS
+        || request_line + header_lines + "\r\n".len() > SERVER_MAX_HEAD
+}
+
 /// Run one test request through the request pipeline of `runbolt`.
 ///
 /// The request goes to the test worker of the calling thread (see
 /// `test_workers`). There, an Actix test service with the production
 /// middleware runs it:
-/// - NormalizePath middleware
+/// - the limits of the actix-http parser (`exceeds_server_head_limits`)
+/// - MergeSlashes middleware (header size limit, Host, request target)
 /// - CorsMiddleware
 /// - CompressionMiddleware
 /// - handle_request handler
@@ -587,6 +613,15 @@ pub fn test_request(
     body: Vec<u8>,
     query_string: Option<String>,
 ) -> PyResult<(u16, Vec<(String, Vec<u8>)>, Vec<u8>)> {
+    let target_len = path.len() + query_string.as_ref().map_or(0, |query| query.len() + 1);
+    if exceeds_server_head_limits(&method, target_len, &headers) {
+        // The answer of actix-http: no body, and the connection closes.
+        let headers = vec![
+            ("content-length".to_owned(), b"0".to_vec()),
+            ("connection".to_owned(), b"close".to_vec()),
+        ];
+        return Ok((431, headers, Vec::new()));
+    }
     py.detach(move || {
         // Ensure TASK_LOCALS is initialized for SSE/streaming support
         ensure_task_locals_initialized();
@@ -642,7 +677,6 @@ pub fn test_request(
                     let app_state_arc = Arc::new(AppState {
                         dispatch,
                         debug: config.debug,
-                        max_header_size: config.max_header_size,
                         max_payload_size,
                         max_param_length: config.max_param_length,
                         asgi_mount_timeout: config.asgi_mount_timeout,
@@ -676,7 +710,7 @@ pub fn test_request(
                         App::new()
                             .app_data(web::Data::new(app_state_arc.clone()))
                             .app_data(web::PayloadConfig::new(max_payload_size))
-                            .wrap(crate::normalize::MergeSlashes)
+                            .wrap(crate::normalize::MergeSlashes::new(config.max_header_size))
                             .wrap(CorsMiddleware::new())
                             .wrap(CompressionMiddleware::new())
                             .configure(|cfg| configure_file_scopes(cfg, &app_state_arc))
@@ -772,11 +806,89 @@ pub fn test_request(
     })
 }
 
+/// The target as a browser sends it: a space, a control character and a byte
+/// that is not ASCII are percent-encoded.
+///
+/// A test gives the path and the query string as text. The route gets them
+/// as they are.
+fn client_encoded(target: &str) -> std::borrow::Cow<'_, str> {
+    use std::fmt::Write;
+
+    if target.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return std::borrow::Cow::Borrowed(target);
+    }
+    let mut encoded = String::with_capacity(target.len() + 16);
+    for byte in target.bytes() {
+        if byte.is_ascii_graphic() {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    std::borrow::Cow::Owned(encoded)
+}
+
+/// The status of the server for a handshake head that fails the checks before
+/// routing, or None when the head passes.
+///
+/// The checks are the limits of actix-http and the checks of the entry
+/// middleware (`normalize::check_request_head`). An absolute-form target that
+/// passes gives its path in `path`, as the server routes by the path.
+fn rejected_handshake_head(
+    path: &mut String,
+    headers: &[(String, String)],
+    query_string: Option<&str>,
+    max_header_size: Option<usize>,
+) -> PyResult<Option<u16>> {
+    use actix_web::http::header::{HeaderMap, HeaderName};
+    use actix_web::http::{Method, Uri, Version};
+
+    let target_len = path.len() + query_string.map_or(0, |query| query.len() + 1);
+    if exceeds_server_head_limits("GET", target_len, headers) {
+        return Ok(Some(431));
+    }
+    let target = match query_string {
+        Some(query) => format!("{path}?{query}"),
+        None => path.clone(),
+    };
+    // The server answers 400 to a target that it cannot parse.
+    let Ok(uri) = Uri::try_from(client_encoded(&target).as_ref()) else {
+        return Ok(Some(400));
+    };
+    let mut head = HeaderMap::new();
+    for (name, value) in headers {
+        let invalid = |error: &dyn std::fmt::Display| {
+            pyo3::exceptions::PyValueError::new_err(format!("Invalid header {name:?}: {error}"))
+        };
+        let name = HeaderName::try_from(name.as_str()).map_err(|error| invalid(&error))?;
+        let value = HeaderValue::from_str(value).map_err(|error| invalid(&error))?;
+        head.append(name, value);
+    }
+    // A WebSocket handshake is an HTTP/1.1 request.
+    if let Some(response) = crate::normalize::check_request_head(
+        Version::HTTP_11,
+        &Method::GET,
+        &uri,
+        &head,
+        max_header_size,
+    ) {
+        return Ok(Some(response.status().as_u16()));
+    }
+    if uri.authority().is_some() {
+        *path = uri.path().to_owned();
+    }
+    Ok(None)
+}
+
 /// Handle WebSocket test request - validates and routes WebSocket connections
 ///
-/// Returns `(found, is_asgi_mount, handler_id, handler, path_params, scope)`.
+/// Returns `(rejected, is_asgi_mount, handler_id, handler, path_params, scope, max_message_size)`.
+/// `rejected` is the HTTP status of a handshake that the server refuses before
+/// the upgrade: 400 or 431 for a head that fails the checks before routing,
+/// 404 for a path with no WebSocket route. It is None otherwise.
 /// When `is_asgi_mount` is true, `handler` is a raw ASGI application and the
 /// caller must drive it with the scope, receive, and send triple.
+/// `max_message_size` is `BOLT_WS_MAX_MESSAGE_SIZE`, the limit that the server applies.
 #[pyfunction]
 #[expect(
     clippy::type_complexity,
@@ -785,10 +897,18 @@ pub fn test_request(
 pub fn handle_test_websocket(
     py: Python<'_>,
     app_id: u64,
-    path: String,
+    mut path: String,
     headers: Vec<(String, String)>,
     query_string: Option<String>,
-) -> PyResult<(bool, bool, usize, Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+) -> PyResult<(
+    Option<u16>,
+    bool,
+    usize,
+    Py<PyAny>,
+    Py<PyAny>,
+    Py<PyAny>,
+    usize,
+)> {
     use bolt_core::middleware::auth::authenticate;
     use bolt_core::permissions::{GuardResult, evaluate_guards};
     use bolt_core::router::parse_query_string;
@@ -796,6 +916,25 @@ pub fn handle_test_websocket(
     let entry = test_app(app_id)?;
 
     let app = entry.read();
+    let max_message_size = app.config.ws_config.max_message_size;
+
+    // The server checks the head before routing, as for each request.
+    if let Some(status) = rejected_handshake_head(
+        &mut path,
+        &headers,
+        query_string.as_deref(),
+        app.config.max_header_size,
+    )? {
+        return Ok((
+            Some(status),
+            false,
+            0,
+            py.None(),
+            py.None(),
+            py.None(),
+            max_message_size,
+        ));
+    }
 
     // Convert headers to map, with the `Cookie` lines joined as in production
     let mut header_map: AHashMap<String, String> = AHashMap::with_capacity(headers.len());
@@ -858,15 +997,24 @@ pub fn handle_test_websocket(
                         Some(("127.0.0.1".to_string(), 0)),
                     )?;
                     Ok((
-                        true,
+                        None,
                         true,
                         0,
                         mount.app.clone_ref(py),
                         pyo3::types::PyDict::new(py).into(),
                         scope,
+                        max_message_size,
                     ))
                 }
-                None => Ok((false, false, 0, py.None(), py.None(), py.None())),
+                None => Ok((
+                    Some(404),
+                    false,
+                    0,
+                    py.None(),
+                    py.None(),
+                    py.None(),
+                    max_message_size,
+                )),
             };
         }
     };
@@ -1058,7 +1206,8 @@ pub fn handle_test_websocket(
     // Parse cookies
     let cookies_dict = pyo3::types::PyDict::new(py);
     if let Some(cookie_str) = header_map.get("cookie") {
-        for (key, value) in cookie_pairs(cookie_str) {
+        // A name can occur two times. The handler gets the last value, as in HTTP.
+        for (key, value) in last_cookie_pairs(cookie_str) {
             set_declared_item(
                 py,
                 &cookies_dict,
@@ -1076,12 +1225,13 @@ pub fn handle_test_websocket(
     scope_dict.set_item("client", client_tuple)?;
 
     Ok((
-        true,
+        None,
         false,
         handler_id,
         handler,
         path_params_dict.into(),
         scope_dict.into(),
+        max_message_size,
     ))
 }
 
@@ -1114,7 +1264,7 @@ mod tests {
             dispatch: py.None(),
             config: ServerConfig {
                 debug: false,
-                max_header_size: 8192,
+                max_header_size: None,
                 max_payload_size: 1024 * 1024,
                 max_param_length: 1024,
                 asgi_mount_timeout: Duration::from_secs(30),

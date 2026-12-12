@@ -133,7 +133,6 @@ pub struct FinderRoot {
 pub struct AppState {
     pub dispatch: Py<PyAny>,
     pub debug: bool,
-    pub max_header_size: usize,
     pub max_payload_size: usize,
     /// Max byte length for path/query/form/header/cookie parameter values.
     /// Resolved once at startup from DJANGO_BOLT_MAX_PARAM_LENGTH (see

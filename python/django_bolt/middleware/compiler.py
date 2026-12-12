@@ -486,14 +486,18 @@ def add_optimization_flags_to_metadata(metadata: dict[str, Any] | None, handler_
             # Rust finds the constraints by the name of the multipart part.
             _add_file_constraints(field.param, field.alias or field.name, file_constraints)
 
-    # Rust keeps string values as they are, so leave string keys out of these maps.
-    for metadata_key, claims in (
-        ("path_types", path_claims),
-        ("query_types", query_claims),
-        ("header_types", header_claims),
-        ("cookie_types", cookie_claims),
+    # Rust keeps string values as they are, so leave string keys out of the path
+    # and query maps. The header and cookie maps keep each declared key: Rust
+    # applies DJANGO_BOLT_MAX_PARAM_LENGTH only to the headers and cookies in them.
+    for metadata_key, claims, keep_strings in (
+        ("path_types", path_claims, False),
+        ("query_types", query_claims, False),
+        ("header_types", header_claims, True),
+        ("cookie_types", cookie_claims, True),
     ):
-        type_hints = {key: type_hint for key, (_, type_hint) in claims.items() if type_hint != TYPE_STRING}
+        type_hints = {
+            key: type_hint for key, (_, type_hint) in claims.items() if keep_strings or type_hint != TYPE_STRING
+        }
         if type_hints:
             metadata[metadata_key] = type_hints
 

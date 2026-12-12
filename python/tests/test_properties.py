@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import decimal
 import io
+import ipaddress
 import itertools
 import re
 import sys
@@ -20,16 +21,18 @@ import types
 import unicodedata
 import uuid
 from http.cookies import SimpleCookie
-from typing import Annotated
+from typing import Annotated, Any
 from urllib.parse import quote
 
 import httpx
 import jwt
 import msgspec
 import pytest
+from django.core.handlers.asgi import ASGIRequest
 from django.core.handlers.wsgi import WSGIRequest
 from django.http import HttpResponse, QueryDict
 from django.http.cookie import parse_cookie
+from django.http.request import host_validation_re
 from django.test import override_settings
 from django.urls import include, reverse
 from django.urls import path as django_path
@@ -40,8 +43,9 @@ from django_bolt import BoltAPI
 from django_bolt._urlconf import join_mount_path, urlconf_mounts
 from django_bolt.auth import JWTAuthentication
 from django_bolt.auth.revocation import DjangoCacheRevocation, DjangoORMRevocation
-from django_bolt.param_functions import Cookie, Form, Query
+from django_bolt.param_functions import Body, Cookie, Form, Query
 from django_bolt.responses import JSON, FileResponse
+from django_bolt.serializers import Serializer, field_validator
 from django_bolt.testing import TestClient
 
 from . import jwt_parity
@@ -52,6 +56,11 @@ api = BoltAPI()
 @api.get("/selected-cookie")
 def selected_cookie(a: Annotated[str, Cookie()] = "missing"):
     return {"a": a}
+
+
+@api.get("/meta")
+def meta_headers(request):
+    return {key: value for key, value in request.META.items() if key.startswith("HTTP_P")}
 
 
 @api.get("/query")
@@ -221,6 +230,52 @@ async def set_cookie_attributes(spec: CookieSpec):
     )
 
 
+class AnyData(msgspec.Struct):
+    data: Any
+
+
+class BeforeData(Serializer):
+    data: Any
+
+    @field_validator("data", mode="before")
+    @classmethod
+    def keep(cls, value):
+        return value
+
+
+@api.post("/json/any")
+def json_any(value: Annotated[Any, Body()]):
+    return {"ok": True}
+
+
+@api.post("/json/dict")
+def json_dict(value: dict):
+    return {"ok": True}
+
+
+@api.post("/json/struct")
+def json_struct(value: AnyData):
+    return {"ok": True}
+
+
+@api.post("/json/embed")
+def json_embed(data: Annotated[Any, Body(embed=True)]):
+    return {"ok": True}
+
+
+@api.post("/json/before")
+def json_before(value: BeforeData):
+    return {"ok": True}
+
+
+@api.post("/json/async")
+async def json_async(value: Annotated[Any, Body()]):
+    return {"ok": True}
+
+
+JSON_BODY_PATHS = ["/json/any", "/json/dict", "/json/struct", "/json/embed", "/json/before", "/json/async"]
+
+
 TYPED_PATHS = ["/int", "/float", "/bool", "/uuid", "/decimal", "/date", "/datetime", "/time"]
 
 
@@ -365,6 +420,43 @@ def test_a_multipart_field_of_any_bytes_matches_django(client, name, value):
     else:
         assert response.status_code == 200, response.text
         assert response.json() == django_post
+
+
+# Pieces of a JSON body: the syntax, the key of each route, and UTF-8 that is
+# valid, overlong, a surrogate, truncated or a lone continuation byte.
+JSON_BODY_PIECES = [
+    *(piece.encode() for piece in ['{"data":', "{", "}", "[", "]", '"', ":", ",", "1", "1e400", "null", "\\"]),
+    b"\xc3\xa9",
+    b"\xc0\xaf",
+    b"\xed\xa0\x80",
+    b"\xe2\x82",
+    b"\x80",
+    b"\xff",
+]
+json_bodies = st.lists(
+    st.one_of(st.sampled_from(JSON_BODY_PIECES), st.binary(min_size=1, max_size=4)), max_size=30
+).map(b"".join)
+
+
+def _is_utf8(body: bytes) -> bool:
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+@example(path="/json/any", body=b'{"data":"a\xffb"}')
+@example(path="/json/struct", body=b'{"data":{"\xed\xa0\x80":1}}')
+@example(path="/json/embed", body=b'{"data":"\xe2\x82"}')
+@given(path=st.sampled_from(JSON_BODY_PATHS), body=json_bodies)
+def test_a_json_body_of_any_bytes_answers_200_or_422(client, path, body):
+    response = client.post(path, content=body, headers={"content-type": "application/json"})
+    assert response.status_code in (200, 422), response.text
+    if path == "/json/any" and not _is_utf8(body):
+        # The route reads each byte of the body up to the first error, and RFC 8259 requires UTF-8.
+        # A number out of range before the invalid byte gives a validation error, also a 422.
+        assert response.status_code == 422
 
 
 # httpx removes the dot segments "." and "..", as a browser does.
@@ -697,6 +789,66 @@ def test_an_accepted_datetime_keeps_its_fields(client, hour, minute, second, zon
         return
     returned = datetime.datetime.fromisoformat(response.json()["v"])
     assert (returned.hour, returned.minute, returned.second) == (hour, minute, second)
+
+
+# Header names that differ only in `-` and `_`. Each starts with `p`, so they
+# do not meet the headers that the test client adds.
+header_name_sets = st.lists(st.text(alphabet="ab-_", min_size=1, max_size=4).map("p".__add__), unique=True, max_size=8)
+
+
+@given(names=header_name_sets)
+def test_meta_headers_match_django(client, names):
+    """A name with `_` never changes the value of a META key, as in Django's ``ASGIRequest``."""
+    lines = [(name, str(index)) for index, name in enumerate(names)]
+    response = client.get("/meta", headers=lines)
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/meta",
+        "query_string": b"",
+        "headers": [(name.encode(), value.encode()) for name, value in lines],
+    }
+    django_meta = ASGIRequest(scope, io.BytesIO()).META
+    assert response.json() == {key: value for key, value in django_meta.items() if key.startswith("HTTP_P")}
+
+
+# Pieces of a Host value: the bytes of each host form, and bytes that no host has.
+HOST_PIECES = [*"aZ09.-_~:[]", "::1", "v1.", "%41", "%4", *'@/,;!=%?#\\"<']
+host_values = st.lists(st.sampled_from(HOST_PIECES), min_size=1, max_size=12).map("".join)
+
+
+def _is_ipv6_literal_or_not_bracketed(value: str) -> bool:
+    if not value.startswith("["):
+        return True
+    address = value[1:].partition("]")[0]
+    try:
+        ipaddress.IPv6Address(address)
+    except ValueError:
+        return False
+    return True
+
+
+@given(value=host_values)
+@example(value="my_service:8000")
+@example(value="[::1]:8000")
+@example(value="example.com:")
+def test_a_host_that_django_accepts_passes(client, value):
+    """Bolt passes each Host that Django's ``get_host()`` accepts, and refuses a value with a byte that no host has.
+
+    The one exception is a bracketed text that is not an IPv6 address, such as
+    ``[:.]``. Django's regex accepts it. Bolt gives 400. Bolt also passes some
+    hosts that Django refuses, for example ``my_service``. Then
+    ``ALLOWED_HOSTS`` and ``get_host()`` refuse them, as before.
+    """
+    status = client.get("/query", headers={"Host": value}).status_code
+    django_accepts = host_validation_re.fullmatch(value.lower()) is not None
+    event(f"django {'accepts' if django_accepts else 'refuses'}, bolt {status}")
+    if django_accepts and _is_ipv6_literal_or_not_bracketed(value):
+        assert status == 200
+    elif any(char in value for char in '@/,?#\\"<'):
+        # No host has these bytes, so both refuse: Django with DisallowedHost.
+        assert status == 400
+    assert status in (200, 400)
 
 
 # Pieces of a raw Cookie header: separators, spaces, quotes, and escapes.

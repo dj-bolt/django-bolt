@@ -70,9 +70,9 @@ dependencies = [
 
 [[package]]
 name = "actix-http"
-version = "3.22.0"
+version = "3.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50f98f47b03911915aa3f0b856749aa3d3915033afabb295ab6ac5ff3b8bd5c1"
+checksum = "ef789744a2e6e678dd2dee90b2aecc084022709378f28d9d0eee6d7d299e36b8"
 dependencies = [
  "actix-codec",
  "actix-service",
@@ -562,14 +562,17 @@ name = "bolt-websocket"
 version = "0.13.0"
 dependencies = [
  "actix",
+ "actix-http",
  "actix-web",
  "actix-web-actors",
  "ahash",
  "bolt-core",
  "bolt-loop",
  "futures-util",
+ "log",
  "matchit",
  "once_cell",
+ "proptest",
  "pyo3",
  "pyo3-async-runtimes",
  "regex",
@@ -928,11 +931,9 @@ dependencies = [
 name = "django-bolt"
 version = "0.13.0"
 dependencies = [
- "actix",
  "actix-http",
  "actix-multipart",
  "actix-web",
- "actix-web-actors",
  "ahash",
  "bolt-asgi",
  "bolt-core",
@@ -2372,9 +2373,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2713,6 +2714,7 @@ dependencies = [
  "futures-sink",
  "libc",
  "pin-project-lite",
+ "slab",
  "tokio",
 ]
 

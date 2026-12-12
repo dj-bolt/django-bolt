@@ -145,8 +145,9 @@ sudo supervisorctl status blog
 
 ## Run behind a reverse proxy
 
-`runbolt` does not end TLS. It has no timeout for a slow client that sends its request headers.
-Put a reverse proxy in front of it for TLS, for request timeouts, and for the static files.
+`runbolt` does not end TLS. It has no timeout for a slow request body, and no limit on the total time of a request.
+Put a reverse proxy in front of it for TLS, for these timeouts, and for the static files.
+`runbolt` closes a connection that sends its request head too slowly, and an idle connection. See [Set the connection timeouts](#set-the-connection-timeouts).
 
 ### nginx
 
@@ -201,12 +202,47 @@ api.example.com {
         file_server
     }
     handle {
-        reverse_proxy 127.0.0.1:8000
+        reverse_proxy 127.0.0.1:8000 {
+            transport http {
+                keepalive 60s
+            }
+        }
     }
 }
 ```
 
 Caddy gets a TLS certificate, and it sets `X-Forwarded-For` and `X-Forwarded-Proto`. It also passes WebSocket upgrades.
+Caddy keeps an idle upstream connection open for 2 minutes by default. `keepalive 60s` keeps it below the idle timeout of `runbolt` (see the next section).
+
+### Set the connection timeouts
+
+`runbolt` has two timeouts for each connection.
+
+| Timeout | What it limits | Option | Default |
+| --- | --- | --- | --- |
+| Request head | The time from the first byte of a request to the end of its headers. A slow client gets `408` and the server closes the connection. | `--client-request-timeout` | 5 s |
+| Idle | The time that a connection stays open after its last response, with no new request. | `--keep-alive` | 75 s |
+
+Neither timeout applies to the request body, the handler, the response, a streaming response or a WebSocket connection.
+A new connection that sends no byte closes with no response after the request head timeout. `0` turns a timeout off.
+
+A proxy keeps its upstream connections open and sends new requests on them.
+When the idle timeout of the proxy is longer than the idle timeout of `runbolt`, the proxy can send a request on a connection that `runbolt` closes at that time.
+The client then gets `502`.
+Thus the idle timeout of `runbolt` must stay above the upstream idle timeout of the proxy.
+nginx keeps an upstream connection open for 60 seconds (`keepalive_timeout` in the `upstream` block). An AWS Application Load Balancer keeps it for 60 seconds.
+The default of 75 seconds is above both.
+Caddy keeps it for 2 minutes, so the Caddy example above sets `keepalive 60s`.
+Traefik keeps it for 90 seconds (`forwardingTimeouts.idleConnTimeout`). A Google Cloud Application Load Balancer keeps it for 600 seconds, and you cannot change that value.
+Behind Traefik, set `--keep-alive 100`. Behind a Google Cloud Application Load Balancer, set `--keep-alive 620`.
+When you set a longer idle timeout on the proxy, set `--keep-alive` above it.
+
+When clients connect to `runbolt` with no proxy, each idle connection holds a file descriptor for 75 seconds.
+Give a shorter idle timeout, for example 5 seconds:
+
+```bash
+python manage.py runbolt --host 0.0.0.0 --port 8000 --processes 4 --keep-alive 5
+```
 
 ### Trust the proxy headers
 
@@ -253,6 +289,16 @@ With `BOLT_TRUSTED_PROXIES = ["127.0.0.1"]`:
 
 Rate limits with `key="ip"` and the scheme of a mounted Django app, such as the admin, use the same values.
 Without this setting, all clients behind the proxy share one rate-limit bucket.
+
+`request.META` has no header with `_` in its name, as in Django's `runserver` and nginx.
+Thus a client cannot send `X_Forwarded_For` to replace the `X-Forwarded-For` of the proxy in `META`.
+
+A request target with a host, such as `GET http://a.example/path`, must name the host and port of the `Host` header.
+Otherwise the request gets `400`. Thus a proxy that routes by the target and Django see the same host.
+
+Bolt has no header size limit of its own by default. actix-http refuses a request head with more than 96 headers or over 128 KiB with `431`.
+Set the header limits of your clients on the proxy, for example `large_client_header_buffers` of nginx.
+To refuse long header values in Bolt as well, set [`BOLT_MAX_HEADER_SIZE`](../ref/settings.md#bolt_max_header_size).
 
 You do not need Django's `SECURE_PROXY_SSL_HEADER`.
 That setting trusts the header from every peer. If you set it, make sure that the proxy replaces the header of the client, as `proxy_set_header` does.
