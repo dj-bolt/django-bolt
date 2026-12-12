@@ -1862,6 +1862,56 @@ class TestCSRFMiddleware:
         assert response.status_code == 400
 
 
+def test_nested_middleware_can_read_and_remove_a_custom_nonce():
+    nonce = object()
+
+    class SetNonce(MiddlewareMixin):
+        def process_request(self, request):
+            assert not hasattr(request, "_csp_nonce")
+            request._csp_nonce = nonce
+
+    class ClearNonce(MiddlewareMixin):
+        def process_request(self, request):
+            assert request._csp_nonce is nonce
+            del request._csp_nonce
+            assert not hasattr(request, "_csp_nonce")
+            with pytest.raises(AttributeError):
+                del request._csp_nonce
+
+    api = BoltAPI(middleware=[DjangoMiddlewareStack([SetNonce]), DjangoMiddlewareStack([ClearNonce])])
+
+    @api.get("/clear")
+    async def check(request):
+        return {"present": "_csp_nonce" in request.state}
+
+    with TestClient(api) as client:
+        assert client.get("/clear").json() == {"present": False}
+
+
+def test_django_request_defaults_without_csp():
+    class InspectRequest(MiddlewareMixin):
+        def process_request(self, request):
+            assert request.resolver_match is None
+            assert request.method == "GET"
+            assert request.path == request.path_info == "/defaults"
+            assert request.GET["item"] == "one"
+            assert request.COOKIES["flavor"] == "vanilla"
+            assert request.content_type == ""
+            assert request.content_params == {}
+            assert not request.POST and not request.FILES
+            assert not hasattr(request, "_csp_nonce")
+
+    api = BoltAPI(middleware=[DjangoMiddleware(InspectRequest)])
+
+    @api.get("/defaults")
+    async def defaults(request):
+        return {"present": "_csp_nonce" in request.state}
+
+    with TestClient(api) as client:
+        response = client.get("/defaults?item=one", headers={"Cookie": "flavor=vanilla"})
+        assert response.json() == {"present": False}
+
+
 @pytest.mark.skipif(CSP is None, reason="Django 5.2 has no CSP middleware")
 class TestContentSecurityPolicyMiddleware:
     @pytest.mark.parametrize(

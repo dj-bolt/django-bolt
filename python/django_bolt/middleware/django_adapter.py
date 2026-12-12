@@ -69,10 +69,35 @@ try:
         sets both to empty values. A multipart form needs a parse.
         """
 
-        def __init__(self):
-            super().__init__()
-            del self._post, self._files
+        __slots__ = ("_bolt_state",)
+
+        def __init__(self, state: dict[str, Any]):
+            # Like WSGIRequest, skip HttpRequest's empty GET, POST, FILES,
+            # COOKIES and META. _to_django_request fills the request directly
+            # and the properties below parse POST and FILES on first access.
+            self._bolt_state = state
+            self.resolver_match = None
             self._read_started = False
+
+        # Each stack can create its own HttpRequest. Share Django's lazy nonce
+        # through Bolt state without scanning for it on every middleware hop.
+        @property
+        def _csp_nonce(self):
+            try:
+                return self._bolt_state["_csp_nonce"]
+            except KeyError:
+                raise AttributeError("_csp_nonce") from None
+
+        @_csp_nonce.setter
+        def _csp_nonce(self, value):
+            self._bolt_state["_csp_nonce"] = value
+
+        @_csp_nonce.deleter
+        def _csp_nonce(self):
+            try:
+                del self._bolt_state["_csp_nonce"]
+            except KeyError:
+                raise AttributeError("_csp_nonce") from None
 
         def _get_scheme(self) -> str:
             # The scheme of the Bolt request, as WSGIRequest reads it from the
@@ -187,10 +212,6 @@ _STANDARD_REQUEST_ATTRS = frozenset(
         "csrf_cookie_needs_reset",
     )
 )
-# Private Django attributes that views and context processors read. PyRequest
-# resolves unknown attributes from state, so copying them needs no Rust change.
-_FORWARDED_PRIVATE_REQUEST_ATTRS = frozenset(("_csp_nonce",))
-_MISSING_REQUEST_ATTR = object()
 
 
 async def _run_request_affine(call: Callable, request: Request, *, allow_loop_reads: bool = False) -> Response:
@@ -1450,14 +1471,7 @@ def _to_django_request(request: Request) -> HttpRequest:
     - Reuse empty dicts/QueryDicts where possible
     - Use direct attribute assignment (faster than setattr)
     """
-    django_request = _BoltHttpRequest()
-
-    # An inner stack gets a fresh HttpRequest. Keep the outer middleware's
-    # lazy nonce so the template and the response header share one value.
-    for name in _FORWARDED_PRIVATE_REQUEST_ATTRS:
-        value = request.state.get(name, _MISSING_REQUEST_ATTR)
-        if value is not _MISSING_REQUEST_ATTR:
-            setattr(django_request, name, value)
+    django_request = _BoltHttpRequest(request.state)
 
     # Copy basic attributes (direct assignment is faster)
     django_request.method = request.method
@@ -1490,7 +1504,7 @@ def _to_django_request(request: Request) -> HttpRequest:
         django_request.GET = _get_empty_querydict()  # Reuse singleton (no allocation)
 
     # Store body for raw access
-    body = request.body if request.body else b""
+    body = request.body or b""
     django_request._body = body
     # An empty body needs a stream too, so request.read() gives b"" as in Django.
     django_request._stream = io.BytesIO(body)
@@ -1643,13 +1657,6 @@ def _sync_request_attributes(django_request: HttpRequest, bolt_request: Request)
     csrf_cookie_needs_reset = getattr(django_request, "csrf_cookie_needs_reset", None)
     if csrf_cookie_needs_reset is not None:
         bolt_request.state["csrf_cookie_needs_reset"] = csrf_cookie_needs_reset
-
-    for name in _FORWARDED_PRIVATE_REQUEST_ATTRS:
-        value = getattr(django_request, name, _MISSING_REQUEST_ATTR)
-        if value is _MISSING_REQUEST_ATTR:
-            bolt_request.state.pop(name, None)
-        else:
-            bolt_request.state[name] = value
 
     # Copy custom middleware attributes, such as the ``tenant`` of
     # django-tenants. An async handler can then read them on any thread.
