@@ -3,6 +3,9 @@
 ``test_testclient_production_parity.py`` sends each case through TestClient.
 ``test_testclient_parity_server_integration.py`` sends it to a real runbolt
 server. Both check the same expectations, so a difference on either side fails.
+
+``WEBSOCKET_CASES`` are WebSocket handshakes. ``WebSocketTestClient`` sends
+them in ``tests/websockets/test_websocket_test_client_parity.py``.
 """
 
 from __future__ import annotations
@@ -208,5 +211,77 @@ CASES = [
         path="/remote",
         headers={"X-Forwarded-For": "203.0.113.9"},
         expect_json={"remote": "127.0.0.1"},
+    ),
+]
+
+
+@dataclass(frozen=True)
+class WebSocketParityCase:
+    """A WebSocket handshake and its status: 101 when the server accepts it."""
+
+    id: str
+    path: str
+    headers: dict[str, str] = field(default_factory=dict)
+    settings: dict[str, Any] = field(default_factory=dict)
+    status: int = 101
+
+
+# The checks that the server runs on each request head before routing.
+WEBSOCKET_CASES = [
+    WebSocketParityCase(id="ws-handshake-is-accepted", path="/ws"),
+    WebSocketParityCase(id="ws-path-with-no-route-gets-404", path="/nowhere", status=404),
+    WebSocketParityCase(id="ws-invalid-host-gets-400", path="/ws", headers={"Host": "user@a.example"}, status=400),
+    WebSocketParityCase(
+        id="ws-max-header-size-applies",
+        path="/ws",
+        headers={"X-Big": "y" * 300},
+        settings={"BOLT_MAX_HEADER_SIZE": 200},
+        status=431,
+    ),
+    WebSocketParityCase(id="ws-a-9-kb-header-passes-by-default", path="/ws", headers={"X-Big": "y" * 9000}),
+    WebSocketParityCase(
+        id="ws-more-than-96-headers-get-431",
+        path="/ws",
+        headers={f"X-{index}": "1" for index in range(100)},
+        status=431,
+    ),
+    WebSocketParityCase(
+        id="ws-target-that-names-another-host-gets-400",
+        path="http://b.example/ws",
+        headers={"Host": "a.example"},
+        status=400,
+    ),
+    WebSocketParityCase(
+        id="ws-target-with-userinfo-gets-400",
+        path="http://user@a.example/ws",
+        headers={"Host": "a.example"},
+        status=400,
+    ),
+    WebSocketParityCase(
+        id="ws-target-that-names-the-host-passes", path="http://a.example/ws", headers={"Host": "a.example"}
+    ),
+    # DJANGO_BOLT_MAX_PARAM_LENGTH (8192 bytes) checks each declared header and cookie, also a string.
+    WebSocketParityCase(
+        id="ws-declared-string-header-over-max-param-length-gets-400",
+        path="/ws/declared",
+        headers={"X-Tag": "x" * 8193},
+        status=400,
+    ),
+    WebSocketParityCase(
+        id="ws-declared-string-cookie-over-max-param-length-gets-400",
+        path="/ws/declared",
+        headers={"Cookie": f"session={'x' * 8193}"},
+        status=400,
+    ),
+    # A name can occur two times. The last value counts, as in HTTP and in Django.
+    WebSocketParityCase(
+        id="ws-repeated-cookie-name-checks-the-last-value-only",
+        path="/ws/declared",
+        headers={"Cookie": f"session={'x' * 8193}; session=ok"},
+    ),
+    WebSocketParityCase(
+        id="ws-undeclared-header-over-max-param-length-passes",
+        path="/ws/declared",
+        headers={"X-Big": "x" * 9000, "Cookie": f"big={'x' * 9000}"},
     ),
 ]
