@@ -1228,6 +1228,38 @@ def test_async_formatter_formats_the_errors_of_the_rust_core(async_recorded):
     assert limited.headers["retry-after"] == str(limited.json()["extra"]["retry_after"])
 
 
+@pytest.mark.parametrize(
+    ("headers", "status", "kind"),
+    [({"Host": "user@example.com"}, 400, "invalid_host"), ({"X-Big": "x" * 33}, 431, "header_too_large")],
+    ids=["invalid-host", "header-too-large"],
+)
+@pytest.mark.parametrize("form", ["function", "suspends"])
+def test_async_formatter_formats_a_request_that_the_entry_checks_refuse(settings, form, headers, status, kind):
+    """The entry checks answer before routing. The answer waits for a formatter that suspends."""
+    settings.BOLT_MAX_HEADER_SIZE = 32
+    with TestClient(_routes(BoltAPI(error_formatter=_ASYNC_FORMS[form]))) as client:
+        response = client.get("/conflict", headers={**headers, "X-Probe": "p4"})
+        assert client.get("/search?limit=1").json() == {}
+
+    assert response.status_code == status
+    data = response.json()
+    assert (data["kind"], data["status"], data["path"]) == (kind, status, "/conflict")
+    assert (data["probe"], data["exception"]) == ("p4", None)
+
+
+def test_async_formatter_that_fails_on_a_refused_request_sends_the_default_error(caplog):
+    api = _routes(BoltAPI(error_formatter=_async_raises_late))
+
+    with TestClient(api) as client, caplog.at_level(logging.ERROR, logger="django_bolt"):
+        response = client.get("/conflict", headers={"Host": "user@example.com"})
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid Host header"}
+    records = [record for record in caplog.records if "error_formatter failed" in record.getMessage()]
+    assert len(records) == 1
+    assert "formatter bug" in str(records[0].exc_info[1])
+
+
 @pytest.mark.parametrize("form", ["function", "suspends"])
 def test_async_formatter_formats_an_exception_that_reaches_rust(form, caplog):
     api = BoltAPI(error_formatter=_ASYNC_FORMS[form])
