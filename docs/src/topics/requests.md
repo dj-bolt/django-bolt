@@ -299,6 +299,11 @@ curl localhost:8000/articles/export -H "X-Api-Key: secret" -H "X-Page-Size: abc"
 
 To read all the headers, use `request.headers`. It is a `dict` with lower-case names.
 
+`request.META` has each header as `HTTP_` and the name in upper case, with `_` for each `-`.
+`META` has no header with `_` in its name, as in Django's `runserver`, gunicorn and nginx.
+Otherwise `X_Forwarded_For` from a client could replace the `X-Forwarded-For` of a proxy.
+`request.headers` keeps such a header under its own name, so it cannot replace another header.
+
 A header that the request sends more than once gives its last line. Bolt does not split a value at a comma.
 Thus a sequence type, such as `list[str]`, gives a list of one item for a header, a cookie or a path parameter.
 The OpenAPI schema of such a parameter has `maxItems: 1`.

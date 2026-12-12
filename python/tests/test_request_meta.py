@@ -173,6 +173,22 @@ class TestRequestMETA:
         assert data["host"] == "example.com"
         assert data["custom"] == "test-value"
 
+    @pytest.mark.parametrize("underscore_first", [False, True])
+    def test_a_header_name_with_an_underscore_is_not_in_meta(self, client, underscore_first):
+        """``X_Forwarded_For`` cannot replace the ``X-Forwarded-For`` of a proxy.
+
+        META writes ``-`` as ``_``, so both names would get one key. Django's
+        runserver and ``ASGIRequest`` drop a name with ``_``. Bolt does too.
+        """
+        lines = [("X-Forwarded-For", "10.0.0.1"), ("X_Forwarded_For", "6.6.6.6"), ("X_Custom", "1")]
+        if underscore_first:
+            lines.reverse()
+        response = client.get("/meta", headers=lines)
+        assert response.status_code == 200
+        meta = response.json()
+        assert meta["HTTP_X_FORWARDED_FOR"] == "10.0.0.1"
+        assert "HTTP_X_CUSTOM" not in meta
+
     def test_meta_content_type_header(self, client):
         """META contains CONTENT_TYPE (without HTTP_ prefix)."""
         response = client.get(
