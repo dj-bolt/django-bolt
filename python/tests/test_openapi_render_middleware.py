@@ -1,5 +1,6 @@
 """Regression tests for schema rendering and Django middleware on docs."""
 
+import asyncio
 import sys
 
 import pytest
@@ -93,3 +94,35 @@ def test_debug_toolbar_in_docs(plugin, monkeypatch):
             assert response.status_code == 200
             assert response.json()["info"]["title"] == "Toolbar"
             assert 'id="djDebug"' not in response.text
+
+
+def test_yaml_aliases_share_one_render_outside_the_request_loop(monkeypatch):
+
+    calls = []
+    dump = yaml.safe_dump
+
+    def record(*args, **kwargs):
+        calls.append(asyncio.events._get_running_loop())
+        return dump(*args, **kwargs)
+
+    monkeypatch.setattr(yaml, "safe_dump", record)
+    api = BoltAPI(openapi_config=OpenAPIConfig(title="Cached", version="1"))
+    api._register_openapi_routes()
+    with TestClient(api) as client:
+        document = client.get("/docs/openapi.json").json()
+        for path in ("/docs/openapi.yaml", "/docs/openapi.yml", "/docs/openapi.yaml"):
+            assert yaml.safe_load(client.get(path).text) == document
+    assert calls == [None]
+
+
+def test_custom_render_cannot_change_a_cached_document():
+    class Custom(SwaggerRenderPlugin):
+        def render(self, openapi_schema, schema_url):
+            openapi_schema["info"]["title"] = "Private"
+            return super().render(openapi_schema, schema_url)
+
+    api = BoltAPI(openapi_config=OpenAPIConfig(title="Public", version="1", render_plugins=[Custom()]))
+    api._register_openapi_routes()
+    with TestClient(api) as client:
+        assert "Private" in client.get("/docs").text
+        assert client.get("/docs/openapi.json").json()["info"]["title"] == "Public"

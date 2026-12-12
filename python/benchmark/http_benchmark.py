@@ -21,6 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 import pytest
+import yaml
 from conftest import Connection, build_request
 from pytest_codspeed.plugin import BenchmarkFixture
 
@@ -104,6 +105,9 @@ class Case:
 
 
 CASES = (
+    Case("openapi-json", "GET", "/docs/openapi.json", lambda body: "/" in json.loads(body)["paths"]),
+    Case("openapi-yaml", "GET", "/docs/openapi.yaml", lambda body: "/" in yaml.safe_load(body)["paths"]),
+    Case("openapi-ui", "GET", "/docs", lambda body: b"SwaggerUIBundle" in body and b'"paths"' in body),
     Case("root", "GET", "/", json_equals({"message": "Hello World"})),
     Case("10k-json-async", "GET", "/10k-json", ten_kb_json),
     Case("10k-json-sync", "GET", "/sync-10k-json", ten_kb_json),

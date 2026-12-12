@@ -13,11 +13,21 @@ from typing import TYPE_CHECKING, Any
 from django.core.exceptions import ImproperlyConfigured
 from django.urls import get_script_prefix
 
+from django_bolt.concurrency import sync_to_thread
 from django_bolt.openapi.config import DefaultServers
-from django_bolt.openapi.diagnostics import _json_safe_copy, _SafeSchemaDict, assert_json_safe
-from django_bolt.openapi.plugins import JsonRenderPlugin, YamlRenderPlugin
+from django_bolt.openapi.diagnostics import _json_safe_copy, assert_json_safe
+from django_bolt.openapi.plugins import (
+    JsonRenderPlugin,
+    RapidocRenderPlugin,
+    RedocRenderPlugin,
+    ScalarRenderPlugin,
+    StoplightRenderPlugin,
+    SwaggerRenderPlugin,
+    YamlRenderPlugin,
+    _RenderedSchema,
+)
 from django_bolt.openapi.schema_generator import SchemaGenerator
-from django_bolt.responses import HTML, JSON, PlainText
+from django_bolt.responses import HTML, JSON, PlainText, Response
 
 if TYPE_CHECKING:
     from django_bolt.api import BoltAPI
@@ -33,6 +43,7 @@ class OpenAPIRouteRegistrar:
             api: The BoltAPI instance to register routes on
         """
         self.api = api
+        self._prefixed: tuple[dict[str, Any], str, _RenderedSchema] | None = None
         self._middleware = middleware
         # The handler of each docs path. A later handler replaces an earlier one
         # with the same path, so each path registers one time.
@@ -78,38 +89,10 @@ class OpenAPIRouteRegistrar:
                 "without a parameter."
             )
 
-        # Always register JSON endpoint
-        json_plugin = JsonRenderPlugin()
-
-        async def openapi_json_handler(request):
-            """Serve OpenAPI schema as JSON."""
-            try:
-                schema = self._served_schema()
-                rendered = json_plugin.render(schema, "")
-                return JSON(rendered, status_code=200, headers={"content-type": json_plugin.media_type})
-            except Exception as e:
-                raise Exception(f"Failed to generate OpenAPI JSON schema: {type(e).__name__}: {str(e)}") from e
-
-        self._add(f"{route_prefix}/openapi.json", openapi_json_handler)
-
-        # Always register YAML endpoints
-        yaml_plugin = YamlRenderPlugin()
-
-        async def openapi_yaml_handler(request):
-            """Serve OpenAPI schema as YAML."""
-            schema = self._served_schema()
-            rendered = yaml_plugin.render(schema, "")
-            return PlainText(rendered, status_code=200, headers={"content-type": yaml_plugin.media_type})
-
-        self._add(f"{route_prefix}/openapi.yaml", openapi_yaml_handler)
-
-        async def openapi_yml_handler(request):
-            """Serve OpenAPI schema as YAML (alternative extension)."""
-            schema = self._served_schema()
-            rendered = yaml_plugin.render(schema, "")
-            return PlainText(rendered, status_code=200, headers={"content-type": yaml_plugin.media_type})
-
-        self._add(f"{route_prefix}/openapi.yml", openapi_yml_handler)
+        self._add(f"{route_prefix}/openapi.json", self._make_handler(JsonRenderPlugin(), ""))
+        yaml_handler = self._make_handler(YamlRenderPlugin(), "")
+        self._add(f"{route_prefix}/openapi.yaml", yaml_handler)
+        self._add(f"{route_prefix}/openapi.yml", yaml_handler)
 
         # Register UI plugin routes
         self._register_ui_plugins(route_prefix)
@@ -129,7 +112,7 @@ class OpenAPIRouteRegistrar:
 
         self.api._openapi_routes_registered = True
 
-    def _get_schema(self) -> dict[str, Any]:
+    def _get_schema(self) -> _RenderedSchema:
         """Get or generate OpenAPI schema.
 
         Returns:
@@ -138,13 +121,13 @@ class OpenAPIRouteRegistrar:
         if self.api._openapi_schema is None:
             generator = SchemaGenerator(self.api, self.api._openapi_config)
             openapi = generator.generate()
-            schema = _SafeSchemaDict(_json_safe_copy(openapi.to_schema()))
+            schema = _RenderedSchema(_json_safe_copy(openapi.to_schema()))
             assert_json_safe(schema)
             self.api._openapi_schema = schema
 
         return self.api._openapi_schema
 
-    def _served_schema(self) -> dict[str, Any]:
+    def _served_schema(self) -> _RenderedSchema:
         """The schema for a docs request.
 
         Under ``FORCE_SCRIPT_NAME``, the API is behind the script name. The
@@ -155,7 +138,12 @@ class OpenAPIRouteRegistrar:
         if isinstance(self.api._openapi_config.servers, DefaultServers):
             script_name = get_script_prefix().rstrip("/")
             if script_name and schema.get("servers") == [{"url": "/"}]:
-                return _SafeSchemaDict({**schema, "servers": [{"url": script_name}]})
+                cached = self._prefixed
+                if cached is not None and cached[0] is schema and cached[1] == script_name:
+                    return cached[2]
+                served = _RenderedSchema({**schema, "servers": [{"url": script_name}]})
+                self._prefixed = (schema, script_name, served)
+                return served
         return schema
 
     def _schema_url(self, schema_url: str) -> str:
@@ -171,61 +159,61 @@ class OpenAPIRouteRegistrar:
             for plugin_path in plugin.paths:
                 full_path = f"{route_prefix}{plugin_path}"
 
-                # Create closure to capture plugin reference
-                def make_handler(p):
-                    response_class = (
-                        JSON
-                        if isinstance(p, JsonRenderPlugin)
-                        else PlainText
-                        if isinstance(p, YamlRenderPlugin)
-                        else HTML
-                    )
-
-                    async def ui_handler(request):
-                        """Serve OpenAPI UI."""
-                        try:
-                            schema = self._served_schema()
-                            rendered = p.render(schema, self._schema_url(schema_url))
-                            return response_class(rendered, status_code=200, headers={"content-type": p.media_type})
-                        except Exception as e:
-                            raise Exception(
-                                f"Failed to render OpenAPI UI plugin {p.__class__.__name__}: "
-                                f"{type(e).__name__}: {str(e)}"
-                            ) from e
-
-                    return ui_handler
-
-                handler = make_handler(plugin)
-                self._add(full_path, handler)
+                self._add(full_path, self._make_handler(plugin, schema_url))
 
     def _register_root_redirect(self, route_prefix: str) -> None:
-        """Register root path to serve default UI directly.
-
-        Serves the default UI at the root path instead of redirecting.
-        This avoids redirect loops caused by NormalizePath::trim() middleware
-        which strips trailing slashes (e.g., /docs/ -> /docs).
-        """
-        if self.api._openapi_config.default_plugin:
-            # Schema URL is always the full path (for the UI to fetch)
+        """Serve the default UI directly to avoid a redirect loop."""
+        plugin = self.api._openapi_config.default_plugin
+        if plugin:
             schema_url = f"{self.api._openapi_config.path}/openapi.json"
-            plugin = self.api._openapi_config.default_plugin
+            self._add(route_prefix, self._make_handler(plugin, schema_url))
 
-            # Capture plugin in closure
-            def make_root_handler(p, url):
-                response_class = (
-                    JSON if isinstance(p, JsonRenderPlugin) else PlainText if isinstance(p, YamlRenderPlugin) else HTML
-                )
+    def _make_handler(self, plugin, schema_url: str) -> Callable:
+        """Only the built-in renderers can read the shared schema directly."""
+        if type(plugin) is JsonRenderPlugin:
 
-                async def openapi_root_handler(request):
-                    """Serve default OpenAPI UI at root path."""
-                    try:
-                        schema = self._served_schema()
-                        rendered = p.render(schema, self._schema_url(url))
-                        return response_class(rendered, status_code=200, headers={"content-type": p.media_type})
-                    except Exception as e:
-                        raise Exception(f"Failed to render OpenAPI UI: {type(e).__name__}: {str(e)}") from e
+            async def openapi_json_handler(request):
+                try:
+                    return Response(self._served_schema().json_bytes, media_type=plugin.media_type)
+                except Exception as e:
+                    raise Exception(f"Failed to generate OpenAPI JSON schema: {type(e).__name__}: {str(e)}") from e
 
-                return openapi_root_handler
+            return openapi_json_handler
 
-            handler = make_root_handler(plugin, schema_url)
-            self._add(route_prefix, handler)
+        if type(plugin) is YamlRenderPlugin:
+
+            async def openapi_yaml_handler(request):
+                schema = self._served_schema()
+                data = schema.yaml_bytes
+                if data is None:
+                    data = await sync_to_thread(schema.render_yaml, plugin)
+                return Response(data, media_type=plugin.media_type)
+
+            return openapi_yaml_handler
+
+        builtin = type(plugin) in (
+            SwaggerRenderPlugin,
+            RedocRenderPlugin,
+            ScalarRenderPlugin,
+            RapidocRenderPlugin,
+            StoplightRenderPlugin,
+        )
+        response_class = (
+            JSON
+            if isinstance(plugin, JsonRenderPlugin)
+            else PlainText
+            if isinstance(plugin, YamlRenderPlugin)
+            else HTML
+        )
+
+        async def ui_handler(request):
+            try:
+                schema = self._served_schema()
+                rendered = plugin.render(schema if builtin else _json_safe_copy(schema), self._schema_url(schema_url))
+                return response_class(rendered, headers={"content-type": plugin.media_type})
+            except Exception as e:
+                raise Exception(
+                    f"Failed to render OpenAPI UI plugin {plugin.__class__.__name__}: {type(e).__name__}: {str(e)}"
+                ) from e
+
+        return ui_handler
