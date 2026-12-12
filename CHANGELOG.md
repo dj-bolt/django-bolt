@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.14.0]
+
+For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.
+
 ### Added
 
 - **Project favicon for documentation UIs** - Set `OPENAPI_FAVICON` in Django settings. A value that starts with `http://`, `https://`, or `//` is a URL. A value that starts with `/` is a root-relative URL. Bolt uses both unchanged. Any other string is a static file name. Bolt calls `staticfiles_storage.url()` with that name, so `STATIC_URL` and the configured static storage apply. A missing or empty value uses the django-bolt favicon. A non-string raises `TypeError`. Every HTML documentation UI uses this favicon. A render plugin can still set a custom `<link>` tag with `favicon=`.
@@ -32,6 +36,8 @@ All notable changes to this project will be documented in this file.
 - **`TemplateResponse` and `process_template_response`** - A handler can return a `TemplateResponse` from `django_bolt.responses`. This is the `TemplateResponse` class of Django. Bolt renders it after the handler. Before the render, a route behind `DjangoMiddleware` or `DjangoMiddlewareStack` calls `process_template_response` of each Django middleware, the last one first, as Django does. A hook can change `template_name` and `context_data`. `process_response` then gets the rendered response. A `TemplateResponse` from `process_view` or `process_exception` goes through the same hooks. A hook can be `async`. A hook that returns `None` raises `ValueError`, and `process_exception` does not get an error of a hook, as in Django. The hooks and the render run where a sync ORM call can run, so a template can read a QuerySet. Before, Bolt did not run this hook, and a `TemplateResponse` from a handler gave a 500. See [Template responses](docs/src/topics/responses.md#render-a-template-later). (#868)
 
 ### Fixed
+
+- **Concurrent TestClient requests for OpenAPI docs** - A new client clears the cached schema. A request already reading the schema now keeps its copy and can finish rendering the docs.
 
 - **`JWTAuthViews` sends the refresh cookie with the path that the browser requests** - The refresh cookie had only the path of the `prefix` of `JWTAuthViews`, for example `/auth`. The routes can be at another path. Examples are an API with a prefix, a mounted API, an API in the URLconf and a project with `FORCE_SCRIPT_NAME`. The browser did not send the cookie to a route such as `/api/auth/refresh`, so refresh, logout and logout-all answered 401. Now the cookie has the path of the routes as the client requests them, for example `/api/auth`. The cookie that logout deletes has the same path. The path keeps the text that the client sent. A space, a control character and a character that is not ASCII are percent-encoded. A cookie path cannot hold `;`, so a route path with `;` gives the nearest parent path with no `;`. When the path changes, each response that sets or deletes the refresh cookie also expires the cookie at the old path. Without this, a browser sends both cookies, and Bolt refuses the request. A refresh cookie with a `__Host-` name keeps the path `/`, because a browser refuses such a cookie with another path. `delete_cookie()` now finds the `__Secure-` and `__Host-` prefixes in any letter case, as a browser does, and sets `Secure` on the delete. (#996)
 - **A route conflict in one API names its two handlers** - In a project with two or more APIs, `runbolt` gave `Route conflict: GET /x defined in both blog.api and blog.api` for two handlers of one path in one API. Now the message names each handler with the line of its definition: `Route conflict: GET /x has two handlers in blog.api: blog.api.first (line 12) and blog.api.second (line 17)`. A native route is `a native route`. (#996)

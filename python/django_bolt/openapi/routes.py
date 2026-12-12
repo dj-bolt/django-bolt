@@ -113,19 +113,16 @@ class OpenAPIRouteRegistrar:
         self.api._openapi_routes_registered = True
 
     def _get_schema(self) -> _RenderedSchema:
-        """Get or generate OpenAPI schema.
-
-        Returns:
-            OpenAPI schema as dictionary
-        """
-        if self.api._openapi_schema is None:
+        """Return a snapshot, even if another TestClient clears the cache."""
+        schema = self.api._openapi_schema
+        if schema is None:
             generator = SchemaGenerator(self.api, self.api._openapi_config)
             openapi = generator.generate()
             schema = _RenderedSchema(_json_safe_copy(openapi.to_schema()))
             assert_json_safe(schema)
             self.api._openapi_schema = schema
 
-        return self.api._openapi_schema
+        return schema
 
     def _served_schema(self) -> _RenderedSchema:
         """The schema for a docs request.
