@@ -37,6 +37,7 @@ from .diagnostics import (
     OpenAPISchemaError,
     _find_iterator,
     _format_path,
+    _is_json_scalar,
     _json_safe_copy,
     find_unsupported_value,
     handler_label,
@@ -377,6 +378,9 @@ def _checked_schema_default(
     attribute: str = "schema.default",
 ) -> Any:
     """Return a safe schema default or raise a contextual diagnostic."""
+    if _is_json_scalar(default):
+        return default
+
     # Inspect before copying: _json_safe_copy materializes iterators, including
     # ones nested inside model and form field defaults. Reject them without
     # advancing any request-facing iterator.

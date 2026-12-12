@@ -46,45 +46,52 @@ def _format_path(parts: tuple[Any, ...]) -> str:
 _CYCLE = object()
 
 
+def _is_json_scalar(value: Any) -> bool:
+    """Values that msgspec always encodes without a hook or a conversion error."""
+    kind = type(value)
+    # Non-ASCII text can contain lone surrogates, and very large integers
+    # can exceed Python's decimal digit limit. Leave both to the encoder.
+    if kind is str:
+        return value.isascii()
+    if kind is int:
+        return value.bit_length() <= 64
+    return value is None or kind is bool or kind is float
+
+
 def _json_safe_copy(
     value: Any,
     _active: set[int] | None = None,
     _iterators: dict[int, tuple[Iterator[Any], list[Any]]] | None = None,
 ) -> Any:
     """Recursively copy encoder-supported containers and materialize iterators."""
+    if _is_json_scalar(value):
+        return value
     if _active is None:
         _active = set()
     if _iterators is None:
         _iterators = {}
-    if isinstance(value, Iterator):
-        identity = id(value)
-        if identity in _active:
-            return _CYCLE
-        cached = _iterators.get(identity)
-        if cached is not None and cached[0] is value:
-            return cached[1]
-        materialized: list[Any] = []
-        # Keep the source iterator alive with the cached result so its id cannot
-        # be reused while this copy is in progress.
-        _iterators[identity] = (value, materialized)
-        _active.add(identity)
-        try:
-            materialized.extend(_json_safe_copy(item, _active, _iterators) for item in value)
-        finally:
-            _active.remove(identity)
-        return materialized
-    if isinstance(value, UserString):
-        return value.data
-    if not isinstance(
-        value, (Mapping, list, tuple, deque, range, array, UserList, KeysView, ValuesView, ItemsView, msgspec.Struct)
-    ):
-        return value
-
     identity = id(value)
     if identity in _active:
         return _CYCLE
     _active.add(identity)
     try:
+        # Most schema containers are built-in dicts and lists. Skip the
+        # collection ABC checks for these, while retaining cycle detection.
+        if type(value) is dict:
+            return {key: _json_safe_copy(item, _active, _iterators) for key, item in value.items()}
+        if type(value) is list:
+            return [_json_safe_copy(item, _active, _iterators) for item in value]
+        if isinstance(value, Iterator):
+            cached = _iterators.get(identity)
+            if cached is not None and cached[0] is value:
+                return cached[1]
+            materialized: list[Any] = []
+            # Keep the source alive so its id cannot be reused during this copy.
+            _iterators[identity] = (value, materialized)
+            materialized.extend(_json_safe_copy(item, _active, _iterators) for item in value)
+            return materialized
+        if isinstance(value, UserString):
+            return value.data
         if isinstance(value, msgspec.Struct):
             # Keep tags, aliases, omit_defaults and array_like as msgspec encodes them.
             # A shallow copy avoids running user __post_init__ a second time.
@@ -100,14 +107,18 @@ def _json_safe_copy(
             return {key: _json_safe_copy(item, _active, _iterators) for key, item in value.items()}
         if isinstance(value, tuple):
             return tuple(_json_safe_copy(item, _active, _iterators) for item in value)
-        return [_json_safe_copy(item, _active, _iterators) for item in value]
+        if isinstance(value, (list, deque, range, array, UserList, KeysView, ValuesView, ItemsView)):
+            return [_json_safe_copy(item, _active, _iterators) for item in value]
+        return value
     finally:
         _active.remove(identity)
 
 
 def _schema_items(value: Any) -> Iterable[tuple[Any, Any]] | None:
     """Visit the children of a schema value without encoding or consuming them."""
-    if isinstance(value, Mapping):
+    if type(value) is list:
+        return enumerate(value)
+    if type(value) is dict or isinstance(value, Mapping):
         return value.items()
     if isinstance(value, (list, tuple, set, frozenset, deque, range, array, UserList, KeysView, ValuesView, ItemsView)):
         return enumerate(value)
@@ -126,6 +137,8 @@ def _find_iterator(
     value: Any, parts: tuple[Any, ...] = (), _active: set[int] | None = None
 ) -> tuple[tuple[Any, ...], Iterator[Any]] | None:
     """Find a nested one-shot iterator without advancing it."""
+    if _is_json_scalar(value):
+        return None
     if isinstance(value, Iterator):
         return parts, value
     if _active is None:
@@ -149,7 +162,7 @@ def _find_unsupported_value(
     value: Any, parts: tuple[Any, ...], _active: set[int] | None = None
 ) -> tuple[tuple[Any, ...], Any] | None:
     """Find the first value that the OpenAPI JSON encoder cannot encode."""
-    if isinstance(value, Iterator):
+    if type(value) is not dict and type(value) is not list and isinstance(value, Iterator):
         return parts, value
 
     if _active is None:
@@ -160,14 +173,18 @@ def _find_unsupported_value(
         if identity in _active:
             return parts, value
         _active.add(identity)
+        is_mapping = type(value) is dict or isinstance(value, Mapping)
         try:
             for key, item in items:
-                if isinstance(value, Mapping):
-                    try:
-                        _json.encode({key: None})
-                    except (TypeError, ValueError, RecursionError, msgspec.EncodeError):
-                        return parts, key
+                if is_mapping:
+                    if type(key) is not str or not key.isascii():
+                        try:
+                            _json.encode({key: None})
+                        except (TypeError, ValueError, RecursionError, msgspec.EncodeError):
+                            return parts, key
                 elif item is msgspec.UNSET and (isinstance(value, msgspec.Struct) or is_dataclass(value)):
+                    continue
+                if _is_json_scalar(item):
                     continue
                 found = _find_unsupported_value(item, (*parts, key), _active)
                 if found is not None:
@@ -188,6 +205,8 @@ def find_unsupported_value(value: Any) -> tuple[str, Any] | None:
     # Callers that need iterator support normalize once and retain the copy.
     # Scanning that normalized value must never consume the request-facing
     # iterator a second time.
+    if _is_json_scalar(value):
+        return None
     found = _find_unsupported_value(value, ())
     if found is None:
         return None

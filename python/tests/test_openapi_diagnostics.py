@@ -125,6 +125,35 @@ def test_json_safe_defaults_are_unchanged():
     assert defaults == {"mode": "classic", "page": 1}
 
 
+def test_plain_json_does_not_probe_the_encoder_for_each_key_and_value(monkeypatch):
+    def unexpected_probe(value):
+        pytest.fail(f"Unexpected JSON probe for {value!r}")
+
+    monkeypatch.setattr(_json, "encode", unexpected_probe)
+    schema = {"paths": {"/items": {"get": {"examples": ["valid", 1, 1.5, None, False]}}}}
+    copied = _json_safe_copy(schema)
+    assert copied == schema
+    assert copied["paths"] is not schema["paths"]
+    assert_json_safe(copied)
+
+
+def test_non_ascii_strings_still_receive_encoder_validation():
+    assert_json_safe({"café": "日本語"})
+    assert find_unsupported_value({"example": ["\ud800"]}) == ("$.example[0]", "\ud800")
+    assert find_unsupported_value({"example": {"\ud800": True}}) == ("$.example", "\ud800")
+
+
+def test_non_ascii_invalid_default_keeps_handler_context():
+    api = BoltAPI()
+
+    @api.get("/items")
+    async def items(label: str = "\ud800"):
+        return {"label": label}
+
+    with pytest.raises(OpenAPISchemaError, match=r"GET /items parameter 'label'.*schema.default"):
+        OpenAPIRouteRegistrar(api)._get_schema()
+
+
 def test_json_safe_dataclass_default_is_accepted():
     assert assert_json_safe(Options()) is None
 
