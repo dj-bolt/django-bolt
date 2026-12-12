@@ -16,7 +16,7 @@ from functools import partial
 from typing import Annotated, Any, Literal, NamedTuple, get_args, get_origin
 
 import msgspec
-from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, SynchronousOnlyOperation
 from django.db.models import ForeignObjectRel, Model, OneToOneRel, QuerySet, prefetch_related_objects
 from django.db.models.query import ModelIterable, ValuesIterable
 
@@ -1602,6 +1602,7 @@ def _compile_list_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Callab
     args = get_args(annotation)
     item_type = args[0] if args else Any
     item_name = item_type.__name__ if isinstance(item_type, type) else repr(item_type)
+    fields = frozenset(item_type.__struct_fields__) if is_msgspec_struct(item_type) else None
 
     def coerce(value: Any) -> Any:
         if not isinstance(value, (list, tuple)):
@@ -1612,11 +1613,13 @@ def _compile_list_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Callab
                 f"but handler returned {type(value).__name__}. "
                 f"Make sure your handler returns a list."
             )
+        if fields is not None and value and isinstance(value[0], Model):
+            value = [_model_view(item, fields) if isinstance(item, Model) else item for item in value]
         return msgspec.convert(value, annotation, from_attributes=True)
 
     # A QuerySet loads only the fields of the Struct, with .values(). A list of
     # Bolt Serializers does not get here: its own response handlers run.
-    if not is_msgspec_struct(item_type):
+    if fields is None:
 
         async def coerce_async(value: Any) -> Any:
             return coerce(value)
@@ -2056,10 +2059,10 @@ def _row_plan(model: type, struct_type: type, prefix: str, attr_prefix: str, out
 class _InstanceView:
     """A model instance as msgspec reads it, with the relation fields of a Struct read by the plan.
 
-    msgspec reads each other field from the instance itself. Thus an
-    attribute that raises has the same effect as without the view: msgspec
-    uses the default of the field or reports the missing field. msgspec does
-    not read a dict into an ``array_like`` Struct, so the view is not a dict.
+    A missing file or a deferred field on the event loop gives the field
+    default or a missing-field validation error. Since msgspec 0.23 only
+    AttributeError signals a missing field. An attribute view also works
+    with ``array_like`` Structs, which cannot read a dict.
     The slots have mangled names, so a field name cannot read them.
     """
 
@@ -2071,9 +2074,19 @@ class _InstanceView:
 
     def __getattr__(self, name: str) -> Any:
         read = self.__relations.get(name)
-        if read is None:
+        if read is not None:
+            return read(self.__instance)
+        try:
             return getattr(self.__instance, name)
-        return read(self.__instance)
+        except (ValueError, SynchronousOnlyOperation) as exc:
+            raise AttributeError(name) from exc
+
+
+def _model_view(instance: Model, fields: frozenset[str]) -> Model | _InstanceView:
+    """Let msgspec read loaded fields directly. Only descriptors need a view."""
+    if instance.__dict__.keys() >= fields:
+        return instance
+    return _InstanceView({}, instance)
 
 
 def _relation_reader(
@@ -2097,6 +2110,7 @@ def _relation_reader(
 
 def _compile_struct_coercer(annotation: type) -> Callable[[Any], Any]:
     name = annotation.__name__
+    fields = frozenset(annotation.__struct_fields__)
 
     def coerce(value: Any) -> Any:
         if isinstance(value, annotation):
@@ -2106,6 +2120,8 @@ def _compile_struct_coercer(annotation: type) -> Callable[[Any], Any]:
                 f"Response type mismatch: expected a single {name}, "
                 f"but handler returned a list. Did you mean to annotate with list[{name}]?"
             )
+        if isinstance(value, Model):
+            value = _model_view(value, fields)
         try:
             return msgspec.convert(value, annotation, from_attributes=True)
         except msgspec.ValidationError as e:

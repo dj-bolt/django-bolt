@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from http import HTTPStatus
 from typing import Any
 
-from ._json import invalid_utf8_error
+from ._json import invalid_utf8_error, is_invalid_utf8
 
 
 class BoltException(Exception):
@@ -350,8 +350,7 @@ class ResponseFileNotAllowed(PermissionError):
 def parse_msgspec_decode_error(error: Exception, body_bytes: bytes) -> dict[str, Any]:
     """Parse msgspec.DecodeError to extract line/column information.
 
-    msgspec raises UnicodeDecodeError for invalid UTF-8 in a string that it
-    decodes. That error also gives a ``json_invalid`` error.
+    Invalid UTF-8 in a JSON string also gives a ``json_invalid`` error.
 
     Args:
         error: The msgspec.DecodeError or UnicodeDecodeError exception
@@ -360,7 +359,7 @@ def parse_msgspec_decode_error(error: Exception, body_bytes: bytes) -> dict[str,
     Returns:
         Dict with error details including line/column information
     """
-    if isinstance(error, UnicodeDecodeError):
+    if is_invalid_utf8(error):
         error = invalid_utf8_error(body_bytes)
     error_msg = str(error)
 

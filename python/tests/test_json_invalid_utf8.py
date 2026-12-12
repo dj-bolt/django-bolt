@@ -1,8 +1,7 @@
 """JSON documents from requests that have invalid UTF-8.
 
-msgspec raises UnicodeDecodeError, not msgspec.DecodeError, for invalid UTF-8 in
-a string that it decodes. A request body with invalid UTF-8 must get the 422
-``json_invalid`` error of each other malformed body, not a 500.
+msgspec 0.23 changed the exception for invalid UTF-8 in a JSON string.
+Bolt must keep the same 422 response and document-relative position.
 """
 
 from __future__ import annotations
@@ -156,6 +155,12 @@ def test_error_position_counts_the_bytes_before_the_string(client):
     body = b'{\n  "data": "abc\xffdef"\n}'
     error = _assert_json_invalid(_post(client, "/any", body), body.index(b"\xff"))
     assert error["loc"] == ["body", 2, 15]
+
+
+def test_invalid_utf8_counts_bytes_for_the_offset_and_characters_for_the_column(client):
+    body = b'{"data":"caf\xc3\xa9\xff"}'
+    error = _assert_json_invalid(_post(client, "/text", body), 14)
+    assert error["loc"] == ["body", 1, 14]
 
 
 @pytest.mark.parametrize("serializer", [PlainSerializer, BeforeField])

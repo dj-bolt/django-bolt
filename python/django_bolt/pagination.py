@@ -36,7 +36,7 @@ from django.db.models import CompositePrimaryKey, F, Field, IntegerField
 from django.db.models.fields.tuple_lookups import Tuple, TupleGreaterThan, TupleLessThan
 
 from . import _json, async_orm
-from ._kwargs import StructRelationLoader, compile_struct_relation_loader
+from ._kwargs import StructRelationLoader, compile_response_coercer, compile_struct_relation_loader
 from .concurrency import run_in_orm_executor
 from .exceptions import ResponseValidationError, UnloadedRelationError
 from .middleware.middleware import note_config_decorator
@@ -904,11 +904,11 @@ def _struct_page_converter(item_type: type) -> Callable[[list[Any]], list[Any]] 
         return None
     if getattr(item_type, "__is_bolt_serializer__", False):
         return None
-    page_type = list[item_type]
+    coerce, _ = compile_response_coercer(list[item_type])
 
     def convert_page(items: list[Any]) -> list[Any]:
         try:
-            return msgspec.convert(items, page_type, from_attributes=True)
+            return coerce(items)
         except msgspec.ValidationError as exc:
             raise ResponseValidationError([exc]) from exc
 
