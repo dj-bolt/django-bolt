@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+from contextvars import ContextVar
 from types import SimpleNamespace
 from typing import Annotated
 
@@ -18,6 +19,7 @@ import pytest
 from django_bolt import BoltAPI, Depends, UploadFile, ViewSet
 from django_bolt._kwargs.model import compile_binder
 from django_bolt.dependencies import compile_dependency
+from django_bolt.exceptions import HTTPException
 from django_bolt.openapi import OpenAPIConfig
 from django_bolt.openapi.schema_generator import SchemaGenerator
 from django_bolt.param_functions import Body, Cookie, File, Form, Header, Path, Query
@@ -1313,3 +1315,51 @@ def test_a_dependency_used_twice_does_not_hide_the_dependencies_after_it():
     assert {("header", "x-tenant"), ("header", "X-Api-Token"), ("cookie", "theme"), ("query", "page")} <= {
         (p.param_in, p.name) for p in parameters
     }
+
+
+def test_immediate_dependencies_finish_in_one_turn_with_independent_tasks():
+    marker = ContextVar("marker", default="outer")
+    tasks = []
+    callbacks = []
+    api = BoltAPI()
+
+    async def first():
+        marker.set("first")
+        tasks.append(asyncio.current_task())
+        asyncio.get_running_loop().call_soon(callbacks.append, "ran")
+        return None
+
+    async def second():
+        tasks.append(asyncio.current_task())
+        return marker.get()
+
+    @api.get("/immediate")
+    async def immediate(left=Depends(first), right=Depends(second)):
+        tasks.append(asyncio.current_task())
+        return [left, right, marker.get(), len(callbacks)]
+
+    with TestClient(api) as client:
+        response = client.get("/immediate")
+    assert response.json() == [None, "outer", "outer", 0]
+    assert None not in tasks and len(set(tasks)) == 3
+
+
+def test_immediate_failure_still_runs_siblings_and_uses_the_error_response():
+    seen = []
+    api = BoltAPI()
+
+    async def fail():
+        raise HTTPException(status_code=409, detail="Conflict")
+
+    async def sibling():
+        seen.append("sibling")
+
+    @api.get("/failure")
+    async def failure(left=Depends(fail), right=Depends(sibling)):
+        return {"unexpected": True}
+
+    with TestClient(api) as client:
+        response = client.get("/failure")
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Conflict"
+    assert seen == ["sibling"]

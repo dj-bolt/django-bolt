@@ -14,7 +14,7 @@ from typing import Annotated, Any, get_args, get_origin, get_type_hints
 
 import msgspec
 
-from ..analysis import annotation_globals, resolve_introspection_target
+from ..analysis import _never_suspends, annotation_globals, resolve_introspection_target
 from ..dependencies import (
     compile_dependency,
     decode_body_once,
@@ -697,14 +697,13 @@ def compile_argument_injector(
                 dep.dependency, handler_meta_dict, compile_binder_fn, http_method, path, sync_handler=handler_is_sync
             ):
                 _async_dep_fns.append(idx)
-        _can_parallel = len(_async_dep_fns) >= 2
-        # The dependencies that run at the same time share the cache of the request.
-        # A dependency that two of them need runs first, so each of them reads its value.
-        _shared_deps = (
-            shared_dependencies([(_dep_plan[idx][5], _dep_plan[idx][1]) for idx in _async_dep_fns])
-            if _can_parallel
-            else ()
+        _parallel = (
+            tuple((_dep_plan[idx][5], _dep_plan[idx][1]) for idx in _async_dep_fns) if len(_async_dep_fns) >= 2 else ()
         )
+        _shared_deps = shared_dependencies(_parallel) if _parallel else ()
+        # Keep a separate task and context for each dependency. Only leaf
+        # coroutines with no suspension points can finish in this loop turn.
+        _immediate = all(not meta["_dep_nested"] and _never_suspends(marker.dependency) for marker, meta in _parallel)
 
         if not _async_dep_fns:
             # Every dependency is sync, so the injector needs no event loop. A sync
@@ -787,22 +786,7 @@ def compile_argument_injector(
 
             dep_cache: dict[Any, Any] = {}
 
-            # For 2+ async deps, resolve them in parallel via asyncio.gather
-            if _can_parallel:
-                # Pre-resolve all async deps in parallel
-                async def _resolve_one(dependency, dep_meta):
-                    return await resolve_dependency(
-                        dependency.dependency,
-                        dependency,
-                        dep_meta,
-                        request,
-                        dep_cache,
-                        params_map,
-                        query_map,
-                        headers_map,
-                        cookies_map,
-                    )
-
+            if _parallel:
                 for dependency, dep_meta in _shared_deps:
                     await resolve_dependency(
                         dependency.dependency,
@@ -816,12 +800,29 @@ def compile_argument_injector(
                         cookies_map,
                     )
 
-                dep_coros = []
-                for idx in _async_dep_fns:
-                    plan_entry = _dep_plan[idx]
-                    dep_coros.append(_resolve_one(plan_entry[5], plan_entry[1]))
-
-                dep_results = await asyncio.gather(*dep_coros)
+                dep_coros = [
+                    resolve_dependency(
+                        marker.dependency,
+                        marker,
+                        meta,
+                        request,
+                        dep_cache,
+                        params_map,
+                        query_map,
+                        headers_map,
+                        cookies_map,
+                    )
+                    for marker, meta in _parallel
+                ]
+                if _immediate and (loop := asyncio.get_running_loop()).get_task_factory() is None:
+                    tasks = [asyncio.Task(coro, loop=loop, eager_start=True) for coro in dep_coros]
+                    # Let gather handle cancellation, errors and unexpected suspension.
+                    if all(task.done() and not task.cancelled() and task.exception() is None for task in tasks):
+                        dep_results = [task.result() for task in tasks]
+                    else:
+                        dep_results = await asyncio.gather(*tasks)
+                else:
+                    dep_results = await asyncio.gather(*dep_coros)
                 # Map results back to plan indices — use a pre-sized list indexed
                 # by plan position instead of a dict to avoid per-request dict alloc.
                 # Use _UNRESOLVED sentinel (not None) since deps can legitimately return None.
