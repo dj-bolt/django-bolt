@@ -45,6 +45,15 @@ def test_docs_use_root_relative_favicon_url():
     assert '<link rel="icon" type="image/x-icon" href="/brand/favicon.ico">' in html
 
 
+def test_reused_plugin_picks_up_a_changed_favicon_url():
+    plugin = SwaggerRenderPlugin()
+
+    with override_settings(OPENAPI_FAVICON="/first.svg"):
+        assert 'href="/first.svg"' in _render(plugin)
+    with override_settings(OPENAPI_FAVICON="/second.svg"):
+        assert 'href="/second.svg"' in _render(plugin)
+
+
 def test_docs_resolve_static_favicon_name():
     with override_settings(
         OPENAPI_FAVICON="branding/favicon.png",

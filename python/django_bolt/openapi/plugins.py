@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from functools import lru_cache
 from html import escape
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
@@ -44,11 +45,6 @@ _favicon_media_types = {
 _default_style = "<style>body { margin: 0; padding: 0 }</style>"
 
 
-def _is_direct_url(value: str) -> bool:
-    """Return True when a favicon setting is already a URL."""
-    return value.startswith(("/", "//", "http://", "https://"))
-
-
 def _favicon_link(url: str) -> str:
     """Build an escaped icon link for a favicon URL."""
     filename = urlparse(url).path.rsplit("/", 1)[-1]
@@ -56,6 +52,14 @@ def _favicon_link(url: str) -> str:
     media_type = _favicon_media_types.get(extension.lower()) if dot else None
     type_attribute = f' type="{media_type}"' if media_type else ""
     return f'<link rel="icon"{type_attribute} href="{escape(url, quote=True)}">'
+
+
+@lru_cache(maxsize=1)
+def _direct_favicon_link(configured: str) -> str | None:
+    """Cache the link for a direct URL. Storage URLs can expire."""
+    if configured.startswith(("/", "http://", "https://")):
+        return _favicon_link(configured)
+    return None
 
 
 def _resolve_favicon_html(override: str | None) -> str:
@@ -71,8 +75,7 @@ def _resolve_favicon_html(override: str | None) -> str:
     if not configured:
         return _default_favicon
 
-    url = configured if _is_direct_url(configured) else staticfiles_storage.url(configured)
-    return _favicon_link(url)
+    return _direct_favicon_link(configured) or _favicon_link(staticfiles_storage.url(configured))
 
 
 class OpenAPIRenderPlugin(ABC):
