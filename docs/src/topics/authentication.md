@@ -396,10 +396,16 @@ JWTAuthentication(
 Bolt fetches the key set at startup and selects a key by the `kid` header of the token.
 It fetches the set again each `jwks_refresh_interval` seconds (default 300) in the background.
 A token with an unknown `kid` starts a fetch at once. After that fetch, an unknown `kid` starts the next fetch after 30 seconds or more.
-When a fetch fails, Bolt keeps the last keys.
+When a fetch fails, or gives a document that is not a key set, Bolt keeps the last keys.
 Bolt skips a key that it cannot use, as RFC 7517, section 5 asks. Examples are a key type that Bolt does not support and a key with a missing member.
 Bolt also skips a key with no `kid`, and a key whose `use` is not `sig`. Thus an encryption key never verifies a token.
-A key set with no usable key stops the startup. In a later fetch, Bolt logs it and keeps the last keys.
+Bolt also skips a key whose `key_ops` does not contain `verify`, as RFC 7517, section 4.3 asks. An empty `key_ops` allows no operation, so Bolt skips that key too.
+Bolt also skips a key with `"key_ops": null` or `"use": null`. RFC 7517 does not allow a null value for these members.
+A key set with no usable key stops the startup.
+A later fetch can give a key set with no usable key, for example when the provider withdraws its keys.
+Then Bolt removes the last keys, logs an error, and refuses each token with 401.
+The next fetch that gives a usable key makes authentication work again. With no key, each token can start a fetch, but only one in 30 seconds.
+Each route has its own copy of the key set, also when routes share one `JWTAuthentication`. Thus each route fetches the key set and removes its keys on its own, and the 30 seconds apply to each route.
 
 `oidc_issuer="https://auth.example.com"` reads the issuer, the key set URL and the algorithms from the OpenID Connect discovery document. It needs `audience`.
 `jwks={...}` gives the key set directly, for tests or for a server with no network access.
@@ -480,6 +486,10 @@ The cookies are `HttpOnly`, `Secure` and `SameSite=Lax`. The refresh cookie has 
 set-cookie: access_token=eyJ...; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=900
 set-cookie: refresh_token=eyJ...; HttpOnly; SameSite=Lax; Secure; Path=/auth; Max-Age=604800
 ```
+
+The path of the refresh cookie is the path that the browser requests for these routes.
+It includes the prefix of the API, the prefixes of `mount()` and of `api.urls`, and `FORCE_SCRIPT_NAME`.
+For example, `BoltAPI(prefix="/api")` gives the path `/api/auth`.
 
 A browser keeps a `Secure` cookie only from an HTTPS site, or from `localhost`. For local HTTP on another host, pass `secure_cookies=False`.
 The refresh, logout and logout-all routes do the CSRF check of a cookie backend.

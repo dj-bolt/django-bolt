@@ -60,6 +60,18 @@ pub fn enable_error_info() {
     ERROR_INFO_ENABLED.store(true, Ordering::Relaxed);
 }
 
+/// Whether the error renderer is a coroutine function. Python gives one only
+/// for an async formatter that can suspend. Startup calls this one time.
+pub fn renderer_awaits(py: Python<'_>, renderer: Option<&Py<PyAny>>) -> PyResult<bool> {
+    match renderer {
+        Some(renderer) => py
+            .import("inspect")?
+            .call_method1("iscoroutinefunction", (renderer,))?
+            .extract(),
+        None => Ok(false),
+    }
+}
+
 /// Put the `ErrorInfo` that `info` makes in the extensions of an error response.
 ///
 /// `info` runs only when an app in this process has an error formatter.
@@ -230,6 +242,36 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn only_a_coroutine_function_is_a_renderer_that_awaits() {
+        Python::initialize();
+        Python::attach(|py| {
+            let renderers = pyo3::types::PyDict::new(py);
+            py.run(
+                c"
+import functools
+
+def sync_renderer(*arguments): return None
+async def async_renderer(arguments): return None
+bound_async_renderer = functools.partial(async_renderer)
+bound_sync_renderer = functools.partial(sync_renderer)
+",
+                Some(&renderers),
+                None,
+            )
+            .unwrap();
+            let awaits = |name: &str| {
+                let renderer = renderers.get_item(name).unwrap().unwrap().unbind();
+                renderer_awaits(py, Some(&renderer)).unwrap()
+            };
+            assert!(awaits("async_renderer"));
+            assert!(awaits("bound_async_renderer"));
+            assert!(!awaits("sync_renderer"));
+            assert!(!awaits("bound_sync_renderer"));
+            assert!(!renderer_awaits(py, None).unwrap());
+        });
     }
 
     /// The status, the content type and the JSON body of an error response.

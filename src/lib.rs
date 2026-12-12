@@ -74,6 +74,7 @@ fn _core(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<bolt_loop::WorkerLoopScheduler>()?;
     m.add_function(wrap_pyfunction!(bolt_loop::worker_timer_count, m)?)?;
     m.add_function(wrap_pyfunction!(bolt_loop::worker_fd_watcher_count, m)?)?;
+    m.add_function(wrap_pyfunction!(bolt_loop::thread_worker_loop, m)?)?;
     m.add_class::<bolt_core::lane::RequestLane>()?;
     #[cfg(unix)]
     m.add_class::<crate::pg::LibpqConnection>()?;

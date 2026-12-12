@@ -280,7 +280,6 @@ mod tests {
             Arc::new(AppState {
                 dispatch: py.None(),
                 debug: false,
-                max_header_size: 8192,
                 max_payload_size: 1024 * 1024,
                 max_param_length: 4096,
                 asgi_mount_timeout: Duration::from_secs(30),
@@ -302,6 +301,7 @@ mod tests {
                 media_files_config: None,
                 access_loggers: Vec::new(),
                 error_renderer: None,
+                error_renderer_awaits: false,
                 script_name: None,
             })
         })

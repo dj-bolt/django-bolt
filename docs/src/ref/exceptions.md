@@ -201,19 +201,23 @@ The error that the formatter gets. It is a frozen `msgspec.Struct`.
 
 | `kind` | Status | Source |
 | --- | --- | --- |
-| `bad_request` | 400 | A bad request, or a `SuspiciousOperation` |
+| `bad_request` | 400 | A bad request, for example a `SuspiciousOperation` or `HTTPException(400)` |
+| `invalid_host` | 400 | A `Host` header that is not valid. The detail is `Invalid Host header` |
+| `invalid_target` | 400 | A request target that names another host than `Host`, or that has an authority that is not valid. The detail is `Invalid request target` |
 | `not_authenticated` | 401 | A guard, or `HTTPException(401)` |
 | `forbidden` | 403 | A guard, `PermissionDenied`, `ResponseFileNotAllowed`, or `HTTPException(403)` |
 | `not_found` | 404 | No route, `Http404`, `ResponseFileNotFound`, or `HTTPException(404)` |
 | `method_not_allowed` | 405 | No route for the method, or `HTTPException(405)` |
 | `payload_too_large` | 413 | A body over `BOLT_MAX_UPLOAD_SIZE` |
 | `validation` | 422 | A request value that is not valid |
+| `header_too_large` | 431 | A header value over `BOLT_MAX_HEADER_SIZE`, or `HTTPException(431)` |
 | `rate_limited` | 429 | A rate limit |
 | `response_validation` | 500 | A return value that does not match the response type |
 | `internal_error` | 500 | An unhandled exception |
+| `not_implemented` | 501 | A method that Bolt cannot route, or `HTTPException(501)` |
 | `gateway_timeout` | 504 | A [native route](../topics/native-routes.md) that does not complete in time |
 
-An `HTTPException` gets the kind of its status: `not_acceptable` (406), `conflict` (409), `gone` (410), `not_implemented` (501), `bad_gateway` (502), `service_unavailable` (503), or one of the kinds above. Another status gives `http_error`.
+An `HTTPException` gets the kind of its status: `not_acceptable` (406), `conflict` (409), `gone` (410), `bad_gateway` (502), `service_unavailable` (503), or one of the kinds above. Another status gives `http_error`.
 
 ### The formatter function
 
@@ -222,7 +226,9 @@ An `HTTPException` gets the kind of its status: `not_acceptable` (406), `conflic
 def formatter(error: BoltError, request) -> Response | JSON | PlainText | HTML: ...
 ```
 
-- It must be a sync function. `BoltAPI` raises `TypeError` for an async function.
+- It is a sync function or an async function. Bolt reads the kind one time, when the API gets the formatter.
+- These forms are async: an `async def` function, a `functools.partial` of one, and an object with an `async def` `__call__`. A function that `inspect.markcoroutinefunction` marks is also async.
+- A sync function that returns a coroutine gives the default response, and Bolt logs the problem.
 - The response must have a status from 400 to 599. It cannot set cookies. Each header name and value must be a `str`.
 - When the formatter raises or returns a response that is not valid, Bolt logs the problem and sends the default response.
 - For an error of the Rust layer, `request.method`, `request.path`, `request.headers` and `request.get_full_path()` work. `request.query` is empty.

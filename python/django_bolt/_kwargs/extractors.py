@@ -580,8 +580,8 @@ def create_header_extractor(name: str, annotation: Any, default: Any, alias: str
     When annotation is a msgspec.Struct or Serializer, extracts all struct
     fields from the headers and constructs the struct instance.
 
-    Note: The compiler puts the non-string header types into ``header_types``,
-    keyed by header name. Rust converts and validates those values for HTTP
+    Note: The compiler puts the type of each declared header into ``header_types``,
+    keyed by header name. Rust converts and validates the non-string values for HTTP
     and WebSocket, and a bad value gives a 422 (HTTP) or a rejected upgrade.
     The extractor thus reads typed objects (int, float, bool, uuid.UUID,
     decimal.Decimal, datetime, date, time) and does no conversion.
@@ -628,8 +628,8 @@ def create_cookie_extractor(
     When annotation is a msgspec.Struct or Serializer, extracts all struct
     fields from the cookies and constructs the struct instance.
 
-    Note: The compiler puts the non-string cookie types into ``cookie_types``,
-    keyed by cookie name. Rust converts and validates those values for HTTP
+    Note: The compiler puts the type of each declared cookie into ``cookie_types``,
+    keyed by cookie name. Rust converts and validates the non-string values for HTTP
     and WebSocket, and a bad value gives a 422 (HTTP) or a rejected upgrade.
     The extractor thus reads typed objects (int, float, bool, uuid.UUID,
     decimal.Decimal, datetime, date, time) and does no conversion.
@@ -1367,7 +1367,7 @@ def create_body_extractor(
     the value is at that key. See ``_build_embedded_body_extractor``.
 
     Uses cached msgspec decoder for maximum performance.
-    Converts msgspec.DecodeError (JSON parsing errors) to RequestValidationError for proper 422 responses.
+    Converts msgspec.DecodeError (JSON parsing errors) and invalid UTF-8 to RequestValidationError for 422 responses.
 
     Each body type has one extractor. So a handler and a dependency with the
     same body type decode the body one time (see ``decode_body_once``).
@@ -1434,7 +1434,7 @@ def _build_embedded_body_extractor(annotation: Any, key: str, default: Any) -> C
         except msgspec.ValidationError:
             # The error handler makes the 422. ValidationError is a subclass of DecodeError.
             raise
-        except msgspec.DecodeError as e:
+        except (msgspec.DecodeError, UnicodeDecodeError) as e:
             error_detail = parse_msgspec_decode_error(e, body_bytes)
             raise RequestValidationError(errors=[error_detail], body=body_bytes) from e
 
@@ -1447,7 +1447,7 @@ def _build_before_body_extractor(annotation: Any, plan: Callable) -> Callable:
     def extract(body_bytes: bytes) -> Any:
         try:
             raw = msgspec.json.decode(body_bytes)
-        except msgspec.DecodeError as e:
+        except (msgspec.DecodeError, UnicodeDecodeError) as e:
             raise RequestValidationError(
                 errors=[parse_msgspec_decode_error(e, body_bytes)],
                 body=body_bytes,
@@ -1480,8 +1480,8 @@ def _build_body_extractor(annotation: Any) -> Callable:
                 # Re-raise ValidationError as-is (field validation errors handled by error_handlers.py)
                 # IMPORTANT: Must catch ValidationError BEFORE DecodeError since ValidationError subclasses DecodeError
                 raise
-            except msgspec.DecodeError as e:
-                # JSON parsing error (malformed JSON) - return 422 with error details including line/column
+            except (msgspec.DecodeError, UnicodeDecodeError) as e:
+                # Malformed JSON or invalid UTF-8 - return 422 with error details including line/column
                 error_detail = parse_msgspec_decode_error(e, body_bytes)
                 raise RequestValidationError(
                     errors=[error_detail],
@@ -1496,8 +1496,8 @@ def _build_body_extractor(annotation: Any) -> Callable:
                 # Re-raise ValidationError as-is (field validation errors handled by error_handlers.py)
                 # IMPORTANT: Must catch ValidationError BEFORE DecodeError since ValidationError subclasses DecodeError
                 raise
-            except msgspec.DecodeError as e:
-                # JSON parsing error (malformed JSON) - return 422 with error details including line/column
+            except (msgspec.DecodeError, UnicodeDecodeError) as e:
+                # Malformed JSON or invalid UTF-8 - return 422 with error details including line/column
                 error_detail = parse_msgspec_decode_error(e, body_bytes)
                 raise RequestValidationError(
                     errors=[error_detail],

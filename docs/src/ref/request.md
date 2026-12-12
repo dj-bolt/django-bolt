@@ -58,7 +58,7 @@ All attributes are read-only, except `user` and `auser`.
 | `params` | `dict[str, Any]` | The path parameters, converted to the types of the handler arguments. |
 | `form` | `dict[str, Any]` | The form fields. It is empty unless the handler has a `Form()` or `File()` argument. |
 | `files` | `dict[str, Any]` | The uploaded files. It is empty unless the handler has a `Form()` or `File()` argument. Use an `UploadFile` argument in place of this dict. |
-| `META` | `dict[str, str]` | A Django `HttpRequest.META` dict. It has `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING`, `SERVER_NAME`, `SERVER_PORT`, `SERVER_PROTOCOL`, `REMOTE_ADDR`, `REMOTE_HOST`, `SCRIPT_NAME`, `CONTENT_TYPE`, `CONTENT_LENGTH`, and `HTTP_*` for each header. Bolt builds it on the first read. |
+| `META` | `dict[str, str]` | A Django `HttpRequest.META` dict. It has `REQUEST_METHOD`, `PATH_INFO`, `QUERY_STRING`, `SERVER_NAME`, `SERVER_PORT`, `SERVER_PROTOCOL`, `REMOTE_ADDR`, `REMOTE_HOST`, `SCRIPT_NAME`, `CONTENT_TYPE`, `CONTENT_LENGTH`, and `HTTP_*` for each header. A header with `_` in its name is not in it, as in Django. Bolt builds it on the first read. |
 | `state` | `dict[str, Any]` | A dict for data of your own during the request. Middleware can put data in it. |
 | `context` | `dict \| None` | The data of the authentication backend, for example `user_id` and the JWT claims. `None` on a route with no authentication. |
 | `user` | `Any` | The user that the authentication backend found. With no user, it is Django's `AnonymousUser`, the same object that `auser()` returns. Without `django.contrib.auth` in `INSTALLED_APPS`, it is `None`. In an async handler, the first read runs a blocking database query. Django's `AuthenticationMiddleware` can set it. |

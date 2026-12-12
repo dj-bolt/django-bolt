@@ -157,6 +157,26 @@ class TestJwks:
             signed_by_sig_key = make_token(KEY1_PRIV, "key-1")
             assert c.get("/enc", headers={"Authorization": f"Bearer {signed_by_sig_key}"}).status_code == 200
 
+    @pytest.mark.parametrize("key_ops", [["encrypt"], None], ids=["encrypt", "null"])
+    def test_a_key_with_key_ops_without_verify_does_not_verify_a_token(self, key_ops):
+        """RFC 7517, section 4.3: "key_ops" without "verify", or a null "key_ops", is not for signatures."""
+        encrypt_jwk = {k: v for k, v in KEY2_JWK.items() if k != "use"} | {"key_ops": key_ops}
+        api = BoltAPI()
+
+        @api.get(
+            "/key-ops",
+            auth=[JWTAuthentication(jwks={"keys": [KEY1_JWK, encrypt_jwk]}, algorithms=["RS256"])],
+            guards=[IsAuthenticated()],
+        )
+        async def route(request: dict):
+            return {"ok": True}
+
+        with TestClient(api) as c:
+            signed_by_encrypt_key = make_token(KEY2_PRIV, "key-2")
+            assert c.get("/key-ops", headers={"Authorization": f"Bearer {signed_by_encrypt_key}"}).status_code == 401
+            signed_by_sig_key = make_token(KEY1_PRIV, "key-1")
+            assert c.get("/key-ops", headers={"Authorization": f"Bearer {signed_by_sig_key}"}).status_code == 200
+
     def test_a_set_with_only_encryption_keys_fails_startup(self):
         api = BoltAPI()
 
@@ -372,6 +392,29 @@ def _serving(document):
     return fetch
 
 
+class _TextResponse(_JwksResponse):
+    """A response whose body is ``text``, which need not be JSON."""
+
+    def __init__(self, text):
+        self.text = text
+
+    def json(self):
+        return json.loads(self.text)
+
+
+def _serving_text(text):
+    """Build a replacement for ``httpx.get`` that always answers with the body ``text``."""
+
+    def fetch(url, timeout):
+        return _TextResponse(text)
+
+    return fetch
+
+
+def _unreachable(url, timeout):
+    raise auth_backends.httpx.ConnectError("offline")
+
+
 def _remote_jwks_auth(monkeypatch, first_document, fetch):
     """Build a remote JWKS backend whose first fetch gives ``first_document``, then swap in ``fetch``."""
     monkeypatch.setattr(auth_backends.httpx, "get", _serving(first_document))
@@ -400,16 +443,26 @@ class TestJwksRefresh:
         assert urls == ["https://issuer.example/jwks.json"]
 
     @pytest.mark.parametrize(
-        "bad_document",
-        [{"not_keys": []}, {"keys": "not-a-list"}, ["keys"]],
-        ids=["no-keys", "keys-not-a-list", "not-a-dict"],
+        "fetch",
+        [
+            _serving({"not_keys": []}),
+            _serving({"keys": "not-a-list"}),
+            _serving(["keys"]),
+            _serving_text("not json"),
+            _unreachable,
+        ],
+        ids=["no-keys", "keys-not-a-list", "not-a-dict", "invalid-json", "unreachable"],
     )
-    def test_malformed_document_keeps_cached_jwks(self, monkeypatch, bad_document):
-        """A bad document from the issuer must not replace the key set that works."""
-        auth = _remote_jwks_auth(monkeypatch, JWKS, _serving(bad_document))
+    def test_a_failed_refresh_keeps_the_cached_key(self, monkeypatch, fetch):
+        """A failed fetch, or a document that is not a key set, must not replace the key set that works."""
+        auth = _remote_jwks_auth(monkeypatch, {"keys": [KEY1_JWK]}, fetch)
 
         assert auth._refresh_jwks() is None
-        assert auth._resolve_jwks() == json.dumps(JWKS)
+        assert auth._resolve_jwks() == json.dumps({"keys": [KEY1_JWK]})
+        with TestClient(_rotating_api(auth)) as client:
+            # An unknown kid fetches the key set at once.
+            assert _status(client, _key2_token()) == 401
+            assert _status(client, _key1_token()) == 200
 
     def test_refresh_in_flight_makes_a_second_refresh_return_at_once(self, monkeypatch):
         """Only one refresh runs at a time. A second caller does not wait and does not fetch."""
@@ -728,6 +781,19 @@ def _key2_token() -> str:
     return make_token(KEY2_PRIV, "key-2", iss="https://issuer.example/", aud="api")
 
 
+def _key1_token() -> str:
+    return make_token(KEY1_PRIV, "key-1", iss="https://issuer.example/", aud="api")
+
+
+def _status(client, token) -> int:
+    return client.get("/rotating", headers={"Authorization": f"Bearer {token}"}).status_code
+
+
+def _key1_with(**members) -> dict:
+    """KEY1_JWK with no ``use``, and with ``members``."""
+    return {k: v for k, v in KEY1_JWK.items() if k != "use"} | members
+
+
 class TestJwksRefreshFailuresAreLogged:
     """A failed refresh keeps the last keys. The log is the only sign that the provider fails."""
 
@@ -754,17 +820,6 @@ class TestJwksRefreshFailuresAreLogged:
         [record] = [r for r in caplog.records if r.name == AUTH_LOGGER]
         assert str(record.exc_info[1]) == "JWKS response must contain a keys array"
 
-    def test_a_document_with_no_usable_key_is_logged(self, monkeypatch, caplog):
-        # Python accepts the shape. Rust finds no key with a kid in it.
-        auth = _remote_jwks_auth(monkeypatch, {"keys": [KEY1_JWK]}, _serving({"keys": []}))
-
-        with caplog.at_level(logging.WARNING, logger=AUTH_LOGGER), TestClient(_rotating_api(auth)) as client:
-            status = client.get("/rotating", headers={"Authorization": f"Bearer {_key2_token()}"}).status_code
-
-        assert status == 401
-        [record] = [r for r in caplog.records if r.name == AUTH_LOGGER]
-        assert "no usable keys" in record.getMessage()
-
     def test_a_refresh_callback_that_raises_is_logged(self, monkeypatch, caplog):
         def broken(url, timeout):
             raise RuntimeError("bug in the fetch")
@@ -772,8 +827,79 @@ class TestJwksRefreshFailuresAreLogged:
         auth = _remote_jwks_auth(monkeypatch, {"keys": [KEY1_JWK]}, broken)
 
         with caplog.at_level(logging.WARNING, logger=AUTH_LOGGER), TestClient(_rotating_api(auth)) as client:
-            status = client.get("/rotating", headers={"Authorization": f"Bearer {_key2_token()}"}).status_code
+            status = _status(client, _key2_token())
+            # Bolt keeps the last keys.
+            cached_key_status = _status(client, _key1_token())
 
         assert status == 401
+        assert cached_key_status == 200
         [record] = [r for r in caplog.records if r.name == AUTH_LOGGER]
         assert "bug in the fetch" in record.getMessage()
+
+
+class TestJwksRefreshWithNoUsableKey:
+    """The provider withdrew its keys: Bolt refuses each token until a later refresh gives a usable key."""
+
+    @pytest.mark.parametrize(
+        "document",
+        [{"keys": [_key1_with(key_ops=["encrypt"])]}, {"keys": [_key1_with(use="enc")]}, {"keys": []}],
+        ids=["key-ops-encrypt", "use-enc", "no-keys"],
+    )
+    def test_a_refresh_with_no_usable_key_refuses_the_cached_key(self, monkeypatch, caplog, document):
+        auth = _remote_jwks_auth(monkeypatch, {"keys": [KEY1_JWK]}, _serving(document))
+
+        with caplog.at_level(logging.WARNING, logger=AUTH_LOGGER), TestClient(_rotating_api(auth)) as client:
+            assert _status(client, _key1_token()) == 200
+            # An unknown kid fetches the key set at once.
+            assert _status(client, _key2_token()) == 401
+            assert _status(client, _key1_token()) == 401
+
+        [record] = [r for r in caplog.records if r.name == AUTH_LOGGER]
+        assert record.levelno == logging.ERROR
+        assert "no usable key" in record.getMessage()
+
+    def test_a_later_refresh_with_a_usable_key_restores_it(self, monkeypatch):
+        monkeypatch.setattr(auth_backends.httpx, "get", _serving({"keys": [KEY1_JWK]}))
+        auth = JWTAuthentication(
+            jwks_url="https://issuer.example/jwks.json",
+            algorithms=["RS256"],
+            issuer="https://issuer.example/",
+            audience="api",
+            jwks_refresh_interval=1,
+        )
+        documents = [{"keys": []}, {"keys": [KEY1_JWK]}]
+        fetched = threading.Event()
+
+        def fetch(url, timeout):
+            response = _JwksResponse(documents.pop(0))
+            fetched.set()
+            return response
+
+        with TestClient(_rotating_api(auth)) as client:
+            assert _status(client, _key1_token()) == 200
+            monkeypatch.setattr(auth_backends.httpx, "get", fetch)
+            time.sleep(1.1)
+            # The interval ended: the cached key verifies, and a refresh
+            # with no usable key starts in the background.
+            assert _status(client, _key1_token()) == 200
+            assert fetched.wait(timeout=5)
+            # Bolt replaces the keys after the fetch returns. Until then the
+            # cached key verifies. Then Bolt has no key, so key-1 is an
+            # unknown kid and Bolt fetches at once. A request between the
+            # replacement and the end of the refresh gets a 401.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if _status(client, _key1_token()) == 200 and not documents:
+                    break
+                time.sleep(0.01)
+            assert _status(client, _key1_token()) == 200
+
+        assert documents == []
+
+    def test_a_refresh_that_drops_a_key_refuses_it(self, monkeypatch):
+        auth = _remote_jwks_auth(monkeypatch, {"keys": [KEY1_JWK]}, _serving({"keys": [KEY2_JWK]}))
+
+        with TestClient(_rotating_api(auth)) as client:
+            assert _status(client, _key1_token()) == 200
+            assert _status(client, _key2_token()) == 200
+            assert _status(client, _key1_token()) == 401

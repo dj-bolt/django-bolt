@@ -79,13 +79,13 @@ def test_native_route_body_over_the_limit_is_refused(settings, content):
 
 @pytest.mark.parametrize(
     "headers",
-    [{"x-big": "x" * 200}, {"x-big": "é".encode() * 100}, {f"x-{i}": "1" for i in range(101)}],
-    ids=["too-large", "too-large-non-ascii", "too-many"],
+    [{"x-big": "x" * 200}, {"x-big": "é".encode() * 100}],
+    ids=["too-large", "too-large-non-ascii"],
 )
-def test_native_route_applies_the_header_limits(settings, headers):
+def test_native_route_applies_the_header_limit(settings, headers):
     settings.BOLT_MAX_HEADER_SIZE = 100
     with TestClient(native_api()) as client:
-        assert client.get("/items/1", headers=headers).status_code == 400
+        assert client.get("/items/1", headers=headers).status_code == 431
 
 
 BOLT_500 = {"detail": "Internal Server Error"}
@@ -441,6 +441,37 @@ def test_runbolt_names_the_api_of_the_native_route_in_a_conflict():
 
     with pytest.raises(CommandError, match=r"Route conflict: POST /items/\{id\} defined in both a.api and b.api"):
         Command().merge_apis([("a.api", native_api()), ("b.api", python_api)])
+
+
+def test_runbolt_names_the_python_handler_of_a_native_route_conflict_in_one_api():
+    """A Python route and a native route on one path of one API name the Python handler."""
+    api = native_api()
+
+    @api.get("/items/{id}")
+    async def item():
+        return {}
+
+    with pytest.raises(CommandError) as error:
+        Command().merge_apis([("a.api", api), ("b.api", BoltAPI())])
+
+    assert str(error.value).startswith(
+        f"Route conflict: GET /items/{{id}} has two handlers in a.api: {__name__}."
+        "test_runbolt_names_the_python_handler_of_a_native_route_conflict_in_one_api.<locals>.item (line "
+    )
+    assert str(error.value).endswith(") and a native route")
+
+
+def test_runbolt_refuses_two_native_routes_on_one_path_of_one_api():
+    api = native_api()
+    api.native_route("GET", "/items/{id}", _core.native_test_capsule())
+
+    with pytest.raises(CommandError) as error:
+        Command().merge_apis([("a.api", api), ("b.api", BoltAPI())])
+
+    assert (
+        str(error.value)
+        == "Route conflict: GET /items/{id} has two handlers in a.api: a native route and a native route"
+    )
 
 
 def test_merged_api_serves_the_native_routes_of_each_api():

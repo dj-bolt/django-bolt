@@ -41,6 +41,8 @@ A WebSocket handler must be an `async def` function.
 ## Accept the connection
 
 A connection starts with an HTTP request: the handshake.
+The handshake needs HTTP/1.1.
+Bolt ignores the upgrade headers of an HTTP/1.0 request, as RFC 9110 section 7.8 says, and sends an HTTP answer.
 Bolt runs the rate limit, the Origin check, the authentication and the guards before the handler starts.
 The handler then decides the handshake:
 
@@ -123,10 +125,19 @@ A value that does not convert refuses the handshake with `400`.
 For example, `/ws/articles/abc/presence` gets `400`, and the handler does not run.
 A value that fails a check of its parameter gets `400` too, before `accept()`.
 Examples are an item of a `list[int]`, a `Query(ge=1)` limit and a field of a parameter model.
+A value over [`DJANGO_BOLT_MAX_PARAM_LENGTH`](../ref/settings.md#environment-variables) gets `400` too.
+The limit applies to each path and query value, and to each header and cookie that the handler declares.
 
 A route matches the request path with and without a trailing slash.
 Thus `/live` and `/live/` are one route, and a second route at that path stops the startup.
 [Routes that stop the startup](routing.md#routes-that-stop-the-startup) gives each such error.
+
+A handshake to a path with no WebSocket route goes to a mounted ASGI app that takes WebSocket connections. See [ASGI mounts](asgi-mounts.md#serve-websocket-connections-from-a-mount).
+With no such app, the server refuses the handshake with `404` and closes the connection. It sends no `101`.
+An HTTP route at the path does not change this: a `GET` route does not take WebSocket connections.
+A request with `Upgrade: websocket` that is not a handshake is an HTTP request. Examples are a `POST`, a request with no `Connection: upgrade`, and an HTTP/1.0 request.
+The server ignores the `Upgrade` header for such a request, and closes the connection after the response.
+
 A WebSocket has no request body, so a body, form or file parameter is not available.
 
 The `WebSocket` object also has these attributes: `path`, `path_info`, `query_params`, `headers`, `cookies`, `path_params`, `subprotocols`, `client` and `state`.
@@ -176,6 +187,31 @@ async def readers(websocket: WebSocket, article_id: int) -> None:
 A send that finds that the client left raises `WebSocketDisconnect`, with code 1006.
 A send after Bolt knows of the disconnect, for example after `receive_text()` raised, raises `RuntimeError`.
 The handler continues to run after the client leaves, so code after the receive loop runs.
+
+## Fragments and protocol errors
+
+A client can send one message in fragments, as RFC 6455 section 5.4 allows.
+Bolt joins the fragments, and the handler gets one message.
+A ping between two fragments gets its pong at once.
+
+When a client breaks the protocol, Bolt sends a close frame and closes the connection.
+The handler gets `WebSocketDisconnect` with the same code:
+
+| Code | Cause |
+| --- | --- |
+| 1002 | A frame breaks RFC 6455. Examples are a reserved bit, an unknown opcode, an unmasked frame, a continuation frame with no message, and a new message before the last fragment. |
+| 1007 | A text message is not valid UTF-8. Bolt checks each fragment when it arrives, so it closes before the last fragment. A character that a fragment boundary cuts is valid. |
+| 1009 | A frame or a message is larger than `BOLT_WS_MAX_MESSAGE_SIZE`. The limit applies to the joined fragments. Bolt refuses a large frame when its header arrives, and does not read its payload. |
+
+After a protocol error or a close frame of the client, Bolt reads no more frames from the client.
+The handler first gets the messages that arrived before, then `WebSocketDisconnect`.
+Its replies to those messages go to the client before the close frame.
+Bolt sends the close frame when the handler reads the disconnect, when the handler ends, or after 1 second.
+A handler that got no message has no reply to send, so Bolt sends the close frame at once.
+Thus a slow handler or a handler that does not stop sending cannot keep the connection open.
+The close frame for a close frame of the client has the same code and reason.
+
+Bolt does not support permessage-deflate (RFC 7692), so messages are not compressed.
 
 ## Close the connection
 
@@ -443,6 +479,7 @@ Each receive method waits 5 seconds by default. Give `timeout=` to change it.
 | --- | --- |
 | The handler closes the connection | `ConnectionClosed` on the next receive, with `code` and `reason` |
 | The handler refuses the handshake | `HandshakeRejected` at `async with`, with `status_code` |
+| No WebSocket route and no mounted app matches the path | `HandshakeRejected` at `async with`, with `status_code` 404 |
 | The authentication, a guard or the Origin check refuses the handshake | `PermissionError` at `async with` |
 | A request value does not convert or fails its check, or the handler raises `RequestValidationError` before `accept()` (the server answers `400`) | `ValueError` at `async with`, with the detail of the server |
 | The handler raises before `accept()` | That exception at `async with` |
@@ -487,12 +524,13 @@ An environment variable with the `DJANGO_BOLT_` prefix overrides the setting, fo
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `BOLT_WS_MAX_CONNECTIONS` | `10000` | Open connections in one process. A new handshake over the limit gets `503`. |
-| `BOLT_WS_MAX_MESSAGE_SIZE` | `1048576` (1 MiB) | A larger message closes the connection with code 1009. |
+| `BOLT_WS_MAX_MESSAGE_SIZE` | `1048576` (1 MiB) | The largest message in bytes. The limit applies to one frame and to all fragments of a message. A larger message closes the connection with code 1009. |
 | `BOLT_WS_HEARTBEAT_INTERVAL` | `5` | Seconds between the pings that Bolt sends. |
 | `BOLT_WS_CLIENT_TIMEOUT` | `10` | Seconds with no frame and no pong from the client. Bolt then closes the connection, and the handler gets code 1001. |
 | `BOLT_WS_CHANNEL_SIZE` | `100` | Messages from the client that wait for the handler. When the handler falls behind and the queue is full, Bolt closes the connection with code 1011. |
 
 When `runbolt` drains a worker, for example on `SIGTERM` or a recycle, it closes each open connection with code 1012 (Service Restart).
+A connection that is already closing keeps its close code, and closes within 1 second.
 A client can connect again and reach a different worker.
 A stop at once, for example on `SIGINT`, closes the connections with no close code. Thus a client must also handle an abnormal close.
 
