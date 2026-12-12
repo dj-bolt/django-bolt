@@ -1672,6 +1672,10 @@ def _select_values(queryset: QuerySet, names: tuple[str, ...]) -> QuerySet:
         type(queryset) is QuerySet
         and queryset._iterable_class is ValuesIterable
         and queryset._fields == names
+        # A later filter can add a second join. A new values() call can then
+        # select a different join, even when the field names are identical.
+        and len(queryset.query.alias_map) == 1
+        and not queryset.query.combinator
         and not queryset.query.annotations
         and not queryset.query.extra
     ):
@@ -1696,7 +1700,7 @@ def compile_struct_row_steps(
         plan_of = _compile_plan_getter(item_type)
 
         def select_nested(queryset: QuerySet) -> QuerySet:
-            return _select_values(queryset, plan_of(queryset.model).paths)
+            return queryset.values(*plan_of(queryset.model).paths)
 
         def read_nested(values: QuerySet) -> list[dict[str, Any]]:
             build = plan_of(values.model).build

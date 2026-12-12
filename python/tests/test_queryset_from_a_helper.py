@@ -19,7 +19,7 @@ from django_bolt import BoltAPI
 from django_bolt.middleware import middleware
 from django_bolt.testing import TestClient
 
-from .test_models import Article
+from .test_models import Article, Author, BlogPost, Tag
 from .test_request_only_dispatch import ThreadRecordingQuerySet, articles
 
 
@@ -235,3 +235,24 @@ def test_matching_values_projection_is_built_once_but_reads_fresh_rows(monkeypat
         response = client.get("/articles")
     assert response.json() == [{"title": "Two"}]
     assert projections == [("title",)]
+
+
+class TagRow(msgspec.Struct):
+    tags__name: str
+
+
+@pytest.mark.django_db(transaction=True)
+def test_filtered_relation_reselects_the_matching_join():
+    author = Author.objects.create(name="Writer", email="writer@example.org")
+    post = BlogPost.objects.create(title="One", author=author)
+    post.tags.add(Tag.objects.create(name="A"), Tag.objects.create(name="B"))
+    rows = BlogPost.objects.values("tags__name").filter(tags__name="A")
+    api = BoltAPI()
+
+    @api.get("/tags")
+    async def listing() -> list[TagRow]:
+        return rows
+
+    with TestClient(api) as client:
+        response = client.get("/tags")
+    assert response.json() == list(rows.values("tags__name"))
