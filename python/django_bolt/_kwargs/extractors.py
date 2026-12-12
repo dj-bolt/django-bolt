@@ -18,7 +18,7 @@ from typing import Annotated, Any, Literal, NamedTuple, get_args, get_origin
 import msgspec
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models import ForeignObjectRel, Model, OneToOneRel, QuerySet, prefetch_related_objects
-from django.db.models.query import ModelIterable
+from django.db.models.query import ModelIterable, ValuesIterable
 
 from .._core import parse_text_items
 from .._field_marker import _FieldMarker
@@ -1666,6 +1666,19 @@ def compile_struct_row_readers(
     return load_rows, project
 
 
+def _select_values(queryset: QuerySet, names: tuple[str, ...]) -> QuerySet:
+    """Keep an exact Django projection. Clone it so an old result cache cannot supply the response."""
+    if (
+        type(queryset) is QuerySet
+        and queryset._iterable_class is ValuesIterable
+        and queryset._fields == names
+        and not queryset.query.annotations
+        and not queryset.query.extra
+    ):
+        return queryset.all()
+    return queryset.values(*names)
+
+
 def compile_struct_row_steps(
     item_type: type,
 ) -> tuple[Callable[[QuerySet], QuerySet], Callable[[QuerySet], list[dict[str, Any]]]]:
@@ -1683,7 +1696,7 @@ def compile_struct_row_steps(
         plan_of = _compile_plan_getter(item_type)
 
         def select_nested(queryset: QuerySet) -> QuerySet:
-            return queryset.values(*plan_of(queryset.model).paths)
+            return _select_values(queryset, plan_of(queryset.model).paths)
 
         def read_nested(values: QuerySet) -> list[dict[str, Any]]:
             build = plan_of(values.model).build
@@ -1695,7 +1708,7 @@ def compile_struct_row_steps(
     wire_names = item_type.__struct_encode_fields__
 
     def select(queryset: QuerySet) -> QuerySet:
-        return queryset.values(*names)
+        return _select_values(queryset, names)
 
     if names == wire_names:
         return select, list
