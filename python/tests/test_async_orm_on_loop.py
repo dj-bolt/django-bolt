@@ -174,3 +174,34 @@ def test_close_cursor_releases_both_slots_when_execute_raises():
     pool.close_cursor(link, "_bolt_curs_1")
     assert link.in_flight == 0
     assert len(finished_calls) == 2
+
+
+def test_pool_shutdown_and_cursor_completion_close_each_connection_once():
+    """Closing the first connection gives the loop time to finish a cursor on the second."""
+    pool = async_orm._Pool("default", None, {}, object, {})
+    closed = []
+
+    def connection(name, in_flight):
+        link = object.__new__(async_orm._Connection)
+        link.pool = pool
+        link.closed = link.cancelling = link.suspect = False
+        link.in_flight = in_flight
+        link.abandoned = 0
+        link.cancel_timer = None
+        link.connection = SimpleNamespace(pgconn=SimpleNamespace(finish=lambda: closed.append(name)))
+        pool.links.append(link)
+        pool.opened += 1
+        return link
+
+    async def run():
+        first = connection("first", 0)
+        second = connection("second", 1)
+        first.native = SimpleNamespace(close=lambda: pool.finished(second))
+        second.native = SimpleNamespace(close=lambda: None)
+        pool.close()
+        assert first.closed and second.closed
+
+    asyncio.run(run())
+    assert sorted(closed) == ["first", "second"]
+    assert pool.opened == 0
+    assert not pool.links
