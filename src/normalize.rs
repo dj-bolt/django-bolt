@@ -19,7 +19,9 @@ use actix_web::{Error, HttpResponse, web};
 use bolt_core::request_pipeline::{is_valid_host, target_names_host};
 use bolt_core::responses;
 use bolt_core::state::AppState;
-use futures_util::future::{Either, LocalBoxFuture, Ready, ready};
+use futures_util::future::{Either, LocalBoxFuture};
+
+use crate::error_formatter::{Formatted, format_error_response};
 
 pub struct MergeSlashes {
     max_header_size: Option<usize>,
@@ -75,7 +77,9 @@ where
 {
     type Response = ServiceResponse<BoxBody>;
     type Error = Error;
-    type Future = Either<Ready<Result<Self::Response, Error>>, S::Future>;
+    // A request that passes the checks takes the right side: the future of
+    // the inner service, with no box.
+    type Future = Either<LocalBoxFuture<'static, Result<Self::Response, Error>>, S::Future>;
 
     fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         self.service.poll_ready(cx)
@@ -89,7 +93,7 @@ where
             request.headers(),
             self.max_header_size,
         ) {
-            return Either::Left(ready(Ok(reject(request, response))));
+            return Either::Left(reject(request, response));
         }
         Either::Right(
             if request
@@ -160,15 +164,26 @@ fn too_many_headers() -> HttpResponse {
 }
 
 /// Send `response` through the error formatter of the app, and write its
-/// access-log line.
+/// access-log line. The future waits for an async formatter that suspends.
 #[cold]
-fn reject(request: ServiceRequest, mut response: HttpResponse) -> ServiceResponse<BoxBody> {
-    if let Some(state) = request.app_data::<web::Data<Arc<AppState>>>() {
-        response =
-            crate::error_formatter::format_error_response(response, request.request(), state);
-        crate::handler::log_refused_request(state, request.request(), response.status().as_u16());
-    }
-    request.into_response(response)
+fn reject(
+    request: ServiceRequest,
+    mut response: HttpResponse,
+) -> LocalBoxFuture<'static, Result<ServiceResponse<BoxBody>, Error>> {
+    Box::pin(async move {
+        if let Some(state) = request.app_data::<web::Data<Arc<AppState>>>() {
+            response = match format_error_response(response, request.request(), state) {
+                Formatted::Ready(response) => response,
+                Formatted::Pending(pending) => pending.await,
+            };
+            crate::handler::log_refused_request(
+                state,
+                request.request(),
+                response.status().as_u16(),
+            );
+        }
+        Ok(request.into_response(response))
+    })
 }
 
 #[cfg(test)]

@@ -321,7 +321,7 @@ api = BoltAPI(error_formatter=format_error)
 
 Rules for a formatter:
 
-- It must be a sync function. An `async` function raises `TypeError`.
+- It is a sync function or an `async def` function. See [Write an async formatter](#write-an-async-formatter).
 - It must return a status from 400 to 599. It cannot set cookies.
 - Bolt adds `error.headers` to the response. A header that the response sets wins.
 - When the formatter raises or returns a bad response, Bolt logs the problem and sends the default response.
@@ -330,6 +330,44 @@ Rules for a formatter:
 - With more than one API, set the same formatter on each, or on one. Two different formatters stop the startup.
 
 To show the body of your formatter in the OpenAPI document, decorate it with `error_schema`. See the [exceptions reference](../ref/exceptions.md#error-formatters).
+
+### Write an async formatter
+
+Use an `async def` formatter when the formatter must `await`, for example to read the database with the async ORM:
+
+```python
+from django_bolt import BoltAPI
+from django_bolt.error_handlers import BoltError
+from django_bolt.responses import JSON
+
+from .models import ErrorText
+
+
+async def format_error(error: BoltError, request) -> JSON:
+    text = await ErrorText.objects.filter(kind=error.kind).afirst()
+    message = text.message if text else error.detail
+    return JSON({"code": error.kind, "message": message}, status_code=error.status)
+
+
+api = BoltAPI(error_formatter=format_error)
+```
+
+An async formatter formats the same errors as a sync formatter. The rules of a formatter apply to it.
+
+Bolt reads the kind of the formatter one time, when the API gets the formatter. These forms are async:
+
+- An `async def` function.
+- A `functools.partial` of an `async def` function.
+- An object whose `__call__` is an `async def` method.
+- A function that you mark with `inspect.markcoroutinefunction`.
+
+A sync function that returns a coroutine is not async. Bolt logs the problem and sends the default response.
+
+A formatter does not change the speed of a request that has no error.
+A sync formatter has the lowest cost for an error.
+An `async def` formatter with no `await`, `async for` or `async with` has the same cost. Bolt runs it in one step, on the thread of the request, with no event loop.
+Each other async formatter runs as a task of the event loop.
+A sync route with Django middleware runs on its own thread, with no event loop. That thread waits while the event loop runs the formatter. The async ORM calls of the formatter run on that thread.
 
 ## See also
 
