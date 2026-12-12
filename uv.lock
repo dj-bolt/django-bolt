@@ -101,7 +101,7 @@ otel = [
 [package.metadata]
 requires-dist = [
     { name = "django-bolt", editable = "." },
-    { name = "msgspec", specifier = ">=0.20" },
+    { name = "msgspec", specifier = ">=0.23.0" },
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.27" },
     { name = "pyjwt", specifier = ">=2.8" },
 ]
@@ -523,7 +523,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.1" },
     { name = "django", specifier = ">=5.2.19" },
     { name = "httpx", specifier = ">=0.28.1" },
-    { name = "msgspec", specifier = ">=0.20" },
+    { name = "msgspec", specifier = ">=0.23.0" },
     { name = "nanodjango", marker = "extra == 'nanodjango'", specifier = ">=0.16" },
     { name = "psycopg", extras = ["pool"], marker = "extra == 'pool'", specifier = ">=3.3" },
     { name = "psycopg-pool", marker = "extra == 'pool'", specifier = ">=3.3" },

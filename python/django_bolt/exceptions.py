@@ -353,7 +353,7 @@ def parse_msgspec_decode_error(error: Exception, body_bytes: bytes) -> dict[str,
     Invalid UTF-8 in a JSON string also gives a ``json_invalid`` error.
 
     Args:
-        error: The msgspec.DecodeError or UnicodeDecodeError exception
+        error: The msgspec.DecodeError exception
         body_bytes: The JSON bytes that failed to parse
 
     Returns:

@@ -1565,7 +1565,7 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
             # Try to parse JSON first to get dict, then collect errors field-by-field
             try:
                 data = msgspec.json.decode(json_data)
-            except (msgspec.DecodeError, UnicodeDecodeError):
+            except msgspec.DecodeError:
                 # JSON is malformed, re-raise original validation error
                 raise e from e
 
@@ -1576,7 +1576,7 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
 
             # Re-raise original error if we couldn't collect more details
             raise
-        except (UnicodeDecodeError, msgspec.DecodeError) as error:
+        except msgspec.DecodeError as error:
             if _json.is_invalid_utf8(error):
                 raise _json.invalid_utf8_error(json_data) from error
             raise

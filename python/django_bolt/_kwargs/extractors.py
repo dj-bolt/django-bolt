@@ -1434,7 +1434,7 @@ def _build_embedded_body_extractor(annotation: Any, key: str, default: Any) -> C
         except msgspec.ValidationError:
             # The error handler makes the 422. ValidationError is a subclass of DecodeError.
             raise
-        except (msgspec.DecodeError, UnicodeDecodeError) as e:
+        except msgspec.DecodeError as e:
             error_detail = parse_msgspec_decode_error(e, body_bytes)
             raise RequestValidationError(errors=[error_detail], body=body_bytes) from e
 
@@ -1447,7 +1447,7 @@ def _build_before_body_extractor(annotation: Any, plan: Callable) -> Callable:
     def extract(body_bytes: bytes) -> Any:
         try:
             raw = msgspec.json.decode(body_bytes)
-        except (msgspec.DecodeError, UnicodeDecodeError) as e:
+        except msgspec.DecodeError as e:
             raise RequestValidationError(
                 errors=[parse_msgspec_decode_error(e, body_bytes)],
                 body=body_bytes,
@@ -1480,7 +1480,7 @@ def _build_body_extractor(annotation: Any) -> Callable:
                 # Re-raise ValidationError as-is (field validation errors handled by error_handlers.py)
                 # IMPORTANT: Must catch ValidationError BEFORE DecodeError since ValidationError subclasses DecodeError
                 raise
-            except (msgspec.DecodeError, UnicodeDecodeError) as e:
+            except msgspec.DecodeError as e:
                 # Malformed JSON or invalid UTF-8 - return 422 with error details including line/column
                 error_detail = parse_msgspec_decode_error(e, body_bytes)
                 raise RequestValidationError(
@@ -1496,7 +1496,7 @@ def _build_body_extractor(annotation: Any) -> Callable:
                 # Re-raise ValidationError as-is (field validation errors handled by error_handlers.py)
                 # IMPORTANT: Must catch ValidationError BEFORE DecodeError since ValidationError subclasses DecodeError
                 raise
-            except (msgspec.DecodeError, UnicodeDecodeError) as e:
+            except msgspec.DecodeError as e:
                 # Malformed JSON or invalid UTF-8 - return 422 with error details including line/column
                 error_detail = parse_msgspec_decode_error(e, body_bytes)
                 raise RequestValidationError(
