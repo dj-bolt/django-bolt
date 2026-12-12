@@ -153,19 +153,19 @@ def decode(value: bytes | str) -> Any:
     """
     try:
         return _DECODER.decode(value)
-    except UnicodeDecodeError as error:
-        raise invalid_utf8_error(value) from error
+    except msgspec.DecodeError as error:
+        if is_invalid_utf8(error):
+            raise invalid_utf8_error(value) from error
+        raise
+
+
+def is_invalid_utf8(error: Exception) -> bool:
+    """msgspec 0.23 reports invalid string bytes as a DecodeError without an offset."""
+    return type(error) is msgspec.DecodeError and str(error) == "Invalid UTF-8 encoded string"
 
 
 def invalid_utf8_error(data: bytes) -> msgspec.DecodeError:
-    """Return the DecodeError for the JSON document `data` that has invalid UTF-8.
-
-    msgspec raises UnicodeDecodeError for invalid UTF-8 in a string that it decodes.
-    The position of that error is in the string, not in the document. So this
-    function finds the first invalid byte of the document. The message gives its
-    position, as the message of a malformed document does. The message does not
-    contain the invalid bytes.
-    """
+    """Find the first invalid byte in the full document only after a UTF-8 decode error."""
     try:
         bytes(data).decode("utf-8")
     except UnicodeDecodeError as error:

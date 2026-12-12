@@ -887,27 +887,154 @@ def _instance_paths(item_type: type) -> tuple[BoltAPI, list[str], list[str]]:
 
 
 @pytest.mark.django_db(transaction=True)
-def test_attribute_that_raises_gives_the_field_default_as_from_attributes_does():
-    """``User.photo_url`` raises ``ValueError``. msgspec reads an attribute that raises as a missing attribute."""
+def test_attribute_that_raises_gives_the_field_default():
+    """A file field without a file raises ValueError when the model property reads its URL."""
     ada, bob = _make_users()
     users = [ada, bob]
-    rows = [msgspec.to_builtins(msgspec.convert(user, UserWithPhoto, from_attributes=True)) for user in users]
-    assert rows[0] == {"username": "ada", "photo_url": None, "profile": {"bio": "Hi"}}
+    rows = [
+        {"username": "ada", "photo_url": None, "profile": {"bio": "Hi"}},
+        {"username": "bob", "photo_url": None, "profile": {"bio": "Yo"}},
+    ]
     api, list_paths, one_paths = _instance_paths(UserWithPhoto)
     _assert_each_path(api, list_paths, one_paths, rows, [user.pk for user in users])
 
 
 @pytest.mark.django_db(transaction=True)
-def test_attribute_that_raises_on_a_required_field_gives_the_error_of_from_attributes():
+def test_attribute_that_raises_on_a_required_field_reports_the_missing_field():
     ada, _ = _make_users()
     with pytest.raises(msgspec.ValidationError) as plain:
-        msgspec.convert(ada, UserWithRequiredPhoto, from_attributes=True)
+        msgspec.convert({"username": "ada"}, UserWithRequiredPhoto)
     api, list_paths, one_paths = _instance_paths(UserWithRequiredPhoto)
     with TestClient(api) as client:
         for path in [*list_paths, *(path.format(pk=ada.pk) for path in one_paths)]:
             with pytest.raises(ResponseValidationError) as served:
                 client.get(path)
             assert str(plain.value) in str(served.value), path
+
+
+class FlatUserWithPhoto(msgspec.Struct):
+    username: str
+    photo_url: str | None = None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_property_default_without_a_relation_loader():
+    ada, bob = _make_users()
+    api, list_paths, one_paths = _instance_paths(FlatUserWithPhoto)
+    rows = [{"username": "ada", "photo_url": None}, {"username": "bob", "photo_url": None}]
+    _assert_each_path(api, list_paths, one_paths, rows, [ada.pk, bob.pk])
+
+
+@pytest.mark.parametrize("model_first", [False, True])
+def test_mixed_model_list_uses_defaults_in_either_order(model_first):
+    user = User(username="ada")
+    items = [{"username": "bob"}, FlatUserWithPhoto("carol"), user]
+    if model_first:
+        items.reverse()
+    api = BoltAPI()
+
+    @api.get("/users", response_model=list[FlatUserWithPhoto])
+    async def users():
+        return items
+
+    expected = [{"username": name, "photo_url": None} for name in ("bob", "carol", "ada")]
+    with TestClient(api) as client:
+        response = client.get("/users")
+    assert response.status_code == 200, response.text
+    assert response.json() == (expected[::-1] if model_first else expected)
+    assert items[0 if model_first else -1] is user
+
+
+type MaybePhoto = FlatUserWithPhoto | None
+
+
+@pytest.mark.parametrize(
+    ("response_type", "as_list"),
+    [
+        (FlatUserWithPhoto | None, False),
+        (list[FlatUserWithPhoto | None], True),
+        (list[FlatUserWithPhoto | None] | None, True),
+        (Annotated[MaybePhoto, "user"], False),
+        (list[Annotated[MaybePhoto, "user"]], True),
+    ],
+    ids=["single", "items", "optional-list", "alias", "alias-list"],
+)
+def test_nullable_struct_keeps_the_default_and_allows_null(response_type, as_list):
+    api = BoltAPI()
+
+    @api.get("/photo", response_model=response_type)
+    async def photo():
+        user = User(username="ada")
+        return [user, None] if as_list else user
+
+    @api.get("/missing", response_model=response_type)
+    async def missing():
+        return [None] if as_list else None
+
+    with TestClient(api) as client:
+        response = client.get("/photo")
+        assert response.status_code == 200, response.text
+        item = {"username": "ada", "photo_url": None}
+        assert response.json() == ([item, None] if as_list else item)
+        assert client.get("/missing").json() == ([None] if as_list else None)
+
+
+def test_nullable_struct_on_a_page_keeps_null_items():
+    api = BoltAPI()
+
+    @api.get("/page", response_model=list[FlatUserWithPhoto | None])
+    @paginate(PageNumberPagination)
+    async def page():
+        return [None, User(username="ada")]
+
+    with TestClient(api) as client:
+        response = client.get("/page")
+    assert response.status_code == 200, response.text
+    assert response.json()["items"] == [None, {"username": "ada", "photo_url": None}]
+
+
+def test_nullable_list_keeps_a_null_body():
+    api = BoltAPI()
+
+    @api.get("/users", response_model=list[FlatUserWithPhoto] | None)
+    async def users():
+        return None
+
+    with TestClient(api) as client:
+        response = client.get("/users")
+    assert response.status_code == 200, response.text
+    assert response.json() is None
+
+
+class ProfileWithPhoto(msgspec.Struct):
+    user: FlatUserWithPhoto
+
+
+@pytest.mark.django_db(transaction=True)
+def test_property_default_on_a_forward_relation():
+    ada, bob = _make_users()
+    api, paths, one_paths = _routes_of(ProfileWithPhoto, UserProfile, "user__username")
+    instance_paths = [path for path in paths if path.startswith(("/page", "/instances"))]
+    rows = [{"user": {"username": name, "photo_url": None}} for name in ("ada", "bob")]
+    _assert_each_path(api, instance_paths, one_paths, rows, [ada.profile.pk, bob.profile.pk])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_mixed_list_loads_a_forward_relation_after_a_dict():
+    ada, _ = _make_users()
+    api = BoltAPI()
+
+    @api.get("/profiles", response_model=list[ProfileWithPhoto])
+    async def profiles():
+        return [{"user": {"username": "literal"}}, await UserProfile.objects.aget(user=ada)]
+
+    with TestClient(api) as client:
+        response = client.get("/profiles")
+    assert response.status_code == 200, response.text
+    assert response.json() == [
+        {"user": {"username": "literal", "photo_url": None}},
+        {"user": {"username": "ada", "photo_url": None}},
+    ]
 
 
 class UserWithPrivateNames(msgspec.Struct):
@@ -934,13 +1061,19 @@ class UserWithEmail(msgspec.Struct):
     profile: ProfileOut | None = None
 
 
+class FlatUserWithEmail(msgspec.Struct):
+    username: str
+    email: str = "unknown"
+
+
 @pytest.mark.django_db(transaction=True)
-def test_deferred_field_on_the_event_loop_gives_the_field_default():
-    """The deferred ``email`` cannot load on the event loop. msgspec reads the failed read as a missing attribute."""
+@pytest.mark.parametrize("item_type", [UserWithEmail, FlatUserWithEmail])
+def test_deferred_field_on_the_event_loop_gives_the_field_default(item_type):
+    """The deferred ``email`` cannot load on the event loop. Bolt must preserve its default."""
     _make_users()
     api = BoltAPI()
 
-    @api.get("/page", response_model=list[UserWithEmail])
+    @api.get("/page", response_model=list[item_type])
     @paginate(PageNumberPagination)
     async def page():
         return User.objects.only("username").order_by("username")
@@ -948,10 +1081,11 @@ def test_deferred_field_on_the_event_loop_gives_the_field_default():
     with TestClient(api) as client:
         response = client.get("/page")
     assert response.status_code == 200, response.text
-    assert response.json()["items"] == [
-        {"username": "ada", "email": "unknown", "profile": {"bio": "Hi"}},
-        {"username": "bob", "email": "unknown", "profile": {"bio": "Yo"}},
-    ]
+    expected = [{"username": "ada", "email": "unknown"}, {"username": "bob", "email": "unknown"}]
+    if item_type is UserWithEmail:
+        expected[0]["profile"] = {"bio": "Hi"}
+        expected[1]["profile"] = {"bio": "Yo"}
+    assert response.json()["items"] == expected
 
 
 class NotebookOut(msgspec.Struct):

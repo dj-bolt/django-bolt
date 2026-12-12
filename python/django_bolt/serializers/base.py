@@ -1378,10 +1378,7 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
     @classmethod
     def _validate_json_with_before(cls: type[T], plan: Any, json_data: str | bytes) -> T:
         """model_validate_json() of a class with a before validator: builtins, the plan, then convert."""
-        try:
-            raw = msgspec.json.decode(json_data)
-        except UnicodeDecodeError as error:
-            raise _json.invalid_utf8_error(json_data) from error
+        raw = _json.decode(json_data)
         data = run_before_validators(plan, raw)
         token = RAW_VALIDATED.set(True)
         try:
@@ -1559,8 +1556,6 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
 
         try:
             return msgspec.json.decode(json_data, type=cls)
-        except UnicodeDecodeError as error:
-            raise _json.invalid_utf8_error(json_data) from error
         except MsgspecValidationError as e:
             # Check if the error was caused by our validators (RequestValidationError)
             # msgspec wraps exceptions from __post_init__ in ValidationError
@@ -1570,7 +1565,7 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
             # Try to parse JSON first to get dict, then collect errors field-by-field
             try:
                 data = msgspec.json.decode(json_data)
-            except (msgspec.DecodeError, UnicodeDecodeError):
+            except msgspec.DecodeError:
                 # JSON is malformed, re-raise original validation error
                 raise e from e
 
@@ -1580,6 +1575,10 @@ class Serializer(msgspec.Struct, metaclass=_SerializerMeta):
                     raise RequestValidationError(errors=errors) from e
 
             # Re-raise original error if we couldn't collect more details
+            raise
+        except msgspec.DecodeError as error:
+            if _json.is_invalid_utf8(error):
+                raise _json.invalid_utf8_error(json_data) from error
             raise
 
     @classmethod

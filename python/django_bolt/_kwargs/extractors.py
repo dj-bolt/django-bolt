@@ -16,7 +16,7 @@ from functools import partial
 from typing import Annotated, Any, Literal, NamedTuple, get_args, get_origin
 
 import msgspec
-from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, SynchronousOnlyOperation
 from django.db.models import ForeignObjectRel, Model, OneToOneRel, QuerySet, prefetch_related_objects
 from django.db.models.query import ModelIterable, ValuesIterable
 
@@ -34,6 +34,7 @@ from ..typing import (
     is_upload_file_type,
     resolve_type_alias,
     unwrap_optional,
+    unwrap_response_type,
 )
 
 __all__ = [
@@ -1434,7 +1435,7 @@ def _build_embedded_body_extractor(annotation: Any, key: str, default: Any) -> C
         except msgspec.ValidationError:
             # The error handler makes the 422. ValidationError is a subclass of DecodeError.
             raise
-        except (msgspec.DecodeError, UnicodeDecodeError) as e:
+        except msgspec.DecodeError as e:
             error_detail = parse_msgspec_decode_error(e, body_bytes)
             raise RequestValidationError(errors=[error_detail], body=body_bytes) from e
 
@@ -1447,7 +1448,7 @@ def _build_before_body_extractor(annotation: Any, plan: Callable) -> Callable:
     def extract(body_bytes: bytes) -> Any:
         try:
             raw = msgspec.json.decode(body_bytes)
-        except (msgspec.DecodeError, UnicodeDecodeError) as e:
+        except msgspec.DecodeError as e:
             raise RequestValidationError(
                 errors=[parse_msgspec_decode_error(e, body_bytes)],
                 body=body_bytes,
@@ -1480,7 +1481,7 @@ def _build_body_extractor(annotation: Any) -> Callable:
                 # Re-raise ValidationError as-is (field validation errors handled by error_handlers.py)
                 # IMPORTANT: Must catch ValidationError BEFORE DecodeError since ValidationError subclasses DecodeError
                 raise
-            except (msgspec.DecodeError, UnicodeDecodeError) as e:
+            except msgspec.DecodeError as e:
                 # Malformed JSON or invalid UTF-8 - return 422 with error details including line/column
                 error_detail = parse_msgspec_decode_error(e, body_bytes)
                 raise RequestValidationError(
@@ -1496,7 +1497,7 @@ def _build_body_extractor(annotation: Any) -> Callable:
                 # Re-raise ValidationError as-is (field validation errors handled by error_handlers.py)
                 # IMPORTANT: Must catch ValidationError BEFORE DecodeError since ValidationError subclasses DecodeError
                 raise
-            except (msgspec.DecodeError, UnicodeDecodeError) as e:
+            except msgspec.DecodeError as e:
                 # Malformed JSON or invalid UTF-8 - return 422 with error details including line/column
                 error_detail = parse_msgspec_decode_error(e, body_bytes)
                 raise RequestValidationError(
@@ -1585,10 +1586,13 @@ def compile_response_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Cal
     QuerySet in a ``list[Struct]`` response: the async form loads it on the ORM
     executor.
     """
-    if get_origin(annotation) is list:
-        return _compile_list_coercer(annotation)
-    if is_msgspec_struct(annotation):
-        coerce = _compile_struct_coercer(annotation)
+    # Select model readers by the underlying type. Keep the full annotation
+    # for msgspec so nullability and constraints still apply.
+    body_type = unwrap_response_type(annotation)
+    if get_origin(body_type) is list:
+        return _compile_list_coercer(annotation, body_type)
+    if is_msgspec_struct(body_type):
+        coerce = _compile_struct_coercer(annotation, body_type)
     else:
         coerce = _compile_other_coercer(annotation)
 
@@ -1598,25 +1602,28 @@ def compile_response_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Cal
     return coerce, coerce_async
 
 
-def _compile_list_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
-    args = get_args(annotation)
-    item_type = args[0] if args else Any
+def _compile_list_coercer(annotation: Any, body_type: Any) -> tuple[Callable[[Any], Any], Callable[[Any], Any]]:
+    args = get_args(body_type)
+    item_type = unwrap_response_type(args[0]) if args else Any
     item_name = item_type.__name__ if isinstance(item_type, type) else repr(item_type)
+    read_model = _compile_model_view(item_type) if is_msgspec_struct(item_type) else None
 
     def coerce(value: Any) -> Any:
         if not isinstance(value, (list, tuple)):
             if value is None:
-                return []
+                return [] if annotation is body_type else msgspec.convert(None, annotation)
             raise TypeError(
                 f"Response type mismatch: expected list[{item_name}], "
                 f"but handler returned {type(value).__name__}. "
                 f"Make sure your handler returns a list."
             )
+        if read_model is not None:
+            value = _model_rows(value, read_model)
         return msgspec.convert(value, annotation, from_attributes=True)
 
     # A QuerySet loads only the fields of the Struct, with .values(). A list of
     # Bolt Serializers does not get here: its own response handlers run.
-    if not is_msgspec_struct(item_type):
+    if read_model is None:
 
         async def coerce_async(value: Any) -> Any:
             return coerce(value)
@@ -1741,10 +1748,8 @@ class _RowPlan(NamedTuple):
     """The ``select_related()`` paths, with query names."""
     prefetches: tuple[str, ...]
     """The ``prefetch_related_objects()`` paths, with accessors."""
-    read_instance: Callable[[Any], _InstanceView]
-    """Gives the view of a model instance that msgspec reads."""
-    needs_rows: bool
-    """True if a reverse one-to-one relation can have no row. msgspec then reads views, not instances."""
+    read_instance: Callable[[Model], Model | _InstanceView]
+    """Give msgspec the instance or a view that reads its relations."""
     instance_error: str | None
     """Why a model instance cannot give the Struct, or None. See ``_reverse_relation``."""
 
@@ -1888,9 +1893,14 @@ class StructRelationLoader:
             if plan.prefetches:
                 prefetch_related_objects(instances, *plan.prefetches)
 
+    @staticmethod
+    def has_models(items: list[Any]) -> bool:
+        """A response can mix model instances with dicts and Structs in any order."""
+        return any(isinstance(item, Model) for item in items)
+
     async def aload(self, items: list[Any]) -> None:
         """Run :meth:`load` on the ORM executor, if ``items`` holds model instances."""
-        if items and isinstance(items[0], Model):
+        if self.has_models(items):
             await run_in_orm_executor(self.load, items)
 
     def evaluate(self, queryset: QuerySet) -> list[Any]:
@@ -1899,22 +1909,12 @@ class StructRelationLoader:
         self.load(items)
         return items
 
-    def rows(self, items: list[Any]) -> list[Any]:
-        """Return the items for msgspec, after :meth:`load`. It makes no query.
+    def _read_instance(self, item: Model) -> Model | _InstanceView:
+        return self._plan_of(type(item)).read_instance(item)
 
-        An instance whose Struct nests a reverse one-to-one relation becomes an
-        :class:`_InstanceView`: msgspec cannot read a relation with no row as
-        None. Other items stay as they are.
-        """
-        if not items or not isinstance(items[0], Model):
-            return items
-        readers: dict[type, Callable[[Any], _InstanceView]] = {}
-        for kind in {type(item) for item in items}:
-            if issubclass(kind, Model) and (plan := self._plan_of(kind)).needs_rows:
-                readers[kind] = plan.read_instance
-        if not readers:
-            return items
-        return [item if (read := readers.get(type(item))) is None else read(item) for item in items]
+    def rows(self, items: list[Any]) -> list[Any]:
+        """Apply the readers for forward and reverse relations after :meth:`load`."""
+        return _model_rows(items, self._read_instance)
 
 
 def compile_struct_relation_loader(item_type: type) -> StructRelationLoader | None:
@@ -1981,7 +1981,6 @@ def _row_plan(model: type, struct_type: type, prefix: str, attr_prefix: str, out
     # The reader of each relation field, by field name. The view of an
     # instance reads each other field from the instance itself.
     relations: dict[str, Callable[[Any], Any]] = {}
-    needs_rows = False
     instance_error = None
     for field in msgspec.structs.fields(struct_type):
         nested_type = _nested_struct_type(field.type)
@@ -2032,8 +2031,6 @@ def _row_plan(model: type, struct_type: type, prefix: str, attr_prefix: str, out
         no_row: type[Exception] | tuple[()] = ()
         if isinstance(relation.field, OneToOneRel):
             no_row = getattr(model, relation.accessor).RelatedObjectDoesNotExist
-            needs_rows = True
-        needs_rows = needs_rows or nested_plan.needs_rows
         instance_error = instance_error or nested_plan.instance_error
         relations[field.name] = _relation_reader(relation.accessor, nested_plan.read_instance, no_row)
 
@@ -2047,8 +2044,7 @@ def _row_plan(model: type, struct_type: type, prefix: str, attr_prefix: str, out
         build,
         tuple(joins),
         tuple(prefetches),
-        partial(_InstanceView, relations),
-        needs_rows,
+        partial(_InstanceView, relations) if relations else _compile_model_view(struct_type),
         instance_error,
     )
 
@@ -2056,10 +2052,10 @@ def _row_plan(model: type, struct_type: type, prefix: str, attr_prefix: str, out
 class _InstanceView:
     """A model instance as msgspec reads it, with the relation fields of a Struct read by the plan.
 
-    msgspec reads each other field from the instance itself. Thus an
-    attribute that raises has the same effect as without the view: msgspec
-    uses the default of the field or reports the missing field. msgspec does
-    not read a dict into an ``array_like`` Struct, so the view is not a dict.
+    A missing file or a deferred field on the event loop gives the field
+    default or a missing-field validation error. Since msgspec 0.23 only
+    AttributeError signals a missing field. An attribute view also works
+    with ``array_like`` Structs, which cannot read a dict.
     The slots have mangled names, so a field name cannot read them.
     """
 
@@ -2071,13 +2067,44 @@ class _InstanceView:
 
     def __getattr__(self, name: str) -> Any:
         read = self.__relations.get(name)
-        if read is None:
+        if read is not None:
+            return read(self.__instance)
+        try:
             return getattr(self.__instance, name)
-        return read(self.__instance)
+        except (ValueError, SynchronousOnlyOperation) as exc:
+            raise AttributeError(name) from exc
+
+
+def _compile_model_view(struct_type: type) -> Callable[[Model], Model | _InstanceView]:
+    """Read loaded fields directly. Only descriptors need a view."""
+    fields = frozenset(struct_type.__struct_fields__)
+    relations: dict[str, Callable[[Any], Any]] = {}
+
+    def read(instance: Model) -> Model | _InstanceView:
+        if instance.__dict__.keys() >= fields:
+            return instance
+        return _InstanceView(relations, instance)
+
+    return read
+
+
+def _model_rows(
+    items: list[Any] | tuple[Any, ...], read: Callable[[Model], Model | _InstanceView]
+) -> list[Any] | tuple[Any, ...]:
+    """Copy the input only when a model needs a view. Keep the handler's items intact."""
+    rows = None
+    for index, item in enumerate(items):
+        if isinstance(item, Model):
+            view = read(item)
+            if view is not item:
+                if rows is None:
+                    rows = list(items)
+                rows[index] = view
+    return items if rows is None else rows
 
 
 def _relation_reader(
-    accessor: str, read_nested: Callable[[Any], _InstanceView], no_row: type[Exception] | tuple[()]
+    accessor: str, read_nested: Callable[[Model], Model | _InstanceView], no_row: type[Exception] | tuple[()]
 ) -> Callable[[Any], Any]:
     """Build the reader of one relation field, once per model. The relation must be loaded already.
 
@@ -2095,17 +2122,20 @@ def _relation_reader(
     return read
 
 
-def _compile_struct_coercer(annotation: type) -> Callable[[Any], Any]:
-    name = annotation.__name__
+def _compile_struct_coercer(annotation: Any, struct_type: type) -> Callable[[Any], Any]:
+    name = struct_type.__name__
+    read_model = _compile_model_view(struct_type)
 
     def coerce(value: Any) -> Any:
-        if isinstance(value, annotation):
+        if isinstance(value, struct_type):
             return value
         if isinstance(value, (list, tuple)):
             raise TypeError(
                 f"Response type mismatch: expected a single {name}, "
                 f"but handler returned a list. Did you mean to annotate with list[{name}]?"
             )
+        if isinstance(value, Model):
+            value = read_model(value)
         try:
             return msgspec.convert(value, annotation, from_attributes=True)
         except msgspec.ValidationError as e:
