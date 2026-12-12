@@ -925,6 +925,57 @@ def test_property_default_without_a_relation_loader():
     _assert_each_path(api, list_paths, one_paths, rows, [ada.pk, bob.pk])
 
 
+@pytest.mark.parametrize("model_first", [False, True])
+def test_mixed_model_list_uses_defaults_in_either_order(model_first):
+    user = User(username="ada")
+    items = [{"username": "bob"}, FlatUserWithPhoto("carol"), user]
+    if model_first:
+        items.reverse()
+    api = BoltAPI()
+
+    @api.get("/users", response_model=list[FlatUserWithPhoto])
+    async def users():
+        return items
+
+    expected = [{"username": name, "photo_url": None} for name in ("bob", "carol", "ada")]
+    with TestClient(api) as client:
+        response = client.get("/users")
+    assert response.status_code == 200, response.text
+    assert response.json() == (expected[::-1] if model_first else expected)
+    assert items[0 if model_first else -1] is user
+
+
+class ProfileWithPhoto(msgspec.Struct):
+    user: FlatUserWithPhoto
+
+
+@pytest.mark.django_db(transaction=True)
+def test_property_default_on_a_forward_relation():
+    ada, bob = _make_users()
+    api, paths, one_paths = _routes_of(ProfileWithPhoto, UserProfile, "user__username")
+    instance_paths = [path for path in paths if path.startswith(("/page", "/instances"))]
+    rows = [{"user": {"username": name, "photo_url": None}} for name in ("ada", "bob")]
+    _assert_each_path(api, instance_paths, one_paths, rows, [ada.profile.pk, bob.profile.pk])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_mixed_list_loads_a_forward_relation_after_a_dict():
+    ada, _ = _make_users()
+    api = BoltAPI()
+
+    @api.get("/profiles", response_model=list[ProfileWithPhoto])
+    async def profiles():
+        return [{"user": {"username": "literal"}}, await UserProfile.objects.aget(user=ada)]
+
+    with TestClient(api) as client:
+        response = client.get("/profiles")
+    assert response.status_code == 200, response.text
+    assert response.json() == [
+        {"user": {"username": "literal", "photo_url": None}},
+        {"user": {"username": "ada", "photo_url": None}},
+    ]
+
+
 class UserWithPrivateNames(msgspec.Struct):
     username: str
     _instance: str = "none"

@@ -1602,7 +1602,7 @@ def _compile_list_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Callab
     args = get_args(annotation)
     item_type = args[0] if args else Any
     item_name = item_type.__name__ if isinstance(item_type, type) else repr(item_type)
-    fields = frozenset(item_type.__struct_fields__) if is_msgspec_struct(item_type) else None
+    read_model = _compile_model_view(item_type) if is_msgspec_struct(item_type) else None
 
     def coerce(value: Any) -> Any:
         if not isinstance(value, (list, tuple)):
@@ -1613,13 +1613,13 @@ def _compile_list_coercer(annotation: Any) -> tuple[Callable[[Any], Any], Callab
                 f"but handler returned {type(value).__name__}. "
                 f"Make sure your handler returns a list."
             )
-        if fields is not None and value and isinstance(value[0], Model):
-            value = [_model_view(item, fields) if isinstance(item, Model) else item for item in value]
+        if read_model is not None:
+            value = _model_rows(value, read_model)
         return msgspec.convert(value, annotation, from_attributes=True)
 
     # A QuerySet loads only the fields of the Struct, with .values(). A list of
     # Bolt Serializers does not get here: its own response handlers run.
-    if fields is None:
+    if read_model is None:
 
         async def coerce_async(value: Any) -> Any:
             return coerce(value)
@@ -1744,10 +1744,8 @@ class _RowPlan(NamedTuple):
     """The ``select_related()`` paths, with query names."""
     prefetches: tuple[str, ...]
     """The ``prefetch_related_objects()`` paths, with accessors."""
-    read_instance: Callable[[Any], _InstanceView]
-    """Gives the view of a model instance that msgspec reads."""
-    needs_rows: bool
-    """True if a reverse one-to-one relation can have no row. msgspec then reads views, not instances."""
+    read_instance: Callable[[Model], Model | _InstanceView]
+    """Give msgspec the instance or a view that reads its relations."""
     instance_error: str | None
     """Why a model instance cannot give the Struct, or None. See ``_reverse_relation``."""
 
@@ -1891,9 +1889,14 @@ class StructRelationLoader:
             if plan.prefetches:
                 prefetch_related_objects(instances, *plan.prefetches)
 
+    @staticmethod
+    def has_models(items: list[Any]) -> bool:
+        """A response can mix model instances with dicts and Structs in any order."""
+        return any(isinstance(item, Model) for item in items)
+
     async def aload(self, items: list[Any]) -> None:
         """Run :meth:`load` on the ORM executor, if ``items`` holds model instances."""
-        if items and isinstance(items[0], Model):
+        if self.has_models(items):
             await run_in_orm_executor(self.load, items)
 
     def evaluate(self, queryset: QuerySet) -> list[Any]:
@@ -1902,22 +1905,12 @@ class StructRelationLoader:
         self.load(items)
         return items
 
-    def rows(self, items: list[Any]) -> list[Any]:
-        """Return the items for msgspec, after :meth:`load`. It makes no query.
+    def _read_instance(self, item: Model) -> Model | _InstanceView:
+        return self._plan_of(type(item)).read_instance(item)
 
-        An instance whose Struct nests a reverse one-to-one relation becomes an
-        :class:`_InstanceView`: msgspec cannot read a relation with no row as
-        None. Other items stay as they are.
-        """
-        if not items or not isinstance(items[0], Model):
-            return items
-        readers: dict[type, Callable[[Any], _InstanceView]] = {}
-        for kind in {type(item) for item in items}:
-            if issubclass(kind, Model) and (plan := self._plan_of(kind)).needs_rows:
-                readers[kind] = plan.read_instance
-        if not readers:
-            return items
-        return [item if (read := readers.get(type(item))) is None else read(item) for item in items]
+    def rows(self, items: list[Any]) -> list[Any]:
+        """Apply the readers for forward and reverse relations after :meth:`load`."""
+        return _model_rows(items, self._read_instance)
 
 
 def compile_struct_relation_loader(item_type: type) -> StructRelationLoader | None:
@@ -1984,7 +1977,6 @@ def _row_plan(model: type, struct_type: type, prefix: str, attr_prefix: str, out
     # The reader of each relation field, by field name. The view of an
     # instance reads each other field from the instance itself.
     relations: dict[str, Callable[[Any], Any]] = {}
-    needs_rows = False
     instance_error = None
     for field in msgspec.structs.fields(struct_type):
         nested_type = _nested_struct_type(field.type)
@@ -2035,8 +2027,6 @@ def _row_plan(model: type, struct_type: type, prefix: str, attr_prefix: str, out
         no_row: type[Exception] | tuple[()] = ()
         if isinstance(relation.field, OneToOneRel):
             no_row = getattr(model, relation.accessor).RelatedObjectDoesNotExist
-            needs_rows = True
-        needs_rows = needs_rows or nested_plan.needs_rows
         instance_error = instance_error or nested_plan.instance_error
         relations[field.name] = _relation_reader(relation.accessor, nested_plan.read_instance, no_row)
 
@@ -2050,8 +2040,7 @@ def _row_plan(model: type, struct_type: type, prefix: str, attr_prefix: str, out
         build,
         tuple(joins),
         tuple(prefetches),
-        partial(_InstanceView, relations),
-        needs_rows,
+        partial(_InstanceView, relations) if relations else _compile_model_view(struct_type),
         instance_error,
     )
 
@@ -2082,15 +2071,36 @@ class _InstanceView:
             raise AttributeError(name) from exc
 
 
-def _model_view(instance: Model, fields: frozenset[str]) -> Model | _InstanceView:
-    """Let msgspec read loaded fields directly. Only descriptors need a view."""
-    if instance.__dict__.keys() >= fields:
-        return instance
-    return _InstanceView({}, instance)
+def _compile_model_view(struct_type: type) -> Callable[[Model], Model | _InstanceView]:
+    """Read loaded fields directly. Only descriptors need a view."""
+    fields = frozenset(struct_type.__struct_fields__)
+    relations: dict[str, Callable[[Any], Any]] = {}
+
+    def read(instance: Model) -> Model | _InstanceView:
+        if instance.__dict__.keys() >= fields:
+            return instance
+        return _InstanceView(relations, instance)
+
+    return read
+
+
+def _model_rows(
+    items: list[Any] | tuple[Any, ...], read: Callable[[Model], Model | _InstanceView]
+) -> list[Any] | tuple[Any, ...]:
+    """Copy the input only when a model needs a view. Keep the handler's items intact."""
+    rows = None
+    for index, item in enumerate(items):
+        if isinstance(item, Model):
+            view = read(item)
+            if view is not item:
+                if rows is None:
+                    rows = list(items)
+                rows[index] = view
+    return items if rows is None else rows
 
 
 def _relation_reader(
-    accessor: str, read_nested: Callable[[Any], _InstanceView], no_row: type[Exception] | tuple[()]
+    accessor: str, read_nested: Callable[[Model], Model | _InstanceView], no_row: type[Exception] | tuple[()]
 ) -> Callable[[Any], Any]:
     """Build the reader of one relation field, once per model. The relation must be loaded already.
 
@@ -2110,7 +2120,7 @@ def _relation_reader(
 
 def _compile_struct_coercer(annotation: type) -> Callable[[Any], Any]:
     name = annotation.__name__
-    fields = frozenset(annotation.__struct_fields__)
+    read_model = _compile_model_view(annotation)
 
     def coerce(value: Any) -> Any:
         if isinstance(value, annotation):
@@ -2121,7 +2131,7 @@ def _compile_struct_coercer(annotation: type) -> Callable[[Any], Any]:
                 f"but handler returned a list. Did you mean to annotate with list[{name}]?"
             )
         if isinstance(value, Model):
-            value = _model_view(value, fields)
+            value = read_model(value)
         try:
             return msgspec.convert(value, annotation, from_attributes=True)
         except msgspec.ValidationError as e:

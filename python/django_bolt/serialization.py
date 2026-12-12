@@ -1313,7 +1313,7 @@ def compile_response_handlers(meta: HandlerMetadata | dict[str, Any]) -> None:
         if isinstance(result, dict):
             return _serialize_json_payload_sync(result, current_status, validator_sync)
         if isinstance(result, list):
-            if relation_loader is not None and result and isinstance(result[0], Model):
+            if relation_loader is not None and relation_loader.has_models(result):
                 # An async handler with no await runs here on the thread of the worker loop.
                 run_orm_blocking(relation_loader.load, result)
                 result = relation_loader.rows(result)
