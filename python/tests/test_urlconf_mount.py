@@ -33,7 +33,7 @@ from django_bolt.management.commands.runbolt import Command
 from django_bolt.middleware import rate_limit
 from django_bolt.openapi import OpenAPIConfig
 from django_bolt.params import Path, Query
-from django_bolt.testing import TestClient, WebSocketTestClient
+from django_bolt.testing import HandshakeRejected, TestClient, WebSocketTestClient
 
 _names = itertools.count()
 
@@ -952,9 +952,10 @@ async def test_websocket_routes_of_a_mounted_api_carry_the_prefix(mount_urlconf)
     async with WebSocketTestClient(api, "/missions/echo") as ws:
         await ws.send_text("hi")
         assert await ws.receive_text() == "hi"
-    with pytest.raises(ValueError, match="No WebSocket handler found for path: /echo"):
+    with pytest.raises(HandshakeRejected) as rejected:
         async with WebSocketTestClient(api, "/echo"):
             pass
+    assert rejected.value.status_code == 404
 
 
 def test_an_asgi_mount_of_a_mounted_api_carries_the_prefix(mount_urlconf):

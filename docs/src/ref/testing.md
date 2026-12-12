@@ -256,9 +256,8 @@ Leaving the block sends a disconnect to the handler. The client waits 1 second f
 
 | Error | When |
 | --- | --- |
-| `ValueError("No WebSocket handler found for path: ...")` | No WebSocket route matches `path`. |
 | `PermissionError("WebSocket connection denied: ...")` | Authentication, a guard or the origin check refused the connection, or the token is revoked. |
-| `HandshakeRejected` | The handler returned, or raised `WebSocketException`, before `accept()`. |
+| `HandshakeRejected` | The handler returned, or raised `WebSocketException`, before `accept()`. `status_code` is 404 when no WebSocket route and no mounted app matches `path`, as on the server. |
 | `TimeoutError` | The handler did not accept or refuse within 5 seconds. A `receive*()` call got no message within its `timeout`. |
 | `ConnectionClosed` | A `receive*()` call found the connection closed. |
 | `RuntimeError("WebSocket is closed")` | You send a message after a close. |

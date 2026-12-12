@@ -214,6 +214,7 @@ The handshake follows the app:
 - An exception before the accept gives `500`.
 
 `mount_django()` with Django's own ASGI app gets no WebSocket connections, because that app serves only HTTP.
+A handshake that no Bolt route and no mount takes gets `404`, and the server closes the connection.
 `mount_django()` with a custom app, for example a Channels `ProtocolTypeRouter`, gets them.
 Bolt does not run `auth` or guards for a mounted app. Check the user in the app.
 

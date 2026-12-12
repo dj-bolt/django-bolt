@@ -193,7 +193,8 @@ class WebSocketTestClient:
             Tuple of (found, is_asgi_mount, handler_id, handler, path_params, scope)
 
         Raises:
-            ValueError: If no handler found for path
+            HandshakeRejected: With status 404 when no WebSocket route and no
+                mounted app matches the path, as on the server
             PermissionError: If guards fail
         """
         app_id = self._get_or_create_app_id()
@@ -216,7 +217,8 @@ class WebSocketTestClient:
             raise PermissionError(f"WebSocket connection denied: {e}") from e
 
         if not found:
-            raise ValueError(f"No WebSocket handler found for path: {self.path}")
+            # The server refuses the handshake with 404, and opens no connection.
+            raise HandshakeRejected(404)
 
         # Convert path_params from Rust dict to Python dict
         path_params_dict = dict(path_params) if path_params else {}
