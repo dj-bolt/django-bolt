@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from html import escape
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -10,7 +11,7 @@ from django.conf import settings
 from django.contrib.staticfiles.storage import staticfiles_storage
 
 from .. import _json
-from .diagnostics import encode_schema
+from .diagnostics import _SafeSchemaDict, encode_schema
 
 if TYPE_CHECKING:
     pass
@@ -143,8 +144,9 @@ class OpenAPIRenderPlugin(ABC):
         Returns:
             The JSON as string.
         """
-        text = _json.encode(value).decode("utf-8")
-        return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+        if isinstance(value, _RenderedSchema):
+            return value.script_json
+        return _script_json(_json.encode(value))
 
     @abstractmethod
     def render(self, openapi_schema: dict[str, Any], schema_url: str) -> str | dict[str, Any]:
@@ -210,7 +212,12 @@ class YamlRenderPlugin(OpenAPIRenderPlugin):
         """Render OpenAPI schema as YAML."""
         if yaml is not None:
             # Match JSON rendering for types supported by msgspec but not PyYAML.
-            json_schema = _json.decode(encode_schema(openapi_schema))
+            encoded = (
+                openapi_schema.json_bytes
+                if isinstance(openapi_schema, _RenderedSchema)
+                else encode_schema(openapi_schema)
+            )
+            json_schema = _json.decode(encoded)
             return yaml.safe_dump(json_schema, default_flow_style=False)
         else:
             # Fallback to JSON if PyYAML not installed
@@ -531,3 +538,32 @@ class StoplightRenderPlugin(OpenAPIRenderPlugin):
                 {body}
             </html>
         """
+
+
+def _script_json(encoded: bytes) -> str:
+    text = encoded.decode("utf-8")
+    return text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+
+
+class _RenderedSchema(_SafeSchemaDict):
+    """Keep the bytes with the generated schema. A new schema starts with an empty cache."""
+
+    def __init__(self, schema):
+        super().__init__(schema)
+        self.yaml_bytes: bytes | None = None
+        self._yaml_lock = Lock()
+
+    @cached_property
+    def json_bytes(self) -> bytes:
+        return encode_schema(self)
+
+    @cached_property
+    def script_json(self) -> str:
+        return _script_json(self.json_bytes)
+
+    def render_yaml(self, plugin: YamlRenderPlugin) -> bytes:
+        # Only executor threads wait for a concurrent render.
+        with self._yaml_lock:
+            if self.yaml_bytes is None:
+                self.yaml_bytes = plugin.render(self, "").encode()
+            return self.yaml_bytes
