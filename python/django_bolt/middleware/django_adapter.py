@@ -1452,6 +1452,13 @@ def _to_django_request(request: Request) -> HttpRequest:
     """
     django_request = _BoltHttpRequest()
 
+    # An inner stack gets a fresh HttpRequest. Keep the outer middleware's
+    # lazy nonce so the template and the response header share one value.
+    for name in _FORWARDED_PRIVATE_REQUEST_ATTRS:
+        value = request.state.get(name, _MISSING_REQUEST_ATTR)
+        if value is not _MISSING_REQUEST_ATTR:
+            setattr(django_request, name, value)
+
     # Copy basic attributes (direct assignment is faster)
     django_request.method = request.method
     # Django servers give the decoded path. Rust gives the encoded one.

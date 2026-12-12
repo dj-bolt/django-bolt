@@ -1864,7 +1864,15 @@ class TestCSRFMiddleware:
 
 @pytest.mark.skipif(CSP is None, reason="Django 5.2 has no CSP middleware")
 class TestContentSecurityPolicyMiddleware:
-    def test_csp_nonce_reaches_templates(self, settings):
+    @pytest.mark.parametrize(
+        "inner_middleware",
+        [
+            pytest.param([], id="standalone"),
+            pytest.param([DjangoMiddleware(CommonMiddleware)], id="inner-wrapper"),
+            pytest.param([DjangoMiddlewareStack([CommonMiddleware])], id="inner-stack"),
+        ],
+    )
+    def test_csp_nonce_reaches_templates(self, settings, inner_middleware):
         """The CSP context processor must see the nonce set by Django middleware."""
         settings.SECURE_CSP = {
             "default-src": [CSP.SELF],
@@ -1887,7 +1895,10 @@ class TestContentSecurityPolicyMiddleware:
             }
         ]
 
-        api = BoltAPI(django_middleware=["django.middleware.csp.ContentSecurityPolicyMiddleware"])
+        api = BoltAPI(
+            django_middleware=["django.middleware.csp.ContentSecurityPolicyMiddleware"],
+            middleware=inner_middleware,
+        )
 
         @api.get("/csp-nonce")
         async def csp_nonce_route(request):
