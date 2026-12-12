@@ -413,6 +413,62 @@ router.get(path, **kwargs)
 They take the keyword arguments of the [`BoltAPI` route decorators](#route-decorators).
 Bolt checks the arguments and the handler when `api.include_router()` registers the routes.
 
+### Class-based view decorators
+
+#### router.view()
+
+<!-- fragment -->
+```python
+router.view(path, **options)
+```
+
+Register an `APIView` subclass on the router. The options match `api.view()`.
+
+```python
+from django_bolt import Router
+from django_bolt.views import APIView
+
+router = Router(prefix="/users")
+
+
+@router.view("/{user_id}")
+class UserView(APIView):
+    async def get(self, request, user_id: int):
+        return {"id": user_id}
+```
+
+#### router.viewset()
+
+<!-- fragment -->
+```python
+router.viewset(path, **options)
+```
+
+Register a `ViewSet` subclass on the router. The options match `api.viewset()`.
+
+```python
+from django_bolt import Router, action
+from django_bolt.views import ViewSet
+
+router = Router(prefix="/users")
+
+
+@router.viewset("", name="user")
+class UserViewSet(ViewSet):
+    async def list(self, request):
+        return [{"id": 1}]
+
+    @action(methods=["POST"], detail=True)
+    async def activate(self, request, pk: int):
+        return {"activated": pk}
+```
+
+Router prefixes and middleware apply to these routes. Router auth and guards are fallbacks used only when neither the registration nor the view class sets them. Router tags are used when the registration does not set tags; an action's own tags take precedence.
+Nested routers add their prefixes once.
+`@action` works with `router.viewset()`, and `router.view()` rejects `@action`.
+The router keeps the class. `api.include_router()` makes the routes, as `api.view()` and `api.viewset()` do, and checks the class and the options then.
+The `Router` constructor has no `include_in_schema` or `validate_response` defaults.
+
 ### router.include_router()
 
 <!-- fragment -->
@@ -424,7 +480,7 @@ Make `router` a child of this router. `prefix` comes before the prefix of the ch
 
 ### Other methods
 
-- `router.get_all_routes()` returns a list of `(method, path, handler, options)` tuples for the router and its children.
+- `router.get_all_routes()` returns a list of `(method, path, handler, options)` tuples for the router and its children. A class view is one tuple. Its method is `"VIEW"` or `"VIEWSET"`, and its handler is the class.
 - `router.child_routers()` returns each router below this router.
 - `router.parent_prefix()` returns the prefixes of the parent routers, joined.
 - `router.get_middleware_chain()` returns the middleware of the parents and of this router, in the order that they run.
