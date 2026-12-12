@@ -345,12 +345,14 @@ For login, [`SessionAuthentication`](authentication.md#authenticate-with-a-djang
 ### Keep thread-local state with the request
 
 Some libraries keep request state in a thread-local value, for example django-tenants on the database connection.
-Bolt runs the Django middleware and the sync code of such a request on one thread, which Bolt calls a request lane:
+For custom sync Django middleware, Bolt runs the middleware and the sync code of the request on one thread, which Bolt calls a request lane:
 
 - A sync handler runs on the lane, with the middleware. It sees the state that the middleware set.
 - The body of an `async def` handler runs on the event loop thread. There, a thread-local value is not set.
   Read the value from `request.state`, for example `request.state["tenant"]`.
 - An ORM call from an async handler, such as `await Article.objects.aget(...)`, runs on the lane, so it uses the correct schema.
+
+Built-in Django middleware (including `SessionMiddleware`, `AuthenticationMiddleware` and `MessageMiddleware`) and async-only Django middleware (`sync_capable = False, async_capable = True`) do not use a request lane, so they run on the event loop and keep [`BOLT_ASYNC_ORM_ON_LOOP`](async-orm.md#run-async-reads-on-the-event-loop) active.
 
 A lane keeps its database connections between requests, as a WSGI worker thread does. It stops after 10 seconds with no request.
 `DJANGO_BOLT_LANE_IDLE_SECONDS` changes that time. See the [settings reference](../ref/settings.md) and [How it works](../architecture.md).

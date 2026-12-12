@@ -84,6 +84,7 @@ For the scheme, Bolt reads `X-Forwarded-Proto` from any peer. The check passes o
 
 The key set of a `jwks_url` is fetched when Bolt registers the route, and again each `jwks_refresh_interval` seconds on a background thread.
 A token with an unknown `kid` starts a fetch at once and waits for it. After that, an unknown `kid` starts a fetch after 30 seconds or more. A failed fetch keeps the last keys.
+A fetch that gives a key set with no usable key removes the last keys. Each token then gets 401 until a fetch gives a usable key.
 
 The `WWW-Authenticate` scheme of the backend is `Bearer` with the `authorization` header and no `cookie`. Otherwise it is `ApiKey`.
 
