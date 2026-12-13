@@ -323,7 +323,7 @@ It applies to each API with no `logging_config`. It is the `min_duration_ms` of 
 
 This boolean defaults to `False` unless you register [the standalone Django ORM app](../topics/async-orm.md#use-the-orm-in-a-standard-django-project). Adding `"django_bolt.orm"` to `INSTALLED_APPS` enables reads on ordinary asyncio loops and in Django ASGI views. An explicit `False` overrides registration.
 
-On PostgreSQL with psycopg 3, Bolt can run these reads on the event loop.
+On PostgreSQL with psycopg 3, this setting enables process-wide [ORM compiler interception](../topics/async-orm.md#orm-calls-inside-synchronous-helpers) for eligible buffered queries inside thread-sensitive `sync_to_async` calls. The helper remains on its sync thread. Bolt also has direct async paths for these reads.
 
 - A QuerySet returned by a handler, `async for` and `aiterator()`
 - `aget()`, `afirst()`, `alast()`, `aearliest()` and `alatest()`
@@ -338,7 +338,7 @@ See [Async ORM](../topics/async-orm.md#run-async-reads-on-the-event-loop).
 
 Default: `False`. Type: `bool`.
 
-Requires `BOLT_ASYNC_ORM_ON_LOOP = True`. Allows eligible `acreate()`, `asave()`, `aupdate()`, `abulk_create()`, `abulk_update()`, `aget_or_create()`, `aupdate_or_create()` and `adelete()` calls on PostgreSQL. This setting also enables [atomic ORM blocks](../topics/async-orm.md#atomic-orm-blocks) with savepoints, chunked iterators and [commit callbacks](../topics/async-orm.md#after-a-successful-commit). Use `DJANGO_BOLT_LOOP_PIPELINE_DEPTH=1` to send multi-batch inserts and updates one statement at a time. Django’s synchronous transactions keep their existing execution path. A failed or cancelled write may already have reached the server. Bolt never automatically replays it.
+Requires `BOLT_ASYNC_ORM_ON_LOOP = True`. Enables compiler interception for autocommit ORM writes inside thread-sensitive `sync_to_async` calls. Allows eligible `acreate()`, `asave()`, `aupdate()`, `abulk_create()`, `abulk_update()`, `aget_or_create()`, `aupdate_or_create()` and `adelete()` calls on PostgreSQL. This setting also enables [atomic ORM blocks](../topics/async-orm.md#atomic-orm-blocks) with savepoints, chunked iterators and [commit callbacks](../topics/async-orm.md#after-a-successful-commit). Use `DJANGO_BOLT_LOOP_PIPELINE_DEPTH=1` to send multi-batch inserts and updates one statement at a time. Django’s synchronous transactions keep their existing execution path. A failed or cancelled write may already have reached the server. Bolt never automatically replays it.
 
 See [Writing on the event loop](../topics/async-orm.md#writing-on-the-event-loop) for the supported cases. The [explicit transaction API](../topics/async-orm.md#explicit-transactions) uses a separate connection pool and only requires the read setting.
 

@@ -219,7 +219,7 @@ async def inventory(request):
 
 The app registers the same ORM implementation used by Bolt workers. It needs no `BoltAPI`, server command, middleware or replacement database backend. Set `BOLT_ASYNC_ORM_ON_LOOP = False` to disable it explicitly. Writes remain on Django’s usual path until you enable [loop writes](#writing-on-the-event-loop). Other backends keep Django’s original execution path.
 
-A standard loop has its own pools per alias. Django opens the physical connections on a thread. A single native I/O thread per process drives PostgreSQL sockets for standard loops and posts completions to the owning loop. Django compiles queries and builds rows on that loop. The native thread starts on first use. A Bolt worker uses its existing runtime.
+A standard loop has its own pools per alias. Django opens the physical connections on a thread. A single native I/O thread per process drives PostgreSQL sockets for standard loops and posts completions to the owning loop. For direct async operations, Django compiles queries and builds rows on that loop. The native thread starts on first use. A Bolt worker uses its existing runtime.
 
 Use a long-lived ASGI loop to reuse connections. `asyncio.run()` shuts down its pools automatically. If your application manages the event loop manually, call `async_orm.close_loop_connections()` from that loop after requests finish and before closing it. A connection created by synchronous middleware can carry transaction state or tenant settings that are absent from a separate connection. Keep loop reads disabled when you rely on that state. Explicit thread-sensitive contexts outside Django ASGI requests and calls originating from `async_to_sync()` retain thread affinity.
 
@@ -229,6 +229,26 @@ For a fair comparison on the same asyncio loop, run the two commands below with 
 python python/benchmark/async_orm.py --standalone --django --extended --iterations 16
 python python/benchmark/async_orm.py --standalone --extended --iterations 16
 ```
+
+### ORM calls inside synchronous helpers
+
+When loop reads are enabled, Bolt also intercepts Django’s PostgreSQL SQL compilers process-wide. An ordinary thread-sensitive `sync_to_async` call can issue several ORM queries without registering the helper, manager, or QuerySet subclass with Bolt. Django’s own `aexplain()` takes this path too.
+
+```python
+from asgiref.sync import sync_to_async
+from django.db.models import Count
+
+
+@sync_to_async
+def article_summary():
+    articles = Article.objects.filter(published=True)
+    counts = articles.values("author_id").annotate(total=Count("pk"))
+    return articles.count(), list(counts)
+```
+
+Call `await article_summary()` from an async view. Django compiles the statements and processes the rows on its sync thread. The thread waits while the calling event loop sends each eligible statement and receives the rows. Overrides, signals and custom expressions keep Django’s normal call order. The direct async operations below can also avoid this thread hop.
+
+The compiler hook only handles buffered ORM statements. Raw cursors, explicit `thread_sensitive=False` calls, synchronous transactions, locking reads, custom execute wrappers and server-side cursors retain Django’s connection. A helper that needs one database session for multiple operations should run inside Django’s `transaction.atomic()` on the sync thread. If a query needs a synchronous connection inside `async_orm.atomic()`, Bolt raises to protect the transaction.
 
 ## Run async reads on the event loop
 
@@ -258,7 +278,7 @@ Your handlers do not change. Bolt reads the setting when the server starts. Each
 
 The result follows Django’s sync ORM. The setting defaults to off unless you install the standalone ORM app.
 
-The setting removes the thread hop of each read, and the wait of the threads of one process for the GIL. Measure it on your deployment before you keep it.
+For direct reads the setting removes the thread hop, and the wait of the threads of one process for the GIL. Measure it on your deployment before you keep it.
 Measured on six routes with one process, a local PostgreSQL and 64 connections, against the same routes with the setting off:
 
 | The server process runs on | A returned QuerySet | The async ORM calls |
@@ -340,7 +360,10 @@ python scripts/django_orm_parity.py --extended --server-binding --writes
 python scripts/django_orm_parity.py --extra
 python scripts/django_orm_parity.py --extra --server-binding --writes
 python scripts/django_orm_parity.py --standalone --server-binding --writes
+python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes
 ```
+
+With `--compiler`, the harness runs selected synchronous test bodies through `sync_to_async` without translating individual QuerySet calls to async methods. It checks the results against Django and counts actual loop statements.
 
 For end-to-end HTTP timings, use a local PostgreSQL DSN with `host=127.0.0.1`. The following commands start a single-worker server and report request rates, latency percentiles and Linux process memory at 64, 128 and 256 concurrent clients. The last command emulates an extra two milliseconds of database round-trip time with a loopback proxy.
 
@@ -380,7 +403,7 @@ With a supplied primary key and no force flags or `update_fields`, Django’s no
 
 Models can inherit ordinary fields from abstract base classes for saves and conditional creates. QuerySets and managers can add public helpers while retaining Django’s implementations. This includes `QuerySet.as_manager()` and `Manager.from_queryset()` for compatible reads, prefetching, writes and transaction methods. A custom implementation of a Django operation can require a synchronous connection. Supported default factories include `timezone.now`, `date.today`, `datetime.now` and `uuid.uuid4`.
 
-Outside an atomic ORM block, unsupported operations use Django’s thread path. These include save and delete signals, custom save hooks, multi-table updates, multi-level cascades, protected relations and conditional creates with arbitrary callable defaults.
+Outside an atomic ORM block, Django runs custom save hooks, signals, complex cascades and arbitrary callable defaults on its sync thread. With loop writes enabled, the compiler hook can still send eligible autocommit INSERT, UPDATE and DELETE statements to the loop. Synchronous transactions stay on their original connection.
 
 ### Atomic ORM blocks
 

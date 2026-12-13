@@ -426,6 +426,7 @@ jobs:
           uv run --no-sync python scripts/django_orm_parity.py "${args[@]}"
           uv run --no-sync python scripts/django_orm_parity.py "${args[@]}" --server-binding --writes
           uv run --no-sync python scripts/django_orm_parity.py --standalone --server-binding --writes
+          uv run --no-sync python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes
 
       # Each test starts its own server on a free port, and each PostgreSQL
       # test makes its own database, so the tests run in parallel.

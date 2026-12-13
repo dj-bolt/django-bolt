@@ -7,6 +7,8 @@ Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
     uv run --no-sync python scripts/django_orm_parity.py --extra --server-binding --writes
 
 The --extra selection is independent of the focused and --extended suites.
+Use --compiler to dispatch whole synchronous test bodies via sync_to_async.
+No QuerySet calls in those tests are rewritten to their async equivalents.
 Use --writes to exercise the on-loop transaction callbacks.
 Use --standalone to register django_bolt.orm and run the same operations
 on standard asyncio loops without starting a Bolt API or worker.
@@ -204,6 +206,7 @@ EXTENDED = "--extended" in sys.argv
 EXTRA = "--extra" in sys.argv
 WRITES = "--writes" in sys.argv
 STANDALONE = "--standalone" in sys.argv
+COMPILER = "--compiler" in sys.argv
 if EXTENDED:
     modules = [
         "queries",
@@ -400,6 +403,27 @@ if EXTENDED:
     )
 
 
+# Whole sync bodies retain Django's own transactions, query-count
+# instrumentation and server cursors. Check the driver independently
+# from the exact call sequences exercised by the async method adapters.
+REQUIRED_READS = set(SYNC_TESTS)
+if COMPILER:
+    REQUIRED_READS = (
+        {
+            "queries.tests.Queries1Tests.test_ticket1050",
+            "queries.test_qs_combinators.QuerySetSetOperationTests.test_count_union",
+            "bulk_create.tests.BulkCreateTests.test_simple",
+            "update.tests.AdvancedTests.test_update_multiple_fields",
+        }
+        if not EXTRA
+        else set(SYNC_TESTS)
+    )
+    WRITE_SQL = {name: verbs for name, verbs in WRITE_SQL.items() if name.startswith("async.") or name in ATOMIC_TESTS}
+    if not EXTRA:
+        WRITE_SQL["update.tests.AdvancedTests.test_update_multiple_fields"] = "UPDATE"
+        WRITE_SQL["custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name"] = "INSERT"
+
+
 def upstream_tests(directory):
     lock = tomllib.loads((Path(__file__).resolve().parents[1] / "uv.lock").read_text())
     package = next(p for p in lock["package"] if p["name"] == "django")
@@ -456,6 +480,22 @@ def operation_runner(case, operation):
             case.assertEqual(response.json(), {"completed": True})
 
         yield submit
+
+
+def feature_overrides(case):
+    # Some upstream tests emulate other database capabilities in setUp().
+    # Copy only overrides of boolean flags, never a connection or a cursor.
+    overrides = {}
+    for alias in case.databases:
+        features = connections[alias].features
+        flags = {
+            name: value
+            for name, value in vars(features).items()
+            if type(value) is bool and type(getattr(type(features), name, None)) is bool
+        }
+        if flags:
+            overrides[alias] = flags
+    return overrides
 
 
 def sync_operations(case, method):
@@ -520,24 +560,13 @@ def sync_operations(case, method):
             yield
 
     def dispatch(coro):
-        nonlocal operation, active_timezone
+        nonlocal operation, active_timezone, overrides
         operation = coro
         # A TestClient request starts in a new context. Mirror the calling
         # test's timezone when Django compiles timezone-sensitive expressions.
         if settings.USE_TZ:
             active_timezone = timezone.get_current_timezone()
-        # Some upstream tests emulate other database capabilities in setUp().
-        # Copy only overrides of boolean flags, never a connection or a cursor.
-        overrides.clear()
-        for alias in case.databases:
-            features = connections[alias].features
-            flags = {
-                name: value
-                for name, value in vars(features).items()
-                if type(value) is bool and type(getattr(type(features), name, None)) is bool
-            }
-            if flags:
-                overrides[alias] = flags
+        overrides = feature_overrides(case)
         with queryset_methods(originals), patch.object(Model, model_method, original):
             if capture_queries:
                 statements.clear()
@@ -687,19 +716,32 @@ def bolt_test(case, method, covered, written):
                     reads -= 1  # RETURNING also calls fetchall().
             return result
 
+        overrides = feature_overrides(case) if COMPILER else {}
+
+        def sync_body():
+            with ExitStack() as stack:
+                for alias, flags in overrides.items():
+                    stack.enter_context(patch.multiple(connections[alias].features, **flags))
+                return method()
+
         async def parity():
-            await run_operation(transaction_operations(method) if case.id() in ATOMIC_TESTS else method())
+            if case.id() in ATOMIC_TESTS:
+                await run_operation(transaction_operations(method))
+            elif inspect.iscoroutinefunction(method):
+                await run_operation(method())
+            else:
+                await run_operation(sync_to_async(sync_body)())
 
         with (
             patch.object(async_orm._Statement, "fetchall", record),
             patch.object(async_orm._Pool, "_execute_on", record_sql),
         ):
-            if inspect.iscoroutinefunction(method) or case.id() in ATOMIC_TESTS:
+            if COMPILER or inspect.iscoroutinefunction(method) or case.id() in ATOMIC_TESTS:
                 with operation_runner(case, parity) as submit:
                     submit()
             else:
                 sync_operations(case, method)
-        if case.id() in SYNC_TESTS:
+        if case.id() in REQUIRED_READS:
             case.assertGreater(reads, 0, "no loop read in upstream test")
         if case.id() in NO_SQL_TESTS:
             case.assertEqual(reads, 0, "unexpected loop read in upstream test")
@@ -819,6 +861,7 @@ def configure(*, standalone=False):
         "--server-binding", action="store_true", help="Use PostgreSQL parameter binding and preparation"
     )
     parser.add_argument("--writes", action="store_true", help="Also verify opt-in on-loop ORM writes")
+    parser.add_argument("--compiler", action="store_true", help="Pass whole sync tests through sync_to_async")
     parser.add_argument("--standalone", action="store_true", help="Run django_bolt.orm on standard asyncio loops")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--extended", action="store_true", help="Run complete upstream ORM test modules")
@@ -899,7 +942,7 @@ def main(report):
                 raise RuntimeError(f"Missing upstream loop write coverage: {missing}")
         elif runner.written:
             raise RuntimeError(f"Unexpected loop writes: {runner.written}")
-        if missing := (READS.keys() | set(SYNC_TESTS)) - runner.covered:
+        if missing := (READS.keys() | REQUIRED_READS) - runner.covered:
             raise RuntimeError(f"Missing upstream loop coverage: {missing}")
     return 0
 

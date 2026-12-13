@@ -1,4 +1,8 @@
-"""Run the read calls of Django's async ORM on the event loop of the worker.
+"""Run Django ORM statements on an eligible event loop.
+
+_orm_intercept routes compiler I/O from thread-sensitive sync_to_async
+calls, including custom code. The direct adapters below also avoid the
+thread hop for supported operations.
 
 Django's async ORM API is ``sync_to_async`` around the sync API, so each call
 runs on a thread. With ``BOLT_ASYNC_ORM_ON_LOOP = True``, Bolt replaces these
@@ -72,7 +76,7 @@ from django.db.utils import (
     ProgrammingError,
 )
 
-from . import _core, _orm_runtime, _orm_transaction, _orm_writes
+from . import _core, _orm_intercept, _orm_runtime, _orm_transaction, _orm_writes
 from ._orm_compiler import SelectCache
 from ._orm_construction import filter_for_read, one_row
 from ._orm_prefetch import prefetch
@@ -178,8 +182,8 @@ enabled = False
 _connection_limit = DEFAULT_CONNECTIONS
 # The statements in flight on one connection. ``configure`` sets the limit.
 _pipeline_depth = DEFAULT_PIPELINE_DEPTH
-# A related query cannot wait for the cursor that is waiting for its rows.
-_cursor_prefetch = contextvars.ContextVar("django_bolt_cursor_prefetch", default=False)
+# A related read or a waiting sync worker can hold resources needed by a pool opener.
+_no_slot_wait = contextvars.ContextVar("django_bolt_no_slot_wait", default=False)
 
 # Pool timeouts (defaults of the sqlx pool). A read waits this long for a free connection.
 _acquire_seconds = DEFAULT_ACQUIRE_SECONDS
@@ -895,9 +899,9 @@ class _Pool:
             if chosen is not None:
                 chosen.in_flight += 1
                 return chosen
-        # Concurrent cursors can own every slot, even with pipelining.
-        # Let Django run the related read if no slot is free right now.
-        if _cursor_prefetch.get():
+        # Fall back before sending when the caller could be holding a resource
+        # needed by an in-flight query or connection opener.
+        if _no_slot_wait.get():
             raise _OnThread
         waiter: asyncio.Future[_Connection | None] = loop.create_future()
         self.waiters.append(waiter)
@@ -1867,11 +1871,11 @@ async def _prefetch(objects: list, lookups: tuple, *, cursor_open: bool = False)
     if _connection_limit == _pipeline_depth == 1:
         await aprefetch_related_objects(objects, *lookups)
         return
-    token = _cursor_prefetch.set(True)
+    token = _no_slot_wait.set(True)
     try:
         await prefetch(objects, lookups, _load_related)
     finally:
-        _cursor_prefetch.reset(token)
+        _no_slot_wait.reset(token)
 
 
 async def _fetch_all(queryset: QuerySet, pool: _Pool) -> None:
@@ -2604,7 +2608,7 @@ async def _aaggregate(self: QuerySet, *args: Any, **kwargs: Any) -> dict[str, An
 def configure() -> None:
     """Read the setting and the limits of the pools. The server calls this function at startup.
 
-    With the setting on, ``QuerySet`` gets the methods of this module.
+    With the setting on, Bolt installs compiler interception and direct QuerySet adapters.
     With the setting off, it gets Django's methods back in their place.
 
     Raises:
@@ -2632,6 +2636,7 @@ def configure() -> None:
         logger.warning("%s has no effect on Windows. The async ORM uses the ORM thread pool.", SETTING)
         setting = False
     enabled = setting
+    _orm_intercept.configure(enabled, writes=getattr(settings, _orm_writes.SETTING, False))
     for name, method, django_method in (
         ("__aiter__", _aiter, _django_aiter),
         ("aiterator", _aiterator, _django_aiterator),

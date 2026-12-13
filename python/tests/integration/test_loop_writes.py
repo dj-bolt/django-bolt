@@ -2,6 +2,7 @@
 
 import asyncio
 
+import django
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 from django.db import IntegrityError, OperationalError, connections, models
@@ -206,7 +207,8 @@ def test_write_fallback_before_send_and_custom_pre_save(writes, monkeypatch):
             patch.setattr(field, "pre_save", lambda obj, add: original(obj, add).upper())
             await qs.abulk_create([Tag(name="custom")])
         assert await qs.filter(name="CUSTOM").aexists()
-        assert writes == []
+        # Django 5.2 wraps even a single bulk insert in transaction.atomic().
+        assert [sql.split()[0] for sql in writes] == (["INSERT"] if django.VERSION >= (6, 0) else [])
 
         async def unavailable(*_args):
             return None

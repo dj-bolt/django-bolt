@@ -147,7 +147,7 @@ def test_save_hooks_overrides_and_deferred_models_keep_django_path(writes, monke
             other = await qs.acreate(name="custom")
         assert (await qs.aget(pk=tag.pk)).name == "from signal!"
         assert other.name == "custom!"
-        assert writes == []
+        assert [sql.split()[0] for sql in writes] == ["INSERT", "UPDATE", "UPDATE", "UPDATE", "INSERT"]
         return {"ok": True}
 
     with TestClient(api) as client:
@@ -220,7 +220,7 @@ def test_custom_descriptor_and_callable_default_stay_on_thread(writes, monkeypat
             patch.setattr(field, "_get_default", get_default)
             obj = await qs.acreate(name="default")
             assert obj.description == "rust"
-        assert not writes
+        assert [sql.split()[0] for sql in writes] == ["INSERT", "UPDATE", "INSERT"]
         return {"ok": True}
 
     with TestClient(api) as client:
@@ -240,7 +240,7 @@ def test_positional_asave_preserves_django_version_behavior(writes):
         else:
             with pytest.raises(TypeError):
                 await tag.asave(True, False, pg.ALIAS)
-        assert not writes
+        assert [sql.split()[0] for sql in writes] == (["INSERT"] if django.VERSION < (6, 0) else [])
         return {"ok": True}
 
     with TestClient(api) as client:
@@ -323,7 +323,7 @@ def test_inherited_save_hooks_and_queryset_overrides_use_django(writes, saved_la
             assert len(threads) == 2
         qs = CustomQuerySet(model=Tag, using=pg.ALIAS)
         assert (await qs.acreate(name="customized")).name == "custom-customized"
-        assert not writes
+        assert [sql.split()[0] for sql in writes] == ["INSERT", "UPDATE", "INSERT"]
         return {"ok": True}
 
     with TestClient(api) as client:
@@ -349,7 +349,7 @@ def test_async_save_signal_can_query_without_replay_or_escaping_atomic(writes):
                 with pytest.raises(NotSupportedError):
                     await Tag.objects.using(pg.ALIAS).acreate(name="unsupported")
             assert observed == [(True, "before"), (False, "after")]
-            assert not writes
+            assert [sql.split()[0] for sql in writes] == ["INSERT", "UPDATE"]
         finally:
             post_save.disconnect(receiver, sender=Tag)
         return {"ok": True}

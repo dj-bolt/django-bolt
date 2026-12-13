@@ -108,8 +108,24 @@ if __name__ == "__main__":
         calls.append((asyncio.get_running_loop(), statement.link, sql.split()[0]))
         return execute(statement, sql, params)
 
+    @sync_to_async
+    def inventory():
+        # Arbitrary application code, including a raw cursor and a write.
+        # Only the two ORM statements are candidates for loop execution.
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 42")
+            assert cursor.fetchone() == (42,)
+        qs = Product.objects.stocked()
+        return qs.update(quantity=1), list(qs.values_list("quantity", flat=True))
+
     async def exercise():
         qs = Product.objects.stocked()
+        before = len(calls)
+        assert await inventory() == (1, [1])
+        expected = (["UPDATE"] if writes else []) + (["SELECT"] if reads else [])
+        assert [(loop, verb) for loop, _, verb in calls[before:]] == [
+            (asyncio.get_running_loop(), verb) for verb in expected
+        ]
         start = len(calls)
         assert (await qs.aget(pk=product.pk)).quantity == 1
         assert [verb for _, _, verb in calls[start:]] == (["SELECT"] if reads else [])
@@ -145,6 +161,7 @@ if __name__ == "__main__":
 
     async def sensitive():
         async with ThreadSensitiveContext():
+            assert await inventory() == (1, [1])
             assert await Product.objects.stocked().acount() == 1
 
     async def outer_context():
