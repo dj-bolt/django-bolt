@@ -8,7 +8,7 @@ Use the Django ORM in Bolt handlers as in Django views. An `async def` handler u
 
 ## Return a QuerySet
 
-The most common read handler builds a QuerySet and returns it. Bolt evaluates the QuerySet on a bounded ORM thread pool, so the query does not block the event loop.
+The most common read handler builds a QuerySet and returns it. By default, Bolt evaluates the QuerySet on a bounded ORM thread pool, so the query does not block the event loop.
 
 The examples on this page use these models:
 
@@ -144,8 +144,8 @@ curl localhost:8000/articles/99
 
 A sync ORM call in an `async def` handler raises Django's `SynchronousOnlyOperation`, and the client gets a `500` response. This also applies to a relation that is not loaded, for example `article.author` after `aget()`.
 
-Bolt sends each async ORM call to the ORM thread pool. Thus `DJANGO_BOLT_ORM_THREADS` limits the queries in flight. See [Tune the thread pools](#tune-the-thread-pools).
-On PostgreSQL, a returned QuerySet, `async for`, `aiterator()`, `aget()`, `afirst()`, `alast()`, `aexists()`, `acount()`, `aaggregate()` and `await request.auser()` can run with no thread. See [Run async reads on the event loop](#run-async-reads-on-the-event-loop).
+By default, Bolt sends each async ORM call to the ORM thread pool. Thus `DJANGO_BOLT_ORM_THREADS` limits the queries in flight. See [Tune the thread pools](#tune-the-thread-pools).
+On PostgreSQL you can opt into [async reads](#run-async-reads-on-the-event-loop) and [writes](#writing-on-the-event-loop) on the worker’s event loop.
 
 ## Iterate over a QuerySet
 
@@ -168,7 +168,7 @@ async def list_titles() -> list[str]:
 ["Hello Bolt", "Async ORM"]
 ```
 
-`async for` loads all rows in one call to the ORM thread pool. It then iterates over them in memory.
+With the default settings, `async for` loads all rows in one call to the ORM thread pool. It then iterates over them in memory.
 
 For a result with many rows, use `aiterator()`. It reads `chunk_size` rows at a time, and it does not keep the rows:
 
@@ -200,7 +200,9 @@ Django's async ORM runs each call on a thread, and Bolt loads a QuerySet that a 
 - a QuerySet that a handler returns,
 - `async for` over a QuerySet,
 - `aiterator()`,
-- `aget()`, `afirst()`, `alast()` and `aexists()`,
+- `aget()`, `afirst()`, `alast()`, `aearliest()` and `alatest()`,
+- `aexists()` and `acontains()`, even with `prefetch_related()`,
+- `ain_bulk()` for model instances, including batches and composite primary keys, and for standard projections on Django 6.1 or newer,
 - `acount()` and `aaggregate()`,
 - the count of the rows and the rows of a page for `@paginate`,
 - `await request.auser()`, when the auth backend loads the user by primary key.
@@ -213,7 +215,7 @@ BOLT_ASYNC_ORM_ON_LOOP = True
 
 Your handlers do not change. Bolt reads the setting when the server starts. Each of these reads then has three steps:
 
-1. Django builds the SQL statement.
+1. Django compiles the query. Bolt can reuse the SQL and column metadata of a previous compatible read.
 2. Bolt sends the statement on a connection of the event loop. No Python code runs while the query waits for the database, and the event loop serves other requests.
 3. Django builds the rows and the model instances.
 
@@ -231,27 +233,218 @@ It needs PostgreSQL, psycopg 3 with libpq 14 or later, and the `django.db.backen
 
 For each worker thread and database, the `django_bolt.async_orm` logger tells where the reads run, at the `INFO` level.
 
+### SQL compilation and related rows
+
+Each worker keeps up to 128 SELECT templates per database alias in its regular connection pool. The explicit transaction pool has its own limit of 128. Bolt stores the SQL around the `WHERE` clause and column metadata for compatible reads. Django compiles the complete filter and binds fresh values on each call. The cache never stores the rows.
+
+For example, `Article.objects.filter(pk__in=ids).aexists()` can reuse one template as `ids` changes length. The SQL sent to PostgreSQL still has the right number of parameters for each call. Changes to the model, projection, join layout, lookup types, ordering or slice can require a different template. Caching annotations and aggregate summaries also requires matching filter SQL. Bolt skips inserting SQL longer than 4096 characters.
+
+Eligible queries include plain reads, standard foreign-key and one-to-one joins, `select_related()`, many-to-many filters and common annotations. Bolt can also reuse compilation for unsliced `acount()`, `aexists()` and `acontains()`, and for simple `Avg`, `Count`, `Max`, `Min` and `Sum` expressions. Custom joins, filtered relations, nested conditions, raw fragments and complex aggregates still use Django's full compiler. An unsupported query shape can still run on the event loop.
+
+A fresh QuerySet always reads current rows. An evaluated QuerySet retains Django's own result cache. For batches of eight or more complete, plain model rows, Bolt applies Django's converters and creates each instance with independent model state. Custom model hooks, initialization signals, deferred fields, joined objects and peer tracking keep Django's normal construction behavior.
+
+`ain_bulk()` respects Django's batch size and key width. You can use a composite primary key, a loaded unique field, a single-column unique constraint or a matching `distinct(field)`. On Django 6.1 and later, standard `values()` and `values_list()` projections can run on the loop too.
+
+### Prefetching relations
+
+Bolt can run the primary query and the related queries on the event loop for standard foreign keys, one-to-one relations and many-to-many relations in either direction. Multiple lookups share the parts of a path they have in common. For example, with a foreign key from each post to its author, this reads the authors, their posts and the tags in three queries when all three levels have rows.
+
+```python
+authors = Author.objects.prefetch_related("posts__tags", "posts__author")
+async for author in authors:
+    for post in author.posts.all():
+        print(post.author, list(post.tags.all()))
+```
+
+Django populates the relation caches. Each post reuses its author object. You can also use `Prefetch` with a filtered or sliced QuerySet and `to_attr`. The related query follows Django's database routing, including an explicit `using()` on the inner QuerySet.
+
+For a `GenericForeignKey`, Bolt groups targets by content type and loads each group separately. It also supports reverse generic relations and `GenericPrefetch` with ordinary QuerySets. Cold content type lookups run on the loop when possible. Creating a missing content type requires Django's synchronous manager.
+
+With `aiterator()`, prefetching runs per nonempty chunk. Inside an atomic ORM block, each related query uses the cursor’s connection between fetches. Outside a block, a cursor holds a slot on its connection. If no slot is available for a related read, Bolt runs that read on the ORM thread pool so the cursor can make progress. Custom descriptors, custom managers and deferred fields used to match rows can also require the thread pool.
+
+### PostgreSQL parameters and prepared statements
+
+Bolt decodes rows directly in Rust when all columns use the standard psycopg loaders for booleans, integers, floats, or UTF-8 `text` and `varchar`. Other results, including rows with custom loaders, go through psycopg. Bolt applies Django's field converters before building model instances.
+
+By default, Django's cursor formats parameters on the client. To send the parameters separately and allow PostgreSQL to reuse statements, set Django's existing database options. These options also affect synchronous queries on the same alias.
+
+```python title="blog/settings.py"
+BOLT_ASYNC_ORM_ON_LOOP = True
+DATABASES["default"].setdefault("OPTIONS", {}).update(
+    server_side_binding=True,
+    prepare_threshold=5,
+)
+```
+
+With this example, the sixth execution of the same SQL and parameter types on one connection can prepare the statement. Each execution sends fresh values and reads fresh rows. This server cache is independent of the SQL compilation cache. Set `prepare_threshold=None` (Django's default) to use server-side binding without named statements. Leave preparation disabled with a pooler that switches PostgreSQL sessions between transactions.
+
+For SELECTs with 51 to 256 positional parameters and up to 4096 characters, Bolt also caches up to 128 psycopg placeholder layouts per worker and alias. This avoids repeatedly parsing long parameter lists. Each execution uses a fresh psycopg transformer and the connection's current adapters.
+
+Each loop connection tracks up to 100 candidate statements and 100 prepared statements, or fewer if psycopg's `prepared_max` is lower. Bolt prepares only SQL starting with `SELECT ` up to 4096 bytes and 128 parameters. Other queries can still use bound parameters. Bolt evicts the least recently used entry when the cache fills and retires the connection after a prepared statement fails. It propagates the error without retrying the failed query.
+
+Measure your workload before enabling preparation. With a built wheel installed, set `DJANGO_BOLT_TEST_POSTGRES_DSN` to a test PostgreSQL server where the user can create databases. From the repository root, compare the same operations in each mode.
+
+```shell
+python python/benchmark/async_orm.py --django
+python python/benchmark/async_orm.py
+python python/benchmark/async_orm.py --server-binding
+python python/benchmark/async_orm.py --server-binding --prepare-threshold 5
+```
+
+Use `--django` to turn the setting off on the same worker. This skips the two raw SQL calls specific to Bolt's driver. Add `--scalars` to compare counts, existence checks and membership tests, including a changing `IN` list, a sliced count and a join. Use `--prefetch` to run six relation workloads, including nested lookups and a slice per parent. Use `--iterations 48` to run 48 operations per batch (the default is 150). The script reports median microseconds per operation after warmup. Add `--concurrency 16` to each command to measure operations per second across 16 tasks in one worker. Use `--churn --iterations 384` to compare eight frequent `IN` list sizes, 192 changing sizes and an even mix of the two. Add `--full-compiler` to `--churn` to compile each SELECT from scratch on the same loop driver. Separately, compare `--server-binding` with and without `--prepare-threshold 5` to measure preparation on the server. These measurements exclude HTTP and database setup.
+
+Use `--combined` to measure model construction, joins, annotations and bulk projections. Use `--writes` to benchmark one-row updates and eight-row inserts. Use `--mutations` for `asave()` inserts and updates, `acreate()` and eight-row `abulk_update()` calls. Use `--lifecycle` for conditional creates and updates, deletes, split batches and locked changes. Use `--extended --iterations 16` to compare bulk conflicts, mixed keys, direct cascades, eight single-row batches and transactional iteration. The iterator benchmark reads the first row, the first chunk and all 4,096 rows separately. Try `--stream-chunk 2000` to compare Django’s default chunk size with the benchmark’s 128 rows. Use `--db-delay-ms 2` with a local TCP connection to simulate extra round-trip time. Add `--django` to a write benchmark to use Django’s normal async ORM. Each run creates and drops a separate test database.
+
+To check correctness against the upstream Django source distribution pinned in the lockfile, run both selections. The harness compares the selected tests against Django on PostgreSQL and records which cases exercised the loop driver. It needs a test role with permission to create databases.
+
+```shell
+python scripts/django_orm_parity.py --extended
+python scripts/django_orm_parity.py --extended --server-binding --writes
+python scripts/django_orm_parity.py --extra
+python scripts/django_orm_parity.py --extra --server-binding --writes
+```
+
+For end-to-end HTTP timings, use a local PostgreSQL DSN with `host=127.0.0.1`. The following commands start a single-worker server and report request rates, latency percentiles and Linux process memory at 64, 128 and 256 concurrent clients. The last command emulates an extra two milliseconds of database round-trip time with a loopback proxy.
+
+```shell
+python python/benchmark/async_orm_http.py --django
+python python/benchmark/async_orm_http.py
+python python/benchmark/async_orm_http.py --db-delay-ms 2
+```
+
+Add `--create` to measure one `acreate()` per HTTP POST. The benchmark validates the response and checks the final committed row count including warmup requests. Use `--locked-update` to lock a row, increment a counter and save it. The script verifies all 128 final counters after the run. With `--django`, the whole transaction runs in one synchronous function called via `sync_to_async()`. Check the process exit status before using the timings.
+
+For a remote test server, set `DJANGO_BOLT_BENCH_REMOTE_DSN` to a dedicated PostgreSQL test connection with a single TCP host and permission to create databases. Use `--remote-db` in place of the local latency proxy. The script creates a random database on that server, migrates it and drops it after the run. The HTTP clients and worker still run locally.
+
+### Writing on the event loop
+
+Enable ORM writes separately in Django settings.
+
+```python
+BOLT_ASYNC_ORM_ON_LOOP = True
+BOLT_ASYNC_ORM_WRITES_ON_LOOP = True
+```
+
+The following calls can run on an eligible PostgreSQL connection with autocommit enabled.
+
+| Call | Supported operations |
+| --- | --- |
+| `acreate()`, `instance.asave()` | Standard, fully loaded single-table models with an automatic integer primary key and ordinary fields. PostgreSQL returns the generated key. Saves support `update_fields` and boolean `force_insert` or `force_update`. |
+| `aupdate()` | A single-table UPDATE. The return value is PostgreSQL’s affected-row count. |
+| `abulk_create()` | One or more batches with standard fields and an automatic integer primary key. A batch may mix explicit and generated keys. Django validates `ignore_conflicts` and `update_conflicts` with their field lists. Ignored conflicts leave generated keys unset. |
+| `abulk_update()` | One or more batches with loaded keys and fields. Ordinary integer keys and literal values can use a compact SQL CASE expression. Django compiles other supported expressions and composite keys. |
+| `aget_or_create()`, `aupdate_or_create()` | Ordinary single-table models with automatic integer keys, direct field lookups and simple defaults. Updates lock the matching row. A concurrent unique-key conflict rolls back the insert before another lookup. |
+| `QuerySet.adelete()`, `instance.adelete()` | Django fast deletes and direct cascades where the collector can fast-delete all dependent rows. This includes ordinary many-to-many join rows. The result includes counts per model. |
+
+For multiple bulk batches, Bolt compiles the statements before sending the first one. After PostgreSQL confirms the transaction, Bolt sends the statements in order on that connection. Up to 16 statements can be in flight at once, bounded by `DJANGO_BOLT_LOOP_PIPELINE_DEPTH`. A depth of one disables this batching. Query logging and tracing also use sequential execution. An error in a later batch rolls back the earlier writes. Use a database uniqueness constraint on the lookup fields of `aget_or_create()` and `aupdate_or_create()` to prevent concurrent requests from creating duplicates.
+
+With a supplied primary key and no force flags or `update_fields`, Django’s normal save behavior can issue an INSERT after an UPDATE confirms that it matched zero rows. Bolt follows the same rule. It never retries a sent statement after an error. A lost connection or cancellation can leave a write’s outcome unknown. Check the database before retrying.
+
+For saves and conditional creates, models can inherit standard fields from abstract base classes. QuerySets can add public helper methods while retaining Django’s implementations. Supported default factories include `timezone.now`, `date.today`, `datetime.now` and `uuid.uuid4`.
+
+Outside an atomic ORM block, unsupported operations use Django’s thread path. These include save and delete signals, custom save hooks, multi-table updates, multi-level cascades, protected relations and conditional creates with arbitrary callable defaults.
+
+### Atomic ORM blocks
+
+With both settings enabled, use `async_orm.atomic()` to run supported async ORM calls on one PostgreSQL transaction connection. The following example locks the article until the change commits. A second request that tries to lock the same article waits for the first one.
+
+```python
+from django_bolt import async_orm
+
+from blog.models import Article
+
+
+async def publish(article_id):
+    async with async_orm.atomic(using="default"):
+        article = await Article.objects.select_for_update().aget(pk=article_id)
+        if article.published:
+            return False
+        article.published = True
+        await article.asave(update_fields=["published"])
+    return True
+```
+
+An exception escaping the block rolls back the transaction. A nested `async_orm.atomic()` on the same alias uses a savepoint. Catch database errors outside the inner block so that it can roll back before you issue another query. If a statement error is caught inside the outermost block without a savepoint, further statements and commit raise `TransactionManagementError`. Rolling back the database leaves Python objects and previously evaluated QuerySets unchanged. Read them again before reusing their values.
+
+- Keep all queries in the task that opened the block. Child tasks cannot borrow its connection. Route every query to the same database, using `.using(alias)` when needed.
+- Evaluate lazy QuerySets before leaving the block. Inside the block, `aiterator()` fetches a chunk at a time through a server cursor on the leased connection. Small chunks reduce memory and the wait for the first row. Larger chunks reduce round trips for full scans. With `DISABLE_SERVER_SIDE_CURSORS`, the driver buffers the complete result. For early exit, use `contextlib.aclosing()` to release the cursor promptly. Ending the transaction closes remaining cursors. Rolling back a savepoint invalidates the cursors opened inside it.
+- A supported method that needs to fall back to a synchronous ORM thread raises `NotSupportedError` inside this block. Bolt also guards SQL sent through its normal thread-sensitive executor. Independent drivers, custom executors and direct database connections do not participate.
+- Use [Django’s synchronous transactions](#use-a-transaction) for Django’s own `transaction.on_commit()`, synchronous signals or other operations requiring a Django-managed transaction.
+- Both block types use the [transaction pool](#explicit-transactions). A savepoint uses the same connection as its parent block.
+
+### After a successful commit
+
+Register callbacks using the transaction object or the async helper for the current database. Both APIs work in `async_orm.atomic()` and `async_orm.transaction()`.
+
+```python
+from functools import partial
+
+from django_bolt import async_orm
+
+from blog.models import Article
+
+
+async def publish_and_notify(article_id, notify):
+    async with async_orm.atomic() as tx:
+        changed = await Article.objects.filter(pk=article_id, published=False).aupdate(published=True)
+        if changed:
+            tx.on_commit(partial(notify, article_id))
+```
+
+The equivalent registration without a reference to `tx` is `await async_orm.on_commit(partial(notify, article_id), using="default")`. Outside a Bolt transaction this helper runs the callback immediately. It does not register with Django’s synchronous transaction manager.
+
+Callbacks take no arguments and run in order after the outer commit succeeds and the connection returns to the pool. Bolt runs synchronous callbacks on the ORM executor and awaits async callbacks on the worker. A rollback discards registrations in the rolled-back scope. A callback exception propagates and stops later callbacks unless you pass `robust=True`, which logs ordinary exceptions and continues. The database changes have already committed at that point.
+
+### Explicit transactions
+
+With `BOLT_ASYNC_ORM_ON_LOOP` enabled, `async_orm.transaction()` leases a dedicated PostgreSQL connection. This explicit API can issue writes independently of the setting for automatic ORM writes.
+
+```python
+from django_bolt import async_orm
+
+from blog.models import Article
+
+
+async def publish(article_id):
+    articles = Article.objects.using("default")
+    async with async_orm.transaction(using="default") as tx:
+        article = await tx.get(articles.select_for_update(), pk=article_id)
+        changed = await tx.update(articles.filter(pk=article.pk), published=True)
+        titles = await tx.all(articles.filter(pk=article.pk).values_list("title", flat=True))
+    return changed, titles
+```
+
+Only calls on `tx` use the leased connection. **Ordinary Django ORM calls inside the block use independent connections and do not roll back with it.** Use Django’s `transaction.atomic()` in a synchronous function called with `sync_to_async()` for operations that need Django’s own transaction management.
+
+`tx.all(queryset)` returns a fresh list. `tx.get(queryset, **filters)` raises the model’s usual lookup exceptions. `tx.update(queryset, **changes)` returns the affected-row count. The QuerySet must route to the leased database. Use `.using(alias)` to select it explicitly. Custom QuerySet classes, combined queries, prefetches and multi-table updates are unsupported. The transaction raises an error instead of silently moving operations to another connection.
+
+You can also use parameterized SQL with `await tx.execute(sql, params)` and `await tx.fetch(sql, params)`. Use one statement per call and pass values separately. `execute()` returns the affected-row count when available, or -1. `fetch()` returns tuples. The task that opens the block owns it. Nesting `transaction()` blocks or sharing a transaction across tasks raises `TransactionManagementError`. Use `async with tx.savepoint():` for a rollback boundary within the block. A failed statement prevents commit even if you catch its exception. Cancellation closes the connection. If the server already received COMMIT, first check whether it succeeded.
+
+Each worker has a separate transaction pool per alias, opened on demand and capped at `DJANGO_BOLT_LOOP_CONNECTIONS`. Each active transaction occupies one entire connection. Budget for this pool in addition to the regular read and write pool. A worker using both pools can open up to twice that setting per alias.
+
 ### Reads that stay on the ORM thread pool
 
 Some reads need the database connection of a thread, or sync code. For these reads, Bolt uses the ORM thread pool, as with the setting off:
 
 | Read | Cause |
 | --- | --- |
-| A QuerySet with `prefetch_related()` | The prefetch queries are sync code. |
+| A QuerySet with custom `_prefetch_related_objects()` | Custom prefetch code can query synchronously. Existence checks, counts and aggregates skip the prefetch. |
+| `ain_bulk()` with a deferred key, relation key, custom projection or one-shot iterator of IDs | Django handles key conversion and custom iteration on a thread. |
 | A read on a route with custom sync Django middleware | The thread of the request keeps state, for example the schema of a tenant. Built-in Django middleware (including `SessionMiddleware`, `AuthenticationMiddleware` and `MessageMiddleware`), async-only Django middleware, and `DebugToolbarMiddleware` keep reads on the event loop. |
-| A read in a transaction | Only the connection of the transaction has its rows. A `TestClient` in a Django `TestCase` gives such a connection to the handlers. |
+| A read in a synchronous Django transaction | Only the connection of the transaction has its rows. A `TestClient` in a Django `TestCase` gives such a connection to the handlers. |
 | A read in async code that sync code calls with `async_to_sync()` | The thread of the sync code can have a transaction. |
 | A database with another `ENGINE`, for example PostGIS or django-tenants | Another backend can change how a connection opens. |
-| A database with `OPTIONS["server_side_binding"]` or `OPTIONS["cursor_factory"]`, or with `AUTOCOMMIT` off | Bolt sends a statement with its parameters in it, outside a transaction. The cursor of Django puts the parameters in. |
+| A database with `OPTIONS["cursor_factory"]` or with `AUTOCOMMIT` off | Bolt requires standard cursors and a database configured for autocommit. |
+| Server-side binding with Django query logging or the Debug Toolbar SQL panel active | Django uses a synchronous cursor to format bound values for the log. |
 | A database whose connections have an execute wrapper from a `connection_created` receiver | A wrapper of `connection.execute_wrapper()` is sync code around the query. It measures the time of the query and gets its error. |
-| A QuerySet class with its own `get()`, `first()`, `last()`, `exists()`, `count()`, `aggregate()` or `_fetch_all()`, or with its own iterable class | Your code runs in place of Django's code, and it can query. |
+| A QuerySet class with its own `get()`, `first()`, `last()`, `earliest()`, `latest()`, `exists()`, `contains()`, `in_bulk()`, `count()`, `aggregate()` or `_fetch_all()`, or with its own iterable class | Your code runs in place of Django's code, and it can query. |
 | A model whose rows need a query, for example in `from_db()` or in a `post_init` receiver | Sync code cannot query on the event loop. Bolt finds this at the first read of the model. That read runs two times. |
 | A returned QuerySet with the return type `list[SomeSerializer]`, when the Serializer reads model instances | On the ORM pool, a relation that the QuerySet did not load can still load. A plain Serializer reads `.values()` rows, and its QuerySet loads on the event loop. |
 | A QuerySet that a sync handler returns with the return type `list[SomeSerializer]`, when the Serializer has validators | A validator is your code, and it can query. With an async handler, validators run on the event loop, also with the setting off. |
 | `await request.auser()` with a `get_user` or a `get_user_sync` of your own, or with a user model whose default manager has its own `get_queryset()` | Bolt runs your code, or the manager, for each load. |
 | The rows of a page of `@paginate` whose item type is a Struct with a nested Struct | Bolt loads the relations of the rows with sync code. The count of the rows runs on the event loop. |
 | A read whose database router queries in `db_for_read()` | Sync code cannot query on the event loop. |
-| The other async calls, for example `acontains()`, `ain_bulk()`, `acreate()` and `asave()` | Bolt replaces only the reads above. |
+| Writes with the write setting off or outside the [supported cases](#writing-on-the-event-loop) | Django handles these operations on a thread. |
 
 ### Connections of the event loop
 
@@ -289,7 +482,7 @@ Add the loop connections to the connection count of your database. See [Tune the
 ### Statements in flight on one connection
 
 A loop connection is in the pipeline mode of libpq. Bolt sends a statement on it while the statements before are in flight.
-The server runs the statements of one connection in their order. Each statement is its own transaction, and an error of one statement does not fail the others.
+The server runs the statements of one connection in their order. Each autocommit statement is independent. A leased transaction has an exclusive connection. Only a single bulk operation can pipeline its own precompiled statements on that lease.
 
 Thus a read at the connection limit does not wait for the round trip of another read. When a connection has a free place, the statement goes out at once, behind the statements in flight there.
 Bolt takes the connection with the fewest statements.
@@ -393,7 +586,7 @@ A sync handler on a route with Django middleware always runs off the event loop,
 
 ## Use a transaction
 
-Django has no async `atomic()`. Put the transaction in sync code.
+On an eligible PostgreSQL worker you can use [Bolt’s atomic ORM blocks](#atomic-orm-blocks). For Django’s own `transaction.atomic()`, put the transaction in synchronous code.
 
 In a sync handler, use `transaction.atomic()` as in a Django view:
 

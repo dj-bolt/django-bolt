@@ -26,7 +26,7 @@
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -104,6 +104,7 @@ libpq! {
     socket = "PQsocket": fn(Conn) -> c_int;
     error_message = "PQerrorMessage": fn(Conn) -> *const c_char;
     result_status = "PQresultStatus": fn(Res) -> c_int;
+    cmd_tuples = "PQcmdTuples": fn(Res) -> *const c_char;
     ntuples = "PQntuples": fn(Res) -> c_int;
     nfields = "PQnfields": fn(Res) -> c_int;
     ftype = "PQftype": fn(Res, c_int) -> u32;
@@ -117,7 +118,9 @@ libpq! {
     cancel = "PQcancel": fn(*mut c_void, *mut c_char, c_int) -> c_int;
     free_cancel = "PQfreeCancel": fn(*mut c_void) -> ();
     enter_pipeline_mode = "PQenterPipelineMode": fn(Conn) -> c_int;
-    send_query_params = "PQsendQueryParams": fn(Conn, *const c_char, c_int, *const c_void, *const c_void, *const c_void, *const c_void, c_int) -> c_int;
+    send_query_params = "PQsendQueryParams": fn(Conn, *const c_char, c_int, *const u32, *const *const c_char, *const c_int, *const c_int, c_int) -> c_int;
+    send_prepare = "PQsendPrepare": fn(Conn, *const c_char, *const c_char, c_int, *const u32) -> c_int;
+    send_prepared = "PQsendQueryPrepared": fn(Conn, *const c_char, c_int, *const *const c_char, *const c_int, *const c_int, c_int) -> c_int;
     pipeline_sync = "PQpipelineSync": fn(Conn) -> c_int;
 }
 
@@ -168,6 +171,8 @@ struct Link {
 }
 
 struct Shared {
+    /// Types for which this cursor has psycopg's unmodified text loaders.
+    native_oids: Vec<u32>,
     api: Api,
     conn: Pointer,
     link: Mutex<Link>,
@@ -232,7 +237,89 @@ fn socket_events(fd: RawFd, events: libc::c_short) -> libc::c_short {
 }
 
 /// A statement and the token that Python gets back with its result.
-type Statement = (CString, Py<PyAny>);
+type Statement = (Query, Py<PyAny>);
+
+struct Query {
+    sql: CString,
+    binding: Option<Box<Binding>>,
+}
+
+/// The queue owns the buffers until libpq copies them during send. No pointers
+/// into Python or borrowed buffers cross the task boundary.
+struct Binding {
+    types: Vec<u32>,
+    formats: Vec<c_int>,
+    values: Vec<Option<Vec<u8>>>,
+    lengths: Vec<c_int>,
+    name: Option<CString>,
+    prepare: bool,
+    evict: Option<CString>,
+}
+
+impl Query {
+    /// SAFETY: the caller holds the connection lock and conn is live in pipeline mode.
+    unsafe fn send(&self, api: &Api, conn: Conn) -> bool {
+        use std::ptr::null;
+        let plain = |sql: &CStr| {
+            // SAFETY: sql is terminated, and a statement with no parameters needs no arrays.
+            unsafe {
+                (api.send_query_params)(conn, sql.as_ptr(), 0, null(), null(), null(), null(), 0)
+                    != 0
+            }
+        };
+        let Some(b) = &self.binding else {
+            return plain(&self.sql);
+        };
+        if let Some(sql) = &b.evict
+            && !plain(sql)
+        {
+            return false;
+        }
+        let n = b.types.len() as c_int;
+        let values: Vec<*const c_char> = b
+            .values
+            .iter()
+            .map(|value| value.as_ref().map_or(null(), |v| v.as_ptr().cast()))
+            .collect();
+        // SAFETY: query_bound checks the count, lengths, and formats, and terminates
+        // each text value. All arrays and strings stay live for the duration of send.
+        unsafe {
+            if let Some(name) = &b.name {
+                if b.prepare
+                    && (api.send_prepare)(
+                        conn,
+                        name.as_ptr(),
+                        self.sql.as_ptr(),
+                        n,
+                        b.types.as_ptr(),
+                    ) == 0
+                {
+                    return false;
+                }
+                (api.send_prepared)(
+                    conn,
+                    name.as_ptr(),
+                    n,
+                    values.as_ptr(),
+                    b.lengths.as_ptr(),
+                    b.formats.as_ptr(),
+                    0,
+                ) != 0
+            } else {
+                (api.send_query_params)(
+                    conn,
+                    self.sql.as_ptr(),
+                    n,
+                    b.types.as_ptr(),
+                    values.as_ptr(),
+                    b.lengths.as_ptr(),
+                    b.formats.as_ptr(),
+                    0,
+                ) != 0
+            }
+        }
+    }
+}
 
 /// How a statement ended.
 enum Outcome {
@@ -265,7 +352,9 @@ fn deliver(shared: &Shared, done: &mut Vec<Ended>) {
                     .and_then(|message| triple(py, kind, none(py), message.into_any()))
             };
             let result = match &outcome {
-                Outcome::Results(results) => payload(py, &shared.api, &results.list),
+                Outcome::Results(results) => {
+                    payload(py, &shared.api, &results.list, &shared.native_oids)
+                }
                 Outcome::Stale(text) => message(STALE, text),
                 Outcome::Failed(text) => message(CONNECTION_ERROR, text),
             };
@@ -342,8 +431,7 @@ async fn drive(
                             ));
                         }
                     }
-                    while let Some((sql, token)) = waiting.pop_front() {
-                        let null = std::ptr::null();
+                    while let Some((query, token)) = waiting.pop_front() {
                         let sent = if in_flight.is_empty() {
                             let now = clock();
                             shared.head_since.store(now, Ordering::Relaxed);
@@ -356,10 +444,7 @@ async fn drive(
                         // a statement that libpq then reports as not sent.
                         in_flight.push_back((token, sent));
                         unsent = true;
-                        if (api.send_query_params)(conn, sql.as_ptr(), 0, null, null, null, null, 0)
-                            == 0
-                            || (api.pipeline_sync)(conn) == 0
-                        {
+                        if !query.send(api, conn) || (api.pipeline_sync)(conn) == 0 {
                             return Err(connection_failure(api, conn, "sending query"));
                         }
                     }
@@ -494,18 +579,37 @@ fn none(py: Python<'_>) -> Bound<'_, PyAny> {
     py.None().into_bound(py)
 }
 
+/// PostgreSQL built-in text formats only. The connection supplies the subset
+/// eligible for direct conversion, including the encoding check for strings.
+fn decode<'py>(py: Python<'py>, oid: u32, bytes: &[u8]) -> Option<Bound<'py, PyAny>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(match oid {
+        16 if matches!(text, "t" | "f") => PyBool::new(py, text == "t").to_owned().into_any(),
+        20 | 21 | 23 => PyInt::new(py, text.parse::<i64>().ok()?).into_any(),
+        700 | 701 => PyFloat::new(py, text.parse::<f64>().ok()?).into_any(),
+        25 | 1043 => PyString::new(py, text).into_any(),
+        _ => return None,
+    })
+}
+
 /// The result of a query for Python:
 ///
 /// - `(ROWS, oids, rows)`: the type of each column, and each row as a tuple
 ///   of `bytes` or `None`.
-/// - `(NO_ROWS, status, None)`: a result with no rows, with its libpq status.
+/// - `(ROWS, None, rows)`: fully decoded native rows.
+/// - `(NO_ROWS, status, count)`: command status and affected rows, if known.
 /// - `(SERVER_ERROR, fields, message)`: the error fields as `{code: bytes}`,
 ///   and the error message of libpq as `bytes`.
 ///
-/// An error in one statement fails the query, as in psycopg. In other
-/// conditions the result of the first statement is the result of the query.
-fn payload(py: Python<'_>, api: &Api, results: &[Pointer]) -> PyResult<Py<PyAny>> {
-    let Some(first) = results.first() else {
+/// A prepare or eviction shares the read's sync point. Return the first
+/// failure or the final result, skipping successful maintenance commands.
+fn payload(
+    py: Python<'_>,
+    api: &Api,
+    results: &[Pointer],
+    native_oids: &[u32],
+) -> PyResult<Py<PyAny>> {
+    let Some(last) = results.last() else {
         let message = "the query gave no result".into_pyobject(py)?.into_any();
         return triple(py, CONNECTION_ERROR, none(py), message);
     };
@@ -520,26 +624,65 @@ fn payload(py: Python<'_>, api: &Api, results: &[Pointer]) -> PyResult<Py<PyAny>
                     PGRES_EMPTY_QUERY | PGRES_COMMAND_OK | PGRES_TUPLES_OK
                 )
             })
-            .unwrap_or(first);
+            .unwrap_or(last);
         let result = chosen.0 as Res;
         match status(chosen) {
             PGRES_TUPLES_OK => {
                 let columns = (api.nfields)(result);
-                let oids =
-                    PyTuple::new(py, (0..columns).map(|column| (api.ftype)(result, column)))?;
+                let oids: Vec<_> = (0..columns).map(|col| (api.ftype)(result, col)).collect();
+                let native =
+                    !native_oids.is_empty() && oids.iter().all(|oid| native_oids.contains(oid));
                 let rows = PyList::empty(py);
                 for row in 0..(api.ntuples)(result) {
-                    let values = (0..columns).map(|column| {
+                    let mut invalid = false;
+                    let values = oids.iter().enumerate().map(|(column, &oid)| {
+                        let column = column as c_int;
                         if (api.getisnull)(result, row, column) != 0 {
                             return none(py);
                         }
                         let start = (api.getvalue)(result, row, column) as *const u8;
                         let length = (api.getlength)(result, row, column) as usize;
-                        PyBytes::new(py, std::slice::from_raw_parts(start, length)).into_any()
+                        let bytes = std::slice::from_raw_parts(start, length);
+                        if native {
+                            decode(py, oid, bytes).unwrap_or_else(|| {
+                                invalid = true;
+                                none(py)
+                            })
+                        } else {
+                            PyBytes::new(py, bytes).into_any()
+                        }
                     });
                     rows.append(PyTuple::new(py, values)?)?;
+                    if invalid {
+                        // Preserve psycopg's errors on unexpected input.
+                        return payload(py, api, results, &[]);
+                    }
                 }
-                triple(py, ROWS, oids.into_any(), rows.into_any())
+                let types = if native {
+                    none(py)
+                } else {
+                    PyTuple::new(py, oids)?.into_any()
+                };
+                triple(py, ROWS, types, rows.into_any())
+            }
+            PGRES_COMMAND_OK => {
+                // Read the command tag before clearing this PGresult. This
+                // avoids RETURNING or an extra round trip for UPDATE counts.
+                let tag = (api.cmd_tuples)(result);
+                let count = if tag.is_null() {
+                    None
+                } else {
+                    CStr::from_ptr(tag)
+                        .to_str()
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                };
+                triple(
+                    py,
+                    NO_ROWS,
+                    PGRES_COMMAND_OK.into_pyobject(py)?.into_any(),
+                    count.into_pyobject(py)?.into_any(),
+                )
             }
             PGRES_FATAL_ERROR => {
                 let fields = PyDict::new(py);
@@ -631,6 +774,7 @@ impl LibpqConnection {
         owner: Py<PyAny>,
         call_soon: Py<PyAny>,
         deliver: Py<PyAny>,
+        native_oids: Vec<u32>,
     ) -> PyResult<Self> {
         if connection == 0 {
             return Err(PyValueError::new_err("the connection has no address"));
@@ -668,6 +812,7 @@ impl LibpqConnection {
         }
         let watcher = Arc::new(watcher);
         let shared = Arc::new(Shared {
+            native_oids,
             api,
             conn: Pointer(connection),
             link: Mutex::new(Link {
@@ -699,7 +844,76 @@ impl LibpqConnection {
     fn query(&self, sql: &[u8], token: Py<PyAny>) -> PyResult<bool> {
         let sql = CString::new(sql)
             .map_err(|_| PyValueError::new_err("a query cannot have a NUL character"))?;
-        Ok(self.queue.send((sql, token)).is_ok())
+        Ok(self
+            .queue
+            .send((Query { sql, binding: None }, token))
+            .is_ok())
+    }
+
+    /// Send psycopg-adapted parameters without rendering literals into the SQL.
+    /// Slot zero denotes an unnamed statement. Only numeric IDs form SQL identifiers.
+    fn query_bound(
+        &self,
+        sql: &[u8],
+        token: Py<PyAny>,
+        types: Vec<u32>,
+        formats: Vec<c_int>,
+        mut values: Vec<Option<Vec<u8>>>,
+        plan: (u64, bool, u64),
+    ) -> PyResult<bool> {
+        let (id, prepare, evict) = plan;
+        if types.len() > u16::MAX as usize
+            || types.len() != formats.len()
+            || formats.len() != values.len()
+        {
+            return Err(PyValueError::new_err("invalid PostgreSQL parameter count"));
+        }
+        let mut lengths = Vec::with_capacity(values.len());
+        for (value, &format) in values.iter_mut().zip(&formats) {
+            if !matches!(format, 0 | 1) {
+                return Err(PyValueError::new_err("invalid PostgreSQL parameter format"));
+            }
+            let Some(value) = value else {
+                lengths.push(0);
+                continue;
+            };
+            lengths.push(
+                c_int::try_from(value.len())
+                    .map_err(|_| PyValueError::new_err("PostgreSQL parameter too large"))?,
+            );
+            if format == 0 {
+                if value.contains(&0) {
+                    return Err(PyValueError::new_err("a text parameter cannot contain NUL"));
+                }
+                value.push(0);
+            }
+        }
+        // An execution of a named statement sends only its name and parameters.
+        let sql = if id != 0 && !prepare {
+            CString::default()
+        } else {
+            CString::new(sql)
+                .map_err(|_| PyValueError::new_err("a query cannot have a NUL character"))?
+        };
+        let binding = Binding {
+            types,
+            formats,
+            values,
+            lengths,
+            prepare,
+            name: (id != 0).then(|| CString::new(format!("_bolt_{id}")).unwrap()),
+            evict: (evict != 0).then(|| CString::new(format!("DEALLOCATE _bolt_{evict}")).unwrap()),
+        };
+        Ok(self
+            .queue
+            .send((
+                Query {
+                    sql,
+                    binding: Some(Box::new(binding)),
+                },
+                token,
+            ))
+            .is_ok())
     }
 
     /// True when the first statement in flight is the first for more than

@@ -417,6 +417,15 @@ jobs:
           artifacts: wheels-linux-x86_64-*
           wheel-pattern: ${{ fromJSON(needs.python-versions.outputs.wheel-patterns-json)[matrix.python-version] }}
 
+      - name: Run Django's upstream async ORM tests with and without Bolt
+        run: |
+          args=()
+          if [[ "${{ matrix.python-version }}" == "${{ needs.python-versions.outputs.oldest-version }}" ]]; then
+            args+=(--extended)
+          fi
+          uv run --no-sync python scripts/django_orm_parity.py "${args[@]}"
+          uv run --no-sync python scripts/django_orm_parity.py "${args[@]}" --server-binding --writes
+
       # Each test starts its own server on a free port, and each PostgreSQL
       # test makes its own database, so the tests run in parallel.
       - name: Run server integration tests

@@ -323,9 +323,24 @@ It applies to each API with no `logging_config`. It is the `min_duration_ms` of 
 
 Default: `False`. Type: `bool`.
 
-Run these reads on the event loop, with no thread: a QuerySet that a handler returns, `async for` over a QuerySet, `aiterator()`, `aget()`, `afirst()`, `alast()`, `aexists()`, `acount()`, `aaggregate()`, the count of the rows and the rows of a page for `@paginate`, and `await request.auser()`. The setting applies to PostgreSQL with psycopg 3.
+On PostgreSQL with psycopg 3, Bolt can run these reads on the worker's event loop.
+
+- A QuerySet returned by a handler, `async for` and `aiterator()`
+- `aget()`, `afirst()`, `alast()`, `aearliest()` and `alatest()`
+- `aexists()`, `acontains()`, `acount()` and `aaggregate()`
+- `ain_bulk()` for model instances, including batches and composite primary keys, and for standard projections on Django 6.1 or newer
+- The count and page rows for `@paginate`, and `await request.auser()`
+
 It has no effect on Windows.
 See [Async ORM](../topics/async-orm.md#run-async-reads-on-the-event-loop).
+
+### BOLT_ASYNC_ORM_WRITES_ON_LOOP
+
+Default: `False`. Type: `bool`.
+
+Requires `BOLT_ASYNC_ORM_ON_LOOP = True`. Allows eligible `acreate()`, `asave()`, `aupdate()`, `abulk_create()`, `abulk_update()`, `aget_or_create()`, `aupdate_or_create()` and `adelete()` calls on PostgreSQL. This setting also enables [atomic ORM blocks](../topics/async-orm.md#atomic-orm-blocks) with savepoints, chunked iterators and [commit callbacks](../topics/async-orm.md#after-a-successful-commit). Use `DJANGO_BOLT_LOOP_PIPELINE_DEPTH=1` to send multi-batch inserts and updates one statement at a time. Django’s synchronous transactions keep their existing execution path. A failed or cancelled write may already have reached the server. Bolt never automatically replays it.
+
+See [Writing on the event loop](../topics/async-orm.md#writing-on-the-event-loop) for the supported cases. The [explicit transaction API](../topics/async-orm.md#explicit-transactions) uses a separate connection pool and only requires the read setting.
 
 ## Garbage collector
 

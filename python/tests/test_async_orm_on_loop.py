@@ -155,6 +155,7 @@ def test_close_cursor_releases_both_slots_when_execute_raises():
         closed = False
         in_flight = 1
         encoding = "utf-8"
+        binding = None
 
         def merge(self, sql: Any, params: Any) -> str:
             raise RuntimeError("mogrify failed")

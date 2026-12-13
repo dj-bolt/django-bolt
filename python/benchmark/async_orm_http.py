@@ -1,0 +1,416 @@
+"""Measure a real one-worker runbolt server against a disposable PostgreSQL database.
+
+Set DJANGO_BOLT_TEST_POSTGRES_DSN to a 127.0.0.1 server with CREATEDB privileges.
+For an explicitly selected remote test server, pass --remote-db and set
+DJANGO_BOLT_BENCH_REMOTE_DSN instead. Use a dedicated test role with CREATEDB.
+Add --create to issue POSTs and check the committed rows after the run.
+Use --locked-update to compare an atomic read-modify-save with Django's
+synchronous transaction in a single sync_to_async call per request.
+--db-delay-ms adds an emulated round-trip delay via a local proxy process.
+This models added latency only, without external traffic or bandwidth limits.
+Run with the built wheel installed, then repeat with --django for comparison.
+Each client sends one request at a time over a persistent HTTP/1.1 connection.
+JSON lines report successful requests and nearest-rank percentiles. A failed
+request or incorrect payload aborts the run. RSS measurements require Linux.
+"""
+
+import argparse
+import asyncio
+import json
+import math
+import multiprocessing
+import os
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+HOST = "127.0.0.1"
+ROWS = 128
+urlpatterns = []
+
+
+async def relay(reader, writer, delay):
+    # Receive while earlier packets are in flight, so a pipeline of statements
+    # pays transit latency without serializing each read behind the previous one.
+    loop = asyncio.get_running_loop()
+    pending = asyncio.Queue(maxsize=64)
+
+    async def receive():
+        while True:
+            data = await reader.read(65536)
+            await pending.put((loop.time() + delay, data))
+            if not data:
+                break
+
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(receive())
+        while True:
+            ready, data = await pending.get()
+            if ready > loop.time():
+                await asyncio.sleep(ready - loop.time())
+            if not data:
+                writer.write_eof()
+                return
+            writer.write(data)
+            await writer.drain()
+
+
+def run_proxy(listener, port, delay):
+    async def forward(client_reader, client_writer):
+        try:
+            db_reader, db_writer = await asyncio.open_connection(HOST, port)
+            try:
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(relay(client_reader, db_writer, delay))
+                    tasks.create_task(relay(db_reader, client_writer, delay))
+            finally:
+                db_writer.close()
+        finally:
+            client_writer.close()
+
+    async def start():
+        async with await asyncio.start_server(forward, sock=listener) as server:
+            await server.serve_forever()
+
+    asyncio.run(start())
+
+
+@contextmanager
+def database_link(dsn, delay_ms):
+    if not delay_ms:
+        yield dsn
+        return
+    params = conninfo_to_dict(dsn)
+    # asyncio only sets TCP_NODELAY on accepted sockets with an explicit
+    # TCP protocol. Otherwise Nagle's algorithm and delayed ACKs can add
+    # roughly 40 ms to pipelined replies, dwarfing the requested delay.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP) as listener:
+        listener.bind((HOST, 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        proxy = multiprocessing.get_context("spawn").Process(
+            target=run_proxy, args=(listener, int(params["port"]), delay_ms / 2000), daemon=True
+        )
+        proxy.start()
+        try:
+            yield make_conninfo(dsn, port=port)
+        finally:
+            proxy.terminate()
+            proxy.join()
+
+
+def serve(dsn, port, use_django, create, locked):
+    import django  # noqa: PLC0415
+    from django.conf import settings  # noqa: PLC0415
+    from django.core.management import call_command  # noqa: PLC0415
+
+    database = os.environ["DJANGO_BOLT_BENCH_DATABASE"]
+    if not re.fullmatch(r"bolt_http_[0-9a-f]{16}", database):
+        raise RuntimeError("Expected a disposable benchmark database")
+    params = conninfo_to_dict(dsn)
+    settings.configure(
+        SECRET_KEY=secrets.token_hex(),
+        ROOT_URLCONF=__name__,
+        ALLOWED_HOSTS=[HOST],
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth", "django_bolt"],
+        DATABASES={
+            "default": {
+                "ENGINE": "django.db.backends.postgresql",
+                "NAME": database,
+                "USER": params.pop("user", ""),
+                "PASSWORD": params.pop("password", ""),
+                "HOST": params.pop("host", ""),
+                "PORT": params.pop("port", ""),
+                "OPTIONS": {k: v for k, v in params.items() if k != "dbname"},
+            }
+        },
+        BOLT_API=[f"{__name__}:api"],
+        BOLT_ASYNC_ORM_ON_LOOP=not use_django,
+        BOLT_ASYNC_ORM_WRITES_ON_LOOP=(create or locked) and not use_django,
+    )
+    django.setup()
+    from asgiref.sync import sync_to_async  # noqa: PLC0415
+    from django.contrib.auth.models import Group  # noqa: PLC0415
+    from django.db import connections, transaction  # noqa: PLC0415
+
+    from django_bolt import BoltAPI, async_orm  # noqa: PLC0415
+
+    with connections["default"].cursor() as cursor:
+        cursor.execute("SELECT current_database()")
+        if cursor.fetchone() != (database,):
+            raise RuntimeError("Refusing to migrate a different database")
+    call_command("migrate", interactive=False, verbosity=0)
+    if locked:
+        Group.objects.bulk_create([Group(pk=i, name=f"{i}-0") for i in range(1, ROWS + 1)])
+    elif not create:
+        Group.objects.bulk_create([Group(pk=i, name=f"group-{i}") for i in range(1, ROWS + 1)])
+    connections.close_all()
+    api = BoltAPI(enable_logging=False)
+    sys.modules[__name__].api = api
+
+    @api.get("/groups/{pk}")
+    async def group(pk: int):
+        if async_orm.enabled == use_django:
+            raise RuntimeError("Unexpected async ORM mode")
+        row = await Group.objects.aget(pk=pk)
+        return {"id": row.pk, "name": row.name}
+
+    def increment(row):
+        value = int(row.name.split("-")[1]) + 1
+        row.name = f"{row.pk}-{value}"
+        return value
+
+    @sync_to_async
+    def on_thread(pk):
+        with transaction.atomic():
+            row = Group.objects.select_for_update().get(pk=pk)
+            value = increment(row)
+            row.save(update_fields=["name"])
+            return value
+
+    @api.post("/groups/{key}", status_code=200)
+    async def write_group(key: int):
+        if async_orm.enabled == use_django:
+            raise RuntimeError("Unexpected async ORM mode")
+        if locked:
+            pk = (key - 1) % ROWS + 1
+            if use_django:
+                value = await on_thread(pk)
+            else:
+                async with async_orm.atomic():
+                    row = await Group.objects.select_for_update().aget(pk=pk)
+                    value = increment(row)
+                    await row.asave(update_fields=["name"])
+            return {"id": pk, "value": value}
+        if not create:
+            raise RuntimeError("No write benchmark requested")
+        row = await Group.objects.acreate(name=f"group-{key}")
+        return {"id": row.pk, "name": row.name}
+
+    call_command("runbolt", "--no-admin", "--host", HOST, "--port", str(port), "--processes", "1", "--workers", "1")
+
+
+REQUESTS = [
+    f"GET /groups/{i} HTTP/1.1\r\nHost: {HOST}\r\nConnection: keep-alive\r\n\r\n".encode() for i in range(1, ROWS + 1)
+]
+
+
+async def client(reader, writer, offset, deadline, samples, keys, locked):
+    while time.perf_counter() < deadline:
+        index = offset % ROWS
+        if keys is None:
+            request = REQUESTS[index]
+        else:
+            key = next(keys)
+            request = (
+                f"POST /groups/{key} HTTP/1.1\r\nHost: {HOST}\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"
+            ).encode()
+        started = time.perf_counter_ns()
+        writer.write(request)
+        async with asyncio.timeout(30):
+            headers = await reader.readuntil(b"\r\n\r\n")
+            length = headers.lower().partition(b"\r\ncontent-length:")[2].partition(b"\r\n")[0]
+            if not headers.startswith(b"HTTP/1.1 200 ") or not length:
+                raise RuntimeError(f"Expected a length-delimited HTTP 200 response, got {headers[:200]!r}")
+            payload = await reader.readexactly(int(length))
+        elapsed = time.perf_counter_ns() - started
+        row = json.loads(payload)
+        if locked:
+            if row["id"] != (key - 1) % ROWS + 1 or type(row["value"]) is not int or row["value"] < 1:
+                raise RuntimeError(f"Incorrect locked UPDATE response: {payload[:200]!r}")
+        elif keys is not None:
+            if type(row.get("id")) is not int or row["id"] <= 0 or row["name"] != f"group-{key}":
+                raise RuntimeError(f"Incorrect INSERT response: {payload[:200]!r}")
+        elif row != {"id": index + 1, "name": f"group-{index + 1}"}:
+            raise RuntimeError(f"Incorrect response for group {index + 1}: {payload[:200]!r}")
+        samples.append(elapsed)
+        offset += 1
+
+
+def rss_mib(pid):
+    path = Path(f"/proc/{pid}/status")
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                return round(int(line.split()[1]) / 1024, 2)
+    return None
+
+
+async def measure(port, pid, count, args, keys):
+    sockets = []
+
+    async def batch(duration, samples):
+        deadline = time.perf_counter() + duration
+        async with asyncio.TaskGroup() as tasks:
+            for i, (reader, writer) in enumerate(sockets):
+                tasks.create_task(client(reader, writer, i, deadline, samples, keys, args.locked_update))
+
+    try:
+        for _ in range(count):
+            sockets.append(await asyncio.open_connection(HOST, port))
+        if args.warmup:
+            await batch(args.warmup, [])
+        samples = []
+        before = rss_mib(pid)
+        start = time.perf_counter()
+        await batch(args.duration, samples)
+        elapsed = time.perf_counter() - start
+        after = rss_mib(pid)
+    finally:
+        for _, writer in sockets:
+            writer.close()
+        await asyncio.gather(*(writer.wait_closed() for _, writer in sockets))
+
+    samples.sort()
+    if not samples:
+        raise RuntimeError("Increase --duration to allow at least one request")
+    return {
+        "mode": "django" if args.django else "loop",
+        "operation": "locked_update" if args.locked_update else "acreate" if args.create else "aget",
+        "remote_db": args.remote_db,
+        "emulated_db_rtt_ms": args.db_delay_ms,
+        "concurrency": count,
+        "requests": len(samples),
+        "errors": 0,
+        "seconds": round(elapsed, 3),
+        "requests_per_second": round(len(samples) / elapsed, 1),
+        **{f"p{p}_ms": round(samples[math.ceil(len(samples) * p / 100) - 1] / 1e6, 3) for p in (50, 95, 99)},
+        "server_rss_before_mib": before,
+        "server_rss_after_mib": after,
+    }
+
+
+async def benchmark(process, port, args):
+    async with asyncio.timeout(60):
+        while True:
+            if process.poll() is not None:
+                raise RuntimeError(f"runbolt exited with code {process.returncode}")
+            try:
+                _, writer = await asyncio.open_connection(HOST, port)
+            except ConnectionRefusedError:
+                await asyncio.sleep(0.05)
+            else:
+                writer.close()
+                await writer.wait_closed()
+                break
+    keys = iter(range(1, sys.maxsize)) if args.create or args.locked_update else None
+    for count in args.concurrency:
+        print(json.dumps(await measure(port, process.pid, count, args, keys)), flush=True)
+    return next(keys) - 1 if keys is not None else None
+
+
+def stop(signum, frame):
+    # Unwind the worker, proxy, and database contexts on SIGTERM as on Ctrl-C.
+    raise SystemExit(128 + signum)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--django", action="store_true", help="Turn off BOLT_ASYNC_ORM_ON_LOOP")
+    parser.add_argument("--remote-db", action="store_true", help="Use DJANGO_BOLT_BENCH_REMOTE_DSN")
+    writes = parser.add_mutually_exclusive_group()
+    writes.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
+    writes.add_argument("--create", action="store_true", help="Benchmark one Group.acreate() per HTTP POST")
+    parser.add_argument("--duration", type=float, default=10, help="Timed seconds per concurrency level")
+    parser.add_argument("--warmup", type=float, default=2, help="Warmup seconds per level")
+    parser.add_argument("--concurrency", type=int, nargs="+", default=[64, 128, 256])
+    parser.add_argument("--db-delay-ms", type=float, default=0, help="Emulated PostgreSQL round-trip delay in ms")
+    parser.add_argument("--worker-port", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if not (0 < args.duration < math.inf and 0 <= args.warmup < math.inf and min(args.concurrency) >= 1):
+        parser.error("Use positive duration and concurrency, and non-negative warmup")
+    variable = "DJANGO_BOLT_BENCH_REMOTE_DSN" if args.remote_db else "DJANGO_BOLT_TEST_POSTGRES_DSN"
+    dsn = os.environ.get(variable)
+    if not dsn:
+        parser.error(f"Set {variable} for a disposable test database")
+    if not math.isfinite(args.db_delay_ms) or args.db_delay_ms < 0:
+        parser.error("Use a non-negative, finite --db-delay-ms")
+    params = conninfo_to_dict(dsn)
+    if params.get("service") or os.environ.get("PGSERVICE"):
+        parser.error("A PostgreSQL service override is not supported")
+    host = params.get("host", "")
+    port = params.get("port", "5432")
+    if not port.isdecimal() or not 1 <= int(port) <= 65535:
+        parser.error("Use a single PostgreSQL port")
+    if args.remote_db:
+        if args.db_delay_ms:
+            parser.error("The latency proxy only works on the local database")
+        if not host or "," in host or host.startswith("/") or params.get("hostaddr") or os.environ.get("PGHOSTADDR"):
+            parser.error("Use a single explicit TCP host without a hostaddr override")
+        dsn = make_conninfo(dsn, port=port)
+    else:
+        if host != HOST or params.get("hostaddr", HOST) != HOST:
+            parser.error("Use a local DSN with host=127.0.0.1 or explicitly select --remote-db")
+        dsn = make_conninfo(dsn, hostaddr=HOST, port=port)
+    if args.worker_port:
+        serve(dsn, args.worker_port, args.django, args.create, args.locked_update)
+        return
+
+    signal.signal(signal.SIGTERM, stop)
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        port = sock.getsockname()[1]
+    command = [sys.executable, __file__, "--worker-port", str(port)]
+    if args.django:
+        command.append("--django")
+    if args.remote_db:
+        command.append("--remote-db")
+    if args.create:
+        command.append("--create")
+    if args.locked_update:
+        command.append("--locked-update")
+    database = f"bolt_http_{secrets.token_hex(8)}"
+    with psycopg.connect(dsn, autocommit=True) as admin, tempfile.TemporaryFile() as log:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+        try:
+            with (
+                database_link(dsn, args.db_delay_ms) as worker_dsn,
+                subprocess.Popen(
+                    command,
+                    env={
+                        **os.environ,
+                        "DJANGO_BOLT_BENCH_DATABASE": database,
+                        variable: worker_dsn,
+                    },
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                ) as process,
+            ):
+                try:
+                    changes = asyncio.run(benchmark(process, port, args))
+                    if changes is not None:
+                        with psycopg.connect(dsn, dbname=database) as check:
+                            if args.locked_update:
+                                runs, extra = divmod(changes, ROWS)
+                                expected = {i: f"{i}-{runs + (i <= extra)}" for i in range(1, ROWS + 1)}
+                                if dict(check.execute("SELECT id, name FROM auth_group")) != expected:
+                                    raise RuntimeError("Incorrect committed counters including warmup")
+                            elif check.execute("SELECT COUNT(*) FROM auth_group").fetchone() != (changes,):
+                                raise RuntimeError("Unexpected committed row count including warmup")
+                except Exception:
+                    log.seek(0)
+                    sys.stderr.buffer.write(log.read()[-4096:])
+                    raise
+                finally:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
+
+
+if __name__ == "__main__":
+    main()

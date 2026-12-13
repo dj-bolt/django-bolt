@@ -1,0 +1,878 @@
+"""Run Django's upstream ORM tests against Django and then Bolt.
+
+Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
+    uv run --no-sync python scripts/django_orm_parity.py
+    uv run --no-sync python scripts/django_orm_parity.py --extended --server-binding
+    uv run --no-sync python scripts/django_orm_parity.py --extra --server-binding --writes
+
+The --extra selection is independent of the focused and --extended suites.
+Use --writes to exercise the on-loop transaction callbacks.
+
+The database user needs CREATEDB. Django creates and drops a randomly named
+test database for each run. The tests come from the locked Django sdist.
+"""
+
+import argparse
+import asyncio
+import hashlib
+import inspect
+import io
+import json
+import multiprocessing
+import os
+import secrets
+import sys
+import tarfile
+import tempfile
+import tomllib
+import urllib.request
+import warnings
+from concurrent.futures import Future
+from contextlib import ExitStack, contextmanager
+from functools import wraps
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestSuite
+from unittest.mock import patch
+
+import django
+from asgiref.sync import sync_to_async
+from django.conf import settings
+from django.db import connections
+from django.db.models import Model, QuerySet
+from django.test import TestCase, override_settings
+from django.test.runner import DiscoverRunner
+from django.test.utils import iter_test_cases
+from django.utils import timezone
+from django.utils.deprecation import RemovedAfterNextVersionWarning, RemovedInNextVersionWarning
+from psycopg.conninfo import conninfo_to_dict
+
+urlpatterns = []
+SUITES = [f"async.test_async_{name}" for name in ("queryset", "model_methods", "related_managers", "shortcuts")]
+# Upstream sync tests with real reads. Keep Django's fixtures, expressions,
+# converters, and assertions. Bolt runs their row fetches and aggregates.
+PREFETCH_CASE = "prefetch_related.tests"
+SYNC_CASES = {
+    "prefetch_related.tests.PrefetchRelatedTests": """
+        m2m_forward m2m_reverse foreignkey_forward foreignkey_reverse
+        onetoone_reverse_no_match onetoone_reverse_with_to_field_pk
+        m2m_then_m2m foreign_key_then_m2m reverse_one_to_one_then_m2m
+        fetch_mode_copied_fetching_one fetch_mode_copied_fetching_many fetch_mode_raise
+        survives_clone len bool count exists in_and_prefetch_related clear overriding_prefetch get
+        attribute_error invalid_final_lookup forward_m2m_to_attr_conflict reverse_m2m_to_attr_conflict
+        m2m_then_reverse_fk_object_ids m2m_then_m2m_object_ids m2m_then_reverse_one_to_one_object_ids
+        filter_deferred named_values_list m2m_join_reuse prefetch_queryset_child_class
+    """,
+    "prefetch_related.tests.PrefetchLimitTests": "m2m_forward m2m_reverse foreignkey_reverse reverse_ordering empty_order",
+    "prefetch_related.tests.MultiDbTests": """
+        using_is_honored_fkey using_is_honored_m2m using_is_honored_custom_qs using_is_honored_inheritance
+        forward_fk_prefetch_custom_queryset_uses_parent_database reverse_o2o_prefetch_custom_queryset_uses_parent_database
+    """,
+    "prefetch_related.tests.GenericRelationTests": """
+        prefetch_GFK prefetch_GFK_nonint_pk prefetch_GFK_uuid_pk prefetch_GFK_uses_prepped_primary_key
+        prefetch_GFK_fk_pk traverse_GFK nullable_GFK generic_relation charfield_GFK custom_queryset
+        deleted_GFK reverse_generic_relation
+    """,
+    "prefetch_related.tests.MultiTableInheritanceTest": """
+        foreignkey foreignkey_to_inherited m2m_to_inheriting_model parent_link_prefetch
+    """,
+    "prefetch_related.tests.PrefetchRelatedMTICacheTests": """
+        parent_fk_available_in_child grandparent_fk_available_in_child
+        parent_m2m_available_in_child grandparent_m2m_available_in_child
+    """,
+    "prefetch_related.tests.DirectPrefetchedObjectCacheReuseTests": """
+        detect_is_fetched detect_is_fetched_with_to_attr prefetch_reverse_foreign_key
+    """,
+    "prefetch_related.tests.ReadPrefetchedObjectsCacheTests": "retrieves_results_from_prefetched_objects_cache",
+    "prefetch_related.tests.LookupOrderingTest": "order",
+    "prefetch_related.tests.NullableTest": "prefetch_nullable in_bulk traverse_nullable",
+    "prefetch_related.tests.ForeignKeyToFieldTest": "foreignkey m2m",
+    "prefetch_related.tests.NestedPrefetchTests": "nested_prefetch_is_not_overwritten_by_related_object",
+    "prefetch_related.tests.CustomPrefetchTests": """
+        nested_prefetch_related_with_duplicate_prefetcher nested_prefetch_related_with_duplicate_prefetch_and_depth
+        ambiguous m2m reverse_m2m m2m_through_fk o2m_through_m2m
+        traverse_single_item_property traverse_multiple_items_property custom_qs
+        nested_prefetch_related_are_not_overwritten to_attr_doesnt_cache_through_attr_as_list
+        to_attr_cached_property filter_deferred
+    """,
+    "bulk_create.tests.BulkCreateTests": """
+        simple long_non_ascii_text long_and_short_text explicit_batch_size
+        large_batch_mixed ignore_conflicts_ignore update_conflicts_unique_fields
+        update_conflicts_unique_fields_pk update_conflicts_unique_fields_update_fields_db_column
+        update_conflicts_unique_two_fields_unique_fields_both
+    """,
+    "custom_managers.tests.CustomManagerTests": "abstract_model_with_custom_manager_name",
+    "delete.tests.DeletionTests": "queryset_delete_returns_num_rows model_delete_returns_num_rows",
+    "save_delete_hooks.tests.SaveDeleteHookTests": "basic",
+    "delete_regress.tests.DeleteTests": "meta_ordered_delete",
+    "get_or_create.tests.GetOrCreateTests": "get_or_create_redundant_instance",
+    "queries.test_bulk_update.BulkUpdateNoteTests": "set_mixed_fields_to_null functions",
+    "update.tests.AdvancedTests": "update update_multiple_objects update_fk update_multiple_fields",
+    "queries.tests.Queries1Tests": """
+        ticket1050 ticket1801 ticket2306 order_by_rawsql exclude nested_exclude
+        order_by_related_field_transform filter_by_related_field_transform
+    """,
+    "queries.tests.ExistsSql": "exists distinct_exists sliced_distinct_exists ticket_18414",
+    "queries.test_qs_combinators.QuerySetSetOperationTests": """
+        count_union count_union_with_select_related count_difference count_intersection
+        exists_union exists_intersection exists_difference
+    """,
+    "composite_pk.tests.CompositePKTests": """
+        in_bulk_batching in_bulk_values in_bulk_values_field in_bulk_values_fields
+        in_bulk_values_list in_bulk_values_list_multiple_fields in_bulk_values_list_fields_are_pk
+        in_bulk_values_list_flat in_bulk_values_list_flat_pk in_bulk_values_list_flat_tenant
+    """,
+    "composite_pk.test_filter.CompositePKFilterTests": "filter_and_count_user_by_pk",
+    "composite_pk.test_filter.CompositePKFilterTupleLookupFallbackTests": """
+        filter_and_count_user_by_pk outer_ref_pk_filter_on_pk_exact
+    """,
+    "lookup.tests.LookupTests": """
+        in_bulk in_bulk_with_field in_bulk_meta_constraint in_bulk_preserve_ordering in_bulk_distinct_field
+        in_bulk_values_fields in_bulk_values_pks in_bulk_values_list_flat_field
+        in_bulk_values_list_named_fields_alternative_field in_bulk_values_list_fields
+        count exists iterator values_iterator lookup_int_as_str lookup_date_as_str in in_iterator_rhs escaping exclude
+        values_single_field values_two_fields values_extra values_relations
+        values_list_single_field values_list_flat_order_by values_list_extra values_list_relations
+    """,
+    "annotations.tests.NonAggregateAnnotationTestCase": """
+        basic_annotation basic_f_annotation joined_annotation joined_transformed_annotation
+        mixed_type_annotation_date_interval mixed_type_annotation_numbers
+        full_expression_annotation filter_annotation
+        decimal_annotation filter_decimal_annotation filter_annotation_with_f
+        aggregate_over_annotation distinct_on_with_annotation
+    """,
+    "aggregation.tests.AggregateTestCase": """
+        single_aggregate multiple_aggregates filter_aggregate related_aggregate
+        aggregate_multi_join aggregate_alias aggregate_transform aggregate_join_transform
+        annotate_basic annotate_defer_select_related annotate_m2m annotate_values
+        avg_duration_field sum_duration_field sum_distinct_aggregate
+        avg_decimal_field annotate_values_list aggregate_over_complex_annotation
+    """,
+    "model_fields.test_binaryfield.BinaryFieldTests": "set_and_retrieve filter",
+    "model_fields.test_uuid.TestSaveLoad": "uuid_instance str_instance_no_hyphens null_handling",
+    "model_fields.test_decimalfield.DecimalFieldTests": """
+        filter_with_strings save_without_float_conversion fetch_from_db_without_float_rounding
+        roundtrip_with_trailing_zeros large_integer_precision
+    """,
+    "model_fields.test_jsonfield.TestSaveLoad": "dict list realistic_object primitives",
+    "model_fields.test_jsonfield.TestQuerying": """
+        exact exact_complex ordering_by_transform key_transform_expression nested_key_transform_on_subquery
+    """,
+}
+SYNC_TESTS = [f"{cls}.test_{name}" for cls, names in SYNC_CASES.items() for name in names.split()]
+SUITES.extend(SYNC_TESTS)
+# These sync tests have no separate read to verify, so require the exact
+# on-loop writes below and retain the upstream assertions about their effects.
+WRITE_ONLY_TESTS = [
+    "delete.tests.FastDeleteTests.test_fast_delete_instance_set_pk_none",
+    "get_or_create.tests.UpdateOrCreateTests.test_create_twice",
+    "queries.test_bulk_update.BulkUpdateTests.test_updated_rows_when_passing_duplicates",
+]
+SUITES.extend(WRITE_ONLY_TESTS)
+# The selected upstream cases use only atomic(), create(), and on_commit()
+# inside their blocks. Count completed statements even if later rolled back.
+ATOMIC_TESTS = {
+    "transactions.tests.AtomicTests.test_commit": 1,
+    "transactions.tests.AtomicTests.test_rollback": 1,
+    "transactions.tests.AtomicTests.test_nested_commit_commit": 2,
+    "transactions.tests.AtomicTests.test_nested_commit_rollback": 2,
+    "transactions.tests.AtomicTests.test_nested_rollback_commit": 2,
+    "transactions.tests.AtomicTests.test_nested_rollback_rollback": 2,
+    "transaction_hooks.tests.TestConnectionOnCommit.test_delays_execution_until_after_transaction_commit": 1,
+    "transaction_hooks.tests.TestConnectionOnCommit.test_does_not_execute_if_transaction_rolled_back": 1,
+    "transaction_hooks.tests.TestConnectionOnCommit.test_executes_only_after_final_transaction_committed": 1,
+    "transaction_hooks.tests.TestConnectionOnCommit.test_discards_hooks_from_rolled_back_savepoint": 3,
+    "transaction_hooks.tests.TestConnectionOnCommit.test_no_hooks_run_from_failed_transaction": 1,
+    "transaction_hooks.tests.TestConnectionOnCommit.test_runs_hooks_in_order_registered": 3,
+    "transaction_hooks.tests.TestConnectionOnCommit.test_hooks_cleared_after_rollback": 2,
+}
+SUITES.extend(ATOMIC_TESTS)
+# These comparisons should stop at compilation without sending SQL.
+NO_SQL_TESTS = [
+    "composite_pk.test_filter.CompositePKFilterTupleLookupFallbackTests.test_outer_ref_pk_filter_on_pk_comparison_unsupported",
+    "queries.test_qs_combinators.QuerySetSetOperationTests.test_count_union_empty_result",
+    "queries.test_qs_combinators.QuerySetSetOperationTests.test_exists_union_empty_result",
+]
+SUITES.extend(NO_SQL_TESTS)
+# This test turns DEBUG on. Django logs bound values on its own connection,
+# which requires Bolt's synchronous fallback with server-side binding.
+SUITES.append("prefetch_related.tests.MultiTableInheritanceTest.test_child_link_prefetch")
+EXTENDED = "--extended" in sys.argv
+EXTRA = "--extra" in sys.argv
+WRITES = "--writes" in sys.argv
+if EXTENDED:
+    modules = [
+        "queries",
+        "lookup",
+        "aggregation",
+        "annotations",
+        "expressions",
+        "expressions_case",
+        "expressions_window",
+        "many_to_one",
+        "many_to_many",
+        "select_related",
+        "select_related_regress",
+        "select_related_onetoone",
+        "one_to_one",
+        "many_to_one_null",
+        "filtered_relation",
+        "m2m_multiple",
+        "m2m_recursive",
+        "m2m_intermediary",
+        "custom_managers",
+        "model_inheritance",
+        "generic_relations",
+        "prefetch_related",
+        "custom_lookups",
+        "get_earliest_or_latest",
+        "ordering",
+        "distinct_on_fields",
+        "defer",
+        "defer_regress",
+        "null_queries",
+        "queryset_pickle",
+        "basic",
+        "aggregation_regress",
+        "dates",
+        "datetimes",
+        "extra_regress",
+        "composite_pk",
+        "bulk_create",
+        "custom_columns",
+        "custom_methods",
+        "custom_pk",
+        "datatypes",
+        "field_defaults",
+        "field_subclassing",
+        "force_insert_update",
+        "foreign_object",
+        "from_db_value",
+        "generic_relations_regress",
+        "get_or_create",
+        "known_related_objects",
+        "m2m_regress",
+        "m2m_through",
+        "m2m_through_regress",
+        "m2o_recursive",
+        "managers_regress",
+        "model_inheritance_regress",
+        "model_regress",
+        "nested_foreign_keys",
+        "null_fk",
+        "null_fk_ordering",
+        "or_lookups",
+        "order_with_respect_to",
+        "raw_query",
+        "reserved_names",
+        "reverse_lookup",
+        "save_delete_hooks",
+        "select_for_update",
+        "string_lookup",
+        "update",
+        "update_only_fields",
+        "xor_lookups",
+    ]
+    SUITES = [suite for suite in SUITES if suite.split(".")[0] not in modules]
+    SUITES.extend(modules)
+
+if EXTRA:
+    # Separate test database to avoid adding more tables to every fixture
+    # flush in --extended. These labels have no overlap with that suite.
+    ATOMIC_TESTS = {
+        "transaction_hooks.tests.TestConnectionOnCommit.test_" + name: count
+        for name, count in {
+            "executes_immediately_if_no_transaction": 1,
+            "inner_savepoint_rolled_back_with_outer": 2,
+            "inner_savepoint_does_not_affect_outer": 1,
+            "hooks_cleared_after_successful_commit": 2,
+            "error_in_hook_doesnt_prevent_clearing_hooks": 1,
+            "db_query_in_hook": 1,
+            "robust_if_no_transaction": 1,
+            "robust_if_no_transaction_with_callback_as_partial": 1,
+            "robust_transaction": 1,
+            "robust_transaction_with_callback_as_partial": 1,
+        }.items()
+    }
+    SUITES = [
+        "constraints.tests.UniqueConstraintTests",
+        "db_functions.datetime",
+        "db_functions.json",
+        "db_functions.math",
+        "db_functions.tests",
+        "db_functions.test_uuid",
+        "delete.tests.OnDeleteTests",
+        "delete_regress.tests.DeleteCascadeTests",
+        "delete_regress.tests.ProxyDeleteTest",
+        "get_object_or_404",
+        "m2m_and_m2o",
+        "model_options.test_default_related_name",
+        "validation.test_constraints",
+        "validation.test_unique.PerformUniqueChecksTest",
+        *ATOMIC_TESTS,
+    ]
+    SYNC_TESTS = [
+        "db_functions.tests.FunctionTests.test_nested_function_ordering",
+        "delete.tests.OnDeleteTests.test_auto",
+        "delete_regress.tests.DeleteCascadeTests.test_generic_relation_cascade",
+        "get_object_or_404.tests.GetObjectOr404Tests.test_get_object_or_404",
+        "m2m_and_m2o.tests.RelatedObjectTests.test_m2m_and_m2o",
+        "model_options.test_default_related_name.DefaultRelatedNameTests.test_default_related_name",
+        "validation.test_constraints.PerformConstraintChecksTest.test_full_clean_with_unique_constraints",
+    ]
+
+APPS = sorted({suite.split(".")[0] for suite in SUITES})
+# Each of the methods Bolt replaces must complete a read. Check both
+# calls for cases that also query an empty set, and cache reuse for acount.
+READS = {
+    "test_async_iteration": 1,
+    "test_aiterator": 1,
+    "test_aiterator_prefetch_related": 2,
+    "test_acount": 1,
+    "test_acount_cached_result": 1,
+    "test_aget": 1,
+    "test_acreate": 1,
+    "test_aupdate": 1,
+    "test_abulk_update": 2,
+    "test_acontains": 2,
+    "test_aearliest": 2,
+    "test_alatest": 2,
+    "test_ain_bulk": 3,
+    "test_afirst": 2,
+    "test_alast": 2,
+    "test_aaggregate": 1,
+    "test_aexists": 2,
+}
+
+
+# Count successful INSERT, UPDATE and DELETE statements, including a zero-row
+# UPDATE. Sequences distinguish a fallback or a replay from the expected write.
+WRITE_SQL = {
+    "async.test_async_model_methods.AsyncModelOperationTest.test_asave": "UPDATE",
+    "async.test_async_queryset.AsyncQuerySetTest.test_acreate": "INSERT",
+    "async.test_async_queryset.AsyncQuerySetTest.test_aupdate": "UPDATE",
+    "async.test_async_queryset.AsyncQuerySetTest.test_abulk_update": "UPDATE",
+    "async.test_async_queryset.AsyncQuerySetTest.test_aget_or_create": "INSERT",
+    "async.test_async_queryset.AsyncQuerySetTest.test_aupdate_or_create": "UPDATE INSERT INSERT",
+    "async.test_async_queryset.AsyncQuerySetTest.test_adelete": "DELETE DELETE DELETE",
+    "async.test_async_model_methods.AsyncModelOperationTest.test_adelete": "DELETE DELETE DELETE",
+    "bulk_create.tests.BulkCreateTests.test_large_batch_mixed": "INSERT INSERT",
+    "bulk_create.tests.BulkCreateTests.test_ignore_conflicts_ignore": "INSERT INSERT INSERT INSERT",
+    "bulk_create.tests.BulkCreateTests.test_update_conflicts_unique_fields": "INSERT INSERT INSERT INSERT",
+    "bulk_create.tests.BulkCreateTests.test_update_conflicts_unique_fields_pk": "INSERT INSERT",
+    "bulk_create.tests.BulkCreateTests.test_update_conflicts_unique_fields_update_fields_db_column": "INSERT INSERT",
+    "bulk_create.tests.BulkCreateTests.test_update_conflicts_unique_two_fields_unique_fields_both": "INSERT INSERT",
+    "custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name": "INSERT",
+    "delete.tests.DeletionTests.test_queryset_delete_returns_num_rows": "DELETE DELETE",
+    "bulk_create.tests.BulkCreateTests.test_simple": "INSERT",
+    "bulk_create.tests.BulkCreateTests.test_long_non_ascii_text": "INSERT",
+    "bulk_create.tests.BulkCreateTests.test_long_and_short_text": "INSERT",
+    # Four objects, with batch sizes 1, 2, 3, and 4, clearing the table between calls.
+    "bulk_create.tests.BulkCreateTests.test_explicit_batch_size": (
+        "INSERT INSERT INSERT INSERT DELETE INSERT INSERT DELETE INSERT INSERT DELETE INSERT"
+    ),
+    "delete.tests.FastDeleteTests.test_fast_delete_instance_set_pk_none": "DELETE",
+    "delete_regress.tests.DeleteTests.test_meta_ordered_delete": "DELETE",
+    "get_or_create.tests.GetOrCreateTests.test_get_or_create_redundant_instance": "INSERT",
+    "get_or_create.tests.UpdateOrCreateTests.test_create_twice": "INSERT UPDATE",
+    "queries.test_bulk_update.BulkUpdateNoteTests.test_set_mixed_fields_to_null": "UPDATE",
+    "queries.test_bulk_update.BulkUpdateNoteTests.test_functions": "UPDATE UPDATE",
+    "queries.test_bulk_update.BulkUpdateTests.test_updated_rows_when_passing_duplicates": "UPDATE UPDATE UPDATE",
+    "update.tests.AdvancedTests.test_update": "UPDATE",
+    "update.tests.AdvancedTests.test_update_multiple_objects": "UPDATE",
+    "update.tests.AdvancedTests.test_update_fk": "UPDATE",
+    "update.tests.AdvancedTests.test_update_multiple_fields": "UPDATE",
+}
+if EXTRA:
+    READS = {}
+    WRITE_SQL = {}
+WRITE_SQL.update({name: " ".join(["INSERT"] * count) for name, count in ATOMIC_TESTS.items()})
+if EXTENDED:
+    WRITE_SQL.update(
+        {
+            "field_defaults.tests.DefaultTests.test_field_defaults": "INSERT",
+            "update.tests.SimpleTest.test_empty_update": "UPDATE",
+        }
+    )
+
+
+def upstream_tests(directory):
+    lock = tomllib.loads((Path(__file__).resolve().parents[1] / "uv.lock").read_text())
+    package = next(p for p in lock["package"] if p["name"] == "django")
+    if django.get_version() != package["version"]:
+        raise RuntimeError(f"Install Django {package['version']} to match uv.lock")
+    source = package["sdist"]
+    with urllib.request.urlopen(source["url"], timeout=60) as response:
+        data = response.read()
+    if "sha256:" + hashlib.sha256(data).hexdigest() != source["hash"]:
+        raise RuntimeError("Django source distribution failed verification")
+    root = f"django-{package['version']}/tests"
+    prefixes = tuple(f"{root}/{app}/" for app in APPS)
+    if EXTENDED:
+        # select_for_update imports TestRouter without installing its test app.
+        prefixes += (f"{root}/multiple_database/",)
+    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+        members = [m for m in archive if m.name.startswith(prefixes) and m.isfile()]
+        archive.extractall(directory, members=members, filter="data")
+    return Path(directory) / root
+
+
+async def run_operation(operation):
+    try:
+        return await operation
+    finally:
+        # Django writes and fallback reads use asgiref's persistent thread.
+        # Release its connection even when a loop coverage assertion fails.
+        await sync_to_async(connections.close_all)()
+
+
+def sync_operations(case, method, api):
+    """Dispatch one ORM call at a time from an upstream synchronous test.
+
+    Only the test body uses the bridge. Restore the original methods while
+    the client runs so that Bolt sees an ordinary, unmodified QuerySet.
+    """
+    from django_bolt import async_orm  # noqa: PLC0415
+    from django_bolt.testing import TestClient  # noqa: PLC0415
+
+    originals = {name: getattr(QuerySet, name) for name in ("_fetch_all", "aggregate", "count", "exists", "in_bulk")}
+    bridge_writes = case.id().startswith(("bulk_create.", "queries.test_bulk_update.", "update."))
+    if bridge_writes:
+        originals.update({name: getattr(QuerySet, name) for name in ("bulk_create", "bulk_update", "update")})
+    if case.id().startswith("get_or_create.") and case.id() in WRITE_SQL:
+        originals.update(get_or_create=QuerySet.get_or_create, update_or_create=QuerySet.update_or_create)
+    if case.id().startswith(("bulk_create.", "delete_regress.")) and case.id() in WRITE_SQL:
+        originals["delete"] = QuerySet.delete
+    if case.id() == "delete.tests.DeletionTests.test_queryset_delete_returns_num_rows":
+        originals["delete"] = QuerySet.delete
+    if case.id() == "custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name":
+        originals["create"] = QuerySet.create
+    if case.id() in {"lookup.tests.LookupTests.test_iterator", "lookup.tests.LookupTests.test_values_iterator"}:
+        originals["iterator"] = QuerySet.iterator
+    model_method = "delete" if case.id().startswith("delete.") else "save"
+    original = getattr(Model, model_method)
+    result = None
+    operation = None
+    active_timezone = None
+    error = None
+    overrides = {}
+
+    @api.get("/read")
+    async def read() -> dict:
+        nonlocal result, error
+        error = None
+        try:
+            with ExitStack() as stack:
+                if active_timezone is not None:
+                    stack.enter_context(timezone.override(active_timezone))
+                for alias, flags in overrides.items():
+                    stack.enter_context(patch.multiple(connections[alias].features, **flags))
+                result = await run_operation(operation)
+        except Exception as exc:
+            error = exc
+        return {}
+
+    # CaptureQueriesContext observes the test thread's log. Capture actual
+    # loop executions and let Django format their values on that thread.
+    capture_queries = case.id() in SYNC_TESTS or case.id().startswith(PREFETCH_CASE + ".")
+    statements = []
+    execute = async_orm._Statement.execute
+
+    def trace(statement, sql, params=None):
+        execute(statement, sql, params)
+        statements.append((statement, sql, params))
+
+    @contextmanager
+    def queryset_methods(methods):
+        # "create" is a reserved keyword argument of patch.multiple().
+        with ExitStack() as stack:
+            for name, fn in methods.items():
+                stack.enter_context(patch.object(QuerySet, name, fn))
+            yield
+
+    def dispatch(coro):
+        nonlocal operation, active_timezone
+        operation = coro
+        # A TestClient request starts in a new context. Mirror the calling
+        # test's timezone when Django compiles timezone-sensitive expressions.
+        if settings.USE_TZ:
+            active_timezone = timezone.get_current_timezone()
+        # Some upstream tests emulate other database capabilities in setUp().
+        # Copy only overrides of boolean flags, never a connection or a cursor.
+        overrides.clear()
+        for alias in case.databases:
+            features = connections[alias].features
+            flags = {
+                name: value
+                for name, value in vars(features).items()
+                if type(value) is bool and type(getattr(type(features), name, None)) is bool
+            }
+            if flags:
+                overrides[alias] = flags
+        with queryset_methods(originals), patch.object(Model, model_method, original):
+            if capture_queries:
+                statements.clear()
+                with patch.object(async_orm._Statement, "execute", trace):
+                    response = client.get("/read")
+                for statement, sql, params in statements:
+                    db = connections[statement.link.pool.alias]
+                    if db.force_debug_cursor:
+                        rendered = db.ops.last_executed_query(statement, sql, params)
+                        db.queries_log.append({"sql": rendered})
+                statements.clear()
+            else:
+                response = client.get("/read")
+            case.assertEqual(response.status_code, 200, response.text)
+        if error is not None:
+            raise error
+        return result
+
+    def local(qs):
+        db = connections[qs.db]
+        return db.in_atomic_block or (db.queries_logged and not capture_queries) or db.execute_wrappers
+
+    def fetch(qs):
+        if local(qs) or qs._result_cache is not None:
+            return originals["_fetch_all"](qs)
+        dispatch(evaluate(qs))
+
+    async def evaluate(qs):
+        async for _ in qs:
+            pass
+
+    def iterate(qs, *args, **kwargs):
+        async def collect():
+            return [item async for item in qs.aiterator(*args, **kwargs)]
+
+        yield from dispatch(collect())
+
+    def bridge(name):
+        def call(qs, *args, **kwargs):
+            if local(qs) or qs._for_write:
+                return originals[name](qs, *args, **kwargs)
+            if name == "iterator":
+                return iterate(qs, *args, **kwargs)
+            return dispatch(getattr(qs, "a" + name)(*args, **kwargs))
+
+        return call
+
+    def model_on_worker(obj, *args, **kwargs):
+        db = connections[kwargs.get("using") or "default"]
+        if getattr(type(obj), model_method) is not model_on_worker or db.in_atomic_block:
+            return original(obj, *args, **kwargs)
+        return dispatch(getattr(obj, "a" + model_method)(*args, **kwargs))
+
+    methods = {name: bridge(name) for name in originals}
+    methods["_fetch_all"] = fetch
+    with (
+        TestClient(api, share_db_connection=False) as client,
+        queryset_methods(methods),
+        ExitStack() as stack,
+    ):
+        if case.id().startswith(("force_insert_update.", "field_defaults.", "update_only_fields.", "delete.")):
+            stack.enter_context(patch.object(Model, model_method, model_on_worker))
+        method()
+
+
+async def transaction_operations(method):
+    """Run an upstream sync transaction test on one long-lived worker task.
+
+    Keep the original test body and final Django reads on an independent
+    thread. Send block entry, ORM writes, hook registration and block exit to
+    the same task so every nested savepoint belongs to the same connection.
+    """
+    from django_bolt import async_orm  # noqa: PLC0415
+
+    loop = asyncio.get_running_loop()
+    operations = asyncio.Queue()
+
+    def dispatch(operation):
+        result = Future()
+        loop.call_soon_threadsafe(operations.put_nowait, (operation, result))
+        return result.result(timeout=60)
+
+    @contextmanager
+    def atomic():
+        scope = async_orm.atomic()
+        dispatch(scope.__aenter__())
+        try:
+            yield
+        except BaseException:
+            if not dispatch(scope.__aexit__(*sys.exc_info())):
+                raise
+        else:
+            dispatch(scope.__aexit__(None, None, None))
+
+    def run_test():
+        module = sys.modules[method.__module__]
+        manager = module.Thing.objects if module.__name__.startswith("transaction_hooks.") else module.Reporter.objects
+        tx = SimpleNamespace(atomic=atomic, on_commit=lambda fn, **kwargs: dispatch(async_orm.on_commit(fn, **kwargs)))
+
+        def create(**kwargs):
+            return dispatch(manager.acreate(**kwargs))
+
+        try:
+            # Only the test module and its own model's manager see these
+            # adapters. Django's transaction functions stay unchanged.
+            with patch.object(module, "transaction", tx), patch.object(manager, "create", create):
+                method()
+        finally:
+            connections.close_all()
+            loop.call_soon_threadsafe(operations.put_nowait, None)
+
+    body = asyncio.create_task(asyncio.to_thread(run_test))
+    while (item := await operations.get()) is not None:
+        operation, result = item
+        try:
+            result.set_result(await operation)
+        except BaseException as exc:
+            result.set_exception(exc)
+    await body
+
+
+def bolt_test(case, method, covered, written):
+    from django_bolt import BoltAPI, async_orm  # noqa: PLC0415 - keep baseline free of Bolt imports
+    from django_bolt.testing import TestClient  # noqa: PLC0415
+
+    @wraps(method)
+    def run():
+        api = BoltAPI()
+        reads = 0
+        fetchall = async_orm._Statement.fetchall
+
+        def record(statement):
+            nonlocal reads
+            rows = fetchall(statement)
+            reads += 1
+            return rows
+
+        writes = []
+        execute = async_orm._Pool._execute_on
+
+        async def record_sql(pool, link, wrapper, sql, params, *, rows, **kwargs):
+            nonlocal reads
+            # Both the autocommit path and leased transaction sessions go
+            # through this method. Ignore BEGIN, COMMIT, SAVEPOINT and SELECT.
+            result = await execute(pool, link, wrapper, sql, params, rows=rows, **kwargs)
+            verb = sql.partition(" ")[0].upper()
+            if verb in {"INSERT", "UPDATE", "DELETE"}:
+                writes.append(verb)
+                if rows:
+                    reads -= 1  # RETURNING also calls fetchall().
+            return result
+
+        @api.get("/parity")
+        async def parity() -> dict:
+            await run_operation(transaction_operations(method) if case.id() in ATOMIC_TESTS else method())
+            return {"completed": True}
+
+        with (
+            patch.object(async_orm._Statement, "fetchall", record),
+            patch.object(async_orm._Pool, "_execute_on", record_sql),
+        ):
+            if inspect.iscoroutinefunction(method) or case.id() in ATOMIC_TESTS:
+                with TestClient(api, share_db_connection=False) as client:
+                    response = client.get("/parity")
+                    case.assertEqual(response.status_code, 200, response.text)
+                    case.assertEqual(response.json(), {"completed": True})
+            else:
+                sync_operations(case, method, api)
+        if case.id() in SYNC_TESTS:
+            case.assertGreater(reads, 0, "no loop read in upstream test")
+        if case.id() in NO_SQL_TESTS:
+            case.assertEqual(reads, 0, "unexpected loop read in upstream test")
+        if case.id() in WRITE_SQL:
+            case.assertEqual(writes, WRITE_SQL[case.id()].split() if WRITES else [], "unexpected loop writes")
+        if writes:
+            written.add(case.id())
+        if type(case).__name__ == "AsyncQuerySetTest" and method.__name__ in READS:
+            case.assertEqual(reads, READS[method.__name__], "unexpected number of loop reads")
+            covered.add(method.__name__)
+        elif reads:
+            covered.add(case.id())
+
+    return run
+
+
+class ParityRunner(DiscoverRunner):
+    def suite_result(self, suite, result, **kwargs):
+        self.outcomes = {
+            "count": result.testsRun,
+            "skipped": sorted(test.id() for test, _ in result.skipped),
+            "expected_failures": sorted(test.id() for test, _ in result.expectedFailures),
+        }
+        return super().suite_result(suite, result, **kwargs)
+
+
+class BoltRunner(ParityRunner):
+    def build_suite(self, *args, **kwargs):
+        suite = super().build_suite(*args, **kwargs)
+        self.covered = set()
+        self.written = set()
+        local, bridged = TestSuite(), TestSuite()
+        classes = {}
+        for case in iter_test_cases(suite):
+            name = case._testMethodName
+            method = getattr(case, name)
+            if not self.bridge(case, method):
+                local.addTest(case)
+                continue
+            # Only bridged tests need committed fixtures visible to the
+            # worker. Keep ordinary TestCase transactions for the rest.
+            cls = type(case)
+            if cls not in classes:
+                apps = [cls.__module__.split(".")[0]]
+                if "m2m_through_regress" in apps:
+                    apps.extend(("django.contrib.auth", "django.contrib.contenttypes"))
+                if "extra_regress" in apps:
+                    apps = None  # Auth fixtures require the full post_migrate signal.
+                classes[cls] = type(
+                    cls.__name__,
+                    (cls,),
+                    {
+                        "__module__": cls.__module__,
+                        "available_apps": apps,
+                        "_databases_support_transactions": staticmethod(lambda: False),
+                    },
+                )
+            case.__class__ = classes[cls]
+            setattr(case, name, bolt_test(case, method, self.covered, self.written))
+            bridged.addTest(case)
+        return TestSuite((local, bridged))
+
+    def bridge(self, case, method):
+        if case.id() in ATOMIC_TESTS:
+            return WRITES
+        if (
+            case.id() in SYNC_TESTS
+            or case.id() in NO_SQL_TESTS
+            or case.id() in WRITE_ONLY_TESTS
+            or inspect.iscoroutinefunction(method)
+        ):
+            return True
+        if not (EXTENDED or EXTRA) or case.id().startswith("async.") or not isinstance(case, TestCase):
+            return False
+        # Preserve transaction, query-count, thread-local feature overrides,
+        # and GC assertions in their original execution environment.
+        names = inspect.unwrap(method).__code__.co_names
+        return not {
+            "assertNumQueries",
+            "connection",
+            "connections",
+            "select_for_update",
+            "setup_gc_debug",
+            "atomic",
+        }.intersection(names)
+
+
+class FieldTables:
+    """Avoid unrelated generated columns requiring optional ICU collations."""
+
+    def allow_migrate(self, db, app_label, model_name=None, **hints):
+        if app_label == "model_fields":
+            return model_name in {
+                "foo",
+                "bigd",
+                "datamodel",
+                "uuidmodel",
+                "nullableuuidmodel",
+                "jsonmodel",
+                "nullablejsonmodel",
+            }
+        return None
+
+
+def baseline(report):
+    configure()
+    print(f"Django {django.get_version()} baseline", flush=True)
+    runner = ParityRunner(interactive=False, verbosity=1)
+    if runner.run_tests(SUITES):
+        sys.exit(1)
+    report.write_text(json.dumps(runner.outcomes))
+
+
+def configure():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--server-binding", action="store_true", help="Use PostgreSQL parameter binding and preparation"
+    )
+    parser.add_argument("--writes", action="store_true", help="Also verify opt-in on-loop ORM writes")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--extended", action="store_true", help="Run complete upstream ORM test modules")
+    selection.add_argument(
+        "--extra", action="store_true", help="Run additional database functions, validation, deletion and hook cases"
+    )
+    args = parser.parse_args()
+    params = conninfo_to_dict(os.environ["DJANGO_BOLT_TEST_POSTGRES_DSN"])
+    settings.configure(
+        SECRET_KEY="orm-parity",
+        DATABASE_ROUTERS=[FieldTables()],
+        MIGRATION_MODULES={"auth": None, "contenttypes": None},
+        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth", *APPS],
+        ROOT_URLCONF=__name__,
+        USE_TZ=False,
+        DATABASES={
+            "default": {
+                "ENGINE": "django.db.backends.postgresql",
+                "NAME": params.get("dbname", "postgres"),
+                "USER": params.get("user", ""),
+                "PASSWORD": params.get("password", ""),
+                "HOST": params.get("host", ""),
+                "PORT": params.get("port", ""),
+                "OPTIONS": {"server_side_binding": True, "prepare_threshold": 1} if args.server_binding else {},
+                "TEST": {"NAME": f"bolt_parity_{secrets.token_hex(8)}"},
+            }
+        },
+    )
+    if EXTRA:
+        # The upstream db_functions migration installs pgcrypto for its
+        # SHA text tests. These independent suites only need the models.
+        settings.MIGRATION_MODULES["db_functions"] = None
+    if EXTENDED or EXTRA:
+        for category in (RemovedAfterNextVersionWarning, RemovedInNextVersionWarning, RuntimeWarning):
+            warnings.simplefilter("error", category)
+        settings.TEMPLATES = [{"BACKEND": "django.template.backends.django.DjangoTemplates"}]
+        settings.PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
+        settings.INSTALLED_APPS.append("django.contrib.sites")
+        settings.SITE_ID = 1
+    settings.DATABASES["other"] = {
+        **settings.DATABASES["default"],
+        "TEST": {"NAME": f"bolt_other_{secrets.token_hex(8)}"},
+    }
+    django.setup()
+    # Apply PostgreSQL-specific expected failures before wrapping test methods.
+    connections["default"].creation.mark_expected_failures_and_skips()
+
+
+def main(report):
+    # Isolate dynamic models and global registrations made by upstream tests.
+    process = multiprocessing.get_context("spawn").Process(target=baseline, args=(report,))
+    process.start()
+    process.join()
+    if process.exitcode:
+        return 1
+    configure()
+    print("Bolt on-loop ORM", flush=True)
+    with override_settings(BOLT_ASYNC_ORM_ON_LOOP=True, BOLT_ASYNC_ORM_WRITES_ON_LOOP=WRITES):
+        runner = BoltRunner(interactive=False, verbosity=1)
+        if runner.run_tests(SUITES):
+            return 1
+        expected = json.loads(report.read_text())
+        if runner.outcomes != expected:
+            raise RuntimeError(f"Upstream test outcomes differ: {runner.outcomes} != {expected}")
+        print("Verified loop reads in", len(runner.covered), "cases")
+        if WRITES:
+            print("Verified loop writes in", len(runner.written), "cases")
+            if missing := WRITE_SQL.keys() - runner.written:
+                raise RuntimeError(f"Missing upstream loop write coverage: {missing}")
+        elif runner.written:
+            raise RuntimeError(f"Unexpected loop writes: {runner.written}")
+        if missing := (READS.keys() | set(SYNC_TESTS)) - runner.covered:
+            raise RuntimeError(f"Missing upstream loop coverage: {missing}")
+    return 0
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        sys.path.insert(0, str(upstream_tests(directory)))
+        sys.exit(main(Path(directory) / "baseline.json"))

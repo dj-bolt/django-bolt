@@ -20,12 +20,13 @@ import time
 from asyncio.events import _get_running_loop, _set_running_loop
 from asyncio.tasks import _swap_current_task
 from collections.abc import Callable, Coroutine
+from contextlib import ExitStack
 from functools import partial
 
 from asgiref.sync import AsyncToSync, SyncToAsync, ThreadSensitiveContext, sync_to_async
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
-from django.db import connections
+from django.db import NotSupportedError, connections
 from django.db.backends.signals import connection_created
 from django.urls import get_script_prefix, set_script_prefix
 
@@ -348,8 +349,28 @@ def _drop_broken_connections_after_error() -> None:
         logger.exception("Could not close the unusable database connections of a thread after a call failed")
 
 
+# Set only by async_orm.atomic(). The lease belongs to the opening task.
+_atomic = contextvars.ContextVar("django_bolt_atomic", default=None)
+
+
+def _reject_thread_query(*args: object) -> None:
+    raise NotSupportedError("A thread cannot run SQL on the connection leased by async_orm.atomic().")
+
+
+def _without_thread_sql[T](fn: Callable[..., T], *args: object, **kwargs: object) -> T:
+    # Unpatched operations such as a related manager's aadd() use asgiref.
+    # Protect the synchronous worker's wrappers for this call only. Ordinary
+    # synchronous work can still run without opening a database connection.
+    with ExitStack() as stack:
+        for alias in connections:
+            stack.enter_context(connections[alias].execute_wrapper(_reject_thread_query))
+        return fn(*args, **kwargs)
+
+
 def _call_guarded[T](fn: Callable[..., T], *args: object, **kwargs: object) -> T:
     """Call ``fn`` on the pool thread and drop dead connections when it raises."""
+    if _atomic.get() is not None:
+        return _without_thread_sql(fn, *args, **kwargs)
     if (_generation_epoch and _thread_state.epoch != _generation_epoch) or _check_before_call:
         _check_before_pool_call()
     if _pooled_aliases:
