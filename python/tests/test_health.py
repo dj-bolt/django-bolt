@@ -20,6 +20,8 @@ from django_bolt.health import (
     ready_handler,
     register_health_checks,
 )
+from django_bolt.openapi import OpenAPIConfig
+from django_bolt.openapi.schema_generator import SchemaGenerator
 from django_bolt.testing import TestClient
 from tests.thread_pools import shutdown_closing_connections
 
@@ -422,6 +424,45 @@ class TestHealthCheckScenarios:
 
         # Two 0.1s checks running concurrently should complete in ~0.1s
         assert elapsed < 0.15
+
+
+def _health_openapi():
+    api = BoltAPI(openapi_config=OpenAPIConfig(title="Health", version="1"))
+    register_health_checks(api)
+    return SchemaGenerator(api, api._openapi_config).generate().to_schema()
+
+
+def _resolve_schema(spec, schema):
+    while "$ref" in schema:
+        name = schema["$ref"].rsplit("/", 1)[1]
+        schema = spec["components"]["schemas"][name]
+    return schema
+
+
+class TestHealthOpenAPI:
+    """Test the OpenAPI schemas of the health endpoints."""
+
+    def test_health_response_schema_is_typed(self):
+        spec = _health_openapi()
+        response = spec["paths"]["/health"]["get"]["responses"]["200"]
+        schema = _resolve_schema(spec, response["content"]["application/json"]["schema"])
+
+        assert set(schema["properties"]) == {"status"}
+        assert schema["properties"]["status"]["enum"] == ["ok"]
+
+    def test_ready_response_schema_is_typed(self):
+        spec = _health_openapi()
+        response = spec["paths"]["/ready"]["get"]["responses"]["200"]
+        schema = _resolve_schema(spec, response["content"]["application/json"]["schema"])
+
+        assert set(schema["properties"]) == {"status", "checks"}
+        assert schema["properties"]["status"]["enum"] == ["healthy", "unhealthy"]
+
+        checks = _resolve_schema(spec, schema["properties"]["checks"])
+        check = _resolve_schema(spec, checks["additionalProperties"])
+        assert set(check["properties"]) == {"healthy", "message"}
+        assert check["properties"]["healthy"]["type"] == "boolean"
+        assert check["properties"]["message"]["type"] == "string"
 
 
 if __name__ == "__main__":
