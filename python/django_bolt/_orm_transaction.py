@@ -19,6 +19,7 @@ from django.db.transaction import TransactionManagementError
 
 from . import _orm_writes, async_orm
 from ._orm_construction import filter_for_read
+from ._orm_queryset import standard_queryset
 from .concurrency import _atomic, run_in_orm_executor
 
 # Route robust hook errors through the same channel as Django transaction hooks.
@@ -193,7 +194,7 @@ class Transaction:
     def _check_queryset(self, queryset: QuerySet) -> None:
         self._check()
         if (
-            type(queryset) is not QuerySet
+            not standard_queryset(queryset)
             or type(queryset.query) is not Query
             or queryset.query.combinator
             or queryset._prefetch_related_lookups

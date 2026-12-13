@@ -12,6 +12,7 @@ from django.db.models.sql import Query, UpdateQuery
 
 from . import _orm_bulk_update, _orm_delete, _orm_save, _orm_transaction, _orm_upsert, async_orm
 from ._orm_bulk_create import abulk_create as abulk_create
+from ._orm_queryset import standard_queryset
 
 SETTING = "BOLT_ASYNC_ORM_WRITES_ON_LOOP"
 _update = QuerySet.update
@@ -71,9 +72,8 @@ def _update_sql(queryset: QuerySet, alias: str, kwargs: dict[str, Any]) -> tuple
 def _can_update(queryset: QuerySet) -> bool:
     """Check the guards shared by autocommit and explicit transactional updates."""
     return (
-        type(queryset) is QuerySet
+        standard_queryset(queryset)
         and QuerySet.update is _update
-        and "update" not in vars(queryset)
         and type(queryset.query) is Query
         and not queryset.query.combinator
         and not queryset.query.is_sliced

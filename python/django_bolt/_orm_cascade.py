@@ -6,7 +6,7 @@ from collections import Counter
 
 from django.core.exceptions import SynchronousOnlyOperation
 from django.db import NotSupportedError
-from django.db.models import CASCADE, DO_NOTHING, ForeignKey, Manager, Model, OneToOneField, QuerySet
+from django.db.models import CASCADE, DO_NOTHING, ForeignKey, Model, OneToOneField, QuerySet
 from django.db.models.deletion import Collector, get_candidate_relations_to_delete
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_delete, post_init, pre_delete, pre_init
@@ -14,6 +14,7 @@ from django.db.models.sql import DeleteQuery
 from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
 
 from . import _orm_transaction
+from ._orm_queryset import standard_manager
 
 
 def supported(qs: QuerySet, collector: Collector) -> bool:
@@ -56,8 +57,7 @@ def supported(qs: QuerySet, collector: Collector) -> bool:
             field.remote_field.on_delete is not CASCADE
             or type(field) not in (ForeignKey, OneToOneField)
             or field.target_field is not opts.pk
-            or type(child._base_manager) is not Manager
-            or child._base_manager._queryset_class is not QuerySet
+            or not standard_manager(child._base_manager)
             or not collector.can_fast_delete(child, from_field=field)
         ):
             return False

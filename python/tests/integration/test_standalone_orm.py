@@ -1,0 +1,209 @@
+"""Verify app registration in fresh Django processes without a Bolt server."""
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+import django
+import httpx
+import pytest
+from asgiref.sync import ThreadSensitiveContext, async_to_sync, sync_to_async
+from django.conf import settings
+from django.core.asgi import get_asgi_application
+from django.db import NotSupportedError, connection, models, transaction
+from django.http import JsonResponse
+from django.urls import path
+
+
+def run_django(database, **flags):
+    import django_bolt  # noqa: PLC0415
+
+    # Use the same build as pytest, including when pytest adds the source
+    # directory to sys.path or preloads a free-threaded wheel.
+    env = os.environ.copy()
+    root = str(Path(django_bolt.__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (root, env.get("PYTHONPATH"))))
+    env.pop("DJANGO_SETTINGS_MODULE", None)
+    env.pop("DJANGO_ALLOW_ASYNC_UNSAFE", None)
+    result = subprocess.run(
+        [sys.executable, __file__],
+        env=env,
+        input=json.dumps([database, flags]),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Event loop is closed" not in result.stderr, result.stderr
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("mode", ["reads", "writes", "disabled"])
+def test_register_orm_app_on_postgresql(postgres_database, mode):
+    params = postgres_database.copy()
+    database = {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": params.pop("dbname"),
+        "USER": params.pop("user", ""),
+        "PASSWORD": params.pop("password", ""),
+        "HOST": params.pop("host", ""),
+        "PORT": params.pop("port", ""),
+        "OPTIONS": params,
+    }
+    flags = {
+        "reads": {},
+        "writes": {"BOLT_ASYNC_ORM_WRITES_ON_LOOP": True},
+        "disabled": {"BOLT_ASYNC_ORM_ON_LOOP": False},
+    }
+    run_django(database, **flags[mode])
+
+
+def test_register_orm_app_on_sqlite(tmp_path):
+    # SQLite must continue to work through Django, including across threads.
+    run_django({"ENGINE": "django.db.backends.sqlite3", "NAME": str(tmp_path / "test.sqlite3")})
+
+
+if __name__ == "__main__":
+    db, options = json.load(sys.stdin)
+    settings.configure(
+        SECRET_KEY="standalone",
+        ALLOWED_HOSTS=["testserver"],
+        DATABASES={"default": db},
+        INSTALLED_APPS=["django_bolt.orm"],
+        ROOT_URLCONF=__name__,
+        **options,
+    )
+    django.setup()
+
+    from django_bolt import async_orm
+
+    class Products(models.QuerySet):
+        def stocked(self):
+            return self.filter(quantity__gt=0)
+
+    class Product(models.Model):
+        quantity = models.IntegerField()
+        objects = Products.as_manager()
+
+        class Meta:
+            app_label = "shop"
+
+    with connection.schema_editor() as editor:
+        editor.create_model(Product)
+    product = Product.objects.create(quantity=1)
+
+    reads = connection.vendor == "postgresql" and options.get("BOLT_ASYNC_ORM_ON_LOOP", True)
+    writes = options.get("BOLT_ASYNC_ORM_WRITES_ON_LOOP", False)
+    calls = []
+    execute = async_orm._Statement.execute
+
+    def trace(statement, sql, params=None):
+        calls.append((asyncio.get_running_loop(), statement.link, sql.split()[0]))
+        return execute(statement, sql, params)
+
+    async def exercise():
+        qs = Product.objects.stocked()
+        start = len(calls)
+        assert (await qs.aget(pk=product.pk)).quantity == 1
+        assert [verb for _, _, verb in calls[start:]] == (["SELECT"] if reads else [])
+        if writes:
+            async with async_orm.atomic():
+                assert await qs.aupdate(quantity=2) == 1
+                assert (await qs.aget()).quantity == 2
+                with pytest.raises(NotSupportedError):
+                    await sync_to_async(qs.count)()
+                assert await qs.aupdate(quantity=1) == 1
+            operations = calls[start + 1 :]
+            assert [verb for _, _, verb in operations] == ["BEGIN", "UPDATE", "SELECT", "UPDATE", "COMMIT"]
+            assert len({link for _, link, _ in operations}) == 1
+        else:
+            # Registering the app alone must never opt writes into the loop.
+            before = len(calls)
+            assert await qs.aupdate(quantity=1) == 1
+            assert len(calls) == before
+        assert all(loop is asyncio.get_running_loop() for loop, _, _ in calls[start:])
+
+    async def view(request):
+        await exercise()
+        return JsonResponse({"ok": True})
+
+    urlpatterns = [path("", view)]
+
+    async def request_asgi():
+        transport = httpx.ASGITransport(app=get_asgi_application())
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.get("/")
+            assert response.status_code == 200, response.text
+            assert response.json() == {"ok": True}
+
+    async def sensitive():
+        async with ThreadSensitiveContext():
+            assert await Product.objects.stocked().acount() == 1
+
+    async def outer_context():
+        # ASGIHandler enters ThreadSensitiveContext re-entrantly. Permission
+        # to use the loop must expire when the nested request ends.
+        async with ThreadSensitiveContext():
+            await request_asgi()
+            before = len(calls)
+            assert await Product.objects.stocked().acount() == 1
+            assert len(calls) == before
+
+    async def close_early():
+        stream = Product.objects.stocked().aiterator(chunk_size=1)
+        try:
+            assert (await anext(stream)).pk == product.pk
+        finally:
+            await stream.aclose()
+
+    async def concurrent_read():
+        loop = asyncio.get_running_loop()
+        await asyncio.to_thread(barrier.wait)
+        assert await Product.objects.stocked().acount() == 1
+        await asyncio.to_thread(barrier.wait)
+        async_orm.close_loop_connections()
+        assert await Product.objects.stocked().acount() == 1
+        return loop
+
+    def run_loop():
+        return asyncio.run(concurrent_read(), debug=True)
+
+    with patch.object(async_orm._Statement, "execute", trace):
+        # Neither an explicit thread-sensitive scope nor a caller's existing
+        # synchronous transaction can move onto an independent connection.
+        asyncio.run(sensitive())
+        with transaction.atomic():
+            Product.objects.create(quantity=3)
+            assert async_to_sync(Product.objects.stocked().acount)() == 2
+            transaction.set_rollback(True)
+        assert not calls
+
+        if reads:
+            # Two simultaneously live loops must not share sockets. Closing
+            # a loop's own pool should allow a fresh connection immediately.
+            barrier = threading.Barrier(2, timeout=5)
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                futures = [workers.submit(run_loop) for _ in range(2)]
+                loops = {future.result() for future in futures}
+            assert len(loops) == 2
+            for owner in loops:
+                assert len([link for loop, link, _ in calls if loop is owner]) == 2
+            assert len({link.pool for _, link, _ in calls}) == 4
+            assert all(link.closed for _, link, _ in calls)
+
+            before = len(calls)
+            asyncio.run(close_early(), debug=True)
+            assert [verb for _, _, verb in calls[before:]] == ["DECLARE", "FETCH", "CLOSE"]
+            assert all(link.closed for _, link, _ in calls)
+
+        for operation in (exercise, request_asgi, outer_context):
+            asyncio.run(operation(), debug=True)
+            assert all(link.closed for _, link, _ in calls)
+    connection.close()

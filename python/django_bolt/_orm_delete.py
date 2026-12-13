@@ -9,6 +9,7 @@ from django.db.models.deletion import Collector
 from django.db.models.sql import DeleteQuery, Query
 
 from . import _orm_cascade, _orm_transaction, _orm_writes
+from ._orm_queryset import standard_queryset
 
 _qs_delete = QuerySet.delete
 _qs_adelete = QuerySet.adelete
@@ -68,11 +69,9 @@ async def _delete(qs: QuerySet, origin: QuerySet | Model) -> tuple[int, dict[str
 
 async def adelete(self: QuerySet) -> tuple[int, dict[str, int]]:
     if (
-        type(self) is QuerySet
+        standard_queryset(self)
         and QuerySet.delete is _qs_delete
         and QuerySet._raw_delete is _raw_delete
-        and "delete" not in vars(self)
-        and "_raw_delete" not in vars(self)
         and type(self.query) is Query
         and not self.query.combinator
         and not self.query.is_sliced

@@ -10,7 +10,7 @@ from uuid import uuid4
 from asgiref.sync import sync_to_async
 from django.core.exceptions import SynchronousOnlyOperation
 from django.db import DatabaseError, connections, router
-from django.db.models import ForeignKey, Manager, Model, OneToOneField, QuerySet
+from django.db.models import ForeignKey, Model, OneToOneField, QuerySet
 from django.db.models.base import ModelBase
 from django.db.models.signals import post_init, post_save, pre_init, pre_save
 from django.db.models.sql import InsertQuery, UpdateQuery
@@ -18,6 +18,7 @@ from django.utils.timezone import now
 
 from . import _orm_transaction, _orm_writes, async_orm
 from ._orm_construction import filter_for_read
+from ._orm_queryset import standard_manager, standard_queryset
 
 _asave = Model.asave
 _acreate = QuerySet.acreate
@@ -38,27 +39,6 @@ _SAVE_HOOKS = {
     )
     if hasattr(Model, name)
 }
-_QUERYSET_API = frozenset(dir(QuerySet)) - {
-    "__module__",
-    "__doc__",
-    "__annotations__",
-    "__firstlineno__",
-    "__static_attributes__",
-}
-
-
-def _helper_queryset(qs: QuerySet) -> bool:
-    """Allow added public helpers, never replacements for Django's query behavior."""
-    if type(qs) is not QuerySet:
-        for base in type(qs).__mro__:
-            if base is QuerySet:
-                break
-            if type(base) is not type or any(
-                name == "model" or name in _QUERYSET_API or (name.startswith("_") and not name.startswith("__"))
-                for name in vars(base)
-            ):
-                return False
-    return _QUERYSET_API.isdisjoint(vars(qs))
 
 
 def _safe_default(value: Any) -> bool:
@@ -129,8 +109,7 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None) -> bool:
         and not opts.parents
         and not opts.select_on_save
         and not opts.private_fields
-        and type(model._base_manager) is Manager
-        and model._base_manager._queryset_class is QuerySet
+        and standard_manager(model._base_manager)
         and model.__getattribute__ is object.__getattribute__
         and model.__setattr__ is object.__setattr__
         and all(getattr(model, name) is original for name, original in _SAVE_HOOKS.items())
@@ -249,7 +228,7 @@ asave.alters_data = True
 
 
 async def acreate(self: QuerySet, **kwargs: Any) -> Model:
-    if async_orm._loop_for_reads() is None or not _helper_queryset(self) or QuerySet.create is not _create:
+    if async_orm._loop_for_reads() is None or not standard_queryset(self) or QuerySet.create is not _create:
         _orm_transaction.allow_fallback()
         return await _acreate(self, **kwargs)
     model = self.model

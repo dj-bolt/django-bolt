@@ -1,4 +1,4 @@
-"""Measure warm ORM calls inside one Bolt worker.
+"""Measure warm ORM calls inside one Bolt worker or a regular Django app.
 
 Set DJANGO_BOLT_TEST_POSTGRES_DSN to a test server with CREATEDB access, then
 run "uv run --no-sync python python/benchmark/async_orm.py" with a built wheel.
@@ -20,10 +20,13 @@ mix in eight hot lengths. Each query checks its expected result.
 Add --full-compiler to --churn to measure the same loop queries with Django
 compiling every SELECT from scratch.
 Add --django to compare with Django's normal async ORM on the same worker.
+Use --standalone to exercise app registration with asyncio.run(), without a
+Bolt server. Use --standalone --django to disable loop queries on that loop.
 """
 
 import argparse
 import asyncio
+import json
 import math
 import os
 import secrets
@@ -450,8 +453,7 @@ def measure(args):
     concurrency, iterations = args.concurrency, args.iterations
     from django.contrib.auth.models import Group  # noqa: PLC0415 - Django needs configured settings
 
-    from django_bolt import BoltAPI, async_orm  # noqa: PLC0415
-    from django_bolt.testing import TestClient  # noqa: PLC0415
+    from django_bolt import async_orm  # noqa: PLC0415
 
     seed_count = concurrency * 9 if args.mutations else ROWS
     if args.extended:
@@ -463,9 +465,7 @@ def measure(args):
         lifecycle = lifecycle_checks(iterations, concurrency, not args.django)
     if args.extended:
         extended = extended_checks(iterations, concurrency, not args.django, args.stream_chunk)
-    api = BoltAPI()
 
-    @api.get("/bench")
     async def bench() -> dict:
         if async_orm.enabled != settings.BOLT_ASYNC_ORM_ON_LOOP:
             raise RuntimeError("This worker does not support the requested async ORM mode.")
@@ -545,6 +545,15 @@ def measure(args):
             await sync_to_async(connections.close_all)()
         return {name: round(statistics.median(times), 1) for name, times in samples.items()}
 
+    if args.standalone:
+        print(json.dumps(asyncio.run(bench())))
+        return
+
+    from django_bolt import BoltAPI  # noqa: PLC0415
+    from django_bolt.testing import TestClient  # noqa: PLC0415
+
+    api = BoltAPI()
+    api.get("/bench")(bench)
     with TestClient(api, share_db_connection=False) as client:
         response = client.get("/bench")
         response.raise_for_status()
@@ -554,6 +563,7 @@ def measure(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--django", action="store_true", help="Disable Bolt's on-loop ORM for comparison")
+    parser.add_argument("--standalone", action="store_true", help="Use django_bolt.orm on a standard asyncio loop")
     workloads = parser.add_mutually_exclusive_group()
     workloads.add_argument("--prefetch", action="store_true", help="Measure relation prefetches")
     workloads.add_argument("--scalars", action="store_true", help="Measure count, existence and membership queries")
@@ -602,9 +612,12 @@ def main():
 
 
 def run(args, params):
+    apps = ["django.contrib.contenttypes", "django.contrib.auth"]
+    if args.standalone:
+        apps.append("django_bolt.orm")
     settings.configure(
         SECRET_KEY="benchmark",
-        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"],
+        INSTALLED_APPS=apps,
         ROOT_URLCONF=__name__,
         BOLT_ASYNC_ORM_ON_LOOP=not args.django,
         BOLT_ASYNC_ORM_WRITES_ON_LOOP=(args.writes or args.mutations or args.lifecycle or args.extended)

@@ -904,6 +904,10 @@ def _orm_handoff() -> tuple[concurrent.futures.ThreadPoolExecutor, Callable[...,
     return _pool_for(_slot_is_held() or SyncToAsync.deadlock_context.get(False))
 
 
+_standalone_orm = False
+_asgiref_executor = SyncToAsync.single_thread_executor
+
+
 class _ThreadSensitiveExecutor:
     """The asgiref executor for thread-sensitive calls of a request with no thread-sensitive context.
 
@@ -924,6 +928,14 @@ class _ThreadSensitiveExecutor:
     __slots__ = ()
 
     def submit(self, fn: Callable[..., object], *args: object) -> concurrent.futures.Future:
+        if _standalone_orm:
+            from ._worker_loop import WorkerLoop  # noqa: PLC0415
+
+            if type(_get_running_loop()) is not WorkerLoop:
+                # Ordinary Django code relies on asgiref's thread affinity.
+                if _atomic.get() is None:
+                    return _asgiref_executor.submit(fn, *args)
+                return _asgiref_executor.submit(_without_thread_sql, fn, *args)
         # asgiref sets ``deadlock_context`` before each call that reaches this
         # executor, so only the slot markers of this module decide here.
         executor, call = _pool_for(_slot_is_held())

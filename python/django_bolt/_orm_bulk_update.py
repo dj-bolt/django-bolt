@@ -24,6 +24,7 @@ from django.db.models.lookups import In, IntegerFieldExact
 from django.db.models.sql import UpdateQuery
 
 from . import _orm_transaction, _orm_writes
+from ._orm_queryset import standard_queryset
 
 _bulk_update = QuerySet.bulk_update
 _abulk_update = QuerySet.abulk_update
@@ -121,9 +122,6 @@ def _prepare_items(qs: QuerySet, objs: Any, fields: Any, batch_size: int | None)
         or QuerySet.bulk_update is not _bulk_update
         or QuerySet.filter is not _filter
         or QuerySet.using is not _using
-        or "bulk_update" in vars(qs)
-        or "using" in vars(qs)
-        or "filter" in vars(qs)
         or qs.query.annotations
         or not getattr(qs, "_cloning_enabled", True)
         or type(fields) not in (tuple, list)
@@ -132,7 +130,7 @@ def _prepare_items(qs: QuerySet, objs: Any, fields: Any, batch_size: int | None)
     ):
         return None
     if (
-        type(objs) is QuerySet
+        standard_queryset(objs)
         and QuerySet.__iter__ is _iter
         and (not objs._prefetch_related_lookups or objs._prefetch_done)
     ):

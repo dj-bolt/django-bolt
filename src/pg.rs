@@ -24,6 +24,7 @@
 //! takes the GIL. Thus a thread that holds the GIL must not wait for the
 //! lock: `cancel` and `close` release the GIL first.
 
+use once_cell::race::OnceBox;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -35,6 +36,52 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
+use tokio::runtime::{Builder, Handle, Runtime};
+
+/// Plain asyncio has no Tokio reactor to drive libpq. Share a single I/O
+/// thread across those event loops, created only on the first connection.
+struct Reactor {
+    pid: u32,
+    runtime: Runtime,
+    after_fork: OnceBox<Reactor>,
+}
+
+impl Reactor {
+    fn for_process(mut slot: &OnceBox<Self>, pid: u32) -> std::io::Result<Handle> {
+        loop {
+            // A mutex or a blocking once-cell could be held by a vanished
+            // thread after fork. Publish only fully constructed reactors.
+            let reactor = slot.get_or_try_init(|| -> std::io::Result<_> {
+                let runtime = Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_name("bolt-orm-io")
+                    .enable_io()
+                    .build()?;
+                Ok(Box::new(Self {
+                    pid,
+                    runtime,
+                    after_fork: OnceBox::new(),
+                }))
+            })?;
+            if reactor.pid == pid {
+                return Ok(reactor.runtime.handle().clone());
+            }
+            // Never use or drop an inherited runtime. Its threads exist
+            // only in the parent, and its internal locks may be held.
+            slot = &reactor.after_fork;
+        }
+    }
+}
+
+fn connection_runtime(standalone: bool) -> PyResult<Handle> {
+    if standalone {
+        static REACTOR: OnceBox<Reactor> = OnceBox::new();
+        return Ok(Reactor::for_process(&REACTOR, std::process::id())?);
+    }
+    Handle::try_current().map_err(|_| {
+        PyRuntimeError::new_err("a connection needs the Tokio runtime of an event loop")
+    })
+}
 
 type Conn = *mut c_void;
 type Res = *mut c_void;
@@ -178,8 +225,8 @@ struct Shared {
     link: Mutex<Link>,
     /// The time at which the first statement in flight became the first, or 0 with no statement in flight.
     head_since: AtomicU64,
-    runtime: tokio::runtime::Handle,
-    /// `call_soon` of the event loop. Each thread can call it.
+    runtime: Handle,
+    /// WorkerLoop.call_soon or asyncio's call_soon_threadsafe.
     call_soon: Py<PyAny>,
     /// `deliver(token, result)`, which runs on the event loop.
     deliver: Py<PyAny>,
@@ -343,7 +390,8 @@ fn deliver(shared: &Shared, done: &mut Vec<Ended>) {
     if done.is_empty() {
         return;
     }
-    Python::attach(|py| {
+    // A standalone reactor can finish a statement during Python shutdown.
+    Python::try_attach(|py| {
         for (token, outcome, service) in done.drain(..) {
             let message = |kind: i32, message: &str| {
                 message
@@ -765,8 +813,11 @@ impl LibpqConnection {
     /// open. A result goes to the event loop as
     /// `call_soon(deliver, token, result, seconds)`.
     ///
-    /// Call this function on a thread of the Tokio runtime of the event loop.
+    /// A standalone Python event loop passes its thread-safe scheduler and
+    /// requests the process reactor. Bolt workers use their current runtime.
     #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (addresses, connection, socket, owner, call_soon, deliver, native_oids, standalone=false))]
     fn new(
         addresses: &Bound<'_, PyDict>,
         connection: usize,
@@ -775,6 +826,7 @@ impl LibpqConnection {
         call_soon: Py<PyAny>,
         deliver: Py<PyAny>,
         native_oids: Vec<u32>,
+        standalone: bool,
     ) -> PyResult<Self> {
         if connection == 0 {
             return Err(PyValueError::new_err("the connection has no address"));
@@ -787,9 +839,7 @@ impl LibpqConnection {
                 "the libpq functions are not those of the connection",
             ));
         }
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
-            PyRuntimeError::new_err("a connection needs the Tokio runtime of an event loop")
-        })?;
+        let runtime = connection_runtime(standalone)?;
         // SAFETY: libpq keeps the socket open while the connection is open.
         let duplicate = unsafe { BorrowedFd::borrow_raw(socket) }
             .try_clone_to_owned()
@@ -995,7 +1045,7 @@ impl LibpqConnection {
                         .to_owned()
                 })
             };
-            Python::attach(move |py| {
+            Python::try_attach(move |py| {
                 let delivered = error
                     .into_pyobject(py)
                     .map_err(PyErr::from)
@@ -1025,5 +1075,45 @@ impl LibpqConnection {
         if let Some(task) = task {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_reactor_is_shared_only_within_one_process() {
+        let slot = OnceBox::new();
+        let first = Reactor::for_process(&slot, 1).unwrap();
+        let second = std::thread::scope(|scope| {
+            scope
+                .spawn(|| Reactor::for_process(&slot, 1).unwrap())
+                .join()
+                .unwrap()
+        });
+        assert_eq!(first.id(), second.id());
+
+        // Simulate a PID change without forking a multithreaded test runner.
+        let child = Reactor::for_process(&slot, 2).unwrap();
+        assert_ne!(first.id(), child.id());
+        assert_eq!(child.id(), Reactor::for_process(&slot, 2).unwrap().id());
+        let (send, recv) = std::sync::mpsc::channel();
+        child.spawn(async move { send.send(42).unwrap() });
+        assert_eq!(
+            recv.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            42
+        );
+    }
+
+    #[test]
+    fn worker_uses_its_existing_runtime() {
+        let worker = Builder::new_current_thread().build().unwrap();
+        let _guard = worker.enter();
+        assert_eq!(
+            connection_runtime(false).unwrap().id(),
+            worker.handle().id()
+        );
     }
 }

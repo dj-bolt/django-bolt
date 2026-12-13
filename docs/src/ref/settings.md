@@ -321,9 +321,9 @@ It applies to each API with no `logging_config`. It is the `min_duration_ms` of 
 
 ### BOLT_ASYNC_ORM_ON_LOOP
 
-Default: `False`. Type: `bool`.
+This boolean defaults to `False` unless you register [the standalone Django ORM app](../topics/async-orm.md#use-the-orm-in-a-standard-django-project). Adding `"django_bolt.orm"` to `INSTALLED_APPS` enables reads on ordinary asyncio loops and in Django ASGI views. An explicit `False` overrides registration.
 
-On PostgreSQL with psycopg 3, Bolt can run these reads on the worker's event loop.
+On PostgreSQL with psycopg 3, Bolt can run these reads on the event loop.
 
 - A QuerySet returned by a handler, `async for` and `aiterator()`
 - `aget()`, `afirst()`, `alast()`, `aearliest()` and `alatest()`

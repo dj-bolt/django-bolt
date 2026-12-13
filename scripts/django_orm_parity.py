@@ -2,11 +2,14 @@
 
 Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
     uv run --no-sync python scripts/django_orm_parity.py
+    uv run --no-sync python scripts/django_orm_parity.py --standalone --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --extended --server-binding
     uv run --no-sync python scripts/django_orm_parity.py --extra --server-binding --writes
 
 The --extra selection is independent of the focused and --extended suites.
 Use --writes to exercise the on-loop transaction callbacks.
+Use --standalone to register django_bolt.orm and run the same operations
+on standard asyncio loops without starting a Bolt API or worker.
 
 The database user needs CREATEDB. Django creates and drops a randomly named
 test database for each run. The tests come from the locked Django sdist.
@@ -28,7 +31,7 @@ import tomllib
 import urllib.request
 import warnings
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -200,6 +203,7 @@ SUITES.append("prefetch_related.tests.MultiTableInheritanceTest.test_child_link_
 EXTENDED = "--extended" in sys.argv
 EXTRA = "--extra" in sys.argv
 WRITES = "--writes" in sys.argv
+STANDALONE = "--standalone" in sys.argv
 if EXTENDED:
     modules = [
         "queries",
@@ -426,14 +430,41 @@ async def run_operation(operation):
         await sync_to_async(connections.close_all)()
 
 
-def sync_operations(case, method, api):
+@contextmanager
+def operation_runner(case, operation):
+    """Run every dispatch in this test on the same loop, then release its pools."""
+    if STANDALONE:
+        with asyncio.Runner() as runner:
+            yield lambda: runner.run(operation())
+        return
+
+    from django_bolt import BoltAPI  # noqa: PLC0415
+    from django_bolt.testing import TestClient  # noqa: PLC0415
+
+    api = BoltAPI()
+
+    @api.get("/parity")
+    async def parity() -> dict:
+        await operation()
+        return {"completed": True}
+
+    with TestClient(api, share_db_connection=False) as client:
+
+        def submit():
+            response = client.get("/parity")
+            case.assertEqual(response.status_code, 200, response.text)
+            case.assertEqual(response.json(), {"completed": True})
+
+        yield submit
+
+
+def sync_operations(case, method):
     """Dispatch one ORM call at a time from an upstream synchronous test.
 
     Only the test body uses the bridge. Restore the original methods while
-    the client runs so that Bolt sees an ordinary, unmodified QuerySet.
+    the operation runs so that Bolt sees an ordinary, unmodified QuerySet.
     """
     from django_bolt import async_orm  # noqa: PLC0415
-    from django_bolt.testing import TestClient  # noqa: PLC0415
 
     originals = {name: getattr(QuerySet, name) for name in ("_fetch_all", "aggregate", "count", "exists", "in_bulk")}
     bridge_writes = case.id().startswith(("bulk_create.", "queries.test_bulk_update.", "update."))
@@ -457,8 +488,7 @@ def sync_operations(case, method, api):
     error = None
     overrides = {}
 
-    @api.get("/read")
-    async def read() -> dict:
+    async def read():
         nonlocal result, error
         error = None
         try:
@@ -470,7 +500,6 @@ def sync_operations(case, method, api):
                 result = await run_operation(operation)
         except Exception as exc:
             error = exc
-        return {}
 
     # CaptureQueriesContext observes the test thread's log. Capture actual
     # loop executions and let Django format their values on that thread.
@@ -513,7 +542,7 @@ def sync_operations(case, method, api):
             if capture_queries:
                 statements.clear()
                 with patch.object(async_orm._Statement, "execute", trace):
-                    response = client.get("/read")
+                    submit()
                 for statement, sql, params in statements:
                     db = connections[statement.link.pool.alias]
                     if db.force_debug_cursor:
@@ -521,8 +550,7 @@ def sync_operations(case, method, api):
                         db.queries_log.append({"sql": rendered})
                 statements.clear()
             else:
-                response = client.get("/read")
-            case.assertEqual(response.status_code, 200, response.text)
+                submit()
         if error is not None:
             raise error
         return result
@@ -565,7 +593,7 @@ def sync_operations(case, method, api):
     methods = {name: bridge(name) for name in originals}
     methods["_fetch_all"] = fetch
     with (
-        TestClient(api, share_db_connection=False) as client,
+        operation_runner(case, read) as submit,
         queryset_methods(methods),
         ExitStack() as stack,
     ):
@@ -631,12 +659,10 @@ async def transaction_operations(method):
 
 
 def bolt_test(case, method, covered, written):
-    from django_bolt import BoltAPI, async_orm  # noqa: PLC0415 - keep baseline free of Bolt imports
-    from django_bolt.testing import TestClient  # noqa: PLC0415
+    from django_bolt import async_orm  # noqa: PLC0415 - keep baseline free of Bolt imports
 
     @wraps(method)
     def run():
-        api = BoltAPI()
         reads = 0
         fetchall = async_orm._Statement.fetchall
 
@@ -661,22 +687,18 @@ def bolt_test(case, method, covered, written):
                     reads -= 1  # RETURNING also calls fetchall().
             return result
 
-        @api.get("/parity")
-        async def parity() -> dict:
+        async def parity():
             await run_operation(transaction_operations(method) if case.id() in ATOMIC_TESTS else method())
-            return {"completed": True}
 
         with (
             patch.object(async_orm._Statement, "fetchall", record),
             patch.object(async_orm._Pool, "_execute_on", record_sql),
         ):
             if inspect.iscoroutinefunction(method) or case.id() in ATOMIC_TESTS:
-                with TestClient(api, share_db_connection=False) as client:
-                    response = client.get("/parity")
-                    case.assertEqual(response.status_code, 200, response.text)
-                    case.assertEqual(response.json(), {"completed": True})
+                with operation_runner(case, parity) as submit:
+                    submit()
             else:
-                sync_operations(case, method, api)
+                sync_operations(case, method)
         if case.id() in SYNC_TESTS:
             case.assertGreater(reads, 0, "no loop read in upstream test")
         if case.id() in NO_SQL_TESTS:
@@ -791,12 +813,13 @@ def baseline(report):
     report.write_text(json.dumps(runner.outcomes))
 
 
-def configure():
+def configure(*, standalone=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--server-binding", action="store_true", help="Use PostgreSQL parameter binding and preparation"
     )
     parser.add_argument("--writes", action="store_true", help="Also verify opt-in on-loop ORM writes")
+    parser.add_argument("--standalone", action="store_true", help="Run django_bolt.orm on standard asyncio loops")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--extended", action="store_true", help="Run complete upstream ORM test modules")
     selection.add_argument(
@@ -824,6 +847,11 @@ def configure():
             }
         },
     )
+    if standalone:
+        # Register the app only in the candidate process. Let AppConfig.ready()
+        # activate reads, just as it would in an ordinary Django deployment.
+        settings.INSTALLED_APPS.append("django_bolt.orm")
+        settings.BOLT_ASYNC_ORM_WRITES_ON_LOOP = WRITES
     if EXTRA:
         # The upstream db_functions migration installs pgcrypto for its
         # SHA text tests. These independent suites only need the models.
@@ -851,9 +879,13 @@ def main(report):
     process.join()
     if process.exitcode:
         return 1
-    configure()
-    print("Bolt on-loop ORM", flush=True)
-    with override_settings(BOLT_ASYNC_ORM_ON_LOOP=True, BOLT_ASYNC_ORM_WRITES_ON_LOOP=WRITES):
+    configure(standalone=STANDALONE)
+    print("Bolt on-loop ORM" + (" (standalone asyncio)" if STANDALONE else ""), flush=True)
+    with (
+        nullcontext()
+        if STANDALONE
+        else override_settings(BOLT_ASYNC_ORM_ON_LOOP=True, BOLT_ASYNC_ORM_WRITES_ON_LOOP=WRITES)
+    ):
         runner = BoltRunner(interactive=False, verbosity=1)
         if runner.run_tests(SUITES):
             return 1

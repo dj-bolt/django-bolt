@@ -72,11 +72,13 @@ from django.db.utils import (
     ProgrammingError,
 )
 
-from . import _core, _orm_transaction, _orm_writes
+from . import _core, _orm_runtime, _orm_transaction, _orm_writes
 from ._orm_compiler import SelectCache
 from ._orm_construction import filter_for_read, one_row
 from ._orm_prefetch import prefetch
+from ._orm_queryset import standard_queryset
 from ._orm_rows import model_rows
+from ._orm_runtime import close_loop_connections as close_loop_connections
 from ._orm_transaction import atomic as atomic
 from ._orm_transaction import on_commit as on_commit
 from ._orm_transaction import transaction as transaction
@@ -471,7 +473,7 @@ class _Connection:
         "transformer",
     )
 
-    def __init__(self, pool: _Pool, cursor: Any, loop: WorkerLoop) -> None:
+    def __init__(self, pool: _Pool, cursor: Any, loop: asyncio.AbstractEventLoop) -> None:
         connection = cursor.connection
         pgconn = connection.pgconn
         database = pool.database
@@ -512,9 +514,10 @@ class _Connection:
             pgconn.pgconn_ptr,
             pgconn.socket,
             connection,
-            loop.call_soon,
+            loop.call_soon if type(loop) is WorkerLoop else _orm_runtime.scheduler(loop),
             _deliver,
             _native_oids(cursor, self.encoding),
+            type(loop) is not WorkerLoop,
         )
 
     def adapt_many(self, sql: str, params: tuple) -> Any:
@@ -947,9 +950,10 @@ class _Pool:
     async def _open(self, loop: asyncio.AbstractEventLoop) -> _Connection:
         """Open one connection, with a place for the statement of the caller. ``opened`` counts it already."""
         # The connect runs to its end on its thread, also when this read stops.
-        opening = asyncio.ensure_future(
-            run_in_orm_executor(_connect, self.wrapper_class, self.settings_dict, self.alias)
-        )
+        # A regular asyncio loop owns its own executor. A prefork server
+        # must never submit to a Bolt worker pool inherited from its parent.
+        connect = run_in_orm_executor if type(loop) is WorkerLoop else asyncio.to_thread
+        opening = asyncio.ensure_future(connect(_connect, self.wrapper_class, self.settings_dict, self.alias))
         try:
             own, django_cursor = await asyncio.shield(opening)
         except asyncio.CancelledError:
@@ -1479,7 +1483,7 @@ def _django_error(database: Any, error: Exception) -> Exception:
     return error
 
 
-def _new_pool(loop: WorkerLoop, alias: str) -> _Pool | None:
+def _new_pool(loop: asyncio.AbstractEventLoop, alias: str) -> _Pool | None:
     """Make the pool of ``loop`` for ``alias``, or return None for a database whose reads stay on threads."""
     wrapper = connections[alias]
     database = wrapper.Database
@@ -1507,18 +1511,19 @@ def _new_pool(loop: WorkerLoop, alias: str) -> _Pool | None:
         settings_dict = {**settings_dict, "OPTIONS": {key: value for key, value in options.items() if key != "pool"}}
     pool = _Pool(alias, database, addresses, type(wrapper), settings_dict)
     logger.info("The async ORM reads of the database %r run on the event loop.", alias)
-    with _loops_lock:
-        if loop not in _loops:
-            _loops.append(loop)
+    if type(loop) is WorkerLoop:
+        with _loops_lock:
+            if loop not in _loops:
+                _loops.append(loop)
     return pool
 
 
-def _loop_for_reads() -> WorkerLoop | None:
+def _loop_for_reads() -> asyncio.AbstractEventLoop | None:
     """Return the event loop of this thread when a read can run on it, or None.
 
     A read uses a thread in these conditions:
 
-    - The loop is not the loop of a Bolt worker. A pool lives as long as its loop.
+    - The loop is outside a Bolt worker and django_bolt.orm is not installed.
     - The request has Django middleware. Its lane keeps state for the
       request, such as the schema of a tenant.
     - Sync code called the coroutine with ``async_to_sync``. Django's method
@@ -1528,18 +1533,24 @@ def _loop_for_reads() -> WorkerLoop | None:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return None
-    if type(loop) is not WorkerLoop:
+    worker = type(loop) is WorkerLoop
+    if not worker and not _orm_runtime.installed:
         return None
     if in_lane_mode():
         return None
-    if _thread_sensitive_context.get(None) is not None and not (_djdt_enabled and _allow_loop_reads.get()):
-        return None
+    context = _thread_sensitive_context.get(None)
+    if context is not None:
+        if worker:
+            if not (_djdt_enabled and _allow_loop_reads.get()):
+                return None
+        elif not getattr(context, "_bolt_django_request", False):
+            return None
     if getattr(AsyncToSync.executors, "current", None) is not None:
         return None
     return loop
 
 
-def _pool_of(loop: WorkerLoop, alias: str) -> _Pool | None:
+def _pool_of(loop: asyncio.AbstractEventLoop, alias: str) -> _Pool | None:
     """Return the pool of ``loop`` for the database ``alias``, or None when its reads use a thread.
 
     A read uses a thread in these conditions:
@@ -1558,7 +1569,7 @@ def _pool_of(loop: WorkerLoop, alias: str) -> _Pool | None:
         if pool.alias != alias:
             raise TransactionManagementError(f"Expected the atomic transaction database {pool.alias!r}.")
     else:
-        pools = loop._query_pools
+        pools = loop._query_pools if type(loop) is WorkerLoop else _orm_runtime.pools_for(loop)
         pool = pools.get(alias, _MISSING)
         if pool is _MISSING:
             pool = pools[alias] = _new_pool(loop, alias)
@@ -1661,9 +1672,11 @@ async def _transaction_session(using: str) -> Any:
     """
     loop = _loop_for_reads() if enabled else None
     if loop is None or _pool_of(loop, using) is None:
-        raise NotSupportedError("A loop transaction requires an eligible PostgreSQL connection on a Bolt worker.")
+        raise NotSupportedError(
+            "A loop transaction requires an eligible PostgreSQL connection on a Bolt worker or django_bolt.orm."
+        )
     key = ("transaction", using)
-    pools = loop._query_pools
+    pools = loop._query_pools if type(loop) is WorkerLoop else _orm_runtime.pools_for(loop)
     if key not in pools:
         pool = _new_pool(loop, using)
         if pool is None:
@@ -1898,7 +1911,7 @@ async def load(queryset: QuerySet) -> bool:
     # A QuerySet that has its rows has no query to send. The handler can have changed the rows.
     if queryset._result_cache is not None:
         return (
-            type(queryset) is QuerySet
+            standard_queryset(queryset)
             and type(queryset)._fetch_all is _django_fetch_all
             and not queryset._prefetch_related_lookups
         )
@@ -2093,7 +2106,7 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
         if self.query.can_filter() and not self.query.distinct_fields:
             # A fresh Django clone is already private to this get(). Clear
             # its ordering in place instead of cloning the query again.
-            if type(self) is QuerySet and type(clone).order_by is _django_order_by and clone is not self:
+            if standard_queryset(self) and type(clone).order_by is _django_order_by and clone is not self:
                 clone.query.clear_ordering(force=True)
             else:
                 clone = clone.order_by()
@@ -2208,7 +2221,7 @@ async def _afirst(self: QuerySet) -> Any:
     """``QuerySet.afirst``."""
     if self._result_cache is not None:
         # An unordered first() may need a new query ordered by primary key.
-        if type(self) is not QuerySet or type(self).first is not _django_first:
+        if not standard_queryset(self) or type(self).first is not _django_first:
             _orm_transaction.allow_fallback()
             return await _django_afirst(self)
         if self.ordered:
@@ -2337,7 +2350,7 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
     projected = self._iterable_class is not ModelIterable
     if projected and (
         django.VERSION < (6, 1)
-        or type(self) is not QuerySet
+        or not standard_queryset(self)
         or self._iterable_class
         not in (ValuesIterable, ValuesListIterable, NamedValuesListIterable, FlatValuesListIterable)
     ):
@@ -2503,7 +2516,7 @@ async def _aggregation(queryset: QuerySet, pool: _Pool, method: Any, args: Any, 
 
     statement = None
     try:
-        if method is _django_aggregate and type(queryset) is QuerySet and (args or kwargs):
+        if method is _django_aggregate and standard_queryset(queryset) and (args or kwargs):
             from ._orm_aggregates import compile_summary  # noqa: PLC0415
 
             compiler = queryset.query.get_compiler(using=alias)
@@ -2610,7 +2623,7 @@ def configure() -> None:
     _query_span = _sentry_span if _sentry_is_on() else None
     # The code of a model can change between two servers of one process, as in tests.
     _models_on_threads.clear()
-    setting = getattr(settings, SETTING, False)
+    setting = getattr(settings, SETTING, _orm_runtime.installed)
     if type(setting) is not bool:
         raise ImproperlyConfigured(f"{SETTING} must be a bool, got {type(setting).__name__} {setting!r}.")
     _orm_writes.configure(setting, supported=sys.platform != "win32")
@@ -2633,9 +2646,9 @@ def configure() -> None:
         ("acount", _acount, _django_acount),
         ("aaggregate", _aaggregate, _django_aaggregate),
     ):
-        if enabled:
+        if enabled and QuerySet.__dict__[name] is django_method:
             setattr(QuerySet, name, method)
-        elif QuerySet.__dict__[name] is method:
+        elif not enabled and QuerySet.__dict__[name] is method:
             # Only the method of this module goes away. Another library can have its own method here.
             setattr(QuerySet, name, django_method)
 

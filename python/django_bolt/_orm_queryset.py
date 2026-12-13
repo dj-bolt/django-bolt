@@ -1,0 +1,46 @@
+"""Eligibility checks for Django's standard query behavior, including public helpers."""
+
+from __future__ import annotations
+
+from django.db.models import Manager, QuerySet
+
+# The class body adds these names even if it defines no methods. A manager
+# created with from_queryset() also names its QuerySet class explicitly.
+_METADATA = {"__module__", "__doc__", "__annotations__", "__firstlineno__", "__static_attributes__"}
+_QUERYSET_API = frozenset(dir(QuerySet)) - _METADATA
+_MANAGER_API = frozenset(dir(Manager)) - _METADATA - {"creation_counter", "auto_created", "use_in_migrations"}
+
+
+def _adds_helpers_only(cls: type, parent: type, api: frozenset[str]) -> bool:
+    """Inspect definitions without invoking descriptors or caching a mutable class."""
+    if type(cls) is not type or not issubclass(cls, parent):
+        return False
+    for base in cls.__mro__:
+        if base is parent:
+            break
+        for name, value in vars(base).items():
+            if parent is Manager and name == "_queryset_class":
+                # A property here could run arbitrary code on attribute lookup.
+                if type(value) is not type:
+                    return False
+                continue
+            if name == "model" or name in api or (name.startswith("_") and not name.startswith("__")):
+                return False
+    return True
+
+
+def standard_queryset(qs: QuerySet) -> bool:
+    """Permit additional public helpers, never replacements for Django methods or state."""
+    cls = type(qs)
+    return (cls is QuerySet or _adds_helpers_only(cls, QuerySet, _QUERYSET_API)) and _QUERYSET_API.isdisjoint(vars(qs))
+
+
+def standard_manager(manager: Manager) -> bool:
+    """Recognize ordinary managers, including QuerySet.as_manager() and Manager.from_queryset()."""
+    cls = type(manager)
+    if cls is not Manager and not _adds_helpers_only(cls, Manager, _MANAGER_API):
+        return False
+    if not _MANAGER_API.isdisjoint(vars(manager)):
+        return False
+    query_cls = manager._queryset_class
+    return query_cls is QuerySet or _adds_helpers_only(query_cls, QuerySet, _QUERYSET_API)

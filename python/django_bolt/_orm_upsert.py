@@ -12,6 +12,7 @@ from django.db.models.sql import Query
 from django.db.models.utils import resolve_callables
 
 from . import _orm_save, _orm_transaction, _orm_writes
+from ._orm_queryset import standard_queryset
 
 _aget_or_create = QuerySet.aget_or_create
 _aupdate_or_create = QuerySet.aupdate_or_create
@@ -34,7 +35,7 @@ def configure(enabled: bool) -> None:
 
 def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict | None) -> bool:
     if (
-        not _orm_save._helper_queryset(qs)
+        not standard_queryset(qs)
         or any(getattr(QuerySet, name) is not original for name, original in _hooks.items())
         or (defaults is not None and type(defaults) is not dict)
         or type(qs.query) is not Query
@@ -89,18 +90,6 @@ def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict |
     return True
 
 
-def _routed(qs: QuerySet, alias: str) -> QuerySet:
-    """A transaction accepts only Django QuerySets. Preserve the entire routed clone."""
-    clone = qs.using(alias)
-    if type(clone) is QuerySet:
-        return clone
-    # _helper_queryset() excluded all changes to Django's methods and state.
-    # Keep filters, hints, fetch mode, known relations and the write flag.
-    plain = object.__new__(QuerySet)
-    plain.__dict__.update(vars(clone))
-    return plain
-
-
 class _Unavailable(Exception):  # noqa: N818 - no transaction could be acquired
     pass
 
@@ -150,7 +139,7 @@ async def aget_or_create(self: QuerySet, defaults: dict | None = None, **kwargs:
         pool = await _orm_writes._writer(self)
         if pool is not None:
             try:
-                return await _get_or_create(_routed(self, pool.alias), kwargs, defaults)
+                return await _get_or_create(self.using(pool.alias), kwargs, defaults)
             except _Unavailable:
                 pass
     _orm_transaction.allow_fallback()
@@ -190,7 +179,7 @@ async def aupdate_or_create(
             try:
                 async with _orm_transaction.write_transaction(pool.alias) as tx:
                     entered = True
-                    qs = _routed(self, pool.alias).select_for_update()
+                    qs = self.using(pool.alias).select_for_update()
                     obj, created = await _get_or_create(qs, kwargs, initial, tx)
                     if not created:
                         await _update(tx, qs, obj, defaults)

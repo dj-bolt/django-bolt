@@ -9,7 +9,7 @@ from typing import Any
 
 from asgiref.sync import sync_to_async
 from django.core.exceptions import ObjectDoesNotExist, SynchronousOnlyOperation
-from django.db.models import Manager, QuerySet
+from django.db.models import QuerySet
 from django.db.models.fields.related_descriptors import (
     ForwardManyToOneDescriptor,
     ForwardOneToOneDescriptor,
@@ -21,6 +21,7 @@ from django.db.models.fields.related_descriptors import (
 from django.db.models.query import get_prefetcher, normalize_prefetch_lookups, prefetch_one_level
 
 from . import _orm_transaction
+from ._orm_queryset import standard_manager, standard_queryset
 
 Load = Callable[[QuerySet], Awaitable[None]]
 
@@ -102,10 +103,10 @@ async def _generic_level(parents, descriptor, fetcher, load, querysets):
     field = getattr(descriptor, "field", descriptor)
     if type(field) is not fields.GenericForeignKey:
         return None
-    if querysets and any(type(qs) is not QuerySet for qs in querysets):
+    if querysets and any(not standard_queryset(qs) for qs in querysets):
         return None
     queries = await _generic_queries(field, parents, querysets)
-    if any(type(qs) is not QuerySet for qs in queries):
+    if any(not standard_queryset(qs) for qs in queries):
         return None
     # The descriptor normally evaluates all those queries synchronously.
     # An empty batch gives Django's version-specific matching functions
@@ -123,14 +124,14 @@ def _relation(descriptor, fetcher, parents, querysets):
     Reverse FK and one-to-one descriptors normally iterate the queryset
     inside get_prefetch_querysets(). Delay that iteration until after load().
     """
-    if querysets and (len(querysets) != 1 or type(querysets[0]) is not QuerySet):
+    if querysets and (len(querysets) != 1 or not standard_queryset(querysets[0])):
         return None
     kind = type(descriptor)
     if kind in (ForwardManyToOneDescriptor, ManyToManyDescriptor):
         return fetcher.get_prefetch_querysets(parents, querysets), None
     if kind is ReverseManyToOneDescriptor:
         manager = fetcher.model._default_manager
-        if type(manager).get_queryset is not Manager.get_queryset or manager._queryset_class is not QuerySet:
+        if not standard_manager(manager):
             return None
         qs = querysets[0] if querysets else manager.get_queryset()
         qs._add_hints(instance=parents[0])
@@ -149,7 +150,7 @@ def _relation(descriptor, fetcher, parents, querysets):
     if kind not in (ForwardOneToOneDescriptor, ReverseOneToOneDescriptor):
         return None
     qs = querysets[0] if querysets else fetcher.get_queryset(instance=parents[0])
-    if type(qs) is not QuerySet:
+    if not standard_queryset(qs):
         return None
     qs._add_hints(instance=parents[0])
     if kind is ReverseOneToOneDescriptor:
@@ -194,7 +195,7 @@ async def _level(parents, descriptor, fetcher, lookup, level, load):
         return await sync_to_async(prefetch_one_level)(parents, fetcher, lookup, level)
     relation, reverse = prepared
     qs = relation[0]
-    if type(qs) is QuerySet:
+    if standard_queryset(qs):
         # An eager descriptor evaluates nested lookups before populating the
         # back-reference. A child may explicitly prefetch a different parent
         # projection. For lazy descriptors Django moves lookups to the outer walk.

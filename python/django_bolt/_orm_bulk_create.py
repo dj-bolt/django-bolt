@@ -13,6 +13,7 @@ from django.db.models.sql import InsertQuery
 from django.utils.functional import partition
 
 from . import _orm_transaction, _orm_writes
+from ._orm_queryset import standard_queryset
 
 
 class _Group(NamedTuple):
@@ -122,9 +123,8 @@ async def abulk_create(
         )
 
     if (
-        type(self) is not QuerySet
+        not standard_queryset(self)
         or type(self).bulk_create is not _orm_writes._bulk_create
-        or "bulk_create" in vars(self)
         or type(objs) not in (list, tuple)
         or (batch_size is not None and type(batch_size) is not int)
         or (update_fields is not None and type(update_fields) not in (list, tuple))

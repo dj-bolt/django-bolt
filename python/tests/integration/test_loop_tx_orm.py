@@ -138,7 +138,8 @@ def test_transactional_queries_reject_other_databases_tasks_and_unsupported_shap
     api = BoltAPI()
 
     class CustomQuerySet(QuerySet):
-        pass
+        def _fetch_all(self):
+            raise AssertionError("the transaction cannot bypass or run a custom fetch hook")
 
     @api.get("/guard")
     async def guard():

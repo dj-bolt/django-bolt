@@ -7,6 +7,8 @@ from typing import Any
 from django.db.models import QuerySet
 from django.db.models.sql.query import Query
 
+from ._orm_queryset import standard_queryset
+
 _FILTER = QuerySet.filter
 _ORDER_BY = QuerySet.order_by
 
@@ -14,9 +16,8 @@ _ORDER_BY = QuerySet.order_by
 def filter_for_read(queryset: QuerySet, /, *args: Any, **kwargs: Any) -> QuerySet:
     """Avoid building Q trees and promoting joins for a single local equality."""
     if (
-        type(queryset) is QuerySet
+        standard_queryset(queryset)
         and QuerySet.filter is _FILTER
-        and "filter" not in vars(queryset)
         and not args
         and len(kwargs) == 1
         and not queryset._defer_next_filter
@@ -57,7 +58,7 @@ def filter_for_read(queryset: QuerySet, /, *args: Any, **kwargs: Any) -> QuerySe
 
 def one_row(queryset: QuerySet, method: str, fields: tuple[Any, ...] | None) -> QuerySet | None:
     """Order and slice one private clone, deferring version-dependent cases."""
-    if type(queryset) is not QuerySet or not getattr(queryset, "_cloning_enabled", True):
+    if not standard_queryset(queryset) or not getattr(queryset, "_cloning_enabled", True):
         return None
     if fields is not None:
         # Let Django validate a slice and resolve Meta.get_latest_by.
