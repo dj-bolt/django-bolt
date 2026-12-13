@@ -22,6 +22,15 @@ def _leading_slash(path: str) -> str:
     return path if not path or path.startswith("/") else "/" + path
 
 
+def _apply_router_defaults(meta: dict[str, Any], router: "Router") -> None:
+    """Fill undecided router layers. The nearest non-None value wins."""
+    for key in ("include_in_schema", "validate_response"):
+        if meta.get(key) is None:
+            value = getattr(router, key)
+            if value is not None:
+                meta[key] = value
+
+
 # The method of a class-view record. `BoltAPI.include_router` makes the routes
 # of the class, with the full path, as `api.view` and `api.viewset` do.
 CLASS_VIEW = "VIEW"
@@ -70,6 +79,8 @@ class Router:
         "middleware",
         "auth",
         "guards",
+        "include_in_schema",
+        "validate_response",
         "_routes",
         "_parent",
         "_children",
@@ -83,6 +94,8 @@ class Router:
         auth: list["AuthenticationBackend"] | None = None,
         guards: list["Guard"] | None = None,
         parent: Optional["Router"] = None,
+        include_in_schema: bool | None = None,
+        validate_response: bool | None = None,
     ):
         """
         Initialize a router.
@@ -103,6 +116,8 @@ class Router:
         self.middleware = normalize_middleware_specs(middleware, context="router")
         self.auth = auth
         self.guards = guards
+        self.include_in_schema = include_in_schema
+        self.validate_response = validate_response
         self._routes: list[tuple[str, str, Callable, dict[str, Any]]] = []
         self._parent = parent
         self._children: list[Router] = []
@@ -123,6 +138,7 @@ class Router:
             meta["auth"] = self.auth
         if self.guards is not None and "guards" not in meta:
             meta["guards"] = self.guards
+        _apply_router_defaults(meta, self)
         meta["_owner_router"] = self
         self._routes.append((method, path, handler, meta))
 
@@ -362,6 +378,7 @@ class Router:
                 meta["auth"] = parent.auth
             if parent.guards is not None and "guards" not in meta:
                 meta["guards"] = parent.guards
+            _apply_router_defaults(meta, parent)
             parent = parent._parent
 
     def get_middleware_chain(self) -> list["MiddlewareType"]:

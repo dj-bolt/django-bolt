@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Layered `include_in_schema` and `validate_response` on routers** - `Router()` now accepts both options as defaults. `@router.view()` and `@router.viewset()` also accept both options. A view method or an `@action` can override them. The chain is `BoltAPI < parent router < child router < APIView < handler`. `None` inherits the next outer value. The most specific non-`None` value wins. Router defaults also apply to function routes registered on the router. See [Class-Based Views](docs/src/topics/class-based-views.md#schema-and-validation-layers).
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

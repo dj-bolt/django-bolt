@@ -307,6 +307,8 @@ class APIView:
 
         if getattr(method_handler, "validate_response", None) is not None:
             view_handler.validate_response = method_handler.validate_response
+        if getattr(method_handler, "include_in_schema", None) is not None:
+            view_handler.include_in_schema = method_handler.include_in_schema
 
         _copy_route_middleware(method_handler, view_handler)
 
