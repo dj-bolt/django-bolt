@@ -567,6 +567,40 @@ def test_custom_request_attribute_reaches_async_handler(middleware):
         assert client.get("/tenant").json() == {"tenant": "acme"}
 
 
+@pytest.mark.parametrize("handler_kind", ["async", "sync"])
+def test_django_middleware_wrapper_normalizes_a_bolt_response_from_process_request(handler_kind):
+    """process_response of the same mixin gets a Django response, not a Bolt one."""
+
+    class BoltShortCircuitMixin(MiddlewareMixin):
+        def process_request(self, request):
+            return Redirect("/new", status_code=302)
+
+        def process_response(self, request, response):
+            response["X-Test"] = "1"
+            return response
+
+    api = BoltAPI(middleware=[DjangoMiddleware(BoltShortCircuitMixin)])
+
+    if handler_kind == "async":
+
+        @api.get("/test")
+        async def test_route():
+            return {"status": "ok"}
+
+    else:
+
+        @api.get("/test")
+        def test_route():
+            return {"status": "ok"}
+
+    with TestClient(api) as client:
+        response = client.get("/test", follow_redirects=False)
+
+    assert response.status_code == 302
+    assert response.headers.get("location") == "/new"
+    assert response.headers.get("X-Test") == "1"
+
+
 class _ReadBodyMiddleware(MiddlewareMixin):
     """Read the body in process_request, as a logging or signing middleware does."""
 
@@ -1111,6 +1145,123 @@ class TestDjangoMiddlewareHookBehavior:
 
         assert ProcessViewOnlyMiddleware.call_count == 2
         assert handler_called["count"] == 1
+
+    @pytest.mark.parametrize("handler_kind", ["async", "sync"])
+    def test_process_view_can_short_circuit_with_a_bolt_response(self, handler_kind):
+        """A Bolt response from process_view is converted before process_response."""
+
+        class BoltRedirectMiddleware:
+            def __init__(self, get_response):
+                self.get_response = get_response
+
+            def process_view(self, request, view_func, view_args, view_kwargs):
+                return Redirect("/moved", status_code=302)
+
+            def process_response(self, request, response):
+                response["X-Processed"] = "1"
+                return response
+
+            def __call__(self, request):
+                return self.get_response(request)
+
+        api = BoltAPI(middleware=[DjangoMiddlewareStack([BoltRedirectMiddleware])])
+
+        if handler_kind == "async":
+
+            @api.get("/test")
+            async def test_route():
+                return {"status": "ok"}
+
+        else:
+
+            @api.get("/test")
+            def test_route():
+                return {"status": "ok"}
+
+        with TestClient(api) as client:
+            response = client.get("/test", follow_redirects=False)
+
+        assert response.status_code == 302
+        assert response.headers.get("location") == "/moved"
+        assert response.headers.get("X-Processed") == "1"
+        assert response.content == b""
+
+    def test_mixed_stack_hook_short_circuit_with_bolt_response_runs_process_response(self):
+        """A hook that answers with a Bolt response gives process_response a Django response."""
+
+        class BoltShortCircuitHook:
+            def __init__(self, get_response):
+                self.get_response = get_response
+
+            def process_request(self, request):
+                return Redirect("/moved", status_code=302)
+
+            def process_response(self, request, response):
+                response["X-Processed"] = "1"
+                return response
+
+        class CallOnly:
+            def __init__(self, get_response):
+                self.get_response = get_response
+
+            def __call__(self, request):
+                return self.get_response(request)
+
+        api = BoltAPI(middleware=[DjangoMiddlewareStack([BoltShortCircuitHook, CallOnly])])
+
+        @api.get("/test")
+        async def test_route():
+            return {"status": "ok"}
+
+        with TestClient(api) as client:
+            response = client.get("/test", follow_redirects=False)
+
+        assert response.status_code == 302
+        assert response.headers.get("location") == "/moved"
+        assert response.headers.get("X-Processed") == "1"
+
+    @pytest.mark.parametrize("handler_kind", ["async", "sync"])
+    def test_mixed_stack_call_middleware_can_return_a_bolt_response(self, handler_kind):
+        """A __call__ layer in the compatibility chain converts its Bolt response."""
+
+        class CallOnlyBolt:
+            def __init__(self, get_response):
+                self.get_response = get_response
+
+            def __call__(self, request):
+                return Redirect("/called", status_code=307)
+
+        class HookPassthrough:
+            def __init__(self, get_response):
+                self.get_response = get_response
+
+            def process_request(self, request):
+                return None
+
+            def process_response(self, request, response):
+                response["X-Processed"] = "1"
+                return response
+
+        api = BoltAPI(middleware=[DjangoMiddlewareStack([HookPassthrough, CallOnlyBolt])])
+
+        if handler_kind == "async":
+
+            @api.get("/test")
+            async def test_route():
+                return {"status": "ok"}
+
+        else:
+
+            @api.get("/test")
+            def test_route():
+                return {"status": "ok"}
+
+        with TestClient(api) as client:
+            response = client.get("/test", follow_redirects=False)
+
+        assert response.status_code == 307
+        assert response.headers.get("location") == "/called"
+        assert response.headers.get("X-Processed") == "1"
 
     def test_mixed_hook_and_call_only_stack_preserves_declared_order(self):
         events = []
@@ -3989,6 +4140,91 @@ def test_django_middleware_keeps_a_bolt_response_of_a_middleware(wrapper, case):
         assert response.headers.get("location") == "/elsewhere"
     if case in {"html", "json", "media-type", "redirect"}:
         assert response.headers.get("x-own") == "1"
+
+
+class _BoltRedirectFromRequestHook:
+    """Django hook middleware that short-circuits with a Bolt redirect."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def process_request(self, request):
+        return Redirect("/fixed/page", status_code=302, headers={"X-Own": "1"})
+
+
+class _BoltRedirectFromResponseHook:
+    """Django hook middleware that replaces a response with a Bolt redirect."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def process_response(self, request, response):
+        return Redirect("/fixed/page", status_code=302, headers={"X-Own": "1"})
+
+
+class _BoltRedirectFromCall:
+    """Django __call__ middleware that short-circuits with a Bolt redirect."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return Redirect("/fixed/page", status_code=302, headers={"X-Own": "1"})
+
+
+def _django_response_hook_answers_with(make_response):
+    """Return a Django hook middleware that replaces the response."""
+
+    class AnswersWithResponseObject:
+        def __init__(self, get_response):
+            self.get_response = get_response
+
+        def process_response(self, request, response):
+            return make_response()
+
+    return AnswersWithResponseObject
+
+
+@pytest.mark.parametrize("case", _BOLT_RESPONSE_CASES)
+def test_django_response_hook_keeps_a_bolt_response(case):
+    """A Django response hook keeps each Bolt response type that it returns."""
+    make_response, status_code, content_type, body = _BOLT_RESPONSE_CASES[case]
+    api = BoltAPI(middleware=[DjangoMiddlewareStack([_django_response_hook_answers_with(make_response)])])
+
+    @api.get("/page")
+    async def page() -> dict:
+        return {"a": 1}
+
+    with TestClient(api) as client:
+        response = client.get("/page", follow_redirects=False)
+
+    assert response.status_code == status_code
+    assert response.headers.get("content-type") == content_type
+    assert response.content == body
+    if case in {"html", "media-type", "redirect"}:
+        assert response.headers.get("x-own") == "1"
+
+
+@pytest.mark.parametrize(
+    "middleware_class",
+    [_BoltRedirectFromRequestHook, _BoltRedirectFromResponseHook, _BoltRedirectFromCall],
+    ids=["request-hook", "response-hook", "call"],
+)
+def test_django_middleware_can_answer_with_a_bolt_redirect(middleware_class):
+    """Django middleware can short-circuit or replace a response with a Bolt redirect."""
+    api = BoltAPI(middleware=[DjangoMiddlewareStack([middleware_class])])
+
+    @api.get("/page")
+    async def page() -> dict:
+        return {"a": 1}
+
+    with TestClient(api) as client:
+        response = client.get("/page", follow_redirects=False)
+
+    assert response.status_code == 302
+    assert response.headers.get("location") == "/fixed/page"
+    assert response.headers.get("x-own") == "1"
+    assert response.content == b""
 
 
 @pytest.mark.parametrize("wrapper", _DJANGO_MIDDLEWARE_WRAPPERS)

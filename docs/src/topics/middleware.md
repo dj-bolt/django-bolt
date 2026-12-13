@@ -294,6 +294,28 @@ See [Render a template later](responses.md#render-a-template-later).
 
 Bolt copies each attribute that a middleware sets on the Django request to `request.state`. It does not copy a name that starts with `_`.
 
+### Responses from Django middleware
+
+Django middleware can return a Bolt response from `process_request()`, `process_view()`, `process_response()`, or `__call__()`.
+
+```python
+from django_bolt.responses import Redirect
+
+
+class LegacyUrlMiddleware:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def process_request(self, request):
+        if request.path == "/old":
+            return Redirect("/new", status_code=301)
+        return None
+```
+
+Bolt accepts `Redirect`, `HTML`, `PlainText`, `JSON`, `Response`, `File`, `FileResponse`, `StreamingResponse`, and `MiddlewareResponse`. A Django `HttpResponse` passes through unchanged.
+
+For compatibility, Bolt converts the Bolt response to a Django `HttpResponse` before the next middleware runs. This keeps the middleware chain intact, so the next middleware in the chain can read or change headers and cookies. This lets you write custom middleware that returns native Bolt responses inside a standard Django middleware stack. The status, headers, cookies, content type, and body stay. File and stream bodies keep their transport metadata.
+
 ### Wrap one Django middleware
 
 `DjangoMiddleware` and `DjangoMiddlewareStack` put Django middleware in a `middleware` list. Use them to run Django middleware on one router:
