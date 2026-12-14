@@ -124,27 +124,30 @@ impl Inputs {
         value: &Bound<'_, PyAny>,
         negated: bool,
     ) -> Option<Predicate> {
-        let (field, suffix) = if schema.joins.is_none() {
-            let (name, suffix) = key.split_once("__").unwrap_or((&key, "exact"));
-            (schema.find(name)?, suffix)
-        } else if let Some(field) = schema.find(&key) {
-            // A related field can have the same name as a lookup.
-            (field, "exact")
+        let (field, suffix, owner) = if let Some(joins) = &schema.joins {
+            if let Some(field) = schema.find(&key) {
+                // A related field can have the same name as a lookup.
+                (field, "exact", joins.lookup(&key))
+            } else {
+                let (name, suffix) = key.rsplit_once("__")?;
+                (schema.find(name)?, suffix, joins.lookup(name))
+            }
         } else {
-            let (name, suffix) = key.rsplit_once("__")?;
-            (schema.find(name)?, suffix)
+            let (name, suffix) = key.split_once("__").unwrap_or((&key, "exact"));
+            (schema.find(name)?, suffix, None)
         };
         let attr = &schema.fields[field];
         let kind = attr.kind;
-        let relation = attr.name != attr.attname;
+        let relation = owner.is_some() || attr.name != attr.attname;
+        let lookup_field = owner.unwrap_or(field);
         let &(lookup, mut op) = LOOKUPS.iter().find(|(name, _)| *name == suffix)?;
         let input = Input::read(kind, op, value)?;
         let leaf = self.leaves.len();
         let start = self.binds.len();
-        self.lookups.push((field, lookup));
+        self.lookups.push((lookup_field, lookup));
         match (&input, op) {
             (Input::One(Scalar::Null), Op::Eq | Op::IExact) if !relation || op == Op::Eq => {
-                self.lookups.push((field, "isnull"));
+                self.lookups.push((lookup_field, "isnull"));
                 op = Op::IsNull;
             }
             (Input::One(Scalar::Null), _) => return None,
@@ -203,7 +206,7 @@ impl Inputs {
             _ => return None,
         }
         if negated && attr.nullable && !matches!(op, Op::IsNull | Op::IsNotNull) {
-            self.lookups.push((field, "isnull"));
+            self.lookups.push((lookup_field, "isnull"));
         }
         self.leaves.push(Leaf {
             key,

@@ -13,7 +13,7 @@ from django.core.exceptions import FieldError
 from django.db import connections, models
 from django.db.models import Count, Q
 from django.db.models.lookups import Exact
-from django.test.utils import register_lookup
+from django.test.utils import isolate_apps, register_lookup
 
 from django_bolt import BoltAPI, _orm_native
 from tests.test_models import Author, BlogPost, Comment, Tag, User, UserProfile
@@ -375,6 +375,114 @@ def test_live_join_restriction_is_respected(on_loop, monkeypatch):
             patch.setattr(field, "get_extra_restriction", only_bob)
             assert _orm_native.compile_select(rows, connections[pg.ALIAS], "all") is None
             assert [(row.title, row.author.name) async for row in rows] == [("Pools", "Bob")]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_bare_relations_preserve_ordering_and_alias_priority(on_loop):
+    def sources():
+        posts = BlogPost.objects.using(pg.ALIAS)
+        authors = Author.objects.using(pg.ALIAS)
+        tags = Tag.objects.using(pg.ALIAS)
+        return [
+            posts.filter(tags__isnull=False).order_by("author", "tags").values("title", "tags"),
+            posts.filter(tags__in=[1, 2]).order_by("tags", "pk").values("pk", "tags__name"),
+            posts.filter(tags=1).order_by("-author").values_list("title", "author__name"),
+            authors.filter(posts__isnull=True).order_by("name").values("name", "posts"),
+            authors.filter(posts__isnull=False).order_by("posts").values("pk", "posts__title"),
+            authors.filter(posts__in=[1, 2]).order_by("-posts").values("name"),
+            authors.filter(posts=1).order_by("posts").values("posts", "name"),
+            tags.order_by("-posts", "pk").values("name", "posts__title"),
+            tags.order_by("-posts").values("name", "posts"),
+            Comment.objects.using(pg.ALIAS).order_by("post", "post__author").values("text"),
+            Group.objects.using(pg.ALIAS).order_by("-permissions").values("name"),
+        ]
+
+    expected = [source.query.get_compiler(using=pg.ALIAS).as_sql() for source in sources()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            for qs, reference in zip(sources(), expected, strict=True):
+                compiled = _orm_native.compile_select(qs, connections[pg.ALIAS], "all")
+                assert compiled is not None, reference
+                sql, params, _ = compiled
+                assert (sql, params) == reference
+                assert tuple(map(type, params)) == tuple(map(type, reference[1]))
+            posts = BlogPost.objects.using(pg.ALIAS)
+            rust = await Tag.objects.using(pg.ALIAS).aget(name="rust")
+            assert await posts.filter(tags=rust.pk).acount() == 3
+            assert await posts.filter(tags__isnull=True).acount() == 0
+            authors = Author.objects.using(pg.ALIAS)
+            assert (await authors.aget(posts__isnull=True)).name == "Cy"
+            assert [name async for name in authors.order_by("posts").values_list("name", flat=True)] == [
+                "Cy",
+                "Bob",
+                "Ada",
+                "Ada",
+            ]
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+@isolate_apps("tests")
+def test_explicit_through_fields_and_alternate_foreign_key(on_loop):
+    class Reviewer(models.Model):
+        handle = models.TextField(unique=True)
+        name = models.TextField()
+
+        class Meta:
+            app_label = "tests"
+
+    class Paper(models.Model):
+        title = models.TextField()
+        reviewers = models.ManyToManyField(
+            Reviewer, through="Assignment", through_fields=("paper", "reader"), related_name="papers"
+        )
+
+        class Meta:
+            app_label = "tests"
+
+    class Assignment(models.Model):
+        editor = models.ForeignKey(Reviewer, on_delete=models.CASCADE, related_name="+")
+        reader = models.ForeignKey(Reviewer, to_field="handle", db_column="reader code", on_delete=models.CASCADE)
+        paper = models.ForeignKey(Paper, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "tests"
+
+    with connections[pg.ALIAS].schema_editor() as editor:
+        for model in (Reviewer, Paper, Assignment):
+            editor.create_model(model)
+    ada = Reviewer.objects.using(pg.ALIAS).create(name="Ada", handle="a")
+    bob = Reviewer.objects.using(pg.ALIAS).create(name="Bob", handle="b")
+    paper = Paper.objects.using(pg.ALIAS).create(title="Loops")
+    Assignment.objects.using(pg.ALIAS).create(paper=paper, reader=ada, editor=bob)
+
+    def queries():
+        papers = Paper.objects.using(pg.ALIAS)
+        reviewers = Reviewer.objects.using(pg.ALIAS)
+        return [
+            papers.filter(reviewers__name="Ada").values("title", "reviewers"),
+            papers.filter(reviewers="a").values("title", "reviewers__handle"),
+            papers.order_by("reviewers__handle").values("reviewers__pk"),
+            reviewers.filter(papers__title="Loops").values_list("name", flat=True),
+            reviewers.filter(papers__isnull=True).values_list("name", flat=True),
+        ]
+
+    expected = [list(qs) for qs in queries()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            for qs, reference in zip(queries(), expected, strict=True):
+                assert [row async for row in qs] == reference
+        assert not calls, calls
         return {"ok": True}
 
     check(api)

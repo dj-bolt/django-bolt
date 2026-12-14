@@ -302,7 +302,12 @@ impl Schema {
                 let field = self.find(name)?;
                 let attr = &self.fields[field];
                 // Ordering by the relation can import the related model's ordering.
-                if attr.name != attr.attname && name == attr.name {
+                let relation = attr.name != attr.attname && name == attr.name;
+                if !self
+                    .joins
+                    .as_ref()
+                    .map_or(!relation, |joins| joins.can_order(name, relation))
+                {
                     return None;
                 }
                 Some(Order {
