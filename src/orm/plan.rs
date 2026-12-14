@@ -448,8 +448,12 @@ impl Select {
         match terminal {
             Terminal::Summary(_) if self.is_sliced() || self.projection.is_some() => None,
             Terminal::Exists | Terminal::Summary(_) => Some(&[]),
+            // For model rows Django clears ordering when group_by is True.
+            // A values() projection fixes the group keys, so ordering can add more.
             Terminal::Count
-                if self.grouped() && schema.features.preserve_group_ordering_in_count =>
+                if self.projection.is_some()
+                    && self.grouped()
+                    && schema.features.preserve_group_ordering_in_count =>
             {
                 Some(order)
             }

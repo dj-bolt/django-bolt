@@ -105,8 +105,11 @@ impl Annotation {
     fn converter(&self) -> Option<&'static str> {
         let source = self.source.as_ref()?;
         match (self.function, source.kind?) {
+            (Some(Function::Count), _) => None,
             (Some(Function::Average), kind) if kind.is_integer() => Some("float"),
             (Some(Function::Sum), Kind::Int8 | Kind::Positive8) => Some("int"),
+            // Integer powers can promote a decimal expression to double precision.
+            (_, Kind::Decimal) if source.field.is_none() => Some("decimal"),
             // A combined integer expression can produce double precision
             // (PostgreSQL exponentiation) or numeric (SUM of a bigint).
             (_, Kind::Int4) if source.field.is_none() && !source.literal_only() => Some("int"),

@@ -17,7 +17,7 @@ from django_bolt import BoltAPI, _orm_native, _orm_rows
 
 from . import test_async_orm_on_loop_postgres as pg
 from .test_loop_native import check, django_calls
-from .test_loop_native_aggregates import Sample, samples  # noqa: F401
+from .test_loop_native_aggregates import Metric, Sample, metrics, samples  # noqa: F401
 
 on_loop = pg.on_loop
 loop_selects = pg.loop_selects
@@ -144,6 +144,34 @@ def test_grouped_converters_and_nulls(on_loop):
             assert all(type(row["total"]) is int and type(row["ids"]) is Decimal for row in rows)
             assert all(row["mean"] is None or type(row["mean"]) is float for row in rows)
             assert [row async for row in amounts().values_list("total", flat=True)] == [r["total"] for r in expected]
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.usefixtures("metrics")
+def test_decimal_expressions_with_integer_powers_keep_the_output_type(on_loop):
+    def amounts():
+        adjusted = F("amount") + F("pk") ** 2
+        return (
+            Metric.objects.using(pg.ALIAS)
+            .annotate(adjusted=adjusted, total=Sum(adjusted), n=Count(adjusted))
+            .order_by("pk")
+        )
+
+    def typed(row):
+        return tuple((type(value), value) for value in row)
+
+    fields = ("adjusted", "total", "n")
+    expected = [typed(row) for row in amounts().values_list(*fields)]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            assert [typed(row) async for row in amounts().values_list(*fields)] == expected
+            assert [typed((obj.adjusted, obj.total, obj.n)) async for obj in amounts()] == expected
         assert not calls, calls
         return {"ok": True}
 
@@ -294,6 +322,24 @@ def test_relation_ordering_on_annotations_uses_django_column_order(on_loop):
                 assert compiled is not None, statement
                 assert compiled[:2] == statement
                 assert list(map(type, compiled[1])) == list(map(type, statement[1]))
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_grouped_count_keeps_related_ordering_only_when_django_does(on_loop):
+    def queries():
+        authors = pg.Author.objects.using(pg.ALIAS).annotate(n=Count("posts")).order_by("posts__title")
+        return authors, authors.values("pk"), authors[1:], authors.values("pk")[1:]
+
+    expected = [(qs.count(), qs.exists()) for qs in queries()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            assert [(await qs.acount(), await qs.aexists()) for qs in queries()] == expected
         assert not calls, calls
         return {"ok": True}
 

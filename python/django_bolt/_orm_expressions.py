@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from functools import lru_cache
 from itertools import chain
 
@@ -30,6 +31,7 @@ if django.VERSION >= (6, 0):
     from django.db.models.aggregates import AggregateFilter
 
 _OPERATORS = frozenset(("+", "-", "*", "/", "%%", "^"))
+_CASTS = {"int": int, "float": float, "decimal": Decimal}
 _COMBINED = frozenset(("_constructor_args", "lhs", "rhs", "connector"))
 _ATTRIBUTES = frozenset(
     (
@@ -469,7 +471,7 @@ class AnnotationRows:
     def __init__(self, shape, casts, base, extras, related):
         self.shape = shape
         self.related = related
-        self.casts = tuple((i, int if kind == "int" else float) for i, kind in casts)
+        self.casts = tuple((i, _CASTS[kind]) for i, kind in casts)
         self.base = base
         self.extras = extras
 
