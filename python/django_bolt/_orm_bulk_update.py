@@ -24,6 +24,7 @@ from django.db.models.lookups import In, IntegerFieldExact
 from django.db.models.sql import UpdateQuery
 
 from . import _orm_transaction, _orm_writes
+from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 
 _bulk_update = QuerySet.bulk_update
@@ -256,7 +257,7 @@ async def abulk_update(self: QuerySet, objs: Any, fields: Any, batch_size: int |
     statements = []
     for offset in range(0, len(items), size):
         statement = _statement(self, wrapper, items[offset : offset + size], resolved)
-        if statement is None:
+        if statement is None or not can_bind(statement[1], wrapper.Database):
             return await fallback()
         if statement[0]:
             statements.append(statement)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from django.db import DatabaseError, IntegrityError, NotSupportedError, router
+from django.db import DatabaseError, IntegrityError, NotSupportedError
 from django.db.models import AutoField, BigAutoField, Field, Model, QuerySet, SmallAutoField
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
@@ -81,11 +81,14 @@ def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict |
             if (
                 field is None
                 or not field.concrete
-                or (values is updates and field.is_relation and field.name == name and router.routers)
                 or (field.primary_key and (values is updates or type(value) is not int))
-                or (callable(value) and (values is kwargs or not _orm_save._safe_default(value)))
-                or hasattr(value, "resolve_expression")
+                or (values is kwargs and callable(value))
             ):
+                return False
+            if field.is_relation and field.name == name:
+                if not _orm_save._safe_relation(field, value):
+                    return False
+            elif not _orm_save._safe_default(value):
                 return False
     return True
 

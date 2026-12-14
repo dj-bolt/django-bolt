@@ -9,7 +9,7 @@ from contextlib import contextmanager
 
 import pytest
 from asgiref.sync import AsyncToSync, sync_to_async
-from django.db import IntegrityError, OperationalError, connections, models, transaction
+from django.db import IntegrityError, NotSupportedError, OperationalError, connections, models, transaction
 from django.db.backends.postgresql.compiler import (
     SQLAggregateCompiler,
     SQLCompiler,
@@ -501,11 +501,74 @@ def test_deferred_parameter_encoding_stays_on_the_sync_thread(on_loop):
         assert (await items.aget(payload={"name": b"one"})).payload == {"name": "one"}
         await items.acreate(payload={"name": b"two"})
         assert await items.filter(payload={"name": b"two"}).acount() == 1
+        tags = Tag.objects.using(pg.ALIAS)
+        payload = models.Value({"name": b"bulk"}, output_field=models.JSONField(encoder=Encoder))
+        encoded = models.functions.Cast(payload, models.TextField())
+        await tags.abulk_create([Tag(name="plain"), Tag(name="encoded", description=encoded)], batch_size=1)
+        assert json.loads((await tags.aget(name="encoded")).description) == {"name": "bulk"}
         return {"ok": True}
 
     try:
         with override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True), TestClient(api) as client:
             response = client.get("/custom-encoder")
+            assert response.status_code == 200, response.text
+    finally:
+        async_orm.configure()
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+@pytest.mark.parametrize(
+    "operation", ["iterator", "bulk_update", "atomic_read", "atomic_write", "atomic_cursor", "lease"]
+)
+def test_encoding_before_cursor_or_transaction(on_loop, operation):
+    api = BoltAPI()
+    encoded_on = []
+
+    class Encoder(json.JSONEncoder):
+        def default(self, value):
+            if type(value) is bytes:
+                encoded_on.append(threading.get_ident())
+                return value.decode()
+            return super().default(value)
+
+    @api.get("/encode")
+    async def encode():
+        tags = Tag.objects.using(pg.ALIAS)
+        payload = models.Value({"name": b"two"}, output_field=models.JSONField(encoder=Encoder))
+        encoded = models.functions.Cast(payload, models.TextField())
+        query = tags.filter(name="rust").annotate(text=encoded)
+        if operation == "iterator":
+            rows = [row async for row in query.aiterator(chunk_size=1)]
+            assert json.loads(rows[0].text) == {"name": "two"}
+        elif operation == "bulk_update":
+            first, second = [row async for row in tags.order_by("pk")[:2]]
+            first.description = "plain"
+            second.description = encoded
+            assert await tags.abulk_update([first, second], ["description"], batch_size=1) == 2
+            assert json.loads((await tags.aget(pk=second.pk)).description) == {"name": "two"}
+        elif operation == "lease":
+            async with async_orm.transaction(pg.ALIAS) as tx:
+                with pytest.raises(NotSupportedError):
+                    await tx.update(tags.filter(name="rust"), description=encoded)
+                assert await tx.fetch("SELECT 1") == [(1,)]
+        else:
+            async with async_orm.atomic(pg.ALIAS):
+                with pytest.raises(NotSupportedError):
+                    if operation == "atomic_read":
+                        await query.aget()
+                    elif operation == "atomic_write":
+                        await tags.filter(name="rust").aupdate(description=encoded)
+                    else:
+                        async for _ in query.aiterator(chunk_size=1):
+                            pass
+                assert await tags.filter(name="rust").aexists()
+        assert threading.get_ident() not in encoded_on
+        assert len(encoded_on) == int(operation in ("iterator", "bulk_update"))
+        return {"ok": True}
+
+    try:
+        with override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True), TestClient(api) as client:
+            response = client.get("/encode")
             assert response.status_code == 200, response.text
     finally:
         async_orm.configure()

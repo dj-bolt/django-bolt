@@ -14,6 +14,7 @@ from django.db.models.sql import DeleteQuery
 from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
 
 from . import _orm_transaction
+from ._orm_eligibility import safe_filters
 from ._orm_queryset import standard_manager
 
 
@@ -40,6 +41,8 @@ def supported(qs: QuerySet, collector: Collector) -> bool:
         or qs.query.annotations
         or qs.query.extra
         or qs.query.deferred_loading[0]
+        # Django creates these lookups after it collects the objects.
+        or not safe_filters(model, (), {"pk__in": ()})
     ):
         return False
     for column in opts.concrete_fields:
@@ -59,6 +62,7 @@ def supported(qs: QuerySet, collector: Collector) -> bool:
             or field.target_field is not opts.pk
             or not standard_manager(child._base_manager)
             or not collector.can_fast_delete(child, from_field=field)
+            or not safe_filters(child, (), {f"{field.name}__in": ()})
         ):
             return False
     return True

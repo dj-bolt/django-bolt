@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
@@ -19,6 +20,7 @@ from django.db.transaction import TransactionManagementError
 
 from . import _orm_writes, async_orm
 from ._orm_construction import filter_for_read
+from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 from .concurrency import _atomic, run_in_orm_executor
 
@@ -27,7 +29,9 @@ logger = logging.getLogger("django.db.backends.base")
 
 # The context manager owns transaction control. The driver uses PostgreSQL's
 # extended protocol, which accepts just one statement per execution.
-_STATEMENTS = frozenset({"SELECT", "TABLE", "VALUES", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE"})
+# Django wraps compound queries in parentheses. Match a complete keyword
+# without copying the rest of the SQL. PostgreSQL allows $ in identifiers.
+_STATEMENT = re.compile(r"[\s(]*(?ai:SELECT|TABLE|VALUES|WITH|INSERT|UPDATE|DELETE|MERGE)(?![\w$])")
 
 
 async def _call_hook(func: Callable[[], Any], robust: bool, *, deferred: bool) -> None:
@@ -63,18 +67,20 @@ class _TransactionPool:
         self.select_cache = pool.select_cache
         self.wrapped = pool.wrapped
 
-    def _check_alias(self, wrapper: Any) -> None:
+    def _check_statement(self, wrapper: Any, params: Any) -> None:
         if wrapper.alias != self.alias:
             raise TransactionManagementError(f"Expected a query on the transaction database {self.alias!r}.")
+        if params and not can_bind(params, wrapper.Database):
+            raise NotSupportedError("An ORM parameter requires synchronous binding outside this transaction.")
 
     async def fetch(self, wrapper: Any, sql: str, params: Any) -> list[tuple[Any, ...]]:
-        self._check_alias(wrapper)
+        self._check_statement(wrapper, params)
         return await self._tx.fetch(sql, params)
 
     insert = fetch
 
     async def command(self, wrapper: Any, sql: str, params: Any) -> int:
-        self._check_alias(wrapper)
+        self._check_statement(wrapper, params)
         return await self._tx.execute(sql, params)
 
 
@@ -120,7 +126,7 @@ class Transaction:
     async def _run(self, sql: str, params: Any, *, rows: bool) -> Any:
         self._check()
         try:
-            if not isinstance(sql, str) or not sql.strip() or sql.split(None, 1)[0].upper() not in _STATEMENTS:
+            if not isinstance(sql, str) or not _STATEMENT.match(sql):
                 raise TransactionManagementError(
                     "Expected a single SELECT, TABLE, VALUES, WITH, INSERT, UPDATE, DELETE or MERGE statement."
                 )
@@ -256,7 +262,7 @@ class Transaction:
         statement = _orm_writes._update_sql(clone, self.orm_pool.alias, fields)
         if statement is None:
             raise NotSupportedError("A transaction cannot update multiple tables in one statement.")
-        count = await self.execute(*statement) if statement[0] else 0
+        count = await self.orm_pool.command(connections[self.orm_pool.alias], *statement) if statement[0] else 0
         queryset._result_cache = None
         return count
 

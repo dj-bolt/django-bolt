@@ -8,7 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from asgiref.sync import sync_to_async
-from django.core.exceptions import SynchronousOnlyOperation
+from django.core.exceptions import EmptyResultSet, SynchronousOnlyOperation
 from django.db import DatabaseError, connections, router
 from django.db.models import ForeignKey, Model, OneToOneField, QuerySet
 from django.db.models.base import ModelBase
@@ -18,6 +18,7 @@ from django.utils.timezone import now
 
 from . import _orm_transaction, _orm_writes, async_orm
 from ._orm_construction import filter_for_read
+from ._orm_eligibility import safe_value
 from ._orm_queryset import standard_manager, standard_queryset
 
 _asave = Model.asave
@@ -41,11 +42,17 @@ _SAVE_HOOKS = {
 }
 
 
+def _plain_value(value: Any) -> bool:
+    # A field can call user code during conversion, including __str__().
+    return safe_value(value) and not hasattr(value, "resolve_expression")
+
+
 def _safe_default(value: Any) -> bool:
-    """Only known non-querying factories can be called on the worker."""
+    """Only known non-querying factories can run on the loop."""
+    if not callable(value):
+        return _plain_value(value)
     return (
-        not callable(value)
-        or value is now
+        value is now
         or value is uuid4
         or (
             type(value) is BuiltinFunctionType
@@ -54,6 +61,27 @@ def _safe_default(value: Any) -> bool:
                 or (value.__self__ is datetime and value.__name__ == "now")
             )
         )
+    )
+
+
+def _safe_relation(field: ForeignKey, value: Any) -> bool:
+    """Assignment reads the target field. A deferred target needs a synchronous query."""
+    if value is None:
+        return True
+    model = type(value)
+    if (
+        model is not field.remote_field.model
+        or router.routers
+        or model.__getattribute__ is not object.__getattribute__
+        or model._is_pk_set is not Model._is_pk_set
+    ):
+        return False
+    target = field.target_field
+    name = target.attname
+    return (
+        type(vars(model).get(name)) is type(target).descriptor_class
+        and name in vars(value)
+        and _plain_value(vars(value)[name])
     )
 
 
@@ -87,8 +115,11 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None) -> bool:
         if cls in (ForeignKey, OneToOneField):
             if type(attrs.get(field.name)) is not cls.forward_related_accessor_class:
                 return False
-            # Assigning related objects in __init__ can invoke synchronous routers.
-            if create_values is not None and field.name in create_values and router.routers:
+            if (
+                create_values is not None
+                and field.name in create_values
+                and not _safe_relation(field, create_values[field.name])
+            ):
                 return False
         elif cls.__module__ != "django.db.models.fields":
             return False
@@ -145,7 +176,7 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
         return False
     # Django can refresh expressions with UPDATE/INSERT RETURNING, depending
     # on its version. Let it handle expressions and deferred values together.
-    if any(hasattr(getattr(obj, f.attname), "resolve_expression") for f in fields):
+    if any(not _plain_value(getattr(obj, f.attname)) for f in fields):
         return False
     if update_fields is not None:
         if type(update_fields) not in (list, tuple, set, frozenset) or not update_fields:
@@ -175,11 +206,14 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
             query = filter_for_read(base, pk=obj.pk).query.chain(UpdateQuery)
             query.add_update_fields(values)
             sql, params = query.get_compiler(using=pool.alias).as_sql()
+        except EmptyResultSet:
+            count = 0
         except SynchronousOnlyOperation:
             return False
-        count = await pool.command(connections[pool.alias], sql, params)
-        if count is None:
-            return False
+        else:
+            count = await pool.command(connections[pool.alias], sql, params) if sql else 0
+            if count is None:
+                return False
         if count == 0:
             # Django 5.2 raises DatabaseError, 6.0+ a per-model subclass.
             error = getattr(type(obj), "NotUpdated", DatabaseError)

@@ -6,13 +6,14 @@ from typing import Any, NamedTuple
 
 import django
 from django.core.exceptions import SynchronousOnlyOperation
-from django.db import DatabaseError, NotSupportedError, connections
+from django.db import NotSupportedError, connections
 from django.db.models import QuerySet
 from django.db.models.constants import OnConflict
 from django.db.models.sql import InsertQuery
 from django.utils.functional import partition
 
 from . import _orm_transaction, _orm_writes
+from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 
 
@@ -67,41 +68,66 @@ def _compile(
 def _apply(group: _Group, rows: list, alias: str) -> None:
     compiler = group.compiler
     if compiler.returning_fields:
-        if len(rows) != len(group.items):
-            raise DatabaseError("INSERT RETURNING did not return one row per object.")
-        # Django 6.1 started honoring the returned key for explicit keys too,
-        # e.g. an upsert targeting a different unique column.
-        if not group.explicit or django.VERSION >= (6, 1):
-            opts = compiler.query.model._meta
-            converters = compiler.get_converters([opts.pk.get_col(opts.db_table)])
-            if converters:
-                rows = compiler.apply_converters(rows, converters)
-            for obj, (key,) in zip(group.items, rows, strict=True):
+        # Triggers can suppress rows. Django checks the count only for
+        # generated keys on an ordinary INSERT.
+        if not group.explicit and compiler.query.on_conflict is None:
+            assert len(rows) == len(group.items)
+        opts = compiler.query.model._meta
+        converters = compiler.get_converters([opts.pk.get_col(opts.db_table)])
+        if converters:
+            rows = compiler.apply_converters(rows, converters)
+        assign_key = not group.explicit or django.VERSION >= (6, 1)
+        for obj, (key,) in zip(group.items, rows, strict=False):
+            if assign_key:
                 obj.pk = key
-    elif not group.explicit:
-        # ON CONFLICT DO NOTHING doesn't identify which objects were inserted.
-        return
-    for obj in group.items:
-        obj._state.adding = False
-        obj._state.db = alias
+            if not group.explicit:
+                obj._state.adding = False
+                obj._state.db = alias
+    if group.explicit:
+        # Django marks all objects with explicit keys saved, even for DO NOTHING.
+        for obj in group.items:
+            obj._state.adding = False
+            obj._state.db = alias
+
+
+def _returned(group: _Group, batches: list) -> list:
+    # Django 5.2 calls fetchone() for a single object. A suppressed
+    # INSERT then contributes None, which fails when Django unpacks it.
+    if django.VERSION < (6, 0) and len(group.compiler.query.objs) == 1:
+        if len(batches) == len(group.items):
+            return [batch[0] if batch else None for batch in batches]
+        if not batches[-1]:
+            batches[-1] = [None]
+    return [row for batch in batches for row in batch]
 
 
 async def _insert_batches(alias: str, groups: list[_Group]) -> bool:
+    # A later batch can need a synchronous encoder. Check all parameters
+    # before taking the lease or sending any of the statements.
+    database = connections[alias].Database
+    if any(not can_bind(params, database) for group in groups for _, params in group.statements):
+        return False
     entered = False
+    # Since Django 6.0 a single group commits its batches before it
+    # applies the returned keys. Mixed groups share the outer transaction.
+    apply_after = django.VERSION >= (6, 0) and len(groups) == 1
     try:
         async with _orm_transaction.write_transaction(alias) as tx:
             entered = True
             for group in groups:
                 returning = bool(group.compiler.returning_fields)
                 batches = await tx._batch(group.statements, rows=returning)
-                rows = [row for batch in batches for row in batch] if returning else []
+                rows = _returned(group, batches) if returning else []
                 # Django marks explicit keys saved before attempting the
                 # implicit group, even if that second group rolls back.
-                _apply(group, rows, alias)
+                if not apply_after:
+                    _apply(group, rows, alias)
     except NotSupportedError:
         if entered:
             raise  # Never replay a write, even on a failed COMMIT.
         return False
+    if apply_after:
+        _apply(groups[0], rows, alias)
     return True
 
 
@@ -165,7 +191,9 @@ async def abulk_create(
     if not groups:
         return await fallback()
     group = groups[0]
-    if len(groups) == 1 and len(group.statements) == 1:
+    # Django 5.2 rolls back even a single INSERT if processing the keys fails.
+    direct = django.VERSION >= (6, 0) or not group.compiler.returning_fields
+    if direct and len(groups) == 1 and len(group.statements) == 1:
         if group.compiler.returning_fields:
             rows = await pool.insert(wrapper, *group.statements[0])
             if rows is None:
@@ -176,7 +204,7 @@ async def abulk_create(
             rows = []
         _apply(group, rows, pool.alias)
     elif not await _insert_batches(pool.alias, groups):
-        # Acquisition refused the slot before the first INSERT was sent.
+        # Binding or acquisition failed before the first INSERT was sent.
         return await fallback()
     return items
 

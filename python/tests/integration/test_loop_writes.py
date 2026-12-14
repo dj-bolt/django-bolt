@@ -1,11 +1,14 @@
 """The optional loop write path uses one PostgreSQL statement and never retries it."""
 
+from __future__ import annotations
+
 import asyncio
 
 import django
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 from django.db import IntegrityError, OperationalError, connections, models
+from django.db.backends.utils import CursorWrapper
 from django.db.models.functions import Concat
 from django.test import override_settings
 
@@ -40,6 +43,27 @@ def writes(on_loop, monkeypatch):
     async_orm.configure()
 
 
+@pytest.fixture
+def bulk_writes(on_loop, monkeypatch):
+    sent = []
+    execute = CursorWrapper.execute
+
+    def record(cursor, sql, params=None):
+        # Include statements on a transaction lease, and exclude sync fallbacks.
+        if (
+            cursor.db.alias == pg.ALIAS
+            and asyncio._get_running_loop() is not None
+            and sql.startswith(("INSERT", "UPDATE"))
+        ):
+            sent.append(sql)
+        return execute(cursor, sql, params)
+
+    monkeypatch.setattr(CursorWrapper, "execute", record)
+    with override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True):
+        yield sent
+    async_orm.configure()
+
+
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
 def test_loop_update_rowcount_expressions_and_errors(writes):
     api = BoltAPI()
@@ -65,7 +89,7 @@ def test_loop_update_rowcount_expressions_and_errors(writes):
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
-def test_loop_bulk_create_returning_and_atomicity(writes):
+def test_loop_bulk_create_returning_and_atomicity(bulk_writes):
     api = BoltAPI()
 
     @api.get("/insert")
@@ -84,7 +108,7 @@ def test_loop_bulk_create_returning_and_atomicity(writes):
         with pytest.raises(IntegrityError):
             await tags.abulk_create([Tag(name="new"), Tag(name="rust")])
         assert not await tags.filter(name="new").aexists()
-        assert len(writes) == 3 and all("RETURNING" in s for s in writes)
+        assert len(bulk_writes) == 3 and all("RETURNING" in s for s in bulk_writes)
         return {"ok": True}
 
     with TestClient(api) as client:
@@ -170,7 +194,7 @@ def test_loop_writes_require_opt_in(on_loop):
         async_orm.configure()
 
 
-def test_write_router_uses_primary_for_update_and_insert(writes):
+def test_write_router_uses_primary_for_update_and_insert(bulk_writes):
     class Router:
         def db_for_read(self, model, **hints):
             return "default"
@@ -187,7 +211,7 @@ def test_write_router_uses_primary_for_update_and_insert(writes):
         await qs.abulk_create([tag])
         assert tag._state.db == pg.ALIAS and qs._for_write
         assert await Tag.objects.filter(pk=tag.pk).aupdate(name="updated") == 1
-        assert len(writes) == 2
+        assert len(bulk_writes) == 2
         return {"ok": True}
 
     with override_settings(DATABASE_ROUTERS=[Router()]), TestClient(api) as client:
@@ -223,15 +247,19 @@ def test_write_fallback_before_send_and_custom_pre_save(writes, monkeypatch):
         assert client.get("/fallback").json() == {"ok": True}
 
 
-def test_loop_insert_does_not_replay_after_transport_error(writes, monkeypatch):
+def test_loop_insert_does_not_replay_after_transport_error(bulk_writes, monkeypatch):
     api = BoltAPI()
-    insert = async_orm._Pool.insert
+    execute = async_orm._Pool._execute_on
+    # Django 5.2 commits after processing the returned keys.
+    last_statement = "INSERT" if django.VERSION >= (6, 0) else "COMMIT"
 
-    async def drop_result(pool, wrapper, sql, params):
-        await insert(pool, wrapper, sql, params)
-        raise OperationalError("lost result")
+    async def drop_result(pool, link, wrapper, sql, params, **kwargs):
+        result = await execute(pool, link, wrapper, sql, params, **kwargs)
+        if sql.startswith(last_statement):
+            raise OperationalError("lost result")
+        return result
 
-    monkeypatch.setattr(async_orm._Pool, "insert", drop_result)
+    monkeypatch.setattr(async_orm._Pool, "_execute_on", drop_result)
 
     @api.get("/once")
     async def once():
@@ -239,7 +267,7 @@ def test_loop_insert_does_not_replay_after_transport_error(writes, monkeypatch):
         with pytest.raises(OperationalError, match="lost result"):
             await qs.abulk_create([Author(name="Once")])
         assert await qs.filter(name="Once").acount() == 1
-        assert len(writes) == 1
+        assert len(bulk_writes) == 1
         return {"ok": True}
 
     with TestClient(api) as client:

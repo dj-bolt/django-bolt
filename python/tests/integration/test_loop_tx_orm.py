@@ -1,11 +1,14 @@
 """Explicit QuerySets in a transaction must use the same PostgreSQL lease as raw SQL."""
 
+from __future__ import annotations
+
 import asyncio
 
 import pytest
-from django.db import IntegrityError, NotSupportedError, connections, router
+from django.db import IntegrityError, NotSupportedError, ProgrammingError, connections, router
 from django.db.models import Count, F, QuerySet
 from django.db.transaction import TransactionManagementError
+from django.test import override_settings
 
 from django_bolt import BoltAPI, async_orm
 from django_bolt.testing import TestClient
@@ -15,6 +18,56 @@ from . import test_async_orm_on_loop_postgres as pg
 
 on_loop = pg.on_loop
 pytestmark = pytest.mark.postgres
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+@override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True)
+def test_atomic_compound_queries_read_uncommitted_rows_on_the_lease(on_loop):
+    api = BoltAPI()
+
+    @api.get("/combined")
+    async def combined():
+        tags = Tag.objects.using(pg.ALIAS)
+        async with async_orm.atomic(pg.ALIAS) as tx:
+            assert await tx.update(tags.filter(name="rust"), name="pending") == 1
+            names = tags.values_list("name", flat=True)
+            pending = names.filter(name="pending")
+            django = names.filter(name="django")
+            both = names.filter(name__in=("pending", "django"))
+            assert [name async for name in pending.union(django).order_by("name")] == ["django", "pending"]
+            assert [name async for name in pending.intersection(both)] == ["pending"]
+            assert [name async for name in both.difference(django)] == ["pending"]
+            assert [name async for name in pending.union(django).difference(django)] == ["pending"]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/combined")
+        assert response.status_code == 200, response.text
+    assert Tag.objects.using(pg.ALIAS).filter(name="pending").exists()
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_transaction_recognizes_keywords_before_punctuation_and_rejects_control(on_loop):
+    api = BoltAPI()
+
+    @api.get("/keywords")
+    async def keywords():
+        async with async_orm.transaction(pg.ALIAS) as tx:
+            assert await tx.fetch(" vAlUeS(%s)", [1]) == [(1,)]
+            assert await tx.fetch("SELECT';'") == [(";",)]
+            for sql in ("((COMMIT))", "ROLLBACK;", "SELECTED", "VALUES_1", "SELECT1", "TABLE$1", "  "):
+                with pytest.raises(TransactionManagementError, match="single"):
+                    async with tx.savepoint():
+                        await tx.execute(sql)
+            with pytest.raises(ProgrammingError):
+                async with tx.savepoint():
+                    await tx.fetch("SELECT(1); COMMIT")
+            assert await tx.fetch("SELECT(2)") == [(2,)]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/keywords")
+        assert response.status_code == 200, response.text
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)

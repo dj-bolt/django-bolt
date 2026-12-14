@@ -9,6 +9,7 @@ from django.db.models.deletion import Collector
 from django.db.models.sql import DeleteQuery, Query
 
 from . import _orm_cascade, _orm_transaction, _orm_writes
+from ._orm_eligibility import safe_filters, safe_value
 from ._orm_queryset import standard_queryset
 
 _qs_delete = QuerySet.delete
@@ -35,26 +36,36 @@ async def _delete(qs: QuerySet, origin: QuerySet | Model) -> tuple[int, dict[str
     # Reject unsupported relations before routing or opening a loop connection.
     instance = origin if isinstance(origin, Model) else None
     collector = Collector(using=qs._db, origin=origin)
-    fast = collector.can_fast_delete(instance if instance is not None else qs)
+    target = instance if instance is not None else qs
+    fast = collector.can_fast_delete(target)
     if not fast and (QuerySet._raw_delete is not _raw_delete or not _orm_cascade.supported(qs, collector)):
         return None
     pool = await _orm_writes._writer(qs)
     if pool is None:
         return None
     if instance is None:
+        if not safe_value(qs.query.where):
+            return None
         # QuerySet.delete() clears these before collecting related objects.
         qs.query.select_for_update = False
         qs.query.select_related = False
         qs.query.clear_ordering(force=True)
     if not fast:
         return await _orm_cascade.cascade(qs, pool.alias, collector, instance)
+    # A connection_created receiver can register a delete listener during preparation.
+    if not collector.can_fast_delete(target):
+        return None
     try:
         if instance is None:
             query = qs.query.chain(DeleteQuery)
         else:
             # Match DeleteQuery.delete_batch() for a single primary key.
+            key = f"{qs.model._meta.pk.attname}__in"
+            values = [instance.pk]
+            if not safe_filters(qs.model, (), {key: values}):
+                return None
             query = DeleteQuery(qs.model)
-            query.add_filter(f"{qs.model._meta.pk.attname}__in", [instance.pk])
+            query.add_filter(key, values)
         sql, params = query.get_compiler(using=pool.alias).as_sql()
     except EmptyResultSet:
         count = 0

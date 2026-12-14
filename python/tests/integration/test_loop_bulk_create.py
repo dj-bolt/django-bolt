@@ -168,7 +168,9 @@ def test_mixed_keys_and_upserts_return_django_states_in_input_order(commands):
         (updated,) = await tags.abulk_create(
             [Tag(pk=500, name="new name")], update_conflicts=True, update_fields=["name"], unique_fields=["pk"]
         )
-        assert [cmd for _, cmd in commands] == ["INSERT"]
+        assert [cmd for _, cmd in commands] == (
+            ["INSERT"] if django.VERSION >= (6, 0) else ["BEGIN", "INSERT", "COMMIT"]
+        )
         assert updated.pk == 500 and (await tags.aget(pk=500)).name == "new name"
         return {"ok": True}
 
