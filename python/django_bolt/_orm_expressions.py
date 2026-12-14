@@ -375,7 +375,6 @@ def comparison_inputs(state, kwargs):
     if (
         not any(type(value) is F or type(value) is CombinedExpression for value in kwargs.values())
         or any(type(key) is not str for key in kwargs)
-        or getattr(state.schema, "conversions", None)
         or not unchanged(state.plan)
     ):
         return None

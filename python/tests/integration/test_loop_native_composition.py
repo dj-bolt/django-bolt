@@ -139,3 +139,23 @@ def test_json_offsets_include_annotations_before_related_objects(chapters):
         return {"ok": True}
 
     check(api)
+
+
+def test_column_comparison_preserves_json_conversion_and_fallback(chapters):
+    expected = list(chapters.filter(rank__lt=F("pk")).values_list("rank", "summary"))
+    matching = list(chapters.filter(summary=F("summary")).values_list("summary", flat=True))
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        rows = Chapter.objects.using(pg.ALIAS).order_by("rank")
+        with django_calls() as calls:
+            ranked = rows.filter(rank__lt=F("pk"))
+            assert [row async for row in ranked.values_list("rank", "summary")] == expected
+            assert [(obj.rank, obj.summary) async for obj in ranked] == expected
+        assert not calls, calls
+        same = rows.filter(summary=F("summary")).values_list("summary", flat=True)
+        assert [item async for item in same] == matching
+        return {"ok": True}
+
+    check(api)
