@@ -474,7 +474,7 @@ def _loaded_keys(values, target):
         if type(value) is not model:
             return None
         data = object.__getattribute__(value, "__dict__")
-        if "_meta" in data or not _INSTANCE_OVERRIDES.isdisjoint(data):
+        if type(data) is not dict or "_meta" in data or not _INSTANCE_OVERRIDES.isdisjoint(data):
             return None
         for name in names:
             scalar = data.get(name)

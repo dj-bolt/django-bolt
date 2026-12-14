@@ -259,6 +259,33 @@ def test_custom_instance_dict_is_not_iterated_during_direct_dispatch(on_loop, ha
     check(api)
 
 
+def test_direct_get_keeps_custom_related_instance_dicts_on_django(on_loop, handoffs):
+    api = BoltAPI()
+    hooks = []
+
+    @api.get("/read")
+    async def read():
+        authors = Author.objects.using(pg.ALIAS)
+        ada = await authors.aget(name="Ada")
+        bob = await authors.aget(name="Bob")
+
+        class State(dict):
+            def get(self, key, default=None):
+                hooks.append(threading.get_ident())
+                return ada.pk if key == "id" else super().get(key, default)
+
+        bob.__dict__ = State(vars(bob))
+        get = sync_to_async(pg._posts().filter(published=True).get)
+        handoffs.clear()
+        assert (await get(author=bob)).title == "Pools"
+        assert (await get(author__in=[bob])).title == "Pools"
+        assert threading.get_ident() not in hooks
+        assert handoffs == ["get", "get"]
+        return {"ok": True}
+
+    check(api)
+
+
 def test_direct_subscripts_also_use_resolved_django_queries(on_loop, handoffs):
     api = BoltAPI()
     # This query and bound method both predate the event loop.
