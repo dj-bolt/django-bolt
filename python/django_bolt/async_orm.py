@@ -12,12 +12,12 @@ read calls of ``QuerySet``: ``async for`` (``__aiter__``), ``aiterator()``,
 
 For a read on the caller's loop, Bolt takes these steps.
 
-1. Rust builds and compiles supported single-table reads. Django compiles
+1. Rust builds and compiles supported reads, joins and aggregates. Django compiles
    other queries. Set ``BOLT_ASYNC_ORM_NATIVE = False`` to keep Django's builder.
 2. The pool sends SQL and reads the result. The event loop serves other
    requests while PostgreSQL works. A connection can handle many statements.
-3. Bolt builds plain model instances and projections. Django applies field
-   converters, runs custom hooks and populates related objects.
+3. Bolt builds plain models, related objects and projections. Django applies
+   field converters and runs custom hooks.
 
 Django opens each loop connection: see ``_connect``. The connection thus has
 the parameters, the session state and the type adapters of each Django
