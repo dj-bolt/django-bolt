@@ -7,18 +7,22 @@ the choice of which joins to omit belong to the Rust plan for each query.
 from __future__ import annotations
 
 from functools import lru_cache, partial
-from types import MethodType
+from types import FunctionType, MethodType
+from uuid import UUID
 
 from django.conf import settings
 from django.db import models
 from django.db.backends.postgresql.compiler import SQLCompiler
 from django.db.models.base import ModelBase
+from django.db.models.fields import related_lookups
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
+from django.db.models.query_utils import DeferredAttribute
 from django.db.models.sql.datastructures import Join
 from django.db.models.sql.query import Query
+from django.utils import tree
 
 from . import _core, _orm_schema
-from ._orm_hooks import constants, django_hooks
+from ._orm_hooks import constants, django_hooks, original, stock
 
 _FORWARD = (models.ForeignKey, models.OneToOneField)
 _REVERSE = (ManyToOneRel, OneToOneRel)
@@ -53,6 +57,7 @@ class RelatedSchema:
     __slots__ = (
         "_checks",
         "_columns",
+        "_targets",
         "base",
         "children",
         "conversions",
@@ -78,6 +83,7 @@ class RelatedSchema:
             (index, local) for index, table in enumerate(self.tables) for local in range(len(table._fields))
         )
         self._checks = _core._OrmGuard(tuple(graph.checks))
+        self._targets = graph.targets
         self.conversions = self.base.conversions
         self.related_names = self.names
         if any(table.conversions for table in self.tables):
@@ -195,6 +201,7 @@ class _Graph:
     def __init__(self, base):
         self.tables = [base]
         self.paths = {}
+        self.targets = {}
         self.links = []
         self.children = []
         self.selected = []
@@ -210,6 +217,8 @@ class _Graph:
         right = _column(target, source._targets[left][1])
         if right is None:
             return None
+        if path:
+            self.targets[path] = child._pk if reverse else child._fields[right][0]
         if reverse:
             left, right = right, left
         self.checks.append(constants(vars(field), _METHODS, remote_field=field.remote_field))
@@ -403,3 +412,140 @@ def ordered_schema_for(model):
 
 def clear():
     _build.cache_clear()
+
+
+# Django extracts a related instance's target value during filter(), before
+# the object or a caller-owned __in list can change. Only read ordinary
+# loaded attributes, never a deferred field or user-defined descriptor.
+_INSTANCE_HOOKS = ("__getattribute__", "__getattr__", "_get_pk_val", "_is_pk_set", "resolve_expression", "as_sql")
+_INSTANCE_OVERRIDES = frozenset((*_INSTANCE_HOOKS, "__dict__"))
+_INSTANCE_CHECKS = _core._OrmGuard(
+    (
+        *django_hooks((models.Model,), _INSTANCE_HOOKS).values(),
+        constants(vars(models.Q), ("__new__", "__getattribute__"), __init__=original(models.Q, "__init__")),
+        constants(
+            vars(tree.Node),
+            ("__new__", "__getattribute__"),
+            __init__=tree.Node.__init__
+            if type(vars(tree.Node).get("__init__")) is FunctionType and tree.Node.__init__.__globals__ is vars(tree)
+            else None,
+        ),
+        *django_hooks((Query,), ("resolve_lookup_value", "check_related_objects", "check_query_object_type")).values(),
+        constants(vars(DeferredAttribute), ("__set__", "__delete__")),
+        constants(
+            vars(related_lookups),
+            get_normalized_value=related_lookups.get_normalized_value
+            if stock("get_normalized_value", related_lookups.get_normalized_value)
+            else None,
+        ),
+    )
+)
+
+
+def _loaded_keys(values, target):
+    model = type(values[0])
+    if (
+        type(model) is not ModelBase
+        or model.__bases__ != (models.Model,)
+        or not _INSTANCE_OVERRIDES.isdisjoint(vars(model))
+        or (opts := _orm_schema._options(model)) is None
+    ):
+        return None
+    names = []
+    for field in (opts["pk"], target):
+        name = object.__getattribute__(field, "__dict__").get("attname")
+        if (
+            type(name) is not str
+            or type(descriptor := vars(model).get(name)) is not DeferredAttribute
+            or vars(descriptor).get("field") is not field
+        ):
+            return None
+        names.append(name)
+    keys = []
+    for value in values:
+        if type(value) is not model:
+            return None
+        data = object.__getattribute__(value, "__dict__")
+        if "_meta" in data or not _INSTANCE_OVERRIDES.isdisjoint(data):
+            return None
+        for name in names:
+            scalar = data.get(name)
+            if type(scalar) is not int and type(scalar) is not str and type(scalar) is not UUID:
+                return None
+        keys.append(scalar)
+    return keys
+
+
+def _instance_target(schema, path):
+    if type(schema) is RelatedSchema:
+        if path in schema._targets:
+            return schema._targets[path]
+        schema = schema.base
+    for index, (field, target, _) in schema._targets.items():
+        if path in schema._fields[index][2][:2] or path == "pk" and field is schema._pk:
+            return target
+    return None
+
+
+def instance_filter(schema, args, kwargs):
+    """Retry a failed scalar parse with exact, already-loaded relation instances."""
+    if not _INSTANCE_CHECKS.unchanged() or not _CHECKS.unchanged():
+        return None
+    seen = set()
+
+    def prepare(node):
+        if type(node) is models.Q and id(node) not in seen and len(seen) < 32:
+            seen.add(id(node))
+            attrs = vars(node)
+            children = attrs.get("children")
+            if (
+                type(children) is list
+                and type(attrs.get("connector")) is str
+                and attrs["connector"] in ("AND", "OR")
+                and type(attrs.get("negated")) is bool
+            ):
+                items = [prepare(child) for child in children]
+                if any(a is not b for a, b in zip(items, children, strict=True)):
+                    return models.Q(*items, _connector=attrs["connector"], _negated=attrs["negated"])
+            return node
+        if type(node) is not tuple or len(node) != 2 or type(node[0]) is not str:
+            return node
+        key, value = node
+        if type(type(value)) is ModelBase:
+            path = key.removesuffix("__exact")
+            values = (value,)
+            many = False
+        elif (type(value) is list or type(value) is tuple) and value and key.endswith("__in"):
+            path = key.removesuffix("__in")
+            values = tuple(value)
+            if not values or type(type(values[0])) is not ModelBase:
+                return node
+            many = True
+        else:
+            return node
+        target = _instance_target(schema, path)
+        if target is None:
+            return node
+        if path != key:
+            suffix = key[len(path) + 2 :]
+            model = object.__getattribute__(target, "__dict__").get("model")
+            if type(model) is not ModelBase:
+                return node
+            opts = model._meta
+            if suffix in opts._forward_fields_map or suffix in opts.fields_map:
+                return node
+        keys = _loaded_keys(values, target)
+        if keys is None:
+            return node
+        return key, keys if many else keys[0]
+
+    items = tuple(prepare(arg) for arg in args)
+    changed = any(a is not b for a, b in zip(items, args, strict=True))
+    fields = kwargs
+    for key, value in kwargs.items():
+        _, scalar = prepare((key, value))
+        if scalar is not value:
+            if fields is kwargs:
+                fields = kwargs.copy()
+            fields[key] = scalar
+    return (items, fields) if changed or fields is not kwargs else None

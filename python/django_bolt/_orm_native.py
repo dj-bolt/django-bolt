@@ -301,6 +301,8 @@ def _filter_plan(state, args, kwargs, negate):
         if (extended := _expand(state, schema)) is not None:
             state = extended
             plan = state.plan.filter(Q, args, kwargs, negate)
+        if plan is None and (normalized := _orm_relations.instance_filter(state.schema, args, kwargs)) is not None:
+            plan = state.plan.filter(Q, *normalized, negate)
     return state, plan
 
 
