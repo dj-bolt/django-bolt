@@ -130,6 +130,7 @@ _CASE = _core._OrmGuard(
 _OPS = frozenset(
     {
         "insert_statement",
+        "modify_insert_params",
         "bulk_insert_sql",
         "return_insert_columns",
         "returning_columns",
@@ -262,14 +263,15 @@ def compile_insert(model, fields, items, wrapper, options):
                 return None
             types.append(ty)
     conflict = options.get("on_conflict")
+    unique = updates = ()
     if conflict is OnConflict.IGNORE:
         mode = "ignore"
     elif conflict is OnConflict.UPDATE:
         mode = "update"
+        unique = [field.attname for field in options["unique_fields"]]
+        updates = [field.attname for field in options["update_fields"]]
     else:
         mode = "insert"
-    unique = [field.attname for field in options["unique_fields"]] if options.get("unique_fields") else ()
-    updates = [field.attname for field in options["update_fields"]] if options.get("update_fields") else ()
     sql = schema.plan.compile_insert(names, types, mode, unique, updates)
     if sql is None:
         return None

@@ -23,7 +23,7 @@ from django.db.models.functions import Cast
 from django.db.models.lookups import In, IntegerFieldExact
 from django.db.models.sql import UpdateQuery
 
-from . import _orm_native, _orm_native_writes, _orm_transaction, _orm_writes
+from . import _orm_native, _orm_native_writes, _orm_schema, _orm_transaction, _orm_writes
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 
@@ -36,6 +36,7 @@ _iter = QuerySet.__iter__
 _in_prep = In.get_prep_lookup
 _in_db_prep = In.get_db_prep_lookup
 _in_batch = In.batch_process_rhs
+_exact = _orm_schema._LOOKUP_CLASSES[IntegerFieldExact]
 
 
 def configure(enabled: bool) -> None:
@@ -92,7 +93,13 @@ class _PreparedIn(In):
 
 
 def _keys(pk: Any, pks: list, wrapper: Any) -> list | None:
-    if type(pk) not in (AutoField, BigAutoField, SmallAutoField) or pk.get_lookup("exact") is not IntegerFieldExact:
+    # A simple CASE bypasses the exact lookup in each of Django's WHEN conditions.
+    if (
+        type(pk) not in (AutoField, BigAutoField, SmallAutoField)
+        or pk.get_lookup("exact") is not IntegerFieldExact
+        or _exact is None
+        or not _exact.unchanged()
+    ):
         return None
     low, high = wrapper.ops.integer_field_range(pk.get_internal_type())
     if not all(type(value) is int and low <= value <= high for value in pks):

@@ -17,7 +17,7 @@ from django.db.backends.postgresql.compiler import SQLDeleteCompiler, SQLInsertC
 from django.db.backends.utils import CursorWrapper
 from django.db.models import F, Q
 from django.db.models.deletion import Collector
-from django.db.models.lookups import In
+from django.db.models.lookups import In, IntegerFieldExact
 from django.db.models.sql.query import Query
 from django.test import override_settings
 from django.test.utils import isolate_apps, register_lookup
@@ -570,6 +570,62 @@ def test_cascade_does_not_construct_extra_custom_q_objects(related, monkeypatch)
             patch.setattr(Q, "__init__", custom)
             assert (await obj.adelete())[0] == 2
         assert not unexpected
+        return {"ok": True}
+
+    run(api)
+
+
+def test_insert_honors_backend_parameter_hook(record, monkeypatch):
+    api = BoltAPI()
+
+    def modify_insert_params(placeholder, params):
+        return ["after" if value == "before" else value for value in params]
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        with monkeypatch.context() as patch:
+            patch.setattr(connections[pg.ALIAS].ops, "modify_insert_params", modify_insert_params)
+            obj = await rows.acreate(label="before")
+        assert (await rows.aget(pk=obj.pk)).label == "after"
+        return {"ok": True}
+
+    run(api)
+
+
+def test_bulk_update_honors_exact_lookup_in_case(record, monkeypatch):
+    api = BoltAPI()
+
+    def match_none(self, compiler, connection):
+        return "FALSE", ()
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        obj = await rows.acreate(label="a", active=True)
+        obj.active = F("active")
+        obj.token = UUID(int=25)
+        with monkeypatch.context() as patch:
+            patch.setattr(IntegerFieldExact, "as_sql", match_none)
+            assert await rows.abulk_update([obj], ["active", "token"]) == 1
+        # Neither CASE matches. Django uses NULL for both columns.
+        assert await rows.values_list("active", "token").aget(pk=obj.pk) == (None, None)
+        return {"ok": True}
+
+    run(api)
+
+
+def test_bulk_create_ignores_unused_conflict_columns(related):
+    node, _, _ = related
+    api = BoltAPI()
+
+    @api.get("/write")
+    async def write():
+        rows = node.objects.using(pg.ALIAS)
+        # Django resolves this reverse relation but needs no column unless it updates a conflict.
+        await rows.abulk_create([node(name="a")], update_fields=["bucket"])
+        await rows.abulk_create([node(name="b")], ignore_conflicts=True, unique_fields=["bucket"])
+        assert [item.name async for item in rows.order_by("name")] == ["a", "b"]
         return {"ok": True}
 
     run(api)
