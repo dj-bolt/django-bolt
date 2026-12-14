@@ -3,7 +3,7 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple, PyType};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
 fn check_width(row: &Bound<'_, PyTuple>, count: usize) -> PyResult<()> {
     if row.len() != count {
@@ -33,8 +33,71 @@ fn _orm_dict_rows<'py>(
     Ok(result)
 }
 
-/// Python checks the model, descriptors, and signals before it calls this function.
-/// The input can also be the iterator from Django's compiler after field conversion.
+/// Share the constructor and attribute names across the entire batch.
+struct Factory<'a, 'py> {
+    new: Bound<'py, PyAny>,
+    state: &'a Bound<'py, PyType>,
+    db: &'a Bound<'py, PyAny>,
+    mode: &'a Bound<'py, PyAny>,
+    deferred: &'a Bound<'py, PyAny>,
+    dict_name: &'py Bound<'py, PyString>,
+    state_name: &'py Bound<'py, PyString>,
+    adding_name: &'py Bound<'py, PyString>,
+    db_name: &'py Bound<'py, PyString>,
+    mode_name: &'py Bound<'py, PyString>,
+}
+
+impl<'a, 'py> Factory<'a, 'py> {
+    fn new(
+        state: &'a Bound<'py, PyType>,
+        db: &'a Bound<'py, PyAny>,
+        mode: &'a Bound<'py, PyAny>,
+        deferred: &'a Bound<'py, PyAny>,
+    ) -> PyResult<Self> {
+        let py = db.py();
+        Ok(Self {
+            new: py.get_type::<PyAny>().getattr(intern!(py, "__new__"))?,
+            state,
+            db,
+            mode,
+            deferred,
+            dict_name: intern!(py, "__dict__"),
+            state_name: intern!(py, "_state"),
+            adding_name: intern!(py, "adding"),
+            db_name: intern!(py, "db"),
+            mode_name: intern!(py, "fetch_mode"),
+        })
+    }
+
+    /// Python checks model constructors, descriptors and signals before each batch.
+    fn build(
+        &self,
+        model: &Bound<'py, PyType>,
+        names: &Bound<'py, PyTuple>,
+        row: &Bound<'py, PyTuple>,
+        start: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let obj = self.new.call1((model,))?;
+        let state = self.state.call0()?;
+        let data = obj.getattr(self.dict_name)?;
+        let data = data.cast::<PyDict>()?;
+        data.set_item(self.state_name, &state)?;
+        for (i, name) in names.iter_borrowed().enumerate() {
+            let value = row.get_borrowed_item(start + i)?;
+            if !value.is(self.deferred) {
+                data.set_item(name, value)?;
+            }
+        }
+        state.setattr(self.adding_name, false)?;
+        state.setattr(self.db_name, self.db)?;
+        if !self.mode.is_none() {
+            state.setattr(self.mode_name, self.mode)?;
+        }
+        Ok(obj)
+    }
+}
+
+/// Also accept Django's iterator when its compiler converts fields first.
 #[pyfunction]
 fn _orm_model_rows<'py>(
     model: &Bound<'py, PyType>,
@@ -45,36 +108,112 @@ fn _orm_model_rows<'py>(
     mode: &Bound<'py, PyAny>,
     deferred: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let py = rows.py();
-    let allocate = py.get_type::<PyAny>().getattr(intern!(py, "__new__"))?;
-    let dict_name = intern!(py, "__dict__");
-    let state_name = intern!(py, "_state");
-    let adding_name = intern!(py, "adding");
-    let db_name = intern!(py, "db");
-    let mode_name = intern!(py, "fetch_mode");
-    let result = PyList::empty(py);
+    let factory = Factory::new(state_type, alias, mode, deferred)?;
+    let result = PyList::empty(rows.py());
     for row in rows.try_iter()? {
         let row = row?;
         let row = row.cast::<PyTuple>()?;
         check_width(row, names.len())?;
+        result.append(factory.build(model, names, row, 0)?)?;
+    }
+    Ok(result)
+}
 
-        let obj = allocate.call1((model,))?;
-        let state = state_type.call0()?;
-        // New objects have no relation cache to clear on foreign key assignment.
-        let data = obj.getattr(dict_name)?;
-        let data = data.cast::<PyDict>()?;
-        data.set_item(state_name, &state)?;
-        for (name, value) in names.iter_borrowed().zip(row.iter_borrowed()) {
-            if !value.is(deferred) {
-                data.set_item(name, value)?;
+type Model<'py> = (Bound<'py, PyType>, Bound<'py, PyTuple>);
+type Relation<'py> = (
+    usize, // Index of the parent. Zero identifies the root.
+    Bound<'py, PyType>,
+    Bound<'py, PyTuple>,
+    usize, // Position of the primary key inside the child.
+    Bound<'py, PyString>,
+    Option<Bound<'py, PyString>>,
+);
+
+/// Django's RelatedPopulator attaches a child after its descendants. Preserve
+/// this order when a one-to-one relation points back to an earlier model.
+fn attachment_order(parents: impl Iterator<Item = usize>) -> PyResult<Vec<usize>> {
+    let mut path = Vec::new();
+    let mut order = Vec::new();
+    for (i, parent) in parents.enumerate() {
+        while path.last().copied().unwrap_or(0) != parent {
+            let child = path
+                .pop()
+                .ok_or_else(|| PyValueError::new_err("Invalid parent in an ORM relationship"))?;
+            order.push(child);
+        }
+        path.push(i + 1);
+    }
+    order.extend(path.into_iter().rev());
+    Ok(order)
+}
+
+/// Build a tree for each row. A missing related primary key marks an empty
+/// outer join. Cache that absence to avoid a second query on access.
+#[pyfunction]
+fn _orm_related_rows<'py>(
+    root: Model<'py>,
+    links: Vec<Relation<'py>>,
+    rows: &Bound<'py, PyAny>,
+    alias: &Bound<'py, PyAny>,
+    state_type: &Bound<'py, PyType>,
+    mode: &Bound<'py, PyAny>,
+    deferred: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = rows.py();
+    let factory = Factory::new(state_type, alias, mode, deferred)?;
+    let order = attachment_order(links.iter().map(|link| link.0))?;
+    let mut width = root.1.len();
+    for (_, _, names, pk, _, _) in &links {
+        if *pk >= names.len() {
+            return Err(PyValueError::new_err(
+                "Invalid primary key in an ORM relationship",
+            ));
+        }
+        width = width
+            .checked_add(names.len())
+            .ok_or_else(|| PyValueError::new_err("Too many ORM columns"))?;
+    }
+    let result = PyList::empty(py);
+    let cache = intern!(py, "fields_cache");
+    let mut objects = Vec::with_capacity(links.len() + 1);
+    for row in rows.try_iter()? {
+        let row = row?;
+        let row = row.cast::<PyTuple>()?;
+        check_width(row, width)?;
+        objects.clear();
+        objects.push(factory.build(&root.0, &root.1, row, 0)?);
+        let mut start = root.1.len();
+        for (parent, model, names, pk, _, _) in &links {
+            let child =
+                if objects[*parent].is_none() || row.get_borrowed_item(start + pk)?.is_none() {
+                    py.None().into_bound(py)
+                } else {
+                    factory.build(model, names, row, start)?
+                };
+            objects.push(child);
+            start += names.len();
+        }
+        for &i in &order {
+            let (parent, _, _, _, local, remote) = &links[i - 1];
+            let parent = &objects[*parent];
+            if parent.is_none() {
+                continue;
+            }
+            let child = &objects[i];
+            parent
+                .getattr(factory.state_name)?
+                .getattr(cache)?
+                .set_item(local, child)?;
+            if let Some(remote) = remote
+                && !child.is_none()
+            {
+                child
+                    .getattr(factory.state_name)?
+                    .getattr(cache)?
+                    .set_item(remote, parent)?;
             }
         }
-        state.setattr(adding_name, false)?;
-        state.setattr(db_name, alias)?;
-        if !mode.is_none() {
-            state.setattr(mode_name, mode)?;
-        }
-        result.append(obj)?;
+        result.append(&objects[0])?;
     }
     Ok(result)
 }
@@ -82,5 +221,19 @@ fn _orm_model_rows<'py>(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_orm_dict_rows, m)?)?;
     m.add_function(wrap_pyfunction!(_orm_model_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(_orm_related_rows, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn populate_descendants_before_their_parent_in_column_order() {
+        let order = attachment_order([0, 1, 2, 1, 0, 5].into_iter()).unwrap();
+        assert_eq!(order, [3, 2, 4, 1, 6, 5]);
+        assert!(attachment_order([0, 4].into_iter()).is_err());
+        assert!(attachment_order([0, 0, 1].into_iter()).is_err());
+    }
 }
