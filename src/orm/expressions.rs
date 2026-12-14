@@ -13,6 +13,7 @@ pub(super) struct Expression {
     params: Vec<Arc<Scalar>>,
     pub kind: Option<Kind>,
     pub field: Option<usize>,
+    pub paths: u64,
     // Cap both depth and expansion. F("x") + F("x") can double at each step.
     nodes: usize,
 }
@@ -49,6 +50,7 @@ impl Expression {
                 params: vec![],
                 kind: Some(kind),
                 field: Some(field),
+                paths: schema.joins.as_ref().map_or(0, |j| j.path(field)),
                 nodes: 1,
             })
         })
@@ -76,6 +78,7 @@ impl Expression {
             params,
             kind,
             field: None,
+            paths: 0,
             nodes: 1,
         }))
     }
@@ -123,6 +126,7 @@ impl Expression {
                     params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
                     kind: Some(kind),
                     field: None,
+                    paths: lhs.paths | rhs.paths,
                     nodes,
                 }))
             }

@@ -6,7 +6,8 @@ the choice of which joins to omit belong to the Rust plan for each query.
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
+from types import MethodType
 
 from django.conf import settings
 from django.db import models
@@ -23,6 +24,7 @@ _FORWARD = (models.ForeignKey, models.OneToOneField)
 _REVERSE = (ManyToOneRel, OneToOneRel)
 _MANY = (models.ManyToManyField, ManyToManyRel)
 _RELATIONS = _FORWARD + _REVERSE + _MANY
+_REVERSE_LOOKUPS = ("get_lookup", "get_lookups", "get_transform")
 _METHODS = (
     "__getattribute__",
     "get_joining_fields",
@@ -35,7 +37,8 @@ _METHODS = (
 _CHECKS = _core._OrmGuard(
     (
         *django_hooks(_RELATIONS, (*_METHODS, "path_infos", "reverse_path_infos", "unique")).values(),
-        *django_hooks(_REVERSE + (ManyToManyRel,), ("name",)).values(),
+        *django_hooks(_REVERSE + (ManyToManyRel,), ("name", *_REVERSE_LOOKUPS)).values(),
+        *django_hooks((models.ManyToManyField,), ("_get_path_info", "_get_m2m_attr", "_get_m2m_reverse_attr")).values(),
         *django_hooks((Join,), ("__init__", "as_sql", "as_postgresql")).values(),
         *django_hooks((Query,), ("setup_joins", "trim_joins", "join", "names_to_path", "add_select_related")).values(),
         *django_hooks((SQLCompiler,), ("get_related_selections", "find_ordering_name")).values(),
@@ -118,6 +121,10 @@ class RelatedSchema:
         for table, keys in self._lookups(lookups):
             if keys:
                 changed.update(table.changed_lookups(keys))
+        # A reverse relation delegates lookup registration to the source FK.
+        for field, classes in tuple(changed.items()):
+            if type(field) in _FORWARD:
+                changed[field.remote_field] = classes
         return changed
 
 
@@ -130,6 +137,58 @@ def _table(model):
         return None
     # Related models don't contribute their default ordering to the graph.
     return _orm_schema.schema_for(model) or _orm_schema._schema(model, bool(settings.USE_TZ), True)
+
+
+def _through_fields(field, through, checks):
+    """Use Django's own link selection, including self joins and through_fields."""
+    remote = field.remote_field
+    names = remote.through_fields
+    if names is not None and (
+        type(names) not in (tuple, list) or len(names) != 2 or any(type(name) is not str for name in names)
+    ):
+        return None
+    if not through.accepts(()):
+        return None
+    forward = vars(field).get("m2m_field_name")
+    reverse = vars(field).get("m2m_reverse_field_name")
+    for accessor, method in (
+        (forward, models.ManyToManyField._get_m2m_attr),
+        (reverse, models.ManyToManyField._get_m2m_reverse_attr),
+    ):
+        if (
+            type(accessor) is not partial
+            or type(accessor.func) is not MethodType
+            or accessor.func.__self__ is not field
+            or accessor.func.__func__ is not method
+            or len(accessor.args) != 2
+            or accessor.args[0] is not remote
+            or type(accessor.args[1]) is not str
+            or accessor.args[1] != "name"
+            or accessor.keywords
+        ):
+            return None
+    try:
+        first, second = forward(), reverse()
+    except AttributeError:
+        return None
+    if type(first) is not str or type(second) is not str or first == second:
+        return None
+    checks.extend(
+        (
+            constants(
+                vars(field),
+                (*_METHODS, "_get_path_info"),
+                remote_field=remote,
+                m2m_field_name=forward,
+                m2m_reverse_field_name=reverse,
+                _m2m_name_cache=first,
+                _m2m_reverse_name_cache=second,
+            ),
+            constants(vars(remote), through=remote.through, through_fields=names),
+        )
+    )
+    keys = {link.name: link for link, _, _ in through._targets.values()}
+    return (keys[first], keys[second]) if first in keys and second in keys else None
 
 
 class _Graph:
@@ -154,7 +213,9 @@ class _Graph:
         if reverse:
             left, right = right, left
         self.checks.append(constants(vars(field), _METHODS, remote_field=field.remote_field))
-        self.links.append((path, parent, left, right, reverse, reverse and not field.unique, child.plan))
+        self.links.append(
+            (path, parent, left, right, reverse, reverse and not field.unique, child.plan, child._ordering)
+        )
         self.tables.append(child)
         return len(self.links)
 
@@ -172,28 +233,20 @@ class _Graph:
         if target is None:
             return None
         # Reverse relations store related_query_name as data.
-        self.checks.append(constants(vars(remote), _METHODS[:-1], field=field, model=remote.model))
+        self.checks.append(constants(vars(remote), _METHODS[:-1] + _REVERSE_LOOKUPS, field=field, model=remote.model))
         if type(field) is models.ManyToManyField:
-            # Django's automatic through table has exactly two foreign keys,
-            # in declaration order. A custom through model can redefine either.
             if type(remote) is not ManyToManyRel:
                 return None
             through = _table(remote.through)
-            if through is None or remote.through._meta.auto_created is not field.model or len(through._targets) != 2:
+            if through is None or (pair := _through_fields(field, through, self.checks)) is None:
                 return None
-            self.checks.extend(
-                (
-                    constants(vars(field), _METHODS, remote_field=remote),
-                    constants(vars(remote), through=remote.through, through_fields=None),
-                )
-            )
-            first, second = through._targets.values()
+            first, second = pair
             if reverse:
                 first, second = second, first
-            parent = self.add("", parent, first[0], True, through)
+            parent = self.add("", parent, first, True, through)
             if parent is None:
                 return None
-            field = second[0]
+            field = second
             reverse = False
         index = self.add(path, parent, field, reverse, target)
         if index is not None:
@@ -254,13 +307,18 @@ class _Graph:
 
 
 @lru_cache(maxsize=128)
-def _build(base, paths, selection, ordering):
+def _build(base, paths, selection, ordering, order_terms=()):
     if not _CHECKS.unchanged():
         return None
     graph = _Graph(base)
     for path in paths:
         if not graph.resolve(path):
             return None
+    for term in order_terms:
+        if (index := graph.paths.get(term)) is not None:
+            for key in graph.tables[index]._ordering:
+                if "__" in key and not graph.resolve(f"{term}__{key.removeprefix('-')}"):
+                    return None
     if selection is None:
         if not graph.select(0, 0, "", None):
             return None
@@ -300,31 +358,37 @@ def _parts(schema):
     return schema, (), (), None
 
 
-def for_fields(schema, keys):
+def _keys(keys):
+    return tuple(dict.fromkeys(key.removeprefix("-") for key in keys if type(key) is str and key.count("__") <= 64))
+
+
+def for_fields(schema, keys, *, order=False):
     base, paths, selection, ordering = _parts(schema)
-    added = tuple(
-        dict.fromkeys(
-            key.removeprefix("-").rsplit("__", 1)[0] for key in keys if type(key) is str and 0 < key.count("__") <= 64
-        )
-    )
-    if not added or all(path in paths for path in added):
+    added = _keys(keys)
+    if not added or (not order and all(path in paths for path in added)):
         return None
-    return _build(base, paths + added, selection, ordering)
+    return _build(base, paths + added, selection, ordering, added if order else ())
 
 
 def filter_keys(args, kwargs):
     """Inspect only exact Q trees already accepted by the native parser."""
+    seen = set()
 
     def visit(nodes, depth):
         if depth < 32:
             for node in nodes:
                 if type(node) is tuple and len(node) == 2:
                     yield node[0]
-                elif type(node) is models.Q and type(children := vars(node).get("children")) is list:
+                elif (
+                    type(node) is models.Q
+                    and id(node) not in seen
+                    and type(children := vars(node).get("children")) is list
+                ):
+                    seen.add(id(node))
                     yield from visit(children, depth + 1)
 
-    yield from kwargs
     yield from visit(args, 0)
+    yield from sorted(key for key in kwargs if type(key) is str)
 
 
 def ordered_schema_for(model):
@@ -333,8 +397,8 @@ def ordered_schema_for(model):
     base = _orm_schema._schema(model, bool(settings.USE_TZ), True)
     if base is None:
         return None
-    paths = tuple(key.removeprefix("-").rsplit("__", 1)[0] for key in base._ordering if 0 < key.count("__") <= 64)
-    return _build(base, paths, (), base._ordering) if paths else None
+    paths = _keys(base._ordering)
+    return _build(base, paths, (), base._ordering, paths) if paths else None
 
 
 def clear():

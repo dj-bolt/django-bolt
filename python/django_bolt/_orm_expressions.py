@@ -14,7 +14,7 @@ from django.db.models.query import ModelIterable, NamedValuesListIterable
 from django.db.models.sql.compiler import SQLCompiler
 from django.db.models.sql.query import Query
 
-from . import _core, _orm_rows, _orm_schema
+from . import _core, _orm_relations, _orm_rows, _orm_schema
 from ._orm_aggregates import (
     _AGGREGATE_ATTRS,
     _COUNT_OUTPUT,
@@ -301,14 +301,14 @@ def unchanged(plan) -> bool:
     return True
 
 
-def plan_for(state, args, kwargs, select):
+def bindings(state, args, kwargs, select):
     """Preserve QuerySet._annotate() alias rules and delegate all errors to Django."""
     if (
         type(args) is not tuple
         or type(kwargs) is not dict
         or type(select) is not bool
         or not (args or kwargs)
-        or type(state.schema) is not _orm_schema.Schema
+        or (type(state.schema) is _orm_relations.RelatedSchema and state.schema.children)
         or not unchanged(state.plan)
         or (opts := _orm_schema._options(state.model)) is None
         or opts.get("managed") is not True
@@ -344,7 +344,28 @@ def plan_for(state, args, kwargs, select):
     meta = state.model._meta
     if any(alias in meta._forward_fields_map or alias in meta.fields_map for alias in inputs):
         return None
-    plan = state.plan.annotate(Q, tuple(inputs.values()), select)
+    return tuple(inputs.values())
+
+
+def fields(inputs):
+    """Discover relation paths only if the current schema could not resolve a tree."""
+
+    def visit(tree):
+        if tree[0] == "F":
+            yield tree[1]
+        elif tree[0] != "V":
+            yield from visit(tree[1])
+            yield from visit(tree[2])
+
+    for _, _, tree, _, condition in inputs:
+        if tree is not None:
+            yield from visit(tree)
+        if condition is not None:
+            yield from _orm_relations.filter_keys((condition,), {})
+
+
+def plan_for(state, inputs, select):
+    plan = state.plan.annotate(Q, inputs, select)
     if plan is not None and state.schema.can_filter(plan.lookups(True)):
         return plan
     return None

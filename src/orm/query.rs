@@ -135,7 +135,16 @@ fn _orm_query(
     })
 }
 
-type LinkInfo = (String, usize, usize, usize, bool, bool, Py<Query>);
+type LinkInfo = (
+    String,
+    usize,
+    usize,
+    usize,
+    bool,
+    bool,
+    Py<Query>,
+    Vec<String>,
+);
 
 #[pymethods]
 impl Query {
@@ -152,15 +161,18 @@ impl Query {
         }
         let links = links
             .into_iter()
-            .map(|(path, parent, left, right, reverse, many, child)| Link {
-                path,
-                parent,
-                left,
-                right,
-                reverse,
-                many,
-                child: child.bind(py).get().schema.clone(),
-            })
+            .map(
+                |(path, parent, left, right, reverse, many, child, ordering)| Link {
+                    path,
+                    parent,
+                    left,
+                    right,
+                    reverse,
+                    many,
+                    child: child.bind(py).get().schema.clone(),
+                    ordering,
+                },
+            )
             .collect();
         let schema = Schema::join_graph(&self.schema, links, selected, ordering)?;
         Some(Self {
@@ -171,7 +183,10 @@ impl Query {
     }
 
     fn with_joins(&self, expanded: &Self) -> Option<Self> {
-        if self.has_annotations() || !expanded.schema.joins.as_ref()?.extends(&self.schema) {
+        let joins = expanded.schema.joins.as_ref()?;
+        if (self.has_annotations() && !joins.related_columns.is_empty())
+            || !joins.extends(&self.schema)
+        {
             return None;
         }
         Some(Self {
@@ -227,7 +242,12 @@ impl Query {
         visible: bool,
     ) -> PyResult<Option<Self>> {
         let mut select = self.select.clone();
-        if self.schema.joins.is_some() {
+        if self
+            .schema
+            .joins
+            .as_ref()
+            .is_some_and(|j| !j.related_columns.is_empty())
+        {
             return Ok(None);
         }
         let Some(range) = select.annotate(&self.schema, q_cls, inputs, visible)? else {

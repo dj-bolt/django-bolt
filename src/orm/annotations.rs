@@ -1,5 +1,5 @@
 //! Resolve annotations as they are added. The model schema stays immutable.
-//! Indices beyond the model fields refer to expressions in definition order.
+//! Annotation IDs stay stable when later operations add joined model columns.
 
 use super::expressions::Expression;
 use super::plan::{Function, Kind, Projection, Schema, Select};
@@ -10,6 +10,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple, PyType};
 use std::ops::Range;
 use std::sync::Arc;
+
+// Model fields grow from zero. The high bit identifies an annotation
+// independently of the number of fields on the current join graph.
+pub(super) const ALIAS: usize = 1 << (usize::BITS - 1);
 
 pub(super) struct Annotation {
     pub alias: String,
@@ -35,7 +39,7 @@ impl Annotation {
         if alias.is_empty()
             || !alias.chars().all(|c| c == '_' || c.is_alphanumeric())
             || schema.find(&alias).is_some()
-            || existing.find(schema, &alias).is_some()
+            || existing.find(&alias).is_some()
         {
             return None;
         }
@@ -66,7 +70,7 @@ impl Annotation {
                 if let Some(field) = schema.find(name) {
                     return Expression::column(schema, field);
                 }
-                let reference = existing.get(schema, existing.find(schema, name)?)?;
+                let reference = existing.get(existing.find(name)?)?;
                 if reference.function.is_some() {
                     return None;
                 }
@@ -180,25 +184,23 @@ pub(super) struct Annotations {
 }
 
 impl Annotations {
-    pub fn get(&self, schema: &Schema, field: usize) -> Option<&Annotation> {
-        self.items
-            .get(field.checked_sub(schema.fields.len())?)
-            .map(Arc::as_ref)
+    pub fn get(&self, field: usize) -> Option<&Annotation> {
+        self.items.get(field.checked_sub(ALIAS)?).map(Arc::as_ref)
     }
 
-    pub fn find(&self, schema: &Schema, name: &str) -> Option<usize> {
-        Some(schema.fields.len() + self.items.iter().position(|a| a.alias == name)?)
+    pub fn find(&self, name: &str) -> Option<usize> {
+        Some(ALIAS + self.items.iter().position(|a| a.alias == name)?)
     }
 
-    pub fn visible(&self, schema: &Schema, field: usize) -> bool {
-        self.selected & (1 << (field - schema.fields.len())) != 0
+    pub fn visible(&self, field: usize) -> bool {
+        self.selected & (1 << (field - ALIAS)) != 0
     }
 
     pub fn mask(&mut self, schema: &Schema, fields: &[usize], was_model: bool) {
         if !fields.is_empty() {
             self.selected = 0;
             for &field in fields {
-                if let Some(i) = field.checked_sub(schema.fields.len()) {
+                if let Some(i) = field.checked_sub(ALIAS) {
                     self.selected |= 1 << i;
                 }
             }
@@ -212,7 +214,7 @@ impl Annotations {
         // Query.group_by=True isn't frozen until set_values() or exists().
         let mut groups = vec![schema.pk_order.field];
         groups.extend(self.items.iter().enumerate().filter_map(|(i, a)| {
-            (self.selected & (1 << i) != 0 && a.group_key()).then_some(schema.fields.len() + i)
+            (self.selected & (1 << i) != 0 && a.group_key()).then_some(ALIAS + i)
         }));
         self.groups = Some(groups);
     }
@@ -236,14 +238,17 @@ impl Annotations {
                 })
                 .collect();
         }
-        let base = schema.fields.iter().enumerate().map(|(field, f)| Output {
-            field,
-            name: &f.attname,
-            aliased: false,
-        });
+        let base = schema.fields[..schema.width()]
+            .iter()
+            .enumerate()
+            .map(|(field, f)| Output {
+                field,
+                name: &f.attname,
+                aliased: false,
+            });
         let selected = self.items.iter().enumerate().filter_map(|(index, a)| {
             (self.selected & (1 << index) != 0).then_some(Output {
-                field: schema.fields.len() + index,
+                field: ALIAS + index,
                 name: &a.alias,
                 aliased: true,
             })
@@ -262,9 +267,7 @@ impl Annotations {
         let casts = columns
             .iter()
             .enumerate()
-            .filter_map(|(index, column)| {
-                Some((index, self.get(schema, column.field)?.converter()?))
-            })
+            .filter_map(|(index, column)| Some((index, self.get(column.field)?.converter()?)))
             .collect::<Vec<_>>();
         Ok((names, PyTuple::new(py, casts)?))
     }
@@ -312,7 +315,7 @@ impl Annotations {
                     && !p.fields.is_empty()
                 {
                     let p = Arc::make_mut(p);
-                    p.fields.push(schema.fields.len() + self.items.len());
+                    p.fields.push(ALIAS + self.items.len());
                     p.names.push(item.alias.clone());
                 }
             }
@@ -327,7 +330,7 @@ impl Annotations {
                     p.fields
                         .iter()
                         .copied()
-                        .filter(|&field| self.get(schema, field).is_none_or(Annotation::group_key)),
+                        .filter(|&field| self.get(field).is_none_or(Annotation::group_key)),
                 );
                 self.groups = Some(groups);
             } else {
@@ -368,7 +371,7 @@ impl Annotations {
         }
         let (raw, value) = kwargs.iter().next()?;
         let key = string(&raw)?;
-        let (alias, lookup) = if self.find(schema, key).is_some() {
+        let (alias, lookup) = if self.find(key).is_some() {
             (key, "exact")
         } else {
             key.rsplit_once("__")?
@@ -381,8 +384,8 @@ impl Annotations {
             "lte" => ("lte", " <= "),
             _ => return None,
         };
-        let field = self.find(schema, alias)?;
-        let item = self.get(schema, field)?;
+        let field = self.find(alias)?;
+        let item = self.get(field)?;
         if value.is_none() || matches!(item.kind, Kind::Bool | Kind::Other) {
             return None;
         }

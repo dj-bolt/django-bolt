@@ -13,7 +13,7 @@ from hypothesis import strategies as st
 
 from django_bolt import _orm_expressions as expr
 from django_bolt import _orm_rows, _orm_schema
-from django_bolt._orm_native import _Pending
+from django_bolt._orm_native import _annotation_plan, _Pending
 
 from .test_orm_differential import POSTGRES, Item, assert_compiles
 from .test_orm_rows import Reading
@@ -74,6 +74,10 @@ def test_expression_guards_never_coerce_inputs():
     assert expr.scalar(recursive) is None
 
 
+def plan_for(state, args, kwargs, select):
+    return _annotation_plan(state, args, kwargs, select)[1]
+
+
 def pending():
     schema = _orm_schema.schema_for(Item)
     assert schema is not None
@@ -107,7 +111,7 @@ def compare(state, qs, *, exists=True):
 )
 def test_filtering_aliases_uses_the_expressions_output_field(expression, value):
     state = pending()
-    state.plan = expr.plan_for(state, (), {"other": expression}, True)
+    state.plan = plan_for(state, (), {"other": expression}, True)
     assert state.plan is not None
     state.plan = state.plan.filter(Q, (), {"other": value}, False)
     compare(state, Item.objects.annotate(other=expression).filter(other=value))
@@ -115,8 +119,8 @@ def test_filtering_aliases_uses_the_expressions_output_field(expression, value):
 
 def test_grouped_having_without_a_column():
     state = pending()
-    state.plan = expr.plan_for(state, (), {"static": Value("plain")}, True).project(("static",))
-    state.plan = expr.plan_for(state, (), {"total_size": Sum("size")}, True)
+    state.plan = plan_for(state, (), {"static": Value("plain")}, True).project(("static",))
+    state.plan = plan_for(state, (), {"total_size": Sum("size")}, True)
     assert state.plan is not None
     state.plan = state.plan.filter(Q, (), {"total_size__gte": 0}, False).project(("total_size",)).order_by(())
     compare(
@@ -147,7 +151,7 @@ def test_grouping_order_and_projection_match_django(fields, order, mask, n, havi
         "adjusted": n + F("rank"),
         "num": Count("uid", filter=Q(label__contains="λ%")),
     }
-    state.plan = expr.plan_for(state, (), inputs, True)
+    state.plan = plan_for(state, (), inputs, True)
     qs = qs.annotate(**inputs)
     if order is not None:
         state.plan = state.plan.order_by(tuple(order))
@@ -164,7 +168,7 @@ def test_grouping_order_and_projection_match_django(fields, order, mask, n, havi
 def test_annotated_rows_recheck_constructor_and_signal_hooks():
     schema = _orm_schema.schema_for(Reading)
     state = _Pending(Reading, schema, schema.plan)
-    state.plan = expr.plan_for(state, (), {"next_id": F("pk") + 1}, True)
+    state.plan = plan_for(state, (), {"next_id": F("pk") + 1}, True)
     qs = Reading.objects.all()
     shape = expr.row_shape(qs, schema, state.plan)
     rows = [(7, "xyz", True, 8)]
@@ -196,18 +200,18 @@ def test_unsupported_aggregate_shapes_and_hooks_defer_without_resolution(monkeyp
         Value(None),
         F("uid") + Value("not numeric"),
     ):
-        assert expr.plan_for(state, (), {"result": value}, True) is None
+        assert plan_for(state, (), {"result": value}, True) is None
 
     class CustomCount(Count):
         def __getattribute__(self, name):
             raise AssertionError
 
-    assert expr.plan_for(state, (), {"result": object.__new__(CustomCount)}, True) is None
-    assert expr.plan_for(state, (), {'x" AS injected': F("uid")}, True) is None
-    assert expr.plan_for(state, (), {"result": Count("uid")}, True) is not None
+    assert plan_for(state, (), {"result": object.__new__(CustomCount)}, True) is None
+    assert plan_for(state, (), {'x" AS injected': F("uid")}, True) is None
+    assert plan_for(state, (), {"result": Count("uid")}, True) is not None
 
     def unexpected(*args, **kwargs):
         raise AssertionError
 
     monkeypatch.setattr(Query, "add_annotation", unexpected)
-    assert expr.plan_for(state, (), {"result": Count("uid")}, True) is None
+    assert plan_for(state, (), {"result": Count("uid")}, True) is None

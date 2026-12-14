@@ -187,3 +187,52 @@ def test_unsupported_extensions_replay_private_snapshots(on_loop):
         return {"ok": True}
 
     check(api)
+
+
+def related_groups():
+    return (
+        pg.Author.objects.using(pg.ALIAS)
+        .values("name")
+        .annotate(
+            num=Count("posts__pk", distinct=True),
+            published=Count("posts__pk", filter=Q(posts__published=True), distinct=True),
+            labels=Count("posts__tags__name", distinct=True),
+        )
+        .order_by("-num", "name")
+    )
+
+
+def test_joined_expression_columns_and_filtered_aggregates(on_loop, loop_selects):
+    expected = list(related_groups())
+    sql = pg._last_statement(on_loop, connections[pg.ALIAS].connection.info.backend_pid)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            groups = related_groups()
+            rows = [r async for r in groups]
+            assert rows == expected
+            assert rows[-1] == {"name": "Cy", "num": 0, "published": 0, "labels": 0}
+            assert loop_selects == [(pg.ALIAS, sql.encode())]
+            assert await groups.all().acount() == 3
+            assert await groups.filter(num__gt=1).aexists()
+            assert (await groups.aget(name="Ada"))["labels"] == 2
+            authors = pg.Author.objects.using(pg.ALIAS).annotate(posts_count=Count("posts__id")).order_by("pk")
+            assert [(r.name, r.posts_count) async for r in authors] == [("Ada", 2), ("Bob", 1), ("Cy", 0)]
+            by_title = pg._posts().order_by("pk")
+            titles = by_title.annotate(writer=F("author__name"), next_id=F("pk") + F("author__pk"))
+            assert [row.writer async for row in titles] == ["Ada", "Ada", "Bob"]
+            assert [row async for row in titles.values("writer", "next_id")][2] == {"writer": "Bob", "next_id": 5}
+            assert (await titles.aget(writer="Bob")).title == "Pools"
+            expanded = by_title.annotate(step=F("id") + 2).filter(author__name="Ada")
+            assert [value async for value in expanded.values_list("author__name", "step")] == [("Ada", 3), ("Ada", 4)]
+            chained = expanded.annotate(labels=Count("tags__pk"))
+            assert [row async for row in chained.values("labels", "step")] == [
+                {"labels": 2, "step": 3},
+                {"labels": 1, "step": 4},
+            ]
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
