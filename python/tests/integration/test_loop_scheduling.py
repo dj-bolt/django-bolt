@@ -270,41 +270,48 @@ def test_a_later_opening_cannot_put_short_waiters_behind_a_lock(on_loop, monkeyp
     monkeypatch.setenv(async_orm.CONNECTIONS_VARIABLE, "3")
     monkeypatch.setenv(async_orm.PIPELINE_VARIABLE, "8")
     monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 1.0)
-    started = threading.Event()
-    release = threading.Event()
-    later = []
-
-    def hold_first(connection, **kwargs):
-        if connection.alias == pg.ALIAS:
-            if started.is_set():
-                later.append(connection.connection.info.backend_pid)
-            else:
-                started.set()
-                assert release.wait(15)
 
     async def reads():
+        loop = asyncio.get_running_loop()
+        release = threading.Event()
+        opened = asyncio.Queue()
+
+        def hold_first(connection, **kwargs):
+            if connection.alias == pg.ALIAS:
+                pid = connection.connection.info.backend_pid
+                loop.call_soon_threadsafe(opened.put_nowait, pid)
+                assert release.wait(15)
+
+        def announce(connection, **kwargs):
+            if connection.alias == pg.ALIAS:
+                loop.call_soon_threadsafe(opened.put_nowait, connection.connection.info.backend_pid)
+
         for n in range(6):
-            await _quick(n)
+            initial = await _quick(n)
         async with asyncio.timeout(15), asyncio.TaskGroup() as tasks, async_orm.transaction(pg.ALIAS) as tx:
             await tx.fetch("SELECT pg_advisory_xact_lock(42), pg_advisory_xact_lock(43)")
-            # Occupy one socket, then delay the opening of the one
-            # that the short reads expect to share.
+            # Wait for PostgreSQL to confirm that the first socket is busy.
+            probe = "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))"
             tasks.create_task(_lock(42))
-            await asyncio.sleep(0)
+            while await tx.fetch(probe, (initial,)) != [(True,)]:
+                await asyncio.sleep(0)
             connection_created.connect(hold_first)
             try:
                 hot = [tasks.create_task(_quick(1))]
-                while not started.is_set():
-                    await asyncio.sleep(0)
+                first = await opened.get()
+                connection_created.disconnect(hold_first)
+                connection_created.connect(announce)
                 hot.extend(tasks.create_task(_quick(n)) for n in range(2, 6))
                 tasks.create_task(_lock(43))
-                probe = "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))"
-                while not later or await tx.fetch(probe, (later[0],)) != [(True,)]:
+                later = await opened.get()
+                while await tx.fetch(probe, (later,)) != [(True,)]:
                     await asyncio.sleep(0)
             finally:
                 release.set()
                 connection_created.disconnect(hold_first)
+                connection_created.disconnect(announce)
             await hot[0]
+        assert all(task.result() == first for task in hot)
         return {"sessions": len({task.result() for task in hot})}
 
     assert _exercise(reads) == {"sessions": 1}
