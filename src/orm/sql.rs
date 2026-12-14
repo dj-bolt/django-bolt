@@ -201,7 +201,14 @@ impl Select {
                     write!(sql, r#"{} AS "{name}""#, schema.columns[field]).unwrap();
                 }
             }
-            _ if !subquery => sql.push_str(&schema.all),
+            _ if !subquery => {
+                sql.push_str(&schema.all);
+                if self.projection.is_none()
+                    && let Some(joins) = &schema.joins
+                {
+                    sql.push_str(&joins.related_columns);
+                }
+            }
             None => write!(
                 sql,
                 r#"{} AS "col1""#,
@@ -210,7 +217,7 @@ impl Select {
             .unwrap(),
             Some(_) => {
                 // values() selects all fields, including inside a sliced count.
-                for (i, column) in schema.columns.iter().enumerate() {
+                for (i, column) in schema.columns[..schema.width()].iter().enumerate() {
                     if i != 0 {
                         sql.push_str(", ");
                     }
@@ -236,7 +243,7 @@ impl Select {
             let suffix = key.name.strip_prefix("col")?;
             let index = suffix.parse::<usize>().ok()?.checked_sub(1)?;
             let width = if self.projection.is_some() {
-                schema.fields.len()
+                schema.width()
             } else {
                 1
             };
@@ -313,6 +320,9 @@ pub(super) fn compile(
         _ => select.columns(schema, sql, subquery),
     }
     write!(sql, " FROM {}", schema.table).unwrap();
+    if let Some(joins) = &schema.joins {
+        joins.append(sql, select, filters, order, terminal)?;
+    }
 
     if !filters.is_empty() {
         let before = sql.len();

@@ -3,6 +3,7 @@
 use pyo3::prelude::*;
 
 mod guard;
+mod joins;
 mod plan;
 mod predicate;
 mod query;
