@@ -503,6 +503,24 @@ python python/benchmark/async_orm_http.py
 python python/benchmark/async_orm_http.py --db-delay-ms 2
 ```
 
+For a standard Django ASGI application, install Uvicorn and `psycopg_pool` in the benchmark environment.
+Use one Uvicorn worker and Django's standard PostgreSQL backend for each run.
+
+```shell
+export DJANGO_BOLT_LOOP_CONNECTIONS=4
+python python/benchmark/async_orm_http.py --asgi --django --workload reads --concurrency 8 32
+python python/benchmark/async_orm_http.py --asgi --django --django-pool 4 --workload reads --concurrency 8 32
+python python/benchmark/async_orm_http.py --asgi --no-native --workload reads --concurrency 8 32
+python python/benchmark/async_orm_http.py --asgi --workload reads --concurrency 8 32
+```
+
+The first two workers do not import Bolt.
+The second worker uses Django's connection pool with four connections.
+The third worker uses the Django compiler with the loop driver.
+The last worker adds only `django_bolt.orm` to the apps of the first worker.
+The read workload cycles through four point reads, two joins, one annotation and one grouped count.
+For write workloads, the script also enables loop writes in both app runs.
+
 Add `--workload mixed` to each command to exercise changing keys across five operations.
 Each client cycles through three point reads, two joins, one annotation, one grouped count and one counter increment.
 The script checks every response and the committed counters, including warmup requests.

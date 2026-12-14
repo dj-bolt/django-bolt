@@ -1,4 +1,4 @@
-"""Measure a real one-worker runbolt server against a disposable PostgreSQL database.
+"""Measure HTTP through one Bolt or Django ASGI worker against a disposable PostgreSQL database.
 
 Set DJANGO_BOLT_TEST_POSTGRES_DSN to a 127.0.0.1 server with CREATEDB privileges.
 For an explicitly selected remote test server, pass --remote-db and set
@@ -10,6 +10,9 @@ synchronous transaction in a single sync_to_async call per request.
 This models added latency only, without external traffic or bandwidth limits.
 Run with the built wheel installed. Repeat with --no-native for Django's
 builder on the loop and --django for Django's regular async ORM.
+Use --asgi for a Django ASGI application on Uvicorn. With --django the worker
+does not import Bolt. To reuse connections in this control, add --django-pool 4.
+Use --workload reads to compare regular Django with registering django_bolt.orm.
 Use --workload mixed for 3 point reads, 2 joins, 1 annotation, 1 grouped
 aggregate and 1 atomic counter increment per 8 requests per client.
 Each client sends one request at a time over a persistent HTTP/1.1 connection.
@@ -43,6 +46,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 HOST = "127.0.0.1"
 ROWS = 128
 MIX = ("group", "joined", "annotated", "group", "grouped", "joined", "group", "increment")
+MIXES = {"mixed": MIX, "reads": (*MIX[:-1], "group")}
 urlpatterns = []
 
 
@@ -116,6 +120,27 @@ def database_link(dsn, delay_ms):
             proxy.join()
 
 
+def serve_asgi(port, routes):
+    """Use Django's request lifecycle, URL resolver and JSON response on asyncio."""
+    import uvicorn  # noqa: PLC0415
+    from django.core.asgi import get_asgi_application  # noqa: PLC0415
+    from django.http import JsonResponse  # noqa: PLC0415
+    from django.urls import path  # noqa: PLC0415
+
+    def view(handler):
+        async def endpoint(request, pk):
+            response = JsonResponse(await handler(pk))
+            response["Content-Length"] = str(len(response.content))
+            return response
+
+        return endpoint
+
+    urlpatterns.extend(path(f"{name}/<int:pk>", view(handler)) for name, handler in routes.items())
+    uvicorn.run(
+        get_asgi_application(), host=HOST, port=port, loop="asyncio", http="h11", lifespan="off", access_log=False
+    )
+
+
 def serve(dsn, args):
     import django  # noqa: PLC0415
     from django.conf import settings  # noqa: PLC0415
@@ -127,11 +152,32 @@ def serve(dsn, args):
     if not re.fullmatch(r"bolt_http_[0-9a-f]{16}", database):
         raise RuntimeError("Expected a disposable benchmark database")
     params = conninfo_to_dict(dsn)
+    options = {k: v for k, v in params.items() if k != "dbname"}
+    apps = ["django.contrib.contenttypes", "django.contrib.auth"]
+    config = {}
+    if args.asgi:
+        if use_django:
+            if args.django_pool:
+                options["pool"] = {"min_size": args.django_pool, "max_size": args.django_pool}
+        else:
+            apps.append("django_bolt.orm")
+            if args.no_native:
+                config["BOLT_ASYNC_ORM_NATIVE"] = False
+            if writes:
+                config["BOLT_ASYNC_ORM_WRITES_ON_LOOP"] = True
+    else:
+        apps.append("django_bolt")
+        config = {
+            "BOLT_API": [f"{__name__}:api"],
+            "BOLT_ASYNC_ORM_ON_LOOP": not use_django,
+            "BOLT_ASYNC_ORM_NATIVE": not (use_django or args.no_native),
+            "BOLT_ASYNC_ORM_WRITES_ON_LOOP": writes and not use_django,
+        }
     settings.configure(
         SECRET_KEY=secrets.token_hex(),
         ROOT_URLCONF=__name__,
         ALLOWED_HOSTS=[HOST],
-        INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth", "django_bolt"],
+        INSTALLED_APPS=apps,
         DATABASES={
             "default": {
                 "ENGINE": "django.db.backends.postgresql",
@@ -140,20 +186,24 @@ def serve(dsn, args):
                 "PASSWORD": params.pop("password", ""),
                 "HOST": params.pop("host", ""),
                 "PORT": params.pop("port", ""),
-                "OPTIONS": {k: v for k, v in params.items() if k != "dbname"},
+                "OPTIONS": options,
             }
         },
-        BOLT_API=[f"{__name__}:api"],
-        BOLT_ASYNC_ORM_ON_LOOP=not use_django,
-        BOLT_ASYNC_ORM_NATIVE=not (use_django or args.no_native),
-        BOLT_ASYNC_ORM_WRITES_ON_LOOP=writes and not use_django,
+        **config,
     )
     django.setup()
     from asgiref.sync import sync_to_async  # noqa: PLC0415
     from django.contrib.auth.models import Group  # noqa: PLC0415
     from django.db import connections, models, transaction  # noqa: PLC0415
 
-    from django_bolt import BoltAPI, async_orm  # noqa: PLC0415
+    if args.asgi and use_django:
+        if "django_bolt" in sys.modules:
+            raise RuntimeError("Unexpected Bolt import in plain Django control")
+    else:
+        from django_bolt import async_orm  # noqa: PLC0415
+
+        if args.asgi and not async_orm.enabled:
+            raise RuntimeError("Django did not activate the loop ORM")
 
     with connections["default"].cursor() as cursor:
         cursor.execute("SELECT current_database()")
@@ -180,37 +230,33 @@ def serve(dsn, args):
             [Item(pk=i + j * ROWS, group_id=i, rank=i + j) for j in range(8) for i in range(1, ROWS + 1)]
         )
     connections.close_all()
-    api = BoltAPI(enable_logging=False)
-    sys.modules[__name__].api = api
 
-    @api.get("/groups/{pk}")
     async def group(pk: int):
-        if async_orm.enabled == use_django:
+        if not args.asgi and async_orm.enabled == use_django:
             raise RuntimeError("Unexpected async ORM mode")
         row = await Group.objects.aget(pk=pk)
         return {"id": row.pk, "name": row.name}
 
+    operations = {}
     if args.workload:
 
-        @api.get("/joined/{pk}")
         async def joined(pk: int):
             row = await Item.objects.select_related("group").aget(pk=pk, group__name=f"group-{pk}")
             return {"id": row.pk, "name": row.group.name, "rank": row.rank}
 
-        @api.get("/annotated/{pk}")
         async def annotated(pk: int):
             row = await Item.objects.annotate(score=models.F("rank") + 1).values("id", "score").aget(pk=pk)
             return row
 
-        @api.get("/grouped/{pk}")
         async def grouped(pk: int):
             groups = Item.objects.filter(group_id=pk).values("group_id")
             return await groups.annotate(size=models.Count("id"), highest=models.Max("rank")).aget()
 
-        @api.post("/increment/{pk}", status_code=200)
         async def update(pk: int):
             count = await Item.objects.filter(pk=pk).aupdate(hits=models.F("hits") + 1)
             return {"id": pk, "updated": count}
+
+        operations.update(joined=joined, annotated=annotated, grouped=grouped, increment=update)
 
     def increment(row):
         value = int(row.name.split("-")[1]) + 1
@@ -225,9 +271,8 @@ def serve(dsn, args):
             row.save(update_fields=["name"])
             return value
 
-    @api.post("/groups/{key}", status_code=200)
     async def write_group(key: int):
-        if async_orm.enabled == use_django:
+        if not args.asgi and async_orm.enabled == use_django:
             raise RuntimeError("Unexpected async ORM mode")
         if locked:
             pk = (key - 1) % ROWS + 1
@@ -244,6 +289,22 @@ def serve(dsn, args):
         row = await Group.objects.acreate(name=f"group-{key}")
         return {"id": row.pk, "name": row.name}
 
+    if args.asgi:
+        serve_asgi(args.worker_port, {"groups": write_group if create or locked else group, **operations})
+        return
+
+    from django_bolt import BoltAPI  # noqa: PLC0415
+
+    api = BoltAPI(enable_logging=False)
+    sys.modules[__name__].api = api
+    api.get("/groups/{pk}")(group)
+    api.post("/groups/{key}", status_code=200)(write_group)
+    for name, handler in operations.items():
+        path = f"/{name}/{{pk}}"
+        if name == "increment":
+            api.post(path, status_code=200)(handler)
+        else:
+            api.get(path)(handler)
     call_command(
         "runbolt", "--no-admin", "--host", HOST, "--port", str(args.worker_port), "--processes", "1", "--workers", "1"
     )
@@ -277,10 +338,11 @@ def workload_requests():
 
 
 async def client(reader, writer, offset, deadline, samples, keys, args, pairs):
+    mix = MIXES.get(args.workload, (args.workload,))
     while time.perf_counter() < deadline:
         index = offset % ROWS
         if args.workload:
-            op = MIX[offset % len(MIX)] if args.workload == "mixed" else args.workload
+            op = mix[offset % len(mix)]
             # Rotate keys across mixes so every operation touches every group.
             key = next(keys) - 1 if op == "increment" else offset + offset // len(MIX)
             pk = key % ROWS + 1
@@ -356,6 +418,8 @@ async def measure(port, pid, count, args, keys):
     if not samples:
         raise RuntimeError("Increase --duration to allow at least one request")
     return {
+        "server": "django-asgi" if args.asgi else "bolt",
+        "django_pool": args.django_pool,
         "mode": "django" if args.django else "loop",
         "native": not (args.django or args.no_native),
         "operation": args.workload or ("locked_update" if args.locked_update else "acreate" if args.create else "aget"),
@@ -376,7 +440,7 @@ async def benchmark(process, port, args):
     async with asyncio.timeout(60):
         while True:
             if process.poll() is not None:
-                raise RuntimeError(f"runbolt exited with code {process.returncode}")
+                raise RuntimeError(f"HTTP worker exited with code {process.returncode}")
             try:
                 _, writer = await asyncio.open_connection(HOST, port)
             except ConnectionRefusedError:
@@ -402,17 +466,21 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--django", action="store_true", help="Turn off BOLT_ASYNC_ORM_ON_LOOP")
     modes.add_argument("--no-native", action="store_true", help="Keep Django's builder with on-loop execution")
+    parser.add_argument("--asgi", action="store_true", help="Run a standard Django ASGI worker on Uvicorn and asyncio")
+    parser.add_argument("--django-pool", type=int, help="Size of Django's psycopg pool with --asgi --django")
     parser.add_argument("--remote-db", action="store_true", help="Use DJANGO_BOLT_BENCH_REMOTE_DSN")
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
     operations.add_argument("--create", action="store_true", help="Benchmark one Group.acreate() per HTTP POST")
-    operations.add_argument("--workload", choices=("joined", "annotated", "grouped", "increment", "mixed"))
+    operations.add_argument("--workload", choices=("joined", "annotated", "grouped", "increment", *MIXES))
     parser.add_argument("--duration", type=float, default=10, help="Timed seconds per concurrency level")
     parser.add_argument("--warmup", type=float, default=2, help="Warmup seconds per level")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[64, 128, 256])
     parser.add_argument("--db-delay-ms", type=float, default=0, help="Emulated PostgreSQL round-trip delay in ms")
     parser.add_argument("--worker-port", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.django_pool is not None and not (args.asgi and args.django and args.django_pool > 0):
+        parser.error("--django-pool requires a positive size and --asgi --django")
     if not (0 < args.duration < math.inf and 0 <= args.warmup < math.inf and min(args.concurrency) >= 1):
         parser.error("Use positive duration and concurrency, and non-negative warmup")
     variable = "DJANGO_BOLT_BENCH_REMOTE_DSN" if args.remote_db else "DJANGO_BOLT_TEST_POSTGRES_DSN"
@@ -447,6 +515,10 @@ def main():
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     command = [sys.executable, __file__, "--worker-port", str(port)]
+    if args.asgi:
+        command.append("--asgi")
+    if args.django_pool:
+        command.extend(("--django-pool", str(args.django_pool)))
     if args.django:
         command.append("--django")
     if args.no_native:
