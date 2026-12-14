@@ -28,7 +28,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(())
     }
 
-    fn select(&mut self, terminal: Terminal, subquery: bool) -> PyResult<()> {
+    fn select(&mut self, terminal: Terminal, subquery: bool, related: &str) -> PyResult<()> {
         self.sql.push_str("SELECT ");
         match terminal {
             Terminal::Exists => {
@@ -51,6 +51,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 }
             }
         }
+        self.sql.push_str(related);
         write!(self.sql, " FROM {}", self.schema.table).unwrap();
         Ok(())
     }
@@ -252,7 +253,14 @@ pub(super) fn compile<'py>(
     if subquery {
         compiler.sql.push_str("SELECT COUNT(*) FROM (");
     }
-    compiler.select(terminal, subquery)?;
+    let related = schema.joins.as_deref().filter(|_| {
+        select.projection.is_none() && !matches!(terminal, Terminal::Count | Terminal::Exists)
+    });
+    compiler.select(
+        terminal,
+        subquery,
+        related.map_or("", |j| &j.related_columns),
+    )?;
     if let Some(joins) = &schema.joins
         && joins
             .append(&mut compiler.sql, select, &predicates, order, terminal)
@@ -265,6 +273,11 @@ pub(super) fn compile<'py>(
     }
     compiler.compare(comparisons, false, Some(&predicate.sql))?;
     compiler.group_by(order)?;
+    if let Some(joins) = related
+        && annotations.groups.is_some()
+    {
+        compiler.sql.push_str(&joins.related_groups);
+    }
     compiler.compare(comparisons, true, None)?;
     compiler.ordering(order, select.reversed ^ (terminal == Terminal::Last))?;
     limits(select, terminal, &mut compiler.sql);

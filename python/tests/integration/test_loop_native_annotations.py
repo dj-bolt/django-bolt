@@ -9,8 +9,9 @@ from django.core.exceptions import FieldError
 from django.db import connections
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.functions import Lower
+from django.db.models.signals import post_init
 
-from django_bolt import BoltAPI
+from django_bolt import BoltAPI, _orm_native, _orm_rows
 
 from . import test_async_orm_on_loop_postgres as pg
 from .test_loop_native import check, django_calls
@@ -232,6 +233,120 @@ def test_joined_expression_columns_and_filtered_aggregates(on_loop, loop_selects
                 {"labels": 2, "step": 3},
                 {"labels": 1, "step": 4},
             ]
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+def related_models():
+    return pg._posts().select_related("author").annotate(labels=Count("tags")).order_by("id")
+
+
+def test_select_related_annotations_keep_relation_caches(on_loop, loop_selects):
+    expected = [(row.title, row.labels, row.author.name) for row in related_models()]
+    sql = pg._last_statement(on_loop, connections[pg.ALIAS].connection.info.backend_pid)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            posts = related_models()
+            assert [(row.title, row.labels, row.author.name) async for row in posts] == expected
+            assert loop_selects == [(pg.ALIAS, sql.encode())]
+            assert await posts.all().acount() == len(expected)
+            assert (await posts.aget(labels=1)).author.name == "Ada"
+            assert [x async for x in posts.values_list("labels", flat=True)] == [2, 1, 2]
+            by_author = pg._posts().annotate(writer=F("author__name")).select_related("author").order_by("pk")
+            assert [row.author.name == row.writer async for row in by_author] == [True, True, True]
+            assert not (await by_author.select_related(None).afirst())._state.fields_cache
+            prefixed = pg.Author.objects.using(pg.ALIAS).annotate(Count("posts")).order_by("pk")
+            assert [row.posts__count async for row in prefixed] == [2, 1, 0]
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_relation_ordering_on_annotations_uses_django_column_order(on_loop):
+    def queries():
+        authors = pg.Author.objects.using(pg.ALIAS)
+        posts = pg._posts()
+        return (
+            authors.annotate(c=Count("posts")).order_by("posts"),
+            authors.values("name").annotate(c=Count("posts")).order_by("-posts", "name"),
+            posts.order_by("-author").values("author__name").annotate(num=Count("tags")),
+            posts.values("title", writer=F("author__name")).annotate(num=Count("tags")).order_by("writer"),
+            posts.annotate(writer=F("author__name")).order_by("-writer").values("title", "writer"),
+            posts.filter(tags__name="rust").annotate(n=Count("tags")).order_by("title"),
+        )
+
+    expected = [qs.query.get_compiler(using=pg.ALIAS).as_sql() for qs in queries()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            for qs, statement in zip(queries(), expected, strict=True):
+                compiled = _orm_native.compile_select(qs, connections[pg.ALIAS], "all")
+                assert compiled is not None, statement
+                assert compiled[:2] == statement
+                assert list(map(type, compiled[1])) == list(map(type, statement[1]))
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_annotated_related_rows_recheck_late_signals(on_loop):
+    post = related_models().first()
+
+    def values(obj):
+        return tuple(getattr(obj, f.attname) for f in obj._meta.concrete_fields)
+
+    rows = [(*values(post), post.labels, *values(post.author))]
+    seen = []
+
+    def initialized(sender, instance, **kwargs):
+        seen.append((sender, instance.pk, hasattr(instance, "labels")))
+
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        qs = related_models()
+        compiled = _orm_native.compile_select(qs, connections[pg.ALIAS], "all")
+        assert compiled is not None
+        shape = compiled[2]
+        post_init.connect(initialized, sender=pg.BlogPost)
+        post_init.connect(initialized, sender=pg.Author)
+        try:
+            assert _orm_rows.native_rows(qs, shape, rows, pg.ALIAS, defer_hooks=True) is None
+            assert not seen
+            result = _orm_rows.native_rows(qs, shape, rows, pg.ALIAS)[0]
+            assert seen == [(pg.BlogPost, post.pk, False), (pg.Author, post.author.pk, False)]
+            assert result.labels == post.labels and result.author == post.author
+        finally:
+            post_init.disconnect(initialized, sender=pg.Author)
+            post_init.disconnect(initialized, sender=pg.BlogPost)
+        return {"ok": True}
+
+    check(api)
+
+
+def test_filter_after_many_aggregate_keeps_two_join_scopes(on_loop):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        authors = pg.Author.objects.using(pg.ALIAS).order_by("name")
+        counts = authors.annotate(num=Count("posts"))
+        published = counts.filter(posts__published=True)
+        assert [(row.name, row.num) async for row in published] == [("Ada", 2), ("Bob", 1)]
+        with django_calls() as calls:
+            limited = authors.filter(posts__published=True).annotate(num=Count("posts"))
+            assert [(row.name, row.num) async for row in limited] == [("Ada", 1), ("Bob", 1)]
+            assert [row.num async for row in counts] == [2, 1, 0]
         assert not calls, calls
         return {"ok": True}
 

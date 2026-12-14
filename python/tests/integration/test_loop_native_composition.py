@@ -116,3 +116,26 @@ def test_join_and_annotation_filters_survive_write_and_rollback(record):
         return {"ok": True}
 
     writes.run(api)
+
+
+def test_json_offsets_include_annotations_before_related_objects(chapters):
+    expected = list(chapters.values_list("rank", "summary", "entry__data", "entry__part"))
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        rows = Chapter.objects.using(pg.ALIAS).order_by("rank")
+        with django_calls() as calls:
+            for query in (
+                rows.select_related("entry").annotate(score=F("rank") + 2),
+                rows.annotate(score=F("rank") + 2).select_related("entry"),
+            ):
+                actual = [
+                    (obj.score - 2, obj.summary, obj.entry and obj.entry.data, obj.entry and obj.entry.part)
+                    async for obj in query
+                ]
+                assert actual == expected
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)

@@ -308,7 +308,6 @@ def bindings(state, args, kwargs, select):
         or type(kwargs) is not dict
         or type(select) is not bool
         or not (args or kwargs)
-        or (type(state.schema) is _orm_relations.RelatedSchema and state.schema.children)
         or not unchanged(state.plan)
         or (opts := _orm_schema._options(state.model)) is None
         or opts.get("managed") is not True
@@ -427,10 +426,11 @@ def _safe_attributes(model, extras):
 class AnnotationRows:
     """Annotate full models after construction and cast PostgreSQL numeric results."""
 
-    __slots__ = ("base", "casts", "extras", "shape")
+    __slots__ = ("base", "casts", "extras", "related", "shape")
 
-    def __init__(self, shape, casts, base, extras):
+    def __init__(self, shape, casts, base, extras, related):
         self.shape = shape
+        self.related = related
         self.casts = tuple((i, int if kind == "int" else float) for i, kind in casts)
         self.base = base
         self.extras = extras
@@ -439,7 +439,10 @@ class AnnotationRows:
         if not rows:
             return rows
         model = qs.model
-        native = not self.extras or (_orm_rows._plain(model, self.base) and _safe_attributes(model, self.extras))
+        native = not self.extras or (
+            (self.related.unchanged() if self.related is not None else _orm_rows._plain(model, self.base))
+            and _safe_attributes(model, self.extras)
+        )
         if not native and defer_hooks:
             return None
         if self.casts:
@@ -455,17 +458,26 @@ class AnnotationRows:
             return _orm_rows.native_rows(qs, self.shape, rows, alias, defer_hooks=defer_hooks)
         mode = getattr(qs, "_fetch_mode", None)
         if native:
+            if self.related is not None:
+                return _core._orm_related_rows(
+                    (model, self.shape), self.related.links, rows, alias, _orm_rows.ModelState, mode, _orm_rows.DEFERRED
+                )
             return _core._orm_model_rows(model, self.shape, rows, alias, _orm_rows.ModelState, mode, _orm_rows.DEFERRED)
         # A hook installed during the await must see only model columns at init.
         result = []
         size = len(self.base)
         names = list(self.base)
+        end = size + len(self.extras)
         for row in rows:
-            if mode is None:
+            if self.related is not None:
+                # Django populates relation caches before assigning annotations.
+                plain = row[:size] + row[end:]
+                instance = self.related.django_rows((plain,), alias, mode)[0]
+            elif mode is None:
                 instance = model.from_db(alias, names, row[:size])
             else:
                 instance = model.from_db(alias, names, row[:size], fetch_mode=mode)
-            for name, value in zip(self.extras, row[size:], strict=True):
+            for name, value in zip(self.extras, row[size:end], strict=True):
                 setattr(instance, name, value)
             result.append(instance)
         return result
@@ -484,6 +496,16 @@ def row_shape(qs, schema, plan):
     if extras and not _safe_attributes(qs.model, extras):
         return None
     shape = _orm_rows.native_shape(qs, names)
+    related = None
+    if model_rows and type(schema) is _orm_relations.RelatedSchema and schema.children:
+        related = _orm_rows.related_shape(qs, schema.names, schema.children)
+        if related is None or (plan.has_aggregates and any(not table._model._meta.managed for table in schema.tables)):
+            return None
+        if schema.conversions:
+            # SQLCompiler selects annotations between the root and its related columns.
+            names += schema.related_names[len(schema.names) :]
     if casts or extras:
-        shape = AnnotationRows(shape, casts, schema.names, extras)
+        shape = AnnotationRows(shape, casts, schema.names, extras, related)
+    elif related is not None:
+        shape = related
     return _orm_rows.with_converters(shape, names, schema.conversions)
