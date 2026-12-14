@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from contextlib import nullcontext
 
 import django
@@ -158,6 +159,41 @@ def test_full_and_partial_projections_preserve_django_converters(sample):
                 "b.txt": {"code": "red"},
             }
         assert len(decodes) >= 7
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_native_queries_skip_unrelated_application_field(on_loop, loop_selects):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            rows = pg._probes().filter(label__in=("a", "b"))
+            assert _orm_native.is_plan(rows)
+            assert await rows.acount() == 2
+            assert await rows.filter(label="a").aexists()
+            assert await rows.aaggregate(n=Count("label")) == {"n": 2}
+            assert await rows.values_list("label", flat=True).alast() == "b"
+            assert [r async for r in rows.order_by("pk").values("label")] == [{"label": "a"}, {"label": "b"}]
+            totals = rows.values("label").annotate(n=Count("pk")).order_by("label")
+            assert [r async for r in totals] == [{"label": "a", "n": 1}, {"label": "b", "n": 1}]
+        assert not calls, calls
+        assert len(loop_selects) == 6
+
+        # A full model or a projection touching the custom field still needs Django.
+        assert not _orm_native.direct(rows, rows=True)
+        for qs in (rows.values(), rows.values_list("built_on"), rows.filter(built_on=""), rows.order_by("built_on")):
+            assert not _orm_native.is_plan(qs)
+        assert not _orm_native.is_plan(rows.annotate(source=models.F("built_on")))
+        with pytest.raises(ValueError, match="conflicts with a field"):
+            rows.annotate(built_on=models.F("label"))
+        # Bolt runs Django's from_db_value() on the handler for these async reads.
+        owner = threading.current_thread().name
+        assert (await rows.aget(label="a")).built_on == owner
+        assert await rows.values_list("built_on", flat=True).aget(label="a") == owner
         return {"ok": True}
 
     check(api)

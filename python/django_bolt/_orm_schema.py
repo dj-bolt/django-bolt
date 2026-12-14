@@ -301,9 +301,42 @@ def _standard_json(field):
     return type(data) is dict and data.get("decoder") is None and data.get("encoder") is None
 
 
+# A field subclass can customize its value conversion without changing how
+# Django finds other fields. Never use that column, even as a predicate.
+_FIELD_METADATA = frozenset(
+    ("__getattribute__", "__getattr__", "__dict__", "__bool__", "name", "attname", "is_relation", "remote_field")
+)
+
+
+def _custom_scalar(field, cls):
+    for base in cls.__mro__:
+        if base in _KINDS:
+            data = object.__getattribute__(field, "__dict__")
+            return (
+                type(data) is dict
+                and data.get("is_relation") is False
+                and data.get("remote_field") is None
+                and data.get("concrete") is True
+                and type(data.get("name")) is str
+                and type(data.get("attname")) is str
+            )
+        if not _FIELD_METADATA.isdisjoint(vars(base)):
+            return False
+    return False
+
+
 def _native_fields(fields):
-    """A custom decoder can run arbitrary code. Keep those columns with Django."""
-    return tuple(field for field in fields if type(field) is not models.JSONField or _standard_json(field))
+    """Exclude scalar columns that require application code. Reject unknown layouts in _schema()."""
+    included = []
+    for field in fields:
+        cls = type(field)
+        if cls is models.JSONField:
+            if not _standard_json(field):
+                continue
+        elif type(cls) is type and cls not in _KINDS and cls not in _RELATIONS and _custom_scalar(field, cls):
+            continue
+        included.append(field)
+    return tuple(included)
 
 
 class Schema:

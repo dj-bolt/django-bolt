@@ -666,3 +666,35 @@ def test_schema_construction_avoids_custom_metadata_dicts(monkeypatch):
                 assert schema_for(Stock) is None
         finally:
             clear()
+
+
+@isolate_apps()
+def test_native_projection_omits_custom_scalar_without_probing_its_hooks(monkeypatch):
+    class Prices(models.Model):
+        custom = CustomKey()
+        regular = models.IntegerField()
+
+        class Meta:
+            app_label = "orm_schema"
+
+    field = Prices._meta.get_field("custom")
+    clear()
+    try:
+        partial = schema_for(Prices)
+        assert partial is not None and partial.accepts(()) and not partial.names
+        assert partial.plan.project(("pk", "regular")) is not None
+        assert partial.plan.project(("custom",)) is None
+        assert partial.plan.order_by(("custom",)) is None
+        assert partial.plan.filter(models.Q, (), {"custom": 2}, False) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(CustomKey, "__getattribute__", Hook())
+            assert not partial.accepts(())
+            clear()
+            assert schema_for(Prices) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(field, "is_relation", True)
+            assert not partial.accepts(())
+            clear()
+            assert schema_for(Prices) is None
+    finally:
+        clear()

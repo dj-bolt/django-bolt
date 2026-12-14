@@ -256,7 +256,7 @@ If you pass a standard Django method directly, Bolt can avoid the sync thread al
 For an index or a slice, you can pass `operator.getitem` and the QuerySet to `sync_to_async`.
 The standard manager can have helper methods if they preserve the behavior of Django's methods. If the QuerySet has already loaded its rows and completed all prefetches, evaluation can use those same objects. A custom method, signal or lazy argument can require a sync thread. Writes require [the separate write setting](#writing-on-the-event-loop).
 
-A cloned QuerySet can reuse annotations after Django caches their built-in value converters. Bolt also recognizes ordinary database-generated columns and expression checks such as `Q.check()`. Application converters and custom output fields can still require a worker.
+A cloned QuerySet can reuse annotations after Django caches their built-in value converters. Bolt also recognizes ordinary database-generated columns, expression checks such as `Q.check()` and ordering by a related field such as `F("author__name").asc(nulls_last=True)`. Application converters and custom output fields can still require a worker.
 
 A sync transaction or execute wrapper can span several calls on one Django thread. In a standalone app, Bolt keeps subsequent reads on that thread until the block ends. Django records queries that a sync helper captures on the connection of that helper.
 
@@ -348,6 +348,9 @@ Django handles deferred keys and checks for unsaved objects.
 
 For an ordinary `JSONField`, Bolt applies Django's converter in the order of the selected columns.
 Django handles JSON transforms, comparisons with JSON null and custom decoders.
+A model can also have a custom scalar field such as a `TextField` subclass.
+If the field only changes how Django converts its values, Bolt can still compile counts and explicit projections of the other columns.
+Django handles reads that use the custom field, including full model reads.
 The file and image descriptors still create file objects on first access.
 Bolt can also build instances of models that inherit fields from abstract models, including Django's default `User`.
 Django handles inherited hooks such as a custom `from_db()`.
