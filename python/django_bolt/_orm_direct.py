@@ -486,8 +486,11 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
             return MISS
         if name in ("get", "first", "last", "earliest", "latest") and not _standard_evaluation():
             return MISS
-        if name in ("first", "last") and not _standard_ordering():
-            return MISS
+        if name in ("first", "last"):
+            # Django slices even a queryset that already has a resolved Query.
+            expected = _orm_native._slice if _orm_native.enabled else _getitem
+            if not _standard_ordering() or _methods.get("__getitem__") is not expected:
+                return MISS
         if simple:
             # Django never compiles count() or exists() on a cached queryset.
             if name in ("count", "exists") and type(cached := receiver._result_cache) is list:

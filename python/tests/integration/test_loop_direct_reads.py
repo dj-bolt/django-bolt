@@ -381,6 +381,30 @@ def test_direct_first_and_last_respect_a_live_ordering_hook(on_loop, handoffs, m
     check(api)
 
 
+def test_direct_first_and_last_preserve_resolved_query_slices(on_loop, handoffs, monkeypatch):
+    api = BoltAPI()
+    authors = Author.objects.using(pg.ALIAS).order_by("name")
+    hooks = []
+    original = models.QuerySet.__getitem__
+
+    def second(qs, key):
+        hooks.append(threading.get_ident())
+        return original(qs, slice(1, 2))
+
+    @api.get("/read")
+    async def read():
+        handoffs.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(models.QuerySet, "__getitem__", second)
+            assert (await sync_to_async(authors.first)()).name == "Bob"
+            assert (await sync_to_async(authors.last)()).name == "Bob"
+        assert handoffs == ["first", "last"]
+        assert len(hooks) == 2 and threading.get_ident() not in hooks
+        return {"ok": True}
+
+    check(api)
+
+
 def test_direct_get_defers_to_a_replaced_evaluation_hook(on_loop, handoffs, monkeypatch):
     api = BoltAPI()
     hooks = []
