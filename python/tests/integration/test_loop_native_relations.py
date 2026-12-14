@@ -469,6 +469,7 @@ def test_explicit_through_fields_and_alternate_foreign_key(on_loop):
         return [
             papers.filter(reviewers__name="Ada").values("title", "reviewers"),
             papers.filter(reviewers="a").values("title", "reviewers__handle"),
+            papers.filter(reviewers=ada).values("title", "reviewers__handle"),
             papers.order_by("reviewers__handle").values("reviewers__pk"),
             reviewers.filter(papers__title="Loops").values_list("name", flat=True),
             reviewers.filter(papers__isnull=True).values_list("name", flat=True),
@@ -483,6 +484,51 @@ def test_explicit_through_fields_and_alternate_foreign_key(on_loop):
             for qs, reference in zip(queries(), expected, strict=True):
                 assert [row async for row in qs] == reference
         assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_loaded_relation_instances_are_snapshotted_at_filter_time(on_loop, monkeypatch):
+    ada = Author.objects.using(pg.ALIAS).get(name="Ada")
+    bob = Author.objects.using(pg.ALIAS).get(name="Bob")
+    loops = BlogPost.objects.using(pg.ALIAS).get(title="Loops")
+    rust = Tag.objects.using(pg.ALIAS).get(name="rust")
+    pk = ada.pk
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            posts = BlogPost.objects.using(pg.ALIAS).order_by("title")
+            authors = Author.objects.using(pg.ALIAS)
+            chosen = [ada]
+            single = posts.filter(author=ada)
+            group = posts.filter(author__in=chosen)
+            combined = posts.filter(Q(author=ada) | Q(title="Pools"))
+            assert await posts.exclude(author_id=ada).acount() == 1
+            assert await posts.filter(tags=rust).acount() == 3
+            assert (await authors.aget(posts=loops)).name == "Ada"
+            assert (await posts.aget(author__exact=bob)).title == "Pools"
+            ada.pk = bob.pk
+            chosen.clear()
+            assert [p.title async for p in single] == ["Lanes", "Loops"]
+            assert [p.title async for p in group] == ["Lanes", "Loops"]
+            assert await combined.acount() == 3
+        assert not calls, calls
+        assert single.query.sql_with_params()[1] == (pk,)
+        assert group.query.sql_with_params()[1] == (pk,)
+        with pytest.raises(ValueError, match="must be saved"):
+            posts.filter(author=Author())
+        with pytest.raises(ValueError, match="Must be"):
+            posts.filter(author=rust)
+        with monkeypatch.context() as patch:
+            patch.setattr(Author, "_is_pk_set", lambda _self: False)
+            with pytest.raises(ValueError, match="must be saved"):
+                posts.filter(author=ada)
+        with monkeypatch.context() as patch:
+            patch.setattr(Author, "id", property(lambda _self: pk))
+            assert [row.title async for row in posts.filter(author=ada)] == ["Lanes", "Loops"]
         return {"ok": True}
 
     check(api)
