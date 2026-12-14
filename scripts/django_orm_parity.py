@@ -4,7 +4,7 @@ Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
     uv run --no-sync python scripts/django_orm_parity.py
     uv run --no-sync python scripts/django_orm_parity.py --standalone --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --native
-    uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding
+    uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --extended --server-binding
     uv run --no-sync python scripts/django_orm_parity.py --extra --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --models --standalone --compiler --server-binding --writes
@@ -17,6 +17,9 @@ No QuerySet calls in those tests are rewritten to their async equivalents.
 Report compiler calls separately from statements sent to PostgreSQL.
 Use --native to build QuerySets on the loop and require native SELECTs.
 With --native, --compiler evaluates those QuerySets via sync_to_async(list).
+Combine --native and --writes to require PostgreSQL execution of native
+inserts, updates, bulk updates and fast deletes.
+Use --native --disable-native for a negative control. The run must fail.
 Use --writes to exercise the on-loop transaction callbacks.
 Use --standalone to register django_bolt.orm and run the same operations
 on standard asyncio loops without starting a Bolt API or worker.
@@ -60,6 +63,7 @@ from django.db import connections
 from django.db.backends.postgresql import compiler
 from django.db.backends.signals import connection_created
 from django.db.models import Model, QuerySet
+from django.db.models.manager import BaseManager
 from django.test import TestCase, override_settings
 from django.test.runner import DiscoverRunner
 from django.test.utils import iter_test_cases
@@ -490,7 +494,7 @@ if EXTENDED:
 # instrumentation and server cursors. Check the driver independently
 # from the exact call sequences exercised by the async method adapters.
 REQUIRED_READS = set(SYNC_TESTS)
-if COMPILER:
+if COMPILER and not NATIVE:
     REQUIRED_READS = (
         {
             "queries.tests.Queries1Tests.test_ticket1050",
@@ -557,12 +561,12 @@ if NATIVE:
             "filter_first_name": 1,
             "field_error": None,
         },
-        "custom_pk.tests.BasicCustomPKTests": {"querysets": 6, "querysets_relational": 0},
+        "custom_pk.tests.BasicCustomPKTests": {"querysets": 6, "querysets_relational": 5},
         "one_to_one.tests.OneToOneTests": {"manager_all": 2},
-        "many_to_many.tests.ManyToManyTests": {"reverse_selects": 2},
+        "many_to_many.tests.ManyToManyTests": {"reverse_selects": 6},
         "queries.tests.Queries1Tests": {
             "negate_field": 2,
-            "tickets_4088_4306": 1,  # A local ForeignKey value, then four related lookups.
+            "tickets_4088_4306": 5,  # A local ForeignKey value, then four related lookups.
             "ticket6074": 0,  # Both IN conditions have no values.
             "ticket6154": 0,  # Nested Q objects across joins.
             "ticket9985": 1,  # Repeated projections, then a subquery.
@@ -577,8 +581,8 @@ if NATIVE:
             "datetime_callable_default_all": 1,
             "datetime_callable_default_filter": 1,
             "string_as_default": 1,
-            "specialized_queryset": 1,  # A projection, then dates() and a join.
-            "filter_reverse_fk": 0,
+            "specialized_queryset": 2,  # A projection and a join. Django handles dates().
+            "filter_reverse_fk": 1,
         },
         "test_utils.tests.AssertQuerySetEqualTests": {"empty": 1, "ordered": 1, "flat_values_list": 1},
         "queries.tests.QuerySetSupportsPythonIdioms": {
@@ -610,12 +614,12 @@ if NATIVE:
             values_filter_and_single_field=1,
             values_filter_and_no_fields=1,
             values_no_field_names=1,
-            values_relations=0,
+            values_relations=3,
             values_list_single_field=1,
             values_list_single_field_order_by=1,
             values_list_flat_order_by=1,
             values_list_flat_no_fields=1,
-            values_list_relations=0,
+            values_list_relations=1,
             values_list_filter_and_no_fields=1,
             values_list_flat_more_than_one_field=None,
         )
@@ -623,7 +627,7 @@ if NATIVE:
         # These releases combine projections, joins, extra() and iteration.
         # Django 6.0 adds a filtered projection to each method and a flat list.
         projections.update(
-            values=5 if django.VERSION >= (6, 0) else 4, values_list=5 if django.VERSION >= (6, 0) else 3
+            values=8 if django.VERSION >= (6, 0) else 7, values_list=6 if django.VERSION >= (6, 0) else 4
         )
     NATIVE_READS = {f"{cls}.test_{name}": n for cls, methods in native_cases.items() for name, n in methods.items()}
     NATIVE_EMPTY = {
@@ -634,6 +638,9 @@ if NATIVE:
     }
     # The model delete test checks acount(). The QuerySet delete test fetches rows.
     NATIVE_SCALARS = {
+        "annotations.tests.NonAggregateAnnotationTestCase.test_annotate_exists",
+        "aggregation.tests.AggregateTestCase.test_count_star",
+        "delete.tests.FastDeleteTests.test_fast_delete_qs",
         "async.test_async_model_methods.AsyncModelOperationTest.test_adelete",
         *(
             f"async.test_async_queryset.AsyncQuerySetTest.test_{name}"
@@ -648,6 +655,158 @@ if NATIVE:
             )
         ),
     }
+    native_sync_cases = {
+        "select_related.tests.SelectRelatedTests": {
+            "access_fks_with_select_related": 1,
+            "list_with_select_related": 1,
+            "certain_fields": 1,
+            "field_traversal": 1,
+        },
+        "select_related_onetoone.tests.ReverseSelectRelatedTestCase": {
+            "basic": 1,
+            "follow_next_level": 1,
+            "follow_two": 1,
+            "follow_two_next_level": 1,
+            "forward_and_back": 1,
+            "back_and_forward": 1,
+            "nullable_relation": 1,
+            "missing_reverse": 1,
+            "nullable_missing_reverse": 1,
+            "self_relation": 1,
+        },
+        "annotations.tests.NonAggregateAnnotationTestCase": {
+            "basic_annotation": 1,
+            "basic_f_annotation": 1,
+            "filter_annotation": 1,
+            "filter_annotation_with_f": 1,
+            "annotation_reverse_m2m": 1,
+            "values_with_pk_annotation": 1,
+            "annotate_with_aggregation": 1,
+            "combined_annotation_commutative": 4,
+            "values_annotation": 3,
+            "values_fields_annotations_order": 1,
+            "order_by_annotation": 1,
+            "order_by_aggregate": 1,
+            "annotate_exists": 1,
+        },
+        "annotations.tests.AliasTests": {
+            "basic_alias": 1,
+            "basic_alias_annotation": 2,
+            "basic_alias_f_annotation": 2,
+            "order_by_alias": 2,
+            "order_by_alias_aggregate": 2,
+            "alias_default_alias_expression": 2,
+        },
+        "aggregation.tests.AggregateTestCase": {
+            "count_star": 1,
+            "annotate_m2m": 2,
+            "backwards_m2m_annotate": 2,
+            "annotate_ordering": 2,
+            "non_grouped_annotation_not_in_group_by": 1,
+            "grouped_annotation_in_group_by": 1,
+            "having_with_no_group_by": 1,
+        },
+        "aggregation_regress.tests.AggregationTests": {"annotate_values_list_flat": 1},
+    }
+    if WRITES:
+        native_sync_cases.update(
+            {
+                "update.tests.AdvancedTests": {
+                    "update": 1,
+                    "update_multiple_objects": 1,
+                    "update_multiple_fields": 1,
+                    "update_all": 0,
+                },
+                "expressions.tests.ExpressionsNumericTests": {"increment_value": 1, "complex_expressions": 2},
+                "expressions.tests.ExpressionOperatorTests": {
+                    "lefthand_addition": 2,
+                    "lefthand_subtraction": 2,
+                    "lefthand_multiplication": 2,
+                    "lefthand_division": 2,
+                    "lefthand_modulo": 1,
+                    "lefthand_power": 2,
+                    "right_hand_addition": 2,
+                    "right_hand_subtraction": 2,
+                    "right_hand_multiplication": 2,
+                    "right_hand_division": 2,
+                    "right_hand_modulo": 1,
+                    "righthand_power": 2,
+                },
+                "queries.test_bulk_update.BulkUpdateNoteTests": {
+                    "simple": 1,
+                    "multiple_fields": 2,
+                    "set_mixed_fields_to_null": 2,
+                },
+                "queries.test_bulk_update.BulkUpdateTests": {"updated_rows_when_passing_duplicates": 0},
+                "bulk_create.tests.BulkCreateTests": {
+                    "simple": 2,
+                    "long_non_ascii_text": 1,
+                    "long_and_short_text": 1,
+                    "explicit_batch_size": 4,
+                    "large_batch_mixed": 3,
+                    "ignore_conflicts_ignore": 3,
+                    "update_conflicts_unique_fields": 5,
+                    "update_conflicts_unique_fields_pk": 4,
+                    "update_conflicts_unique_fields_update_fields_db_column": 3,
+                    "update_conflicts_unique_two_fields_unique_fields_both": 3,
+                },
+                "delete.tests.FastDeleteTests": {
+                    "fast_delete_all": 0,
+                    "fast_delete_qs": 2,
+                    "fast_delete_instance_set_pk_none": 0,
+                },
+            }
+        )
+        if django.VERSION >= (6, 0):
+            # Django 5.2 forces DEBUG in this case. Server-side binding then
+            # requires Django's query logging, so the driver cannot run it.
+            native_sync_cases["bulk_create.tests.BulkCreateTests"]["large_batch_mixed_efficiency"] = 0
+
+    # These sync methods also call get(), first(), list() and writes. Keep
+    # their order and query-count assertions by dispatching one call at a time.
+    NATIVE_SYNC = {f"{cls}.test_{name}": n for cls, methods in native_sync_cases.items() for name, n in methods.items()}
+    NATIVE_READS.update(NATIVE_SYNC)
+    NATIVE_ANNOTATIONS = {
+        name
+        for name in NATIVE_SYNC
+        if name.startswith(("annotations.", "aggregation.", "aggregation_regress."))
+        and not name.endswith(".test_count_star")
+    }
+    # Bulk tests mix scalar count() with projected and model rows.
+    NATIVE_ROW_BATCHES = {
+        "bulk_create.tests.BulkCreateTests.test_" + name: rows
+        for name, rows in {
+            "simple": 1,
+            "long_non_ascii_text": 0,
+            "long_and_short_text": 0,
+            "explicit_batch_size": 0,
+            "large_batch_mixed": 0,
+            "ignore_conflicts_ignore": 0,
+            "update_conflicts_unique_fields": 2,
+            "update_conflicts_unique_fields_pk": 3,
+            "update_conflicts_unique_fields_update_fields_db_column": 1,
+            "update_conflicts_unique_two_fields_unique_fields_both": 1,
+        }.items()
+    }
+    NATIVE_ROW_BATCHES.update(dict.fromkeys(NATIVE_SCALARS, 0))
+    NATIVE_WRITE_ONLY = {
+        "bulk_create.tests.BulkCreateTests.test_large_batch_mixed_efficiency",
+        "delete.tests.FastDeleteTests.test_fast_delete_all",
+        "delete.tests.FastDeleteTests.test_fast_delete_instance_set_pk_none",
+        "queries.test_bulk_update.BulkUpdateTests.test_updated_rows_when_passing_duplicates",
+    }
+    WRITE_SQL.update(
+        {
+            "async.test_async_queryset.AsyncQuerySetTest.test_acount_cached_result": "INSERT",
+            "bulk_create.tests.BulkCreateTests.test_large_batch_mixed_efficiency": "INSERT INSERT",
+            "delete.tests.FastDeleteTests.test_fast_delete_all": "DELETE",
+            "delete.tests.FastDeleteTests.test_fast_delete_qs": "DELETE",
+            "queries.test_bulk_update.BulkUpdateNoteTests.test_simple": "UPDATE",
+            "queries.test_bulk_update.BulkUpdateNoteTests.test_multiple_fields": "UPDATE",
+            "update.tests.AdvancedTests.test_update_all": "UPDATE",
+            **{name: "UPDATE" for name in NATIVE_SYNC if name.startswith("expressions.")},
+        }
+    )
     SUITES = list(NATIVE_READS)
 
 APPS = sorted({suite.split(".")[0] for suite in SUITES})
@@ -764,7 +923,7 @@ def feature_overrides(case):
     return overrides
 
 
-def sync_operations(case, method):
+def sync_operations(case, method, *, native=None):
     """Dispatch one ORM call at a time from an upstream synchronous test.
 
     Only the test body uses the bridge. Restore the original methods while
@@ -786,6 +945,7 @@ def sync_operations(case, method):
         originals["create"] = QuerySet.create
     if case.id() in {"lookup.tests.LookupTests.test_iterator", "lookup.tests.LookupTests.test_values_iterator"}:
         originals["iterator"] = QuerySet.iterator
+    manager_query = BaseManager.get_queryset
     model_method = "delete" if case.id().startswith("delete.") else "save"
     original = getattr(Model, model_method)
     result = None
@@ -799,6 +959,8 @@ def sync_operations(case, method):
         error = None
         try:
             with ExitStack() as stack:
+                if native is not None:
+                    stack.enter_context(native())
                 if active_timezone is not None:
                     stack.enter_context(timezone.override(active_timezone))
                 for alias, flags in overrides.items():
@@ -809,7 +971,7 @@ def sync_operations(case, method):
 
     # CaptureQueriesContext observes the test thread's log. Capture actual
     # loop executions and let Django format their values on that thread.
-    capture_queries = case.id() in SYNC_TESTS or case.id().startswith(PREFETCH_CASE + ".")
+    capture_queries = native is not None or case.id() in SYNC_TESTS or case.id().startswith(PREFETCH_CASE + ".")
     statements = []
     execute = async_orm._Statement.execute
 
@@ -821,6 +983,9 @@ def sync_operations(case, method):
     def queryset_methods(methods):
         # "create" is a reserved keyword argument of patch.multiple().
         with ExitStack() as stack:
+            if native is not None:
+                fn = manager_query if methods is originals else build(manager_query)
+                stack.enter_context(patch.object(BaseManager, "get_queryset", fn))
             for name, fn in methods.items():
                 stack.enter_context(patch.object(QuerySet, name, fn))
             yield
@@ -864,6 +1029,9 @@ def sync_operations(case, method):
         dispatch(evaluate(qs))
 
     async def evaluate(qs):
+        if native is not None and COMPILER:
+            await sync_to_async(list)(qs)
+            return
         async for _ in qs:
             pass
 
@@ -889,13 +1057,40 @@ def sync_operations(case, method):
             return original(obj, *args, **kwargs)
         return dispatch(getattr(obj, "a" + model_method)(*args, **kwargs))
 
-    methods = {name: bridge(name) for name in originals}
-    methods["_fetch_all"] = fetch
-    with (
-        operation_runner(case, read) as submit,
-        queryset_methods(methods),
-        ExitStack() as stack,
-    ):
+    def build(fn):
+        async def invoke(args, kwargs):
+            return fn(*args, **kwargs)
+
+        def call(*args, **kwargs):
+            return dispatch(invoke(args, kwargs))
+
+        return call
+
+    with operation_runner(case, read) as submit, ExitStack() as stack:
+        builders = ()
+        if native is not None:
+            # Capture these after the worker has installed its QuerySet hooks.
+            # Restore them on the loop, including during initial construction.
+            builders = (
+                "all",
+                "filter",
+                "exclude",
+                "annotate",
+                "alias",
+                "select_related",
+                "order_by",
+                "values",
+                "values_list",
+                "__getitem__",
+            )
+            originals.update({name: getattr(QuerySet, name) for name in (*builders, "get", "first")})
+            if WRITES and case.id().startswith("expressions."):
+                originals["update"] = QuerySet.update
+            if WRITES and case.id().startswith("delete."):
+                originals["delete"] = QuerySet.delete
+        methods = {name: build(fn) if name in builders else bridge(name) for name, fn in originals.items()}
+        methods["_fetch_all"] = fetch
+        stack.enter_context(queryset_methods(methods))
         if case.id().startswith(("force_insert_update.", "field_defaults.", "update_only_fields.", "delete.")):
             stack.enter_context(patch.object(Model, model_method, model_on_worker))
         method()
@@ -1058,14 +1253,16 @@ async def native_assertions(case, method):
 
 
 @contextmanager
-def native_coverage(calls):
+def native_coverage(calls, statements):
     """Count successful returns. A rejected plan or a failed read cannot satisfy the assertion."""
-    from django_bolt import _orm_native, _orm_rows, async_orm  # noqa: PLC0415 - keep baseline free of Bolt imports
+    from django_bolt import _orm_expressions, _orm_native, _orm_rows, async_orm  # noqa: PLC0415
 
     loop = asyncio.get_running_loop()
     codes = {
         _orm_native._Pending.__init__.__code__: "plan",
         _orm_native.compile_select.__code__: "compiled",
+        _orm_expressions.plan_for.__code__: "annotation",
+        async_orm._Pool._execute_on.__code__: "execute",
         async_orm._native_select.__code__: "read",
         _orm_rows.native_rows.__code__: "rows",
         async_orm._Pool.fetch.__code__: "fetch",
@@ -1073,15 +1270,46 @@ def native_coverage(calls):
         compiler.SQLCompiler.as_sql.__code__: "django",
     }
 
+    # Match the SQL object that returned from the native compiler to
+    # the one the driver actually executed. Keep it live until dispatch.
+    prepared = {}
+    if WRITES:
+        from django_bolt import _orm_native_writes  # noqa: PLC0415
+
+        for action in ("insert", "update", "bulk_update", "delete"):
+            codes[getattr(_orm_native_writes, f"compile_{action}").__code__] = action
+
     def record(code, offset, result):
         event = codes[code]
         if event != "django" and _get_running_loop() is not loop:
             return
+        if event == "annotation" and result is None:
+            return
+        if event in {"insert", "update", "bulk_update", "delete"}:
+            if result is not None and result[0]:
+                prepared[id(result[0])] = result[0], event
+            return
+        if event == "execute":
+            sql = sys._getframe(1).f_locals["sql"]
+            verb = sql.partition(" ")[0].upper()
+            if verb not in {"INSERT", "UPDATE", "DELETE"}:
+                return
+            statements.append(verb)
+            calls["writes"] += 1
+            statement = prepared.pop(id(sql), None)
+            if statement is None:
+                return
+            calls["native_writes"] += 1
+            event = statement[1]
         if event == "compiled":
             if result is None:
                 return
             if not result[0]:
                 event = "empty"
+            else:
+                for keyword in ("JOIN", "GROUP BY", "HAVING"):
+                    if f" {keyword} " in result[0]:
+                        calls[keyword] += 1
         if event == "read" and result is async_orm._MISSING:
             return
         calls[event] += 1
@@ -1094,10 +1322,12 @@ def native_test(case, method, runner):
     @wraps(method)
     def run():
         calls = Counter()
+        statements = []
+        observe = partial(native_coverage, calls, statements)
         expected = NATIVE_READS[case.id()]
 
         async def parity():
-            with native_coverage(calls):
+            with observe():
                 if inspect.iscoroutinefunction(method):
                     await method()
                 elif expected is None:
@@ -1105,8 +1335,11 @@ def native_test(case, method, runner):
                 else:
                     await native_assertions(case, method)
 
-        with operation_runner(case, parity) as submit:
-            submit()
+        if case.id() in NATIVE_SYNC:
+            sync_operations(case, method, native=observe)
+        else:
+            with operation_runner(case, parity) as submit:
+                submit()
         case.assertGreater(calls["plan"], 0, f"No native query construction. Observed {calls}")
         if expected is None:
             case.assertEqual(set(calls), {"plan"}, calls)
@@ -1123,12 +1356,40 @@ def native_test(case, method, runner):
             else:
                 case.assertEqual(calls["read"], expected + calls["empty"], calls)
                 case.assertGreaterEqual(calls["fetch"], expected, calls)
-            case.assertEqual(calls["rows"], 0 if case.id() in NATIVE_SCALARS else expected + empty, calls)
-            if not expected and empty:
+            case.assertEqual(calls["rows"], NATIVE_ROW_BATCHES.get(case.id(), expected + empty), calls)
+            if case.id() in NATIVE_WRITE_ONLY or (not expected and empty):
                 case.assertEqual(calls["fetch"], 0, calls)
                 case.assertEqual(calls["django"], 0, calls)
             elif not expected:
                 case.assertGreater(calls["django"], 0, calls)
+        if case.id() in NATIVE_ANNOTATIONS:
+            case.assertGreater(calls["annotation"], 0, calls)
+        if case.id().startswith(("select_related.", "select_related_onetoone.")) or method.__name__ in {
+            "test_annotation_reverse_m2m",
+            "test_values_with_pk_annotation",
+            "test_alias_default_alias_expression",
+            "test_annotate_m2m",
+            "test_backwards_m2m_annotate",
+            "test_annotate_ordering",
+        }:
+            case.assertEqual(calls["JOIN"], expected, calls)
+        if method.__name__ in {
+            "test_annotate_exists",
+            "test_annotate_values_list_flat",
+            "test_alias_default_alias_expression",
+            "test_having_with_no_group_by",
+        }:
+            case.assertEqual(calls["HAVING"], expected, calls)
+
+        # Count only successful write executions. A rejected plan, a retry,
+        # or a different compiler cannot satisfy these expectations.
+        writes = WRITE_SQL.get(case.id(), "").split() if WRITES else []
+        case.assertEqual(statements, writes, calls)
+        if writes and method.__name__ != "test_adelete":
+            # Both async delete tests require Django's cascading collector.
+            for verb, count in Counter(writes).items():
+                action = "bulk_update" if "bulk_update" in case.id() else verb.lower()
+                case.assertEqual(calls[action], count, calls)
         runner.native.update(calls)
         runner.covered.add(case.id())
 
@@ -1347,6 +1608,9 @@ def configure(*, standalone=False):
     parser.add_argument("--writes", action="store_true", help="Also verify opt-in on-loop ORM writes")
     parser.add_argument("--compiler", action="store_true", help="Pass whole sync tests through sync_to_async")
     parser.add_argument("--standalone", action="store_true", help="Run django_bolt.orm on standard asyncio loops")
+    parser.add_argument(
+        "--disable-native", action="store_true", help="Disable native compilation. --native should then fail."
+    )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--native", action="store_true", help="Require native SELECTs on loop-built QuerySets")
     selection.add_argument("--extended", action="store_true", help="Run complete upstream ORM test modules")
@@ -1380,6 +1644,8 @@ def configure(*, standalone=False):
             }
         },
     )
+    if args.disable_native:
+        settings.BOLT_ASYNC_ORM_NATIVE = False
     if standalone:
         # Register the app only in the candidate process. Let AppConfig.ready()
         # activate reads, just as it would in an ordinary Django deployment.
@@ -1434,6 +1700,17 @@ def main(report):
                 f"Verified {runner.native['compiled']} native SELECTs and "
                 f"{runner.native['rows']} native row batches across {len(runner.covered)} cases"
             )
+            print(
+                f"Verified {runner.native['annotation']} annotation plans. "
+                f"Native SELECTs included {runner.native['JOIN']} with joins, "
+                f"{runner.native['GROUP BY']} with GROUP BY and {runner.native['HAVING']} with HAVING"
+            )
+            if WRITES:
+                print(
+                    f"Verified {runner.native['native_writes']} native statements in {runner.native['writes']} loop writes "
+                    f"({runner.native['insert']} inserts, {runner.native['update']} updates, "
+                    f"{runner.native['bulk_update']} bulk updates, {runner.native['delete']} deletes)"
+                )
             return 0
         print("Verified loop reads in", len(runner.covered), "cases")
         if WRITES:
