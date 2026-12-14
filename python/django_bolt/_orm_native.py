@@ -86,6 +86,8 @@ def _restore_lookups(query, condition, changed, negated=False):
         # Django's extra null test when negating a nullable column.
         classes = changed[field]
         column = query.resolve_ref("__".join(parts), reuse=query.used_aliases)
+        if field.is_relation:
+            column = column.target.get_col(column.alias, field)
         if value is None:
             expression = classes["isnull"](column, True)
         else:
@@ -305,7 +307,7 @@ def _order_plan(state, fields):
     if (
         plan is None
         and not state.plan.is_sliced
-        and (extended := _expand(state, _orm_relations.for_fields(state.schema, fields))) is not None
+        and (extended := _expand(state, _orm_relations.for_fields(state.schema, fields, order=True))) is not None
     ):
         state = extended
         plan = state.plan.order_by(fields)

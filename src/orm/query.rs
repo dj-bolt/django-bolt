@@ -135,7 +135,16 @@ fn _orm_query(
     })
 }
 
-type LinkInfo = (String, usize, usize, usize, bool, bool, Py<Query>);
+type LinkInfo = (
+    String,
+    usize,
+    usize,
+    usize,
+    bool,
+    bool,
+    Py<Query>,
+    Vec<String>,
+);
 
 #[pymethods]
 impl Query {
@@ -152,15 +161,18 @@ impl Query {
         }
         let links = links
             .into_iter()
-            .map(|(path, parent, left, right, reverse, many, child)| Link {
-                path,
-                parent,
-                left,
-                right,
-                reverse,
-                many,
-                child: child.bind(py).get().schema.clone(),
-            })
+            .map(
+                |(path, parent, left, right, reverse, many, child, ordering)| Link {
+                    path,
+                    parent,
+                    left,
+                    right,
+                    reverse,
+                    many,
+                    child: child.bind(py).get().schema.clone(),
+                    ordering,
+                },
+            )
             .collect();
         let schema = Schema::join_graph(&self.schema, links, selected, ordering)?;
         Some(Self {

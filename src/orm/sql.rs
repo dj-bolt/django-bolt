@@ -339,6 +339,11 @@ pub(super) fn compile(
 ) -> Option<Statement> {
     let sliced = select.is_sliced();
     let order = select.orders(schema, terminal)?;
+    let expanded = schema
+        .joins
+        .as_ref()
+        .and_then(|joins| joins.expand_order(select, order));
+    let order = expanded.as_deref().unwrap_or(order);
     if select.high == Some(select.low) {
         return Some(Statement::default());
     }

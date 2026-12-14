@@ -324,9 +324,14 @@ impl Schema {
                 let name = key.strip_prefix('-').unwrap_or(&key);
                 let field = self.find(name).or_else(|| annotations?.find(name))?;
                 // Ordering by the relation can import the related model's ordering.
-                if let Some(attr) = self.fields.get(field)
-                    && attr.name != attr.attname
-                    && name == attr.name
+                let relation = self
+                    .fields
+                    .get(field)
+                    .is_some_and(|attr| attr.name != attr.attname && name == attr.name);
+                if !self
+                    .joins
+                    .as_ref()
+                    .map_or(!relation, |joins| joins.can_order(name, relation))
                 {
                     return None;
                 }

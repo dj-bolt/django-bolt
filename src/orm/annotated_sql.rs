@@ -199,6 +199,11 @@ pub(super) fn compile<'py>(
     let Some(order) = select.orders(schema, terminal) else {
         return Ok(None);
     };
+    let expanded = schema
+        .joins
+        .as_ref()
+        .and_then(|joins| joins.expand_order(select, order));
+    let order = expanded.as_deref().unwrap_or(order);
     let predicates: Vec<_> = filters.iter().map(|f| &f.predicate).collect();
     let mut predicate = Statement::default();
     let Some(matches) = where_clause(schema, &predicates, &mut predicate) else {

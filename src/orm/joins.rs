@@ -1,6 +1,7 @@
 //! Compile relation paths once per schema. Each query references a subset
 //! of that graph. Its predicates determine which joins can discard NULLs.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ pub(super) struct Link {
     pub reverse: bool,
     pub many: bool,
     pub child: Arc<Schema>,
+    pub ordering: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -34,6 +36,12 @@ pub(super) struct Joins {
     /// Bit i represents the i-th join. Each column depends on the entire
     /// path to its table except where a forward key can use its local column.
     paths: Vec<u64>,
+    /// A bare reverse relation or M2M resolves to the target PK for SQL
+    /// but obtains its RelatedLookup classes from the connecting FK.
+    lookups: HashMap<String, usize>,
+    /// The related model's Meta.ordering applies to bare relation names.
+    /// A missing entry inside the map denotes unsupported ordering.
+    orderings: HashMap<String, Option<Vec<Order>>>,
     many: u64,
     related: u64,
     pub related_columns: String,
@@ -60,6 +68,8 @@ impl Schema {
             root: root.clone(),
             tables: Vec::with_capacity(links.len()),
             paths: vec![0; root.fields.len()],
+            lookups: HashMap::new(),
+            orderings: HashMap::new(),
             many: 0,
             related: 0,
             related_columns: String::new(),
@@ -67,6 +77,7 @@ impl Schema {
         let mut aliases = vec![root.table.clone()];
         let mut paths = vec![0u64];
         let mut nullable = vec![false];
+        let mut offsets = vec![0];
         for (i, link) in links.into_iter().enumerate() {
             let parent = if link.parent == 0 {
                 root
@@ -111,7 +122,30 @@ impl Schema {
             write!(sql, r#" ON ({source} = {alias}."{}")"#, right.column).unwrap();
 
             let offset = schema.fields.len();
+            offsets.push(offset);
             if !link.path.is_empty() {
+                let through =
+                    link.parent != 0 && joins.tables[link.parent - 1].link.path.is_empty();
+                if link.reverse || through {
+                    let lookup = if link.reverse {
+                        offset + link.right
+                    } else {
+                        offsets[link.parent] + link.left
+                    };
+                    let target = if through {
+                        link.right
+                    } else {
+                        child.pk_order.field
+                    };
+                    if schema
+                        .names
+                        .insert(link.path.clone(), offset + target)
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    joins.lookups.insert(link.path.clone(), lookup);
+                }
                 for (name, &index) in &child.names {
                     if schema
                         .names
@@ -162,15 +196,77 @@ impl Schema {
                 .unwrap();
             }
         }
+        for table in &joins.tables {
+            let link = &table.link;
+            if link.path.is_empty() {
+                continue;
+            }
+            let expanded = link
+                .ordering
+                .iter()
+                .map(|key| {
+                    let descending = key.starts_with('-');
+                    let suffix = key.strip_prefix('-').unwrap_or(key);
+                    let name = format!("{}__{suffix}", link.path);
+                    let field = schema.find(&name)?;
+                    let attr = &schema.fields[field];
+                    // Recursive ordering by another relation or a cycle needs
+                    // Django's full ordering resolver.
+                    if (attr.name != attr.attname && attr.name == name)
+                        || joins.lookups.contains_key(&name)
+                    {
+                        return None;
+                    }
+                    Some(Order {
+                        name,
+                        field,
+                        descending,
+                    })
+                })
+                .collect();
+            joins.orderings.insert(link.path.clone(), expanded);
+        }
+        schema.joins = Some(Arc::new(joins));
         if let Some(keys) = ordering {
             schema.ordering = schema.orders(keys, None)?;
         }
-        schema.joins = Some(Arc::new(joins));
         Some(schema)
     }
 }
 
 impl Joins {
+    pub fn lookup(&self, name: &str) -> Option<usize> {
+        self.lookups.get(name).copied()
+    }
+
+    pub fn can_order(&self, name: &str, relation: bool) -> bool {
+        self.orderings.get(name).map_or(!relation, Option::is_some)
+    }
+
+    pub fn expand_order(&self, select: &Select, order: &[Order]) -> Option<Vec<Order>> {
+        let mut result = None;
+        for (i, key) in order.iter().enumerate() {
+            let items = self.orderings.get(&key.name).and_then(Option::as_ref);
+            // A projected alias takes precedence over related Meta.ordering.
+            if let Some(items) = items
+                && !items.is_empty()
+                && !select
+                    .projection
+                    .as_ref()
+                    .is_some_and(|p| p.names.contains(&key.name))
+            {
+                let result = result.get_or_insert_with(|| order[..i].to_vec());
+                result.extend(items.iter().map(|item| Order {
+                    descending: item.descending ^ key.descending,
+                    ..item.clone()
+                }));
+            } else if let Some(result) = &mut result {
+                result.push(key.clone());
+            }
+        }
+        result
+    }
+
     /// Reused predicates store column numbers, so only append tables.
     pub fn extends(&self, schema: &Arc<Schema>) -> bool {
         let Some(old) = &schema.joins else {
@@ -379,6 +475,7 @@ mod tests {
             reverse: false,
             many: false,
             child: child.clone(),
+            ordering: vec![],
         }
     }
 
@@ -409,6 +506,23 @@ mod tests {
                 r#"SELECT "node"."parent_id" AS "parent__pk" FROM "node""#
             );
         }
+    }
+
+    #[test]
+    fn projected_alias_takes_precedence_over_related_ordering() {
+        let root = node((6, 1));
+        let mut parent = link(&root);
+        parent.ordering = vec!["parent_id".into()];
+        let schema = Schema::join_graph(&root, vec![parent], vec![], None).unwrap();
+        let mut select = Select::default();
+        select.order_by(&schema, vec!["-parent".into()]).unwrap();
+        let sql = compile(&schema, &select, &[], Terminal::All).unwrap().sql;
+        assert!(sql.ends_with(r#"ORDER BY "T2"."parent_id" DESC"#));
+        select.project(&schema, vec!["parent".into()]).unwrap();
+        assert_eq!(
+            compile(&schema, &select, &[], Terminal::All).unwrap().sql,
+            r#"SELECT "node"."parent_id" AS "parent" FROM "node" ORDER BY 1 DESC"#
+        );
     }
 
     #[test]
