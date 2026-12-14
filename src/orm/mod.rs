@@ -1,4 +1,4 @@
-//! Build and evaluate Django ORM reads.
+//! Build and evaluate Django ORM queries.
 
 use pyo3::prelude::*;
 
@@ -13,6 +13,7 @@ mod query;
 mod rows;
 mod sql;
 mod value;
+mod writes;
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     guard::register(m)?;

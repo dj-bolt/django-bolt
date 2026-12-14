@@ -10,7 +10,16 @@ from django.db import connections
 from django.db.models import AutoField, BigAutoField, ForeignKey, Model, OneToOneField, QuerySet, SmallAutoField
 from django.db.models.sql import Query, UpdateQuery
 
-from . import _orm_bulk_update, _orm_delete, _orm_native, _orm_save, _orm_transaction, _orm_upsert, async_orm
+from . import (
+    _orm_bulk_update,
+    _orm_delete,
+    _orm_native,
+    _orm_native_writes,
+    _orm_save,
+    _orm_transaction,
+    _orm_upsert,
+    async_orm,
+)
 from ._orm_bulk_create import abulk_create as abulk_create
 from ._orm_queryset import standard_queryset
 
@@ -59,9 +68,12 @@ async def _writer(queryset: QuerySet) -> Any:
 def _update_sql(queryset: QuerySet, alias: str, kwargs: dict[str, Any]) -> tuple[str, Any] | None:
     """Compile one UPDATE. None means it would take multiple statements."""
     try:
+        statement = _orm_native_writes.compile_update(queryset, connections[alias], kwargs)
+        if statement is not None:
+            return statement
         # A pending plan has no Django Query to clone. Replay it directly
         # into a private UpdateQuery and let Django resolve all assignments.
-        state = _orm_native.pending(queryset, for_write=True)
+        state = _orm_native.pending(queryset)
         query = state.resolve(UpdateQuery) if state is not None else queryset.query.chain(UpdateQuery)
         query.add_update_values(kwargs)
         if query.related_updates:
@@ -76,8 +88,7 @@ def _can_update(queryset: QuerySet) -> bool:
     """Check the guards shared by autocommit and explicit transactional updates."""
     if not standard_queryset(queryset) or QuerySet.update is not _update or queryset.model._meta.parents:
         return False
-    if (state := _orm_native.pending(queryset, for_write=True)) is not None:
-        # Combined queries, distinct fields and annotations already require Django.
+    if (state := _orm_native.pending(queryset)) is not None and not state.plan.has_annotations:
         return not state.plan.is_sliced
     query = queryset.query
     return (

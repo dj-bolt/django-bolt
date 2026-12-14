@@ -218,6 +218,7 @@ pub(super) struct Order {
 pub(super) struct Features {
     pub exclude_null_in: bool,
     pub quote_join_aliases: bool,
+    pub bind_null_update: bool,
     respect_cleared_ordering: bool,
     preserve_group_ordering_in_count: bool,
 }
@@ -228,12 +229,14 @@ impl Features {
             (5, 2) | (6, 0) => Some(Self {
                 exclude_null_in: false,
                 quote_join_aliases: false,
+                bind_null_update: false,
                 respect_cleared_ordering: false,
                 preserve_group_ordering_in_count: false,
             }),
             (6, 1) => Some(Self {
                 exclude_null_in: true,
                 quote_join_aliases: true,
+                bind_null_update: true,
                 respect_cleared_ordering: true,
                 preserve_group_ordering_in_count: true,
             }),

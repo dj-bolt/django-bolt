@@ -15,7 +15,7 @@ use super::annotations::Comparison;
 use super::joins::Link;
 use super::plan::{Aggregate, AggregateInput, Field, Function, Kind, Schema, Select, Terminal};
 use super::predicate::Filter;
-use super::sql;
+use super::{sql, writes};
 
 enum Step {
     Filter(Filter, bool),
@@ -400,6 +400,53 @@ impl Query {
         self.statement(terminal, integers)
     }
 
+    fn compile_insert(
+        &self,
+        fields: Vec<String>,
+        types: Vec<String>,
+        conflict: &str,
+        unique: Vec<String>,
+        updates: Vec<String>,
+    ) -> Option<String> {
+        if self.schema.joins.is_some() || !self.steps.is_empty() {
+            return None;
+        }
+        writes::insert(&self.schema, &fields, &types, conflict, &unique, &updates)
+    }
+
+    fn compile_update<'py>(
+        &self,
+        assignments: Vec<writes::Assignment<'py>>,
+        integers: &Bound<'py, PyTuple>,
+    ) -> PyResult<Option<writes::Compiled<'py>>> {
+        let Some(filters) = self.write_filters() else {
+            return Ok(None);
+        };
+        writes::update(&self.schema, &filters, integers, assignments)
+    }
+
+    fn compile_delete<'py>(
+        &self,
+        integers: &Bound<'py, PyTuple>,
+    ) -> PyResult<Option<writes::Compiled<'py>>> {
+        let Some(filters) = self.write_filters() else {
+            return Ok(None);
+        };
+        writes::delete(&self.schema, &filters, integers)
+    }
+
+    fn compile_bulk_update<'py>(
+        &self,
+        keys: Vec<Bound<'py, PyAny>>,
+        batches: Vec<writes::Batch<'py>>,
+        integers: &Bound<'py, PyTuple>,
+    ) -> PyResult<Option<writes::Compiled<'py>>> {
+        let Some(filters) = self.write_filters() else {
+            return Ok(None);
+        };
+        writes::bulk_update(&self.schema, &filters, integers, keys, batches)
+    }
+
     fn compile_summary<'py>(
         &self,
         columns: Vec<AggregateInput>,
@@ -420,6 +467,21 @@ impl Query {
 }
 
 impl Query {
+    fn write_filters(&self) -> Option<Vec<&Filter>> {
+        if self.schema.joins.is_some()
+            || self.select.is_sliced()
+            || self.steps.iter().any(|step| {
+                !matches!(
+                    &**step,
+                    Step::Filter(..) | Step::Order(_) | Step::Project(_) | Step::Reverse
+                )
+            })
+        {
+            return None;
+        }
+        Some(self.filters().collect())
+    }
+
     fn statement<'py>(
         &self,
         terminal: Terminal<'_>,

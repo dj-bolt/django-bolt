@@ -16,7 +16,7 @@ from django.db.models.signals import post_init, post_save, pre_init, pre_save
 from django.db.models.sql import InsertQuery, UpdateQuery
 from django.utils.timezone import now
 
-from . import _orm_transaction, _orm_writes, async_orm
+from . import _orm_native_writes, _orm_transaction, _orm_writes, async_orm
 from ._orm_construction import filter_for_read
 from ._orm_eligibility import safe_value
 from ._orm_queryset import standard_manager, standard_queryset
@@ -151,16 +151,18 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None) -> bool:
 
 async def _insert(obj: Model, fields: list, pool: Any) -> bool:
     """Insert once. False means the pool never sent a statement."""
-    query = InsertQuery(type(obj))
-    query.insert_values(fields, [obj])
-    compiler = query.get_compiler(using=pool.alias)
-    pk = obj._meta.pk
-    compiler.returning_fields = [pk]
+    wrapper = connections[pool.alias]
     try:
-        (statement,) = compiler.as_sql()
+        statement = _orm_native_writes.compile_insert(type(obj), fields, [obj], wrapper, {})
+        if statement is None:
+            query = InsertQuery(type(obj))
+            query.insert_values(fields, [obj])
+            compiler = query.get_compiler(using=pool.alias)
+            compiler.returning_fields = [obj._meta.pk]
+            (statement,) = compiler.as_sql()
     except SynchronousOnlyOperation:
         return False
-    rows = await pool.insert(connections[pool.alias], *statement)
+    rows = await pool.insert(wrapper, *statement)
     if rows is None:
         return False
     if rows:
@@ -203,9 +205,14 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
             return False
         base = type(obj)._base_manager.using(pool.alias)
         try:
-            query = filter_for_read(base, pk=obj.pk).query.chain(UpdateQuery)
-            query.add_update_fields(values)
-            sql, params = query.get_compiler(using=pool.alias).as_sql()
+            statement = _orm_native_writes.compile_update(
+                base, connections[pool.alias], {f.attname: value for f, _, value in values}, filters={"pk": obj.pk}
+            )
+            if statement is None:
+                query = filter_for_read(base, pk=obj.pk).query.chain(UpdateQuery)
+                query.add_update_fields(values)
+                statement = query.get_compiler(using=pool.alias).as_sql()
+            sql, params = statement
         except EmptyResultSet:
             count = 0
         except SynchronousOnlyOperation:

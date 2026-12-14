@@ -228,7 +228,7 @@ def direct(qs, rows):
     )
 
 
-def pending(qs, *, for_write=False):
+def pending(qs):
     """An explicit Query or any access to qs.query ends native construction."""
     if (
         (type(qs) is QuerySet or standard_queryset(qs))
@@ -237,7 +237,7 @@ def pending(qs, *, for_write=False):
         and not qs._sticky_filter
         and not qs._defer_next_filter
         and qs._deferred_filter is None
-        and (for_write or not qs._for_write)
+        and type(qs._for_write) is bool
         and not qs._known_related_objects
         and type(qs._prefetch_related_lookups) is tuple
         and getattr(qs, "_cloning_enabled", True)
@@ -258,6 +258,8 @@ def _copy(qs, state, plan):
     else:
         query = _Pending(qs.model, state.schema, plan, plan is state.plan)
     clone = type(qs)(model=qs.model, query=query, using=qs._db, hints=qs._hints)
+    # A reused writer must still ask the primary router, including for reads.
+    clone._for_write = qs._for_write
     clone._fields = qs._fields
     clone._iterable_class = qs._iterable_class
     clone._known_related_objects = qs._known_related_objects

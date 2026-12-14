@@ -12,7 +12,7 @@ from django.db.models.constants import OnConflict
 from django.db.models.sql import InsertQuery
 from django.utils.functional import partition
 
-from . import _orm_transaction, _orm_writes
+from . import _orm_native_writes, _orm_transaction, _orm_writes
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 
@@ -22,6 +22,12 @@ class _Group(NamedTuple):
     explicit: bool
     compiler: Any
     statements: list
+    conflict: OnConflict | None
+    last_single: bool
+
+    @property
+    def returning(self):
+        return self.conflict is not OnConflict.IGNORE
 
 
 def _options(qs: QuerySet, ignore: bool, update: bool, updates: Any, unique: Any) -> dict:
@@ -52,30 +58,40 @@ def _compile(
         limit = max(wrapper.ops.bulk_batch_size(columns, group), 1)
         size = min(batch_size, limit) if batch_size else limit
         statements = []
+        compiler = None
         for start in range(0, len(group), size):
-            query = InsertQuery(qs.model, **options)
-            query.insert_values(columns, group if size >= len(group) else group[start : start + size])
-            compiler = query.get_compiler(using=wrapper.alias)
-            compiler.returning_fields = returning
-            batch = compiler.as_sql()
-            if len(batch) != 1:
-                return None
-            statements.append(batch[0])
-        groups.append(_Group(group, has_pk, compiler, statements))
+            objects = group if size >= len(group) else group[start : start + size]
+            statement = _orm_native_writes.compile_insert(qs.model, columns, objects, wrapper, options)
+            if statement is None:
+                query = InsertQuery(qs.model, **options)
+                query.insert_values(columns, objects)
+                compiler = query.get_compiler(using=wrapper.alias)
+                compiler.returning_fields = returning
+                batch = compiler.as_sql()
+                if len(batch) != 1:
+                    return None
+                statement = batch[0]
+            statements.append(statement)
+        groups.append(_Group(group, has_pk, compiler, statements, options.get("on_conflict"), len(objects) == 1))
     return groups
 
 
 def _apply(group: _Group, rows: list, alias: str) -> None:
     compiler = group.compiler
-    if compiler.returning_fields:
+    if group.returning:
         # Triggers can suppress rows. Django checks the count only for
         # generated keys on an ordinary INSERT.
-        if not group.explicit and compiler.query.on_conflict is None:
+        if not group.explicit and group.conflict is None:
             assert len(rows) == len(group.items)
-        opts = compiler.query.model._meta
-        converters = compiler.get_converters([opts.pk.get_col(opts.db_table)])
-        if converters:
-            rows = compiler.apply_converters(rows, converters)
+        if compiler is None:
+            model = type(group.items[0])
+            if not _orm_native_writes.plain_returning(model, connections[alias]):
+                compiler = InsertQuery(model).get_compiler(using=alias)
+        if compiler is not None:
+            opts = compiler.query.model._meta
+            converters = compiler.get_converters([opts.pk.get_col(opts.db_table)])
+            if converters:
+                rows = compiler.apply_converters(rows, converters)
         assign_key = not group.explicit or django.VERSION >= (6, 1)
         for obj, (key,) in zip(group.items, rows, strict=False):
             if assign_key:
@@ -93,7 +109,7 @@ def _apply(group: _Group, rows: list, alias: str) -> None:
 def _returned(group: _Group, batches: list) -> list:
     # Django 5.2 calls fetchone() for a single object. A suppressed
     # INSERT then contributes None, which fails when Django unpacks it.
-    if django.VERSION < (6, 0) and len(group.compiler.query.objs) == 1:
+    if django.VERSION < (6, 0) and group.last_single:
         if len(batches) == len(group.items):
             return [batch[0] if batch else None for batch in batches]
         if not batches[-1]:
@@ -115,7 +131,7 @@ async def _insert_batches(alias: str, groups: list[_Group]) -> bool:
         async with _orm_transaction.write_transaction(alias) as tx:
             entered = True
             for group in groups:
-                returning = bool(group.compiler.returning_fields)
+                returning = group.returning
                 batches = await tx._batch(group.statements, rows=returning)
                 rows = _returned(group, batches) if returning else []
                 # Django marks explicit keys saved before attempting the
@@ -192,9 +208,9 @@ async def abulk_create(
         return await fallback()
     group = groups[0]
     # Django 5.2 rolls back even a single INSERT if processing the keys fails.
-    direct = django.VERSION >= (6, 0) or not group.compiler.returning_fields
+    direct = django.VERSION >= (6, 0) or not group.returning
     if direct and len(groups) == 1 and len(group.statements) == 1:
-        if group.compiler.returning_fields:
+        if group.returning:
             rows = await pool.insert(wrapper, *group.statements[0])
             if rows is None:
                 return await fallback()

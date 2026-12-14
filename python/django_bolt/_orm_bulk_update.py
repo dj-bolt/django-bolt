@@ -23,7 +23,7 @@ from django.db.models.functions import Cast
 from django.db.models.lookups import In, IntegerFieldExact
 from django.db.models.sql import UpdateQuery
 
-from . import _orm_native, _orm_transaction, _orm_writes
+from . import _orm_native, _orm_native_writes, _orm_transaction, _orm_writes
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 
@@ -123,7 +123,7 @@ def _prepare_items(qs: QuerySet, objs: Any, fields: Any, batch_size: int | None)
         or QuerySet.bulk_update is not _bulk_update
         or QuerySet.filter is not _filter
         or QuerySet.using is not _using
-        or qs.query.annotations
+        or (_orm_native.pending(qs) is None and qs.query.annotations)
         or not getattr(qs, "_cloning_enabled", True)
         or type(fields) not in (tuple, list)
         or not fields
@@ -179,6 +179,10 @@ def _statement(qs: QuerySet, wrapper: Any, items: tuple, fields: list) -> tuple 
         pks = [obj.pk for obj in items]
         pk = qs.model._meta.pk
         keys = _keys(pk, pks, wrapper)
+        if keys is not None:
+            statement = _orm_native_writes.compile_bulk_update(qs, wrapper, items, fields, pks, keys)
+            if statement is not None:
+                return statement
         updates = {}
         for field in fields:
             value = _assignment(field, items, pks, keys)

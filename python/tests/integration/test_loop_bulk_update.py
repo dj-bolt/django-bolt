@@ -394,6 +394,8 @@ def test_loop_bulk_update_prepared_keys_respect_filters_and_overrides(writes, mo
     async def keys():
         qs = Tag.objects.using(pg.ALIAS).order_by("pk")
         first, second = [t async for t in qs[:2]]
+        # Exercise the Django compiler's prepared-key path on a materialized Query.
+        assert not qs.query.where
         first.description = "one"
         second.description = "two"
         assert await qs.abulk_update([first, second, first], ["description"]) == 2

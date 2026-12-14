@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from django.core.exceptions import EmptyResultSet, SynchronousOnlyOperation
 from django.db import connections
 from django.db.models import Model, QuerySet
 from django.db.models.deletion import Collector
 from django.db.models.sql import DeleteQuery, Query
 
-from . import _orm_cascade, _orm_transaction, _orm_writes
+from . import _orm_cascade, _orm_native, _orm_native_writes, _orm_transaction, _orm_writes
 from ._orm_eligibility import safe_filters, safe_value
 from ._orm_queryset import standard_queryset
 
@@ -30,6 +32,38 @@ def configure(enabled: bool) -> None:
             cls.adelete = original
 
 
+def _prepare_query(qs: QuerySet) -> bool:
+    query = qs.query
+    if not safe_value(query.where):
+        return False
+    # QuerySet.delete() clears these before collecting related objects.
+    query.select_for_update = False
+    query.select_related = False
+    query.clear_ordering(force=True)
+    return True
+
+
+def _delete_sql(qs: QuerySet, instance: Model | None, alias: str) -> tuple[str, Any] | None:
+    filters = None
+    if instance is not None:
+        key = f"{qs.model._meta.pk.attname}__in"
+        filters = {key: [instance.pk]}
+    statement = _orm_native_writes.compile_delete(qs, connections[alias], filters=filters)
+    if statement is not None:
+        return statement
+    if filters is None:
+        if not _prepare_query(qs):
+            return None
+        query = qs.query.chain(DeleteQuery)
+    else:
+        # Match DeleteQuery.delete_batch() for a single primary key.
+        if not safe_filters(qs.model, (), filters):
+            return None
+        query = DeleteQuery(qs.model)
+        query.add_filter(key, filters[key])
+    return query.get_compiler(using=alias).as_sql()
+
+
 async def _delete(qs: QuerySet, origin: QuerySet | Model) -> tuple[int, dict[str, int]] | None:
     """None is safe to fall back. Never catch failures from the command."""
     # can_fast_delete() only checks model metadata and signal listeners.
@@ -43,39 +77,33 @@ async def _delete(qs: QuerySet, origin: QuerySet | Model) -> tuple[int, dict[str
     pool = await _orm_writes._writer(qs)
     if pool is None:
         return None
-    if instance is None:
-        if not safe_value(qs.query.where):
-            return None
-        # QuerySet.delete() clears these before collecting related objects.
-        qs.query.select_for_update = False
-        qs.query.select_related = False
-        qs.query.clear_ordering(force=True)
     if not fast:
+        if instance is None and not _prepare_query(qs):
+            return None
         return await _orm_cascade.cascade(qs, pool.alias, collector, instance)
-    # A connection_created receiver can register a delete listener during preparation.
+    # A connection_created receiver can register a listener during preparation.
     if not collector.can_fast_delete(target):
         return None
     try:
-        if instance is None:
-            query = qs.query.chain(DeleteQuery)
-        else:
-            # Match DeleteQuery.delete_batch() for a single primary key.
-            key = f"{qs.model._meta.pk.attname}__in"
-            values = [instance.pk]
-            if not safe_filters(qs.model, (), {key: values}):
-                return None
-            query = DeleteQuery(qs.model)
-            query.add_filter(key, values)
-        sql, params = query.get_compiler(using=pool.alias).as_sql()
+        statement = _delete_sql(qs, instance, pool.alias)
     except EmptyResultSet:
-        count = 0
+        statement = "", ()
     except SynchronousOnlyOperation:
         return None
-    else:
-        count = await pool.command(connections[pool.alias], sql, params)
-        if count is None:
-            return None
+    if statement is None:
+        return None
+    sql, params = statement
+    count = await pool.command(connections[pool.alias], sql, params) if sql else 0
+    if count is None:
+        return None
     return count, {qs.model._meta.label: count} if count or instance is not None else {}
+
+
+def _can_delete(qs: QuerySet) -> bool:
+    if (state := _orm_native.pending(qs)) is not None and not state.plan.has_annotations:
+        return not state.plan.is_sliced
+    query = qs.query
+    return type(query) is Query and not query.combinator and not query.is_sliced and not query.distinct_fields
 
 
 async def adelete(self: QuerySet) -> tuple[int, dict[str, int]]:
@@ -83,10 +111,7 @@ async def adelete(self: QuerySet) -> tuple[int, dict[str, int]]:
         standard_queryset(self)
         and QuerySet.delete is _qs_delete
         and QuerySet._raw_delete is _raw_delete
-        and type(self.query) is Query
-        and not self.query.combinator
-        and not self.query.is_sliced
-        and not self.query.distinct_fields
+        and _can_delete(self)
         and self._fields is None
         and getattr(self, "_cloning_enabled", True)
     ):

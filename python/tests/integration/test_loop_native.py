@@ -13,6 +13,7 @@ import pytest
 from asgiref.sync import sync_to_async
 from django.core.exceptions import FieldError
 from django.db.models import F, Q, QuerySet, Subquery
+from django.db.models.functions import Coalesce
 from django.db.models.lookups import Exact
 from django.db.models.signals import post_init
 from django.db.models.sql.compiler import SQLCompiler
@@ -409,7 +410,7 @@ def test_extending_a_local_filter_reuses_its_resolved_field(on_loop):
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
-def test_update_from_pending_filters_builds_one_private_django_query(on_loop):
+def test_update_from_pending_filters_only_builds_a_django_query_on_fallback(on_loop):
     api = BoltAPI()
 
     @api.get("/read")
@@ -418,6 +419,9 @@ def test_update_from_pending_filters_builds_one_private_django_query(on_loop):
         target = base.filter(name="Ada")
         with django_calls(Author) as calls:
             assert await target.aupdate(name=F("name")) == 1
+        assert not calls, calls
+        with django_calls(Author) as calls:
+            assert await target.aupdate(name=Coalesce("name", "name")) == 1
         assert calls == {"Query.__init__": 1}, calls
         # A write cannot alter the filter or projection of any existing clone.
         assert [a.name async for a in target] == ["Ada"]
