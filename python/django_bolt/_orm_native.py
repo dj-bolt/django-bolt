@@ -19,7 +19,7 @@ from django.db.models import Q, QuerySet
 from django.db.models.query import ModelIterable
 from django.db.models.sql.query import Query
 
-from . import _core, _orm_aggregates, _orm_postgres, _orm_runtime, _orm_schema
+from . import _core, _orm_aggregates, _orm_expressions, _orm_postgres, _orm_runtime, _orm_schema
 from ._orm_hooks import constants, django_hooks, stock
 from ._orm_queryset import add_local_lookup, standard_queryset
 from ._orm_rows import native_shape, native_supported
@@ -36,6 +36,7 @@ _filter = QuerySet._filter_or_exclude
 _order_by = QuerySet.order_by
 _reverse = QuerySet.reverse
 _values = QuerySet._values
+_annotate = QuerySet._annotate
 _getitem = QuerySet.__getitem__
 # Keep these references live. A manager or instrumentation library can
 # replace a method after the server starts.
@@ -117,6 +118,7 @@ class _Pending:
         if self.plan is self.schema.plan:
             return query
         changed = self.schema.changed_lookups(self.plan.lookups())
+        projected = False
         for operation, args, kwargs in self.plan.steps(Q):
             query.used_aliases.clear()
             if operation == "slice":
@@ -127,6 +129,17 @@ class _Pending:
                 _apply_ordering(query, args)
             elif operation == "values":
                 query.set_values(args)
+                projected = True
+            elif operation in ("annotate", "alias"):
+                _orm_expressions.replay(
+                    query,
+                    args,
+                    operation == "annotate",
+                    projected,
+                    lambda condition: _restore_lookups(query, condition, changed) if changed else None,
+                )
+            elif operation == "compare":
+                _orm_expressions.replay_comparison(query, kwargs)
             else:
                 if operation == "filter" and not args and len(kwargs) == 1 and not changed:
                     # Use the same local lookup as get(). A relation or Q can
@@ -188,6 +201,7 @@ def direct(qs, rows):
     return (
         state is not None
         and state.schema.accepts(state.plan.lookups())
+        and (not state.plan.has_annotations or _orm_expressions.unchanged(state.plan))
         and (not rows or native_supported(qs, qs._fields or state.schema.names))
     )
 
@@ -251,7 +265,11 @@ def filter_rows(self, negate, args, kwargs):
     state = pending(self)
     if state is not None and type(args) is tuple and type(kwargs) is dict:
         plan = state.plan.filter(Q, args, kwargs, negate) if args or kwargs else state.plan
-        if plan is not None and state.schema.can_filter(plan.lookups(True)):
+        if (
+            plan is not None
+            and state.schema.can_filter(plan.lookups(True))
+            and (not plan.has_annotations or _orm_expressions.unchanged(plan))
+        ):
             return _copy(self, state, plan)
         if not state.plan.is_sliced:
             clone = _copy(self, state, None)
@@ -283,16 +301,22 @@ def _reverse_rows(self):
     return _reverse(self)
 
 
+@wraps(_annotate)
+def _annotate_rows(self, args, kwargs, select=True):
+    state = pending(self)
+    if state is not None and (plan := _orm_expressions.plan_for(state, args, kwargs, select)) is not None:
+        return _copy(self, state, plan)
+    return _annotate(self, args, kwargs, select=select)
+
+
 @wraps(_values)
 def _project(self, *fields, **expressions):
     # Django validates flat, named, duplicate aliases and expressions before _values().
     state = pending(self)
-    if (
-        state is not None
-        and not expressions
-        and (fields or state.schema.names)
-        and (plan := state.plan.project(fields)) is not None
-    ):
+    if state is not None and (fields or state.schema.names):
+        plan = _orm_expressions.plan_for(state, (), expressions, True) if expressions else state.plan
+        if plan is None or (plan := plan.project(fields)) is None:
+            return _values(self, *fields, **expressions)
         clone = _copy(self, state, plan)
         clone._fields = fields
         return clone
@@ -335,9 +359,22 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
             return None
     schema = state.schema
     lookups = plan.lookups()
-    adapters = _orm_postgres.integer_adapters(wrapper, lookups)
+    checks = lookups
+    if plan.has_annotations:
+        checks += tuple((0, name) for _, name in plan.expression_lookups())
+    adapters = _orm_postgres.integer_adapters(wrapper, checks)
     if adapters is None or not schema.accepts(lookups):
         return None
+    if plan.has_annotations:
+        if terminal == "aggregate" or not _orm_expressions.backend_ok(plan, wrapper):
+            return None
+        shape = None
+        if terminal not in ("count", "exists"):
+            shape = _orm_expressions.row_shape(qs, schema, plan)
+            if shape is None:
+                return None
+        statement = plan.compile(terminal, adapters)
+        return (*statement, shape) if statement is not None else None
     if terminal == "aggregate":
         if qs._fields is not None or plan.is_sliced:
             return None
@@ -363,6 +400,7 @@ _HOOKS = (
     ("order_by", _order_by, order_rows),
     ("reverse", _reverse, _reverse_rows),
     ("_values", _values, _project),
+    ("_annotate", _annotate, _annotate_rows),
     ("__getitem__", _getitem, _slice),
 )
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 from functools import _lru_cache_wrapper
-from typing import Any
+from typing import Any, Protocol
 
 from django.db import models
 from django.db.models import DEFERRED, Model, QuerySet, query, utils
@@ -192,13 +192,26 @@ def native_shape(queryset: QuerySet, names: tuple[str, ...]) -> tuple[str, ...] 
     return names
 
 
+class RowShape(Protocol):
+    """Metadata for SELECTs with additional columns or conversions."""
+
+    def build(self, queryset: QuerySet, rows: list, alias: str, *, defer_hooks: bool) -> list | None: ...
+
+
 def native_rows(
-    queryset: QuerySet, shape: tuple[str, ...] | type[tuple], rows: list, alias: str, *, defer_hooks: bool = False
+    queryset: QuerySet,
+    shape: tuple[str, ...] | type[tuple] | RowShape,
+    rows: list,
+    alias: str,
+    *,
+    defer_hooks: bool = False,
 ) -> list | None:
     """Build decoded rows. With defer_hooks, return None before running new hooks that can query on a thread."""
     if type(shape) is type:
         new = tuple.__new__
         return [new(shape, row) for row in rows]
+    if type(shape) is not tuple:
+        return shape.build(queryset, rows, alias, defer_hooks=defer_hooks)
     names = shape
     iterable = queryset._iterable_class
     if not rows or iterable is ValuesListIterable:

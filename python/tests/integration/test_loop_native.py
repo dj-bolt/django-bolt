@@ -396,9 +396,11 @@ def test_extending_a_local_filter_reuses_its_resolved_field(on_loop):
             with django_calls() as calls:
                 base = Author.objects.using(pg.ALIAS).filter(**params)
                 actual = base.annotate(copy=F("name")).order_by("pk")
+                assert not calls
+                resolved = actual.query
             assert calls["Query.__init__"] == 1
             assert not calls["Query.build_filter"]
-            assert actual.query.sql_with_params() == expected.query.sql_with_params()
+            assert resolved.sql_with_params() == expected.query.sql_with_params()
             assert base.all().query.used_aliases == reference.all().query.used_aliases
             assert base.query.used_aliases == reference.query.used_aliases
         return {"ok": True}

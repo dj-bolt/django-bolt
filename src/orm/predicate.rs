@@ -343,16 +343,6 @@ impl Filter {
         let value = &leaf.input.values()[item];
         let py = integers.py();
         match value {
-            Scalar::Int(n) => {
-                let width = match leaf.kind {
-                    Kind::Int2 | Kind::Positive2 => 0,
-                    Kind::Int4 | Kind::Positive4 => 1,
-                    Kind::Int8 | Kind::Positive8 => 2,
-                    _ => return value.python(py),
-                };
-                integers.get_borrowed_item(width)?.call1((*n,))
-            }
-            Scalar::Decimal(amount) => Ok(amount.bound.clone_ref(py).into_bound(py)),
             Scalar::Text(s) => {
                 let (prefix, suffix) = match leaf.op {
                     Op::Contains | Op::IContains => (true, true),
@@ -375,7 +365,7 @@ impl Filter {
                 }
                 Ok(PyString::new(py, &pattern).into_any())
             }
-            _ => value.python(py),
+            _ => value.bind(leaf.kind, integers),
         }
     }
 

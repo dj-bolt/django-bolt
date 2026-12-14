@@ -6,8 +6,8 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{
-    PyBool, PyDate, PyDateTime, PyDelta, PyFloat, PyInt, PyString, PyTime, PyTimeAccess, PyType,
-    PyTzInfo, PyTzInfoAccess,
+    PyBool, PyDate, PyDateTime, PyDelta, PyFloat, PyInt, PyString, PyTime, PyTimeAccess, PyTuple,
+    PyType, PyTzInfo, PyTzInfoAccess,
 };
 
 pub(super) fn string<'a>(value: &'a Bound<'_, PyAny>) -> Option<&'a str> {
@@ -299,6 +299,30 @@ impl Scalar {
                 };
                 fits.then_some(Self::Int(n))
             }
+        }
+    }
+
+    /// Bind a scalar with the same PostgreSQL type as Django's output field.
+    /// Keep the original Python type separately for Query replay.
+    pub(super) fn bind<'py>(
+        &self,
+        kind: Kind,
+        integers: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = integers.py();
+        match self {
+            Self::Int(n) => {
+                let width = match kind {
+                    Kind::Int2 | Kind::Positive2 => 0,
+                    Kind::Int4 | Kind::Positive4 => 1,
+                    Kind::Int8 | Kind::Positive8 => 2,
+                    Kind::Float => return Ok(PyFloat::new(py, *n as f64).into_any()),
+                    _ => return self.python(py),
+                };
+                integers.get_borrowed_item(width)?.call1((*n,))
+            }
+            Self::Decimal(amount) => Ok(amount.bound.clone_ref(py).into_bound(py)),
+            _ => self.python(py),
         }
     }
 
