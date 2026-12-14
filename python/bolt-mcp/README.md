@@ -170,6 +170,11 @@ api.mount_mcp(mcp, oauth=ProtectedResource(
 ))
 ```
 
+`allow_anonymous=True` runs a request with no `Authorization` header with no principal, so one
+endpoint serves public and signed-in tools. A request that sends a credential still needs a token
+that `token_verifier` accepts. An anonymous call to a tool whose guards need a user gets `401`
+with the `WWW-Authenticate` challenge, so the client can sign in.
+
 ## Tracing
 
 `pip install "bolt-mcp[otel]"` installs `opentelemetry-api`. Then call `instrument(mcp)`

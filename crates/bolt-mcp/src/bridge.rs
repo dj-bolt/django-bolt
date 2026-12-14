@@ -15,6 +15,7 @@ use pyo3::types::PyDict;
 use crate::{McpAuthExt, McpMount, McpRouteRequest, McpRouteRequestExt};
 use bolt_core::middleware::auth::{AuthContext, strip_scheme};
 use bolt_core::middleware::client_ip;
+use bolt_core::permissions::{GuardResult, evaluate_guards};
 use bolt_core::request_pipeline::extract_headers;
 use bolt_core::responses;
 use bolt_core::state::AppState;
@@ -83,6 +84,42 @@ fn oauth_401(www_authenticate: &str) -> HttpResponse {
         .body(r#"{"detail":"Unauthorized"}"#)
 }
 
+/// The parts of a JSON-RPC request that tell a `tools/call` and its tool.
+#[derive(serde::Deserialize)]
+struct CallProbe {
+    method: Option<String>,
+    params: Option<CallProbeParams>,
+}
+
+#[derive(serde::Deserialize)]
+struct CallProbeParams {
+    name: Option<String>,
+}
+
+/// Whether `body` is a `tools/call` of a tool whose guards refuse a request
+/// with no principal as unauthenticated. Any other body goes on to rmcp.
+fn call_needs_credential(body: &[u8], mount: &McpMount) -> bool {
+    let Ok(probe) = serde_json::from_slice::<CallProbe>(body) else {
+        return false;
+    };
+    if probe.method.as_deref() != Some("tools/call") {
+        return false;
+    }
+    let Some(name) = probe.params.and_then(|params| params.name) else {
+        return false;
+    };
+    mount
+        .registry
+        .tools
+        .get(name.as_str())
+        .is_some_and(|entry| {
+            matches!(
+                evaluate_guards(&entry.guards, None),
+                GuardResult::Unauthorized
+            )
+        })
+}
+
 pub async fn handle_mcp_request(
     req: HttpRequest,
     mut payload: web::Payload,
@@ -115,7 +152,17 @@ pub async fn handle_mcp_request(
         };
 
     // ---- Tier-2 OAuth resource server (Python verify_token) ----
-    if let Some(oauth) = &mount.oauth {
+    // With `allow_anonymous`, only a request with no `Authorization` header
+    // runs with no principal. A credential that fails still gets 401. The raw
+    // headers decide: `headers` leaves out a value that is not valid text.
+    let anonymous = mount
+        .oauth
+        .as_ref()
+        .is_some_and(|oauth| oauth.allow_anonymous)
+        && !req.headers().contains_key("authorization");
+    if anonymous {
+        auth_ctx = None;
+    } else if let Some(oauth) = &mount.oauth {
         let bearer = headers
             .get("authorization")
             .and_then(|value| strip_scheme(value, "Bearer"))
@@ -150,6 +197,14 @@ pub async fn handle_mcp_request(
         Ok(body) => body,
         Err(response) => return response,
     };
+    // An anonymous call to a tool whose guards need a credential gets the
+    // challenge of the mount. The client can then sign in and call again.
+    if anonymous
+        && let Some(oauth) = &mount.oauth
+        && call_needs_credential(&body, mount)
+    {
+        return oauth_401(&oauth.www_authenticate);
+    }
     let mut builder = http::Request::builder()
         .method(match http::Method::from_bytes(method.as_bytes()) {
             Ok(m) => m,

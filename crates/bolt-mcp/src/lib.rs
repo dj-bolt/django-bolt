@@ -69,9 +69,12 @@ pub struct McpRouteRequestExt(pub Arc<McpRouteRequest>);
 
 /// Tier-2 OAuth resource-server hook: a Python `verify_token(token) ->
 /// principal dict | None` plus the prebuilt WWW-Authenticate challenge.
+/// With `allow_anonymous`, a request with no `Authorization` header runs
+/// with no principal.
 pub struct McpOAuth {
     pub verify_token: Py<PyAny>,
     pub www_authenticate: String,
+    pub allow_anonymous: bool,
 }
 
 pub enum McpService {
@@ -206,6 +209,7 @@ pub fn parse_mount(py: Python<'_>, mount_def: &Bound<'_, PyDict>) -> PyResult<Mc
             Some(McpOAuth {
                 verify_token: obj.unbind(),
                 www_authenticate,
+                allow_anonymous: get_bool(mount_def, "oauth_allow_anonymous")?,
             })
         }
         _ => None,
