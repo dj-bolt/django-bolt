@@ -347,19 +347,19 @@ def bindings(state, args, kwargs, select):
     return tuple(inputs.values())
 
 
+def _tree_fields(tree):
+    if tree[0] == "F":
+        yield tree[1]
+    elif tree[0] != "V":
+        yield from _tree_fields(tree[1])
+        yield from _tree_fields(tree[2])
+
+
 def fields(inputs):
     """Discover relation paths only if the current schema could not resolve a tree."""
-
-    def visit(tree):
-        if tree[0] == "F":
-            yield tree[1]
-        elif tree[0] != "V":
-            yield from visit(tree[1])
-            yield from visit(tree[2])
-
     for _, _, tree, _, condition in inputs:
         if tree is not None:
-            yield from visit(tree)
+            yield from _tree_fields(tree)
         if condition is not None:
             yield from _orm_relations.filter_keys((condition,), {})
 
@@ -371,24 +371,61 @@ def plan_for(state, inputs, select):
     return None
 
 
-def _restore(tree):
+def comparison_inputs(state, kwargs):
+    """Snapshot direct F() comparisons in Q's sorted keyword order."""
+    if (
+        not any(type(value) is F or type(value) is CombinedExpression for value in kwargs.values())
+        or any(type(key) is not str for key in kwargs)
+        or getattr(state.schema, "conversions", None)
+        or not unchanged(state.plan)
+    ):
+        return None
+    inputs = []
+    for key in sorted(kwargs):
+        value = kwargs[key]
+        tree = None
+        if type(value) is F or type(value) is CombinedExpression:
+            tree = _scalar(value, 0)
+            if tree is None:
+                return None
+        inputs.append((key, value, tree))
+    return inputs
+
+
+def comparison_fields(inputs):
+    for key, _, tree in inputs:
+        if tree is not None:
+            yield from _tree_fields(tree)
+        yield key
+
+
+def compare(state, inputs):
+    plan = state.plan
+    for key, value, tree in inputs:
+        plan = plan.filter(Q, (), {key: value}, False) if tree is None else plan.compare(key, tree)
+        if plan is None:
+            return None
+    return plan if state.schema.can_filter(plan.lookups()) else None
+
+
+def restore(tree):
     if tree is None:
         return "*"
     if tree[0] == "F":
         return F(tree[1])
     if tree[0] == "V":
         return Value(tree[1])
-    return CombinedExpression(_restore(tree[1]), tree[0], _restore(tree[2]))
+    return CombinedExpression(restore(tree[1]), tree[0], restore(tree[2]))
 
 
-def replay(query, bindings, select, projected, restore):
+def replay(query, bindings, select, projected, restore_lookups):
     """Replay into a single fresh Django Query upon inspection or fallback."""
     grouped = False
     for alias, function, tree, distinct, condition in bindings:
-        expression = _restore(tree)
+        expression = restore(tree)
         if function is not None:
             if condition is not None:
-                restore(condition)
+                restore_lookups(condition)
             expression = _AGGREGATES[function](expression, distinct=distinct, filter=condition)
             grouped = True
         query.add_annotation(expression, alias, select=select)
@@ -401,6 +438,8 @@ def replay(query, bindings, select, projected, restore):
 
 def replay_comparison(query, kwargs):
     key, value = next(iter(kwargs.items()))
+    if type(value) is tuple:
+        value = restore(value)
     if key in query.annotations:
         alias, lookup = key, "exact"
     else:

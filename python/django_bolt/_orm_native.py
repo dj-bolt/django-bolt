@@ -154,6 +154,8 @@ class _Pending:
                 else:
                     query.select_related = True
             else:
+                if operation == "expression":
+                    kwargs = {key: _orm_expressions.restore(tree) for key, tree in kwargs.items()}
                 if operation == "filter" and not args and len(kwargs) == 1 and not changed:
                     # Use the same local lookup as get(). A relation or Q can
                     # require Django's regular join and negation rules.
@@ -295,10 +297,20 @@ def _expand(state, schema):
 def _filter_plan(state, args, kwargs, negate):
     plan = state.plan.filter(Q, args, kwargs, negate)
     if plan is None and not state.plan.is_sliced:
-        schema = _orm_relations.for_fields(state.schema, _orm_relations.filter_keys(args, kwargs))
-        if (extended := _expand(state, schema)) is not None:
+        inputs = _orm_expressions.comparison_inputs(state, kwargs) if not negate and not args else None
+        if inputs is not None:
+            if (plan := _orm_expressions.compare(state, inputs)) is not None:
+                return state, plan
+            keys = _orm_expressions.comparison_fields(inputs)
+        else:
+            keys = _orm_relations.filter_keys(args, kwargs)
+        if (extended := _expand(state, _orm_relations.for_fields(state.schema, keys))) is not None:
             state = extended
-            plan = state.plan.filter(Q, args, kwargs, negate)
+            plan = (
+                _orm_expressions.compare(state, inputs)
+                if inputs is not None
+                else state.plan.filter(Q, args, kwargs, negate)
+            )
     return state, plan
 
 

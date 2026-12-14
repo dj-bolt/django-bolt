@@ -12,7 +12,7 @@ pub(super) struct Statement {
     pub binds: Vec<(usize, usize)>,
 }
 
-enum Clause {
+pub(super) enum Clause {
     // Q() has no operands. Even ~Q() contributes no condition.
     Omitted,
     Constant(bool),
@@ -287,6 +287,26 @@ fn summary(schema: &Schema, sql: &mut String, items: &[Aggregate]) {
     }
 }
 
+/// Render a run of ordinary filters between expression comparisons.
+pub(super) fn conjunction(
+    schema: &Schema,
+    filters: &[&Predicate],
+    result: &mut Statement,
+    nested: bool,
+) -> Option<Clause> {
+    Conditions {
+        schema,
+        statement: result,
+    }
+    .group(
+        filters.iter().copied().enumerate(),
+        false,
+        false,
+        nested.then_some(false),
+        false,
+    )
+}
+
 /// Return false if Django would skip execution for an empty result.
 pub(super) fn where_clause(
     schema: &Schema,
@@ -296,17 +316,7 @@ pub(super) fn where_clause(
     if !filters.is_empty() {
         let before = result.sql.len();
         result.sql.push_str(" WHERE ");
-        let mut conditions = Conditions {
-            schema,
-            statement: result,
-        };
-        match conditions.group(
-            filters.iter().copied().enumerate(),
-            false,
-            false,
-            None,
-            false,
-        )? {
+        match conjunction(schema, filters, result, false)? {
             Clause::Constant(false) => return Some(false),
             Clause::Omitted | Clause::Constant(true) => result.sql.truncate(before),
             Clause::Terms(_) => {}

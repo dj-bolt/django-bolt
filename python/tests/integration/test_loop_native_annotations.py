@@ -9,7 +9,9 @@ from django.core.exceptions import FieldError
 from django.db import connections
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.functions import Lower
+from django.db.models.lookups import Exact
 from django.db.models.signals import post_init
+from django.test.utils import register_lookup
 
 from django_bolt import BoltAPI, _orm_native, _orm_rows
 
@@ -348,6 +350,79 @@ def test_filter_after_many_aggregate_keeps_two_join_scopes(on_loop):
             assert [(row.name, row.num) async for row in limited] == [("Ada", 1), ("Bob", 1)]
             assert [row.num async for row in counts] == [2, 1, 0]
         assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_column_comparisons_keep_binding_and_join_order(on_loop):
+    def queries():
+        posts = pg._posts().order_by("pk")
+        authors = pg.Author.objects.using(pg.ALIAS).order_by("name")
+        return (
+            posts.filter(title=F("title")),
+            posts.filter(pk__lte=F("author_id") + 1).filter(published=True),
+            posts.filter(pk__gt=1).filter(title=F("author__name")).filter(pk__lte=9),
+            posts.filter(author__name=F("title")),
+            posts.annotate(nxt=F("pk") + 1).filter(nxt=F("id") + 1).values("nxt"),
+            posts.annotate(left=F("id") * 2, right=F("pk") + 1).filter(left=F("right")),
+            posts.filter(pk__gte=F("id")).filter(pk__lt=F("pk") + 1).filter(pk__in=[1, 2]),
+            authors.filter(pk=F("posts__id")).values_list("name", flat=True),
+        )
+
+    expected = [qs.query.get_compiler(using=pg.ALIAS).as_sql() for qs in queries()]
+    results = [list(qs) for qs in queries()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            for qs, statement, result in zip(queries(), expected, results, strict=True):
+                compiled = _orm_native.compile_select(qs, connections[pg.ALIAS], "all")
+                assert compiled is not None, statement
+                assert compiled[:2] == statement
+                assert list(map(type, compiled[1])) == list(map(type, statement[1]))
+                assert [x async for x in qs] == result
+            posts = pg._posts().order_by("pk")
+            assert (await posts.aget(pk=F("id"), title="Lanes")).pk == 2
+            assert await posts.filter(pk=F("pk") + 1).acount() == 0
+            assert await posts.filter(pk__lte=F("id")).aexists()
+            rhs = F("author_id") + 1
+            filtered = posts.filter(pk=rhs)
+            rhs.lhs.name = "missing"
+            rhs.rhs.value = 99
+            assert [p.title async for p in filtered] == ["Lanes", "Pools"]
+        assert not calls, calls
+        # A later unsupported operation must reconstruct the old tree.
+        assert [p.title async for p in filtered.distinct()] == ["Lanes", "Pools"]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_expression_comparisons_preserve_filter_time_lookups_and_alias_scopes(on_loop):
+    class Rewrite(Exact):
+        def get_prep_lookup(self):
+            self.rhs = "Bob"
+            return super().get_prep_lookup()
+
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            posts = pg._posts().order_by("pk").values_list("title", flat=True)
+            field = posts.filter(author__name=F("author__name"))
+            alias = posts.annotate(writer=F("author__name")).filter(writer=F("author__name"))
+            authors = pg.Author.objects.using(pg.ALIAS).filter(posts__id=F("pk"))
+        assert not calls, calls
+        with register_lookup(pg.Author._meta.get_field("name"), Rewrite):
+            assert [title async for title in field] == ["Loops", "Lanes", "Pools"]
+            assert [row[0] async for row in alias.values_list("title")] == ["Loops", "Lanes", "Pools"]
+            fresh = posts.filter(author__name=F("author__name"))
+            assert [title async for title in fresh] == ["Pools"]
+        # The second filter must use another post by the same author.
+        assert [a.name async for a in authors.filter(posts__published=False)] == ["Ada"]
         return {"ok": True}
 
     check(api)

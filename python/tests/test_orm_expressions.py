@@ -13,7 +13,7 @@ from hypothesis import strategies as st
 
 from django_bolt import _orm_expressions as expr
 from django_bolt import _orm_rows, _orm_schema
-from django_bolt._orm_native import _annotation_plan, _Pending
+from django_bolt._orm_native import _annotation_plan, _filter_plan, _Pending
 
 from .test_orm_differential import POSTGRES, Item, assert_compiles
 from .test_orm_rows import Reading
@@ -215,3 +215,33 @@ def test_unsupported_aggregate_shapes_and_hooks_defer_without_resolution(monkeyp
 
     monkeypatch.setattr(Query, "add_annotation", unexpected)
     assert plan_for(state, (), {"result": Count("uid")}, True) is None
+
+
+@settings(derandomize=True, max_examples=120)
+@given(
+    lhs=st.sampled_from(("size", "pk", "rank", "total", "owner__size")),
+    rhs=st.sampled_from(("size", "pk", "rank", "total", "owner__size")),
+    op=st.sampled_from(("exact", "gt", "gte", "lt", "lte")),
+    delta=st.none() | st.integers(-12, 12),
+    before=st.booleans(),
+    after=st.booleans(),
+)
+def test_column_comparisons_match_django(lhs, rhs, op, delta, before, after):
+    state = pending()
+    qs = Item.objects.all()
+    if before:
+        condition = Q(live=True) | Q(size__gt=3)
+        qs = qs.filter(condition)
+        state.plan = state.plan.filter(Q, (condition,), {}, False)
+    expression = F(rhs)
+    if delta is not None:
+        expression = expression + delta
+    kwargs = {f"{lhs}__{op}": expression, "label__startswith": "a_"}
+    state, plan = _filter_plan(state, (), kwargs, False)
+    assert plan is not None
+    state.plan = plan
+    qs = qs.filter(**kwargs)
+    if after:
+        qs = qs.filter(total__lt=20, live=True)
+        state.plan = state.plan.filter(Q, (), {"total__lt": 20, "live": True}, False)
+    compare(state, qs)

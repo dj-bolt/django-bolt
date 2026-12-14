@@ -11,7 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use super::annotated_sql;
-use super::annotations::Comparison;
+use super::annotations::{ALIAS, Comparison, Input, Right};
 use super::joins::Link;
 use super::plan::{Aggregate, AggregateInput, Field, Function, Kind, Schema, Select, Terminal};
 use super::predicate::Filter;
@@ -226,11 +226,36 @@ impl Query {
         if !negate
             && args.is_empty()
             && let Some(annotations) = &self.select.annotations
-            && let Some(test) = annotations.comparison(&self.schema, kwargs)
+            && let Some(test) =
+                annotations.scalar_comparison(&self.schema, kwargs, self.filters().count())
         {
             return Ok(self.push(self.select.clone(), Step::Compare(test)));
         }
         Ok(None)
+    }
+
+    fn compare(&self, key: &Bound<'_, PyAny>, tree: &Bound<'_, PyTuple>) -> Option<Self> {
+        if self.is_sliced() {
+            return None;
+        }
+        let mut select = self.select.clone();
+        let annotations = select.annotations.get_or_insert_with(Arc::default);
+        let test = annotations.comparison(
+            &self.schema,
+            super::value::string(key)?,
+            Input::Expression(tree),
+            self.filters().count(),
+        )?;
+        if let Some(joins) = &self.schema.joins
+            && let Right::Expression(expr, _) = &test.value
+        {
+            let paths = joins.path(test.field) | expr.paths;
+            if !joins.can_reuse(&self.select, self.filters().map(|f| &f.predicate), paths) {
+                return None;
+            }
+            Arc::make_mut(annotations).comparison_paths |= paths;
+        }
+        self.push(select, Step::Compare(test))
     }
 
     fn annotate(
@@ -384,8 +409,21 @@ impl Query {
                 }
                 Step::Compare(test) => {
                     let kwargs = PyDict::new(py);
-                    kwargs.set_item(&test.key, test.value.python(py)?)?;
-                    ops.append(("compare", PyTuple::empty(py), kwargs))?;
+                    let operation = match &test.value {
+                        Right::Scalar(value) => {
+                            kwargs.set_item(&test.key, value.python(py)?)?;
+                            "compare"
+                        }
+                        Right::Expression(_, tree) => {
+                            kwargs.set_item(&test.key, tree.bind(py))?;
+                            if test.field >= ALIAS {
+                                "compare"
+                            } else {
+                                "expression"
+                            }
+                        }
+                    };
+                    ops.append((operation, PyTuple::empty(py), kwargs))?;
                 }
                 Step::Reverse => ops.append(("reverse", PyTuple::empty(py), PyDict::new(py)))?,
                 Step::Order(keys) => ops.append(("order_by", keys.bind(py), PyDict::new(py)))?,
