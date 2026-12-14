@@ -584,6 +584,46 @@ def test_json_guards_do_not_call_custom_mapping_hooks(monkeypatch, stage):
         assert shape.decode([("{}",)], "default", True) is None
 
 
+def test_json_decoder_descriptor_installed_during_fetch(monkeypatch):
+    queryset = Payload.objects.values("data")
+    schema = schema_for(Payload)
+    assert schema.accepts(())
+    shape = _orm_rows.with_converters(("data",), ("data",), schema.conversions)
+    seen = []
+
+    def decoder(field):
+        seen.append(field)
+        return JSONDecoder
+
+    monkeypatch.setattr(models.JSONField, "decoder", property(decoder), raising=False)
+    rows = [('{"value": 7}',)]
+    assert _orm_rows.native_rows(queryset, shape, rows, "default", defer_hooks=True) is None
+    assert not seen
+    assert _orm_rows.native_rows(queryset, shape, rows, "default") == [{"data": {"value": 7}}]
+    assert seen == [Payload._meta.get_field("data")]
+
+
+@pytest.mark.parametrize(
+    ("model", "field_type"),
+    [(Stock, models.CharField), (Stock, models.ForeignKey), (Payload, models.FileField), (Payload, models.JSONField)],
+)
+def test_field_access_hook_installed_during_fetch(monkeypatch, model, field_type):
+    queryset = model.objects.all()
+    schema = schema_for(model)
+    assert schema.accepts(()) and _orm_rows.native_supported(queryset, schema.names)
+    shape = _orm_rows.with_converters(schema.names, schema.names, schema.conversions)
+    rows = [(None,) * len(schema.names)]
+
+    def getattribute(field, name):
+        if name == "__dict__":
+            raise AssertionError("The row guard called an application hook.")
+        return object.__getattribute__(field, name)
+
+    monkeypatch.setattr(field_type, "__getattribute__", getattribute)
+    assert _orm_rows.native_rows(queryset, shape, rows, "default", defer_hooks=True) is None
+    assert type(_orm_rows.native_rows(queryset, shape, rows, "default")[0]) is model
+
+
 def test_live_schema_guard_tracks_replaced_field_and_column_dicts(monkeypatch):
     field = Tag._meta.get_field("name")
     schema = schema_for(Tag)

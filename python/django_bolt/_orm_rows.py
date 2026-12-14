@@ -65,12 +65,17 @@ _model_guard = _core._OrmGuard(
     )
 )
 _file_guard = _core._OrmGuard(
-    tuple(django_hooks((FileDescriptor, ImageFileDescriptor), ("__set__", "__getattribute__", "field")).values())
+    (
+        *django_hooks((models.FileField, models.ImageField), ("__getattribute__",)).values(),
+        *django_hooks((FileDescriptor, ImageFileDescriptor), ("__set__", "__getattribute__", "field")).values(),
+    )
 )
-_json_guard = _core._OrmGuard(tuple(django_hooks((models.JSONField,), ("from_db_value", "__getattribute__")).values()))
+_json_guard = _core._OrmGuard(
+    tuple(django_hooks((models.JSONField,), ("from_db_value", "__getattribute__", "decoder")).values())
+)
 _fk_guard = _core._OrmGuard(
     (
-        *django_hooks((models.ForeignKey, models.OneToOneField), ("is_cached",)).values(),
+        *django_hooks((models.ForeignKey, models.OneToOneField), ("is_cached", "__getattribute__")).values(),
         constants(
             vars(ForeignKeyDeferredAttribute),
             ("__getattribute__", "field"),
@@ -81,6 +86,7 @@ _fk_guard = _core._OrmGuard(
 
 # On a fresh instance a foreign key has no cached relation to invalidate.
 # File descriptors store the path and construct the FieldFile on first access.
+# Check each field class before the row guard reads the field's dictionary.
 _row_guard = _core._OrmRowGuard(
     (
         (models.ForeignKey, ForeignKeyDeferredAttribute, _fk_guard, True),
@@ -88,7 +94,12 @@ _row_guard = _core._OrmRowGuard(
         (models.FileField, FileDescriptor, _file_guard, False),
         (models.ImageField, ImageFileDescriptor, _file_guard, False),
         *(
-            (cls, DeferredAttribute, None, False)
+            (
+                cls,
+                DeferredAttribute,
+                _core._OrmGuard(tuple(django_hooks((cls,), ("__getattribute__",)).values())),
+                False,
+            )
             for cls in _KINDS
             if cls is not models.FileField and cls is not models.ImageField
         ),
