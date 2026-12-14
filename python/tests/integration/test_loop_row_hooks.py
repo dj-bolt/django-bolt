@@ -6,6 +6,7 @@ from functools import wraps
 from operator import attrgetter, itemgetter
 
 import pytest
+from django.contrib.auth.models import User
 from django.db import models
 from django.db.models import query
 from django.db.models.query import FlatValuesListIterable, ModelIterable, ValuesIterable, ValuesListIterable
@@ -20,7 +21,14 @@ from .test_loop_native import django_calls
 
 on_loop = pg.on_loop
 loop_selects = pg.loop_selects
+users = pg.users
 pytestmark = pytest.mark.postgres
+
+
+@pytest.fixture
+def loop_db(on_loop):
+    """Let pg.users install Django's auth tables on the loop-enabled database."""
+    return on_loop
 
 
 class InvalidNamedRow(models.Model):
@@ -30,6 +38,30 @@ class InvalidNamedRow(models.Model):
         app_label = "loop_row_hooks"
         managed = False
         db_table = Author._meta.db_table
+
+
+def test_stock_user_with_abstract_bases_uses_native_reads(users):
+    User.objects.using(pg.ALIAS).create(username="cy", email="cy@example.org", is_staff=True)
+    fields = attrgetter(*(field.attname for field in User._meta.concrete_fields))
+    expected = [fields(user) for user in User.objects.using(pg.ALIAS).order_by("username")]
+    api = BoltAPI()
+
+    @api.get("/users")
+    async def read():
+        with django_calls(User) as calls:
+            source = User.objects.using(pg.ALIAS)
+            first = await source.aget(pk=users["active"].pk)
+            page = [user async for user in source.order_by("username")[1:3]]
+        assert not calls, calls
+        rows = [first, *page]
+        assert [fields(user) for user in rows] == expected
+        assert all(type(user) is User and user._state.db == pg.ALIAS and not user._state.adding for user in rows)
+        return [user.username for user in rows]
+
+    with TestClient(api) as client:
+        response = client.get("/users")
+        assert response.status_code == 200, response.text
+        assert response.json() == ["ada", "bob", "cy"]
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)

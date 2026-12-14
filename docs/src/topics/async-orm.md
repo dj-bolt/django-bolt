@@ -336,6 +336,8 @@ With `USE_TZ = False`, it also accepts naive datetimes. Django handles values th
 
 If a model has JSON or file fields, you can still count rows and select other columns in Rust.
 Django handles queries that return those fields, so their decoders and file descriptors still run.
+Bolt can also build instances of models that inherit fields from abstract models, including Django's default `User`.
+Django handles inherited hooks such as a custom `from_db()`.
 For named tuples, Bolt uses Django's row class for the entire result, including streamed results.
 
 Django takes over when you inspect `queryset.query` or add an operation such as a join or an annotation.

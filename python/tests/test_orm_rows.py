@@ -64,6 +64,85 @@ def test_native_models_match_django_and_have_independent_state():
     assert _orm_rows.native_rows(queryset, FIELDS, [], "default") == []
 
 
+@isolate_apps("tests")
+def test_native_rows_recheck_hooks_on_each_abstract_base(monkeypatch):
+    class Labelled(models.Model):
+        label = models.TextField(null=True)
+
+        class Meta:
+            abstract = True
+            app_label = "tests"
+
+    class Active(models.Model):
+        active = models.BooleanField()
+
+        class Meta:
+            abstract = True
+
+    class Combined(Labelled, Active):
+        pass
+
+    queryset = Combined.objects.all()
+    assert _orm_rows.native_supported(queryset, FIELDS)
+    objects = _orm_rows.native_rows(queryset, FIELDS, ROWS, "replica", defer_hooks=True)
+    assert [(obj.pk, obj.label, obj.active) for obj in objects] == ROWS
+    assert all(type(obj) is Combined and obj._state.db == "replica" and not obj._state.adding for obj in objects)
+
+    def init(*args, **kwargs):
+        raise AssertionError("The row check called an inherited constructor.")
+
+    class Descriptor:
+        def __get__(self, obj, owner):
+            raise AssertionError("The row check bound an inherited descriptor.")
+
+    for base, name, hook in (
+        (Labelled, "__init__", init),
+        (Active, "from_db", Descriptor()),
+        (Active, "_state", Descriptor()),
+        (Active, "_meta", Descriptor()),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(base, name, hook, raising=False)
+            assert not _orm_rows.native_supported(queryset, FIELDS)
+            assert _orm_rows.native_rows(queryset, FIELDS, ROWS, "replica", defer_hooks=True) is None
+        assert _orm_rows.native_supported(queryset, FIELDS)
+
+
+@isolate_apps("tests")
+def test_only_abstract_model_bases_allow_native_rows():
+    class AbstractReading(models.Model):
+        label = models.TextField()
+
+        class Meta:
+            abstract = True
+            app_label = "tests"
+
+    class Concrete(AbstractReading):
+        active = models.BooleanField()
+
+    class Child(Concrete):
+        pass
+
+    class Proxy(Concrete):
+        class Meta:
+            app_label = "tests"
+            proxy = True
+
+    class Mixin:
+        pass
+
+    class Mixed(Mixin, AbstractReading):
+        active = models.BooleanField()
+
+    class TrailingMixin(AbstractReading, Mixin):
+        active = models.BooleanField()
+
+    assert _orm_rows.native_supported(Concrete.objects.all(), FIELDS)
+    for model in (Child, Proxy, Mixed, TrailingMixin):
+        names = tuple(field.attname for field in model._meta.concrete_fields)
+        assert not _orm_rows.native_supported(model.objects.all(), names)
+
+
 def test_native_projections_keep_column_order_and_nulls():
     names = ("label", "pk")
     rows = [("λ", 7), (None, 8), ("λ", 7)]

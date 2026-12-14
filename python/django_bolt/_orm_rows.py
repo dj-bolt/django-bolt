@@ -10,6 +10,7 @@ from django.db import models
 from django.db.models import DEFERRED, Model, QuerySet, query, utils
 from django.db.models.base import ModelBase, ModelState
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
+from django.db.models.options import Options
 from django.db.models.query import (
     BaseIterable,
     FlatValuesListIterable,
@@ -109,9 +110,30 @@ def _has_listeners(model: type[Model]) -> bool:
     )
 
 
+def _abstract_bases(model: type[Model]) -> bool:
+    """Django copies fields from abstract bases but still inherits their hooks."""
+    mro = model.__mro__
+    # Exclude mixins after Model as well as those before it.
+    tail = len(Model.__mro__)
+    if mro[-tail:] != Model.__mro__:
+        return False
+    for base in mro[1:-tail]:
+        if type(base) is not ModelBase:
+            return False
+        attrs = vars(base)
+        options = attrs.get("_meta")
+        if (
+            type(options) is not Options
+            or object.__getattribute__(options, "__dict__").get("abstract") is not True
+            or not attrs.keys().isdisjoint(_model_hooks)
+        ):
+            return False
+    return True
+
+
 def _plain(model: type[Model], names: tuple[str, ...] | list[str]) -> bool:
     """Check the constructor and signals for each batch, even on a SQL cache hit."""
-    if type(model) is not ModelBase or model.__bases__ != (Model,):
+    if type(model) is not ModelBase or (model.__bases__ != (Model,) and not _abstract_bases(model)):
         return False
     attrs = vars(model)
     if (
