@@ -17,9 +17,9 @@ from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
 from django.db.models.sql import Query
 
-from . import _orm_native, async_orm
+from . import _core, _orm_expressions, _orm_native, async_orm
 from ._orm_eligibility import can_compile_query, safe_filters, safe_value
-from ._orm_hooks import original
+from ._orm_hooks import constants, original
 from ._orm_queryset import standard_manager, standard_queryset
 from ._orm_rows import standard_iterator
 
@@ -33,6 +33,21 @@ _fetch = original(QuerySet, "_fetch_all")
 _iter = original(QuerySet, "__iter__")
 _len = original(QuerySet, "__len__")
 _bool = original(QuerySet, "__bool__")
+_methods = vars(QuerySet)
+_standard_evaluation = _core._OrmGuard(
+    (constants(_methods, _fetch_all=_fetch, __iter__=_iter, __len__=_len, __bool__=_bool),)
+).unchanged
+_standard_ordering = _core._OrmGuard(
+    (
+        constants(
+            _methods,
+            ordered=original(QuerySet, "ordered", property),
+            _check_ordering_first_last_queryset_aggregation=original(
+                QuerySet, "_check_ordering_first_last_queryset_aggregation"
+            ),
+        ),
+    )
+).unchanged
 _evaluation = {_iter: iter, _len: len, _bool: bool, _fetch: _fetch, _getitem: getitem, _orm_native._slice: getitem}
 _reads = frozenset(original(QuerySet, name) for name in ("get", "count", "exists", "first", "last"))
 _hooks = frozenset(
@@ -185,7 +200,7 @@ def _source(qs: QuerySet) -> bool:
         standard_queryset(qs)
         and qs._deferred_filter is None
         and type(qs._prefetch_related_lookups) is tuple
-        and vars(QuerySet).get("db") is _db
+        and _methods.get("db") is _db
         and _postgres(qs._db)
         and (qs._result_cache is None or type(qs._result_cache) is list)
     )
@@ -196,11 +211,16 @@ def _can_adapt(qs: QuerySet, *, rows: bool = True) -> bool:
         if rows and qs._iterable_class is ModelIterable and not _can_prefetch(qs.model, qs._prefetch_related_lookups):
             return False
         return _orm_native.direct(qs, rows)
-    if not can_compile_query(qs._query):
+    query = qs._query
+    if (rows and not standard_iterator(qs._iterable_class)) or not can_compile_query(query):
         return False
     if rows and qs._iterable_class is ModelIterable:
-        return _can_build(qs.model, qs._query.select_related, qs._query.max_depth) and _can_prefetch(
-            qs.model, qs._prefetch_related_lookups
+        # Django assigns each extra column to the model. A setter can query.
+        return (
+            _can_build(qs.model, query.select_related, query.max_depth)
+            and (not query.annotations or _orm_expressions._safe_attributes(qs.model, query.annotations))
+            and (not query.extra or _orm_expressions._safe_attributes(qs.model, query.extra))
+            and _can_prefetch(qs.model, qs._prefetch_related_lookups)
         )
     return True
 
@@ -234,16 +254,6 @@ async def _native_read(qs: QuerySet, method: str, kwargs: dict | None = None) ->
     return result
 
 
-def _standard_evaluation() -> bool:
-    methods = vars(QuerySet)
-    return (
-        methods.get("_fetch_all") is _fetch
-        and methods.get("__iter__") is _iter
-        and methods.get("__len__") is _len
-        and methods.get("__bool__") is _bool
-    )
-
-
 async def _load(qs: QuerySet) -> bool:
     items = await _native_read(qs, "all")
     if items is MISS:
@@ -256,7 +266,7 @@ async def _subscript(qs: QuerySet, key: Any) -> Any:
     """Apply Django's limits to a clone. Only stepped slices and integers evaluate it."""
     if (
         _orm_native._getitem is not _getitem
-        or vars(QuerySet).get("__getitem__") is not _orm_native._slice
+        or _methods.get("__getitem__") is not _orm_native._slice
         or not _standard_evaluation()
         or not _source(qs)
     ):
@@ -472,9 +482,11 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
         if not _plain_row(receiver, model):
             return MISS
     else:
-        if vars(QuerySet).get(name) is not adapter.sync or not _source(receiver):
+        if _methods.get(name) is not adapter.sync or not _source(receiver):
             return MISS
         if name in ("get", "first", "last", "earliest", "latest") and not _standard_evaluation():
+            return MISS
+        if name in ("first", "last") and not _standard_ordering():
             return MISS
         if simple:
             # Django never compiles count() or exists() on a cached queryset.

@@ -214,21 +214,20 @@ def is_plan(qs):
 def direct(qs, rows):
     """Check a sync_to_async call before it leaves the Django executor path."""
     state = pending(qs)
-    return (
-        state is not None
-        and state.schema.accepts(state.plan.lookups())
-        and (not state.plan.has_annotations or _orm_expressions.unchanged(state.plan))
+    if state is None or not state.schema.accepts(state.plan.lookups()):
+        return False
+    if state.plan.has_annotations:
+        # Django can call a property setter when assigning an annotation.
+        return _orm_expressions.unchanged(state.plan) and (
+            not rows or _orm_expressions.row_shape(qs, state.schema, state.plan) is not None
+        )
+    return not rows or (
+        native_supported(qs, qs._fields or state.schema.names)
         and (
-            not rows
-            or (
-                native_supported(qs, qs._fields or state.schema.names)
-                and (
-                    qs._fields is not None
-                    or type(state.schema) is not _orm_relations.RelatedSchema
-                    or not state.schema.children
-                    or related_shape(qs, state.schema.names, state.schema.children) is not None
-                )
-            )
+            qs._fields is not None
+            or type(state.schema) is not _orm_relations.RelatedSchema
+            or not state.schema.children
+            or related_shape(qs, state.schema.names, state.schema.children) is not None
         )
     )
 

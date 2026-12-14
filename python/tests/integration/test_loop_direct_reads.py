@@ -12,6 +12,7 @@ from asgiref.sync import sync_to_async
 from django.db import models
 from django.db.models.functions import Length
 from django.db.models.lookups import Exact
+from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init
 from django.test.utils import register_lookup
 
@@ -300,6 +301,81 @@ def test_direct_subscripts_also_use_resolved_django_queries(on_loop, handoffs):
         assert await sync_to_async(operator.getitem)(sizes, slice(1, 3, 1)) == [3, 2]
         assert authors._result_cache is sizes._result_cache is None
         assert not handoffs
+        return {"ok": True}
+
+    check(api)
+
+
+def test_direct_evaluation_keeps_annotation_setters_on_the_worker(on_loop, handoffs, monkeypatch):
+    api = BoltAPI()
+    hooks = []
+
+    def assign(author, value):
+        hooks.append(threading.get_ident())
+        author.assigned = value
+
+    monkeypatch.setattr(Author, "label", property(fset=assign), raising=False)
+
+    @api.get("/read")
+    async def read():
+        authors = Author.objects.using(pg.ALIAS).order_by("name")
+        for qs in (
+            authors.annotate(label=models.F("name")),
+            authors.annotate(label=Length("name")),
+            authors.extra(select={"label": "42"}),
+        ):
+            handoffs.clear()
+            row = await sync_to_async(operator.getitem)(qs, 0)
+            await sync_to_async(qs._fetch_all)()
+            assert row.assigned == qs[0].assigned
+            assert handoffs == ["getitem", "_fetch_all"]
+        assert len(hooks) == 12 and threading.get_ident() not in hooks
+        return {"ok": True}
+
+    check(api)
+
+
+def test_direct_get_checks_the_iterator_of_a_resolved_query(on_loop, handoffs, monkeypatch):
+    api = BoltAPI()
+    authors = Author.objects.using(pg.ALIAS)
+    hooks = []
+    original = ModelIterable.__iter__
+
+    def iterate(iterable):
+        hooks.append(threading.get_ident())
+        return original(iterable)
+
+    @api.get("/read")
+    async def read():
+        handoffs.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(ModelIterable, "__iter__", iterate)
+            assert (await sync_to_async(authors.get)(name="Bob")).name == "Bob"
+        assert handoffs == ["get"]
+        assert len(hooks) == 1 and threading.get_ident() not in hooks
+        return {"ok": True}
+
+    check(api)
+
+
+def test_direct_first_and_last_respect_a_live_ordering_hook(on_loop, handoffs, monkeypatch):
+    api = BoltAPI()
+    hooks = []
+
+    def unordered(qs):
+        hooks.append(threading.get_ident())
+        return False
+
+    @api.get("/read")
+    async def read():
+        qs = Author.objects.using(pg.ALIAS).order_by("-name")
+        handoffs.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(models.QuerySet, "ordered", property(unordered))
+            assert (await sync_to_async(qs.first)()).name == "Ada"
+            assert (await sync_to_async(qs.last)()).name == "Cy"
+        assert handoffs == ["first", "last"]
+        assert len(hooks) == 2 and threading.get_ident() not in hooks
         return {"ok": True}
 
     check(api)
