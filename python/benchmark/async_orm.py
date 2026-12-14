@@ -22,8 +22,8 @@ and a synchronous helper that issues two queries. Use --trace-dispatch
 instead to trace one warm call per workload without timing it.
 The trace counts asgiref handoffs (to_thread and to_loop). It reports
 where Django builds statements (as_sql), compiles nodes and executes SQL.
-Add --full-compiler to --churn to measure the same loop queries with Django
-compiling every SELECT from scratch.
+Add --full-compiler to --churn, --interception or --trace-dispatch to
+measure the same loop queries with Django compiling each SELECT.
 Add --django to compare with Django's normal async ORM on the same worker.
 Use --standalone to exercise app registration with asyncio.run(), without a
 Bolt server. Use --standalone --django to disable loop queries on that loop.
@@ -687,7 +687,7 @@ def main():
     workloads.add_argument(
         "--trace-dispatch", action="store_true", help="Trace one warm call per interception workload"
     )
-    parser.add_argument("--full-compiler", action="store_true", help="Skip SELECT templates during --churn")
+    parser.add_argument("--full-compiler", action="store_true", help="Disable SELECT template reuse")
     parser.add_argument("--server-binding", action="store_true")
     parser.add_argument("--prepare-threshold", type=int)
     parser.add_argument("--concurrency", type=int, default=1, help="Tasks per worker. Above 1, report ops/s.")
@@ -697,8 +697,8 @@ def main():
     )
     parser.add_argument("--stream-chunk", type=int, default=STREAM_CHUNK, help="Chunk size for --extended")
     args = parser.parse_args()
-    if args.full_compiler and (not args.churn or args.django):
-        parser.error("--full-compiler requires --churn with the Bolt ORM enabled")
+    if args.full_compiler and (args.django or not (args.churn or args.interception or args.trace_dispatch)):
+        parser.error("--full-compiler requires --churn, --interception or --trace-dispatch with the Bolt ORM enabled")
     if not 1 <= args.concurrency <= args.iterations:
         parser.error(f"--concurrency must be between 1 and {args.iterations}")
     if args.prepare_threshold is not None and not args.server_binding:
@@ -724,6 +724,7 @@ def main():
 
 
 def run(args, params):
+    params = params.copy()
     apps = ["django.contrib.contenttypes", "django.contrib.auth"]
     if args.standalone:
         apps.append("django_bolt.orm")
@@ -739,12 +740,16 @@ def run(args, params):
         DATABASES={
             "default": {
                 "ENGINE": "django.db.backends.postgresql",
-                "NAME": params.get("dbname", "postgres"),
-                "USER": params.get("user", ""),
-                "PASSWORD": params.get("password", ""),
-                "HOST": params.get("host", ""),
-                "PORT": params.get("port", ""),
-                "OPTIONS": {"server_side_binding": args.server_binding, "prepare_threshold": args.prepare_threshold},
+                "NAME": params.pop("dbname", "postgres"),
+                "USER": params.pop("user", ""),
+                "PASSWORD": params.pop("password", ""),
+                "HOST": params.pop("host", ""),
+                "PORT": params.pop("port", ""),
+                "OPTIONS": {
+                    **params,
+                    "server_side_binding": args.server_binding,
+                    "prepare_threshold": args.prepare_threshold,
+                },
                 "TEST": {"NAME": f"bolt_bench_{secrets.token_hex(8)}"},
             }
         },
@@ -764,7 +769,14 @@ def run(args, params):
         if args.full_compiler:
             from unittest.mock import patch  # noqa: PLC0415
 
-            from django_bolt import async_orm  # noqa: PLC0415
+            from django_bolt import _orm_compiler, async_orm  # noqa: PLC0415
+
+            if args.interception or args.trace_dispatch:
+                # Evict every template on insertion. Keep the same driver,
+                # expression checks and compiler methods for the trace.
+                with patch.object(_orm_compiler, "_LIMIT", 0):
+                    measure(args)
+                return
 
             # This control changes only the scalar SELECT compilation step.
             # Keep the same filter construction, adapters and driver.

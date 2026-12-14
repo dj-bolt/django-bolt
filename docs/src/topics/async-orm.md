@@ -248,7 +248,7 @@ def article_summary():
 
 Call `await article_summary()` from an async view. The helper runs once on a sync thread. For each eligible query, the calling event loop runs Django’s compiler, sends the SQL and receives the rows. The sync thread waits, then Django processes the rows. A custom expression or field can require sync code during compilation. In that case, Django compiles on the sync thread. Bolt can still send the resulting SQL on the loop.
 
-If you pass a standard Django method directly, Bolt can avoid the sync thread altogether. For example, `await sync_to_async(Article.objects.get)(pk=1)` can use the same path as `await Article.objects.aget(pk=1)`. This also applies to standard QuerySet methods, generated managers and calls such as `await sync_to_async(list)(articles)`. A custom method, signal or lazy argument can require a sync thread. Writes require [the separate write setting](#writing-on-the-event-loop).
+If you pass a standard Django method directly, Bolt can avoid the sync thread altogether. For example, `await sync_to_async(Article.objects.get)(pk=1)` can use the same path as `await Article.objects.aget(pk=1)`. This also applies to standard QuerySet methods, generated managers and calls such as `await sync_to_async(list)(articles)`. If the QuerySet has already loaded its rows and completed all prefetches, evaluation can use those same objects. A custom method, signal or lazy argument can require a sync thread. Writes require [the separate write setting](#writing-on-the-event-loop).
 
 A sync transaction or execute wrapper can span several calls on one Django thread. In a standalone app, Bolt keeps subsequent reads on that thread until the block ends. Django records queries that a sync helper captures on the connection of that helper.
 
@@ -362,10 +362,12 @@ Use `--interception` to compare direct async methods, `sync_to_async` calls and 
 ```shell
 python python/benchmark/async_orm.py --standalone --interception --concurrency 8
 python python/benchmark/async_orm.py --standalone --django --interception --concurrency 8
+python python/benchmark/async_orm.py --standalone --interception --concurrency 8 --full-compiler
 python python/benchmark/async_orm.py --standalone --trace-dispatch
+python python/benchmark/async_orm.py --standalone --trace-dispatch --full-compiler
 ```
 
-The trace counts calls to asgiref in each direction. It also shows where Django compiles expressions and executes statements. A hit in the compilation cache can skip `as_sql()` and still compile a new filter.
+The trace counts calls to asgiref in each direction. It also shows where Django compiles expressions and executes statements. A hit in the compilation cache can skip `as_sql()` and still compile a new filter. For the interception benchmark and trace, `--full-compiler` sets the SELECT cache capacity to zero. This leaves the PostgreSQL binding and preparation settings unchanged.
 
 To check correctness against the upstream Django source distribution pinned in the lockfile, run both selections. The harness compares the selected tests against Django on PostgreSQL and records which cases exercised the loop driver. It needs a test role with permission to create databases.
 
@@ -414,6 +416,8 @@ The following calls can run on an eligible PostgreSQL connection with autocommit
 
 For multiple bulk batches, Bolt compiles the statements before sending the first one. After PostgreSQL confirms the transaction, Bolt sends the statements in order on that connection. Up to 16 statements can be in flight at once, bounded by `DJANGO_BOLT_LOOP_PIPELINE_DEPTH`. A depth of one disables this batching. Query logging and tracing also use sequential execution. An error in a later batch rolls back the earlier writes. Use a database uniqueness constraint on the lookup fields of `aget_or_create()` and `aupdate_or_create()` to prevent concurrent requests from creating duplicates.
 
+Bulk inserts follow the installed Django version when a database trigger suppresses a row. Django 5.2 processes returned keys inside the transaction. Django 6.x can commit a single group of inserts before checking the returned keys. If this check fails, verify the saved rows before retrying.
+
 With a supplied primary key and no force flags or `update_fields`, Django’s normal save behavior can issue an INSERT after an UPDATE confirms that it matched zero rows. Bolt follows the same rule. It never retries a sent statement after an error. A lost connection or cancellation can leave a write’s outcome unknown. Check the database before retrying.
 
 Models can inherit ordinary fields from abstract base classes for saves and conditional creates. QuerySets and managers can add public helpers while retaining Django’s implementations. This includes `QuerySet.as_manager()` and `Manager.from_queryset()` for compatible reads, prefetching, writes and transaction methods. A custom implementation of a Django operation can require a synchronous connection. Supported default factories include `timezone.now`, `date.today`, `datetime.now` and `uuid.uuid4`.
@@ -444,7 +448,7 @@ An exception escaping the block rolls back the transaction. A nested `async_orm.
 
 - Keep all queries in the task that opened the block. Child tasks cannot borrow its connection. Route every query to the same database, using `.using(alias)` when needed.
 - Evaluate lazy QuerySets before leaving the block. Inside the block, `aiterator()` fetches a chunk at a time through a server cursor on the leased connection. Small chunks reduce memory and the wait for the first row. Larger chunks reduce round trips for full scans. With `DISABLE_SERVER_SIDE_CURSORS`, the driver buffers the complete result. For early exit, use `contextlib.aclosing()` to release the cursor promptly. Ending the transaction closes remaining cursors. Rolling back a savepoint invalidates the cursors opened inside it.
-- A supported method that needs to fall back to a synchronous ORM thread raises `NotSupportedError` inside this block. Bolt also guards SQL sent through its normal thread-sensitive executor. Independent drivers, custom executors and direct database connections do not participate.
+- You can evaluate a combined QuerySet from `union()`, `intersection()` or `difference()` on the transaction connection. A method that needs a synchronous ORM thread, for example to run a custom JSON encoder, raises `NotSupportedError` inside this block. Bolt also guards SQL sent through its normal thread-sensitive executor. Independent drivers, custom executors and direct database connections do not participate.
 - Use [Django’s synchronous transactions](#use-a-transaction) for Django’s own `transaction.on_commit()`, synchronous signals or other operations requiring a Django-managed transaction.
 - Both block types use the [transaction pool](#explicit-transactions). A savepoint uses the same connection as its parent block.
 

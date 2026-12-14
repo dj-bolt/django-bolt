@@ -48,6 +48,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import connections
 from django.db.backends.postgresql import compiler
+from django.db.backends.signals import connection_created
 from django.db.models import Model, QuerySet
 from django.test import TestCase, override_settings
 from django.test.runner import DiscoverRunner
@@ -449,13 +450,30 @@ def upstream_tests(directory):
     return Path(directory) / root
 
 
-async def run_operation(operation):
+@contextmanager
+def worker_connections():
+    """Release the sync connections used by one dispatch after its workers return."""
+    opened = []
+
+    def track(sender, connection, **kwargs):
+        # The loop pool owns its detached wrappers and closes them itself.
+        if connection in connections.all(initialized_only=True):
+            opened.append(connection)
+
+    connection_created.connect(track)
     try:
-        return await operation
+        yield
     finally:
-        # Django writes and fallback reads use asgiref's persistent thread.
-        # Release its connection even when a loop coverage assertion fails.
-        await sync_to_async(connections.close_all)()
+        connection_created.disconnect(track)
+        # A second sync_to_async call can land on a different ORM thread.
+        # Close the actual wrappers from the synchronous test runner.
+        for db in opened:
+            if db.connection is not None:
+                db.inc_thread_sharing()
+                try:
+                    db.close()
+                finally:
+                    db.dec_thread_sharing()
 
 
 @contextmanager
@@ -463,7 +481,12 @@ def operation_runner(case, operation):
     """Run every dispatch in this test on the same loop, then release its pools."""
     if STANDALONE:
         with asyncio.Runner() as runner:
-            yield lambda: runner.run(operation())
+
+            @worker_connections()
+            def submit():
+                return runner.run(operation())
+
+            yield submit
         return
 
     from django_bolt import BoltAPI  # noqa: PLC0415
@@ -478,6 +501,7 @@ def operation_runner(case, operation):
 
     with TestClient(api, share_db_connection=False) as client:
 
+        @worker_connections()
         def submit():
             response = client.get("/parity")
             case.assertEqual(response.status_code, 200, response.text)
@@ -541,7 +565,7 @@ def sync_operations(case, method):
                     stack.enter_context(timezone.override(active_timezone))
                 for alias, flags in overrides.items():
                     stack.enter_context(patch.multiple(connections[alias].features, **flags))
-                result = await run_operation(operation)
+                result = await operation
         except Exception as exc:
             error = exc
 
@@ -791,11 +815,11 @@ def bolt_test(case, method, runner):
 
         async def parity():
             if case.id() in ATOMIC_TESTS:
-                await run_operation(transaction_operations(method))
+                await transaction_operations(method)
             elif inspect.iscoroutinefunction(method):
-                await run_operation(method())
+                await method()
             else:
-                await run_operation(runner.compilation.run(case.id(), sync_body))
+                await runner.compilation.run(case.id(), sync_body)
 
         with (
             patch.object(async_orm._Statement, "fetchall", record),
@@ -950,12 +974,14 @@ def configure(*, standalone=False):
         DATABASES={
             "default": {
                 "ENGINE": "django.db.backends.postgresql",
-                "NAME": params.get("dbname", "postgres"),
-                "USER": params.get("user", ""),
-                "PASSWORD": params.get("password", ""),
-                "HOST": params.get("host", ""),
-                "PORT": params.get("port", ""),
-                "OPTIONS": {"server_side_binding": True, "prepare_threshold": 1} if args.server_binding else {},
+                "NAME": params.pop("dbname", "postgres"),
+                "USER": params.pop("user", ""),
+                "PASSWORD": params.pop("password", ""),
+                "HOST": params.pop("host", ""),
+                "PORT": params.pop("port", ""),
+                "OPTIONS": {**params, "server_side_binding": True, "prepare_threshold": 1}
+                if args.server_binding
+                else params,
                 "TEST": {"NAME": f"bolt_parity_{secrets.token_hex(8)}"},
             }
         },
