@@ -6,9 +6,10 @@ from collections import namedtuple
 from functools import _lru_cache_wrapper
 from typing import Any
 
-from django.db import models
+from django.db import connections, models
 from django.db.models import DEFERRED, Model, QuerySet, query, utils
 from django.db.models.base import ModelBase, ModelState
+from django.db.models.fields.files import FileDescriptor, ImageFileDescriptor
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
 from django.db.models.fields.reverse_related import ManyToOneRel, OneToOneRel
 from django.db.models.options import Options
@@ -62,6 +63,8 @@ _model_guard = _core._OrmGuard(
         constants(vars(DeferredAttribute), ("__set__",)),
     )
 )
+_file_guard = _core._OrmGuard(tuple(django_hooks((FileDescriptor, ImageFileDescriptor), ("__set__",)).values()))
+_json_guard = _core._OrmGuard(tuple(django_hooks((models.JSONField,), ("from_db_value", "__getattribute__")).values()))
 _fk_guard = _core._OrmGuard(
     (
         *django_hooks((models.ForeignKey, models.OneToOneField), ("is_cached",)).values(),
@@ -160,7 +163,15 @@ def _plain(model: type[Model], names: tuple[str, ...] | list[str]) -> bool:
             has_fk = True
             if type(descriptor) is not ForeignKeyDeferredAttribute or "is_cached" in vars(field):
                 return False
-        elif cls.__module__ != "django.db.models.fields" or type(descriptor) is not DeferredAttribute:
+        elif cls is models.FileField or cls is models.ImageField:
+            # Django sets the raw path on a new instance. The descriptor
+            # constructs a FieldFile on first access. Signals still take priority.
+            expected = FileDescriptor if cls is models.FileField else ImageFileDescriptor
+            if type(descriptor) is not expected or not _file_guard.unchanged():
+                return False
+        elif (cls is not models.JSONField and cls.__module__ != "django.db.models.fields") or type(
+            descriptor
+        ) is not DeferredAttribute:
             return False
         if name != field.attname or descriptor.field is not field:
             return False
@@ -190,11 +201,40 @@ def native_supported(queryset: QuerySet, names: tuple[str, ...]) -> bool:
     )
 
 
-def native_shape(queryset: QuerySet, names: tuple[str, ...]) -> tuple[str, ...] | type[tuple]:
+class _Converted:
+    """Apply Django's JSON semantics before any model, tuple or dictionary sees the row."""
+
+    __slots__ = ("columns", "shape")
+
+    def __init__(self, shape, columns):
+        self.shape = shape
+        self.columns = columns
+
+    def decode(self, rows, alias, defer_hooks):
+        if defer_hooks and (
+            not _json_guard.unchanged()
+            or any(
+                type(field) is not models.JSONField
+                or "from_db_value" in vars(field)
+                or vars(field).get("decoder") is not None
+                for _, field, _ in self.columns
+            )
+        ):
+            return None
+        converters = [(index, field.from_db_value, col) for index, field, col in self.columns]
+        return _core._orm_convert_rows(rows, converters, connections[alias])
+
+
+def native_shape(queryset: QuerySet, names: tuple[str, ...], conversions=None):
     """Django validates names before SQL and uses the same row class for every chunk."""
-    if queryset._iterable_class is NamedValuesListIterable:
-        return _row_factory(*names)
-    return names
+    shape = _row_factory(*names) if queryset._iterable_class is NamedValuesListIterable else names
+    if conversions:
+        columns = tuple(
+            (i, field, field.cached_col) for i, name in enumerate(names) if (field := conversions.get(name)) is not None
+        )
+        if columns:
+            return _Converted(shape, columns)
+    return shape
 
 
 # RelatedPopulator visits each selected model and sets both caches for a
@@ -325,13 +365,18 @@ def related_shape(queryset, names, children):
 
 def native_rows(
     queryset: QuerySet,
-    shape: tuple[str, ...] | type[tuple] | _RelatedShape,
+    shape: tuple[str, ...] | type[tuple] | _RelatedShape | _Converted,
     rows: list,
     alias: str,
     *,
     defer_hooks: bool = False,
 ) -> list | None:
     """Build decoded rows. With defer_hooks, return None before running new hooks that can query on a thread."""
+    if type(shape) is _Converted:
+        rows = shape.decode(rows, alias, defer_hooks)
+        if rows is None:
+            return None
+        shape = shape.shape
     if type(shape) is _RelatedShape:
         if not rows:
             return []

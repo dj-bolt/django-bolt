@@ -33,6 +33,32 @@ fn _orm_dict_rows<'py>(
     Ok(result)
 }
 
+type Converter<'py> = (usize, Bound<'py, PyAny>, Bound<'py, PyAny>);
+
+/// Keep Django's column converters. They receive each value, the original Col
+/// and the connection, in SELECT order. Never modify a driver's result tuple.
+#[pyfunction]
+fn _orm_convert_rows<'py>(
+    rows: &Bound<'py, PyList>,
+    columns: Vec<Converter<'py>>,
+    connection: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyList>> {
+    let py = rows.py();
+    let result = PyList::empty(py);
+    for row in rows.iter() {
+        let row = row.cast::<PyTuple>()?;
+        let mut values: Vec<_> = row.iter().collect();
+        for (index, convert, col) in &columns {
+            let value = values.get_mut(*index).ok_or_else(|| {
+                PyValueError::new_err("Unexpected number of columns in an ORM row")
+            })?;
+            *value = convert.call1((&*value, col, connection))?;
+        }
+        result.append(PyTuple::new(py, values)?)?;
+    }
+    Ok(result)
+}
+
 /// Share the constructor and attribute names across the entire batch.
 struct Factory<'a, 'py> {
     new: Bound<'py, PyAny>,
@@ -220,6 +246,7 @@ fn _orm_related_rows<'py>(
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_orm_dict_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(_orm_convert_rows, m)?)?;
     m.add_function(wrap_pyfunction!(_orm_model_rows, m)?)?;
     m.add_function(wrap_pyfunction!(_orm_related_rows, m)?)?;
     Ok(())

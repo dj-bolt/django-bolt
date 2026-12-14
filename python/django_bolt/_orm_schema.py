@@ -49,6 +49,9 @@ _KINDS = {
     models.EmailField: "text",
     models.URLField: "text",
     models.FilePathField: "text",
+    models.ImageField: "text",
+    models.FileField: "text",
+    models.JSONField: "other",
     # PostgreSQL supplies the final Python value. Leave non-null
     # comparisons on these columns to Django.
     models.BinaryField: "other",
@@ -79,6 +82,9 @@ _INTEGER = _PLAIN | {
     "lt": lookups.IntegerLessThan,
     "lte": lookups.IntegerLessThanOrEqual,
 }
+# An exact comparison with None on a JSON column can mean JSON null.
+# Only Django can interpret the value or a transform path.
+_JSON = {"isnull": lookups.IsNull}
 _RELATED = {
     "exact": related_lookups.RelatedExact,
     "gt": related_lookups.RelatedGreaterThan,
@@ -298,21 +304,31 @@ def _same_target(field, target, cls) -> bool:
     return _ordinary(target, cls, opts["db_table"], opts["model"])
 
 
+def _standard_json(field):
+    data = object.__getattribute__(field, "__dict__")
+    return data.get("decoder") is None and data.get("encoder") is None
+
+
 def _native_fields(fields):
-    """Leave JSON conversion, file descriptors, and all lookups on these fields to Django."""
-    return tuple(
-        field
-        for field in fields
-        if type(field) is not models.JSONField
-        and type(field) is not models.FileField
-        and type(field) is not models.ImageField
-    )
+    """A custom decoder can run arbitrary code. Keep those columns with Django."""
+    return tuple(field for field in fields if type(field) is not models.JSONField or _standard_json(field))
 
 
 class Schema:
     """Share only the empty plan and column metadata across requests."""
 
-    __slots__ = ("_checks", "_fields", "_model", "_ordering", "_pk", "_table", "_targets", "names", "plan")
+    __slots__ = (
+        "_checks",
+        "_fields",
+        "_model",
+        "_ordering",
+        "_pk",
+        "_table",
+        "_targets",
+        "conversions",
+        "names",
+        "plan",
+    )
 
     def __init__(self, model, opts, fields, targets, ordering, plan):
         self._model = model
@@ -323,6 +339,7 @@ class Schema:
         self._targets = targets
         # An empty tuple disallows implicit all-column projections on a partial schema.
         self.names = tuple(column[1] for _, _, column, _ in fields) if len(fields) == len(opts["local_fields"]) else ()
+        self.conversions = {col[1]: field for field, cls, col, _ in fields if cls is models.JSONField} or None
         self.plan = plan
         classes = {cls for _, cls, _, _ in fields}
         classes.update(cls for _, _, cls in targets.values())
@@ -399,6 +416,8 @@ class Schema:
             or not self._checks.unchanged()
         ):
             return False
+        if self.conversions and not all(_standard_json(field) for field in self.conversions.values()):
+            return False
         fields = tuple(opts["local_fields"])
         if not self.names:
             fields = _native_fields(fields)
@@ -433,11 +452,20 @@ def _schema(model, use_tz: bool) -> Schema | None:
             if resolved is None:
                 return None
             target = resolved[0]
-            if type(target) is not models.AutoField and type(type(target)) is not type:
+            if (
+                type(target) is models.JSONField
+                or type(target) is not models.AutoField
+                and type(type(target)) is not type
+            ):
                 return None
             targets[i] = (field, target, type(target))
             kind = _KINDS.get(type(target))
             allowed = _RELATED
+        elif cls is models.JSONField:
+            if field is opts["pk"]:
+                return None
+            kind = _KINDS[cls]
+            allowed = _JSON
         else:
             kind = _KINDS.get(cls)
             allowed = _INTEGER if kind is not None and issubclass(cls, models.IntegerField) else _PLAIN

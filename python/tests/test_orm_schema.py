@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import wraps
 from importlib.util import module_from_spec, spec_from_file_location
+from json import JSONDecoder
 
 import django
 import pytest
@@ -129,15 +130,30 @@ def test_schema_eviction_preserves_live_queries_and_rebinds_parameters():
         clear()
 
 
-def test_partial_schema_excludes_columns_that_need_django():
-    schema = schema_for(Payload)
-    assert schema.accepts(()) and not schema.names
-    assert schema.plan.project(("pk",)) is not None
-    for key in ("data", "photo", "attachment"):
-        assert schema.plan.project((key,)) is None
-        assert schema.plan.order_by((key,)) is None
-        assert schema.plan.filter(models.Q, (), {key: None}, False) is None
-        assert schema.plan.filter(models.Q, (), {f"{key}__isnull": True}, False) is None
+def test_partial_schema_excludes_columns_that_need_django(monkeypatch):
+    clear()
+    try:
+        field = Payload._meta.get_field("data")
+        ordinary = schema_for(Payload)
+        assert ordinary.accepts(()) and ordinary.names == ("id", "data", "photo", "attachment")
+        assert ordinary.conversions == {"data": field}
+        for key in ("data", "photo", "attachment"):
+            assert ordinary.plan.project((key,)) is not None
+            assert ordinary.plan.order_by((key,)) is not None
+        # A custom decoder invalidates an existing full plan. A subsequent
+        # schema can still use all the columns that don't require that decoder.
+        monkeypatch.setattr(field, "decoder", JSONDecoder)
+        assert not ordinary.accepts(())
+        clear()
+        schema = schema_for(Payload)
+        assert schema.accepts(()) and not schema.names
+        assert schema.plan.project(("pk", "photo", "attachment")) is not None
+        assert schema.plan.project(("data",)) is None
+        assert schema.plan.order_by(("data",)) is None
+        assert schema.plan.filter(models.Q, (), {"data": None}, False) is None
+        assert schema.plan.filter(models.Q, (), {"data__isnull": True}, False) is None
+    finally:
+        clear()
 
 
 def test_ordinary_lookups_on_local_columns():

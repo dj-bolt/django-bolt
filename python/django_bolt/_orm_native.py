@@ -351,7 +351,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
     statement = plan.compile(terminal, adapters)
     if statement is None:
         return None
-    shape = native_shape(qs, names) if names is not None else None
+    shape = native_shape(qs, names, schema.conversions) if names is not None else None
     return *statement, shape
 
 

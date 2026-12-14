@@ -126,6 +126,12 @@ def test_full_and_partial_projections_preserve_django_converters(sample):
             ):
                 return q.values_list(flat=True)
 
+        with django_calls() as calls:
+            files = rows().values_list("attachment", flat=True)
+            assert _orm_native.is_plan(files)
+            assert [path async for path in files] == ["b.txt", "a.txt"]
+            assert not calls, calls
+
         for factory, expected in (
             (lambda q: q.values(), projected),
             (lambda q: q.values_list(), as_list),
@@ -135,7 +141,6 @@ def test_full_and_partial_projections_preserve_django_converters(sample):
             (flat_all, [r[0] for r in as_list]),
             (lambda q: q.values("payload"), [{"payload": r["payload"]} for r in projected]),
             (lambda q: q.values("payload", "code"), [{"payload": r["payload"], "code": r["code"]} for r in projected]),
-            (lambda q: q.values_list("attachment", flat=True), ["b.txt", "a.txt"]),
             (lambda q: q.values_list("payload__color", flat=True), ["a", "b"]),
             (lambda q: q.values_list("owner__name", flat=True), ["Ada", "Ada"]),
         ):
