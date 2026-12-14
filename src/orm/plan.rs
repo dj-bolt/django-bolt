@@ -1,10 +1,13 @@
-//! Resolve Django field names and build the logical plan for a single table.
+//! Resolve Django field names and build the logical plan for a read.
 //! Builders validate operations as they arrive. Terminals use a read-only view
 //! of the same plan, so a count or first never changes a shared QuerySet.
 
+use super::annotations::Annotations;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+
+use super::joins::Joins;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -46,7 +49,7 @@ impl Kind {
         )
     }
 
-    fn supports(self, function: Function) -> bool {
+    pub(super) fn supports(self, function: Function) -> bool {
         match self {
             Self::Text | Self::Date | Self::DateTime | Self::NaiveDateTime => {
                 matches!(
@@ -61,7 +64,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Field {
     pub name: String,
     pub attname: String,
@@ -127,6 +130,28 @@ pub(super) enum Function {
     Maximum,
 }
 
+impl Function {
+    pub fn parse(name: &str, distinct: bool) -> Option<Self> {
+        match name {
+            "COUNT" => Some(Self::Count),
+            "SUM" => Some(Self::Sum),
+            "AVG" => Some(Self::Average),
+            "MIN" if !distinct => Some(Self::Minimum),
+            "MAX" if !distinct => Some(Self::Maximum),
+            _ => None,
+        }
+    }
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::Count => "COUNT",
+            Self::Sum => "SUM",
+            Self::Average => "AVG",
+            Self::Minimum => "MIN",
+            Self::Maximum => "MAX",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Aggregate {
     pub alias: String,
@@ -152,14 +177,7 @@ impl Schema {
             {
                 return None;
             }
-            let function = match function.as_str() {
-                "COUNT" => Function::Count,
-                "SUM" => Function::Sum,
-                "AVG" => Function::Average,
-                "MIN" if !distinct => Function::Minimum,
-                "MAX" if !distinct => Function::Maximum,
-                _ => return None,
-            };
+            let function = Function::parse(&function, distinct)?;
             let field = if name == "*" {
                 if distinct || function != Function::Count {
                     return None;
@@ -187,7 +205,7 @@ impl Schema {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Order {
     pub(super) name: String,
     pub(super) field: usize,
@@ -196,10 +214,12 @@ pub(super) struct Order {
 
 /// Select the release behavior once, when Django supplies model metadata.
 /// A new series must pass the upstream parity suite before it can use this compiler.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Features {
     pub exclude_null_in: bool,
+    pub quote_join_aliases: bool,
     respect_cleared_ordering: bool,
+    preserve_group_ordering_in_count: bool,
 }
 
 impl Features {
@@ -207,27 +227,32 @@ impl Features {
         match version {
             (5, 2) | (6, 0) => Some(Self {
                 exclude_null_in: false,
+                quote_join_aliases: false,
                 respect_cleared_ordering: false,
+                preserve_group_ordering_in_count: false,
             }),
             (6, 1) => Some(Self {
                 exclude_null_in: true,
+                quote_join_aliases: true,
                 respect_cleared_ordering: true,
+                preserve_group_ordering_in_count: true,
             }),
             _ => None,
         }
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Schema {
     pub features: Features,
     pub fields: Vec<Field>,
-    names: HashMap<String, usize>,
+    pub(super) names: HashMap<String, usize>,
+    pub(super) joins: Option<Arc<Joins>>,
     pub(super) table: String,
     pub(super) columns: Vec<String>,
     pub(super) all: String,
     pub(super) pk_order: Order,
-    ordering: Vec<Order>,
+    pub(super) ordering: Vec<Order>,
 }
 
 impl Schema {
@@ -269,6 +294,7 @@ impl Schema {
             features,
             fields,
             names,
+            joins: None,
             table,
             all: columns.join(", "),
             columns,
@@ -279,7 +305,7 @@ impl Schema {
             },
             ordering: vec![],
         };
-        schema.ordering = schema.orders(ordering)?;
+        schema.ordering = schema.orders(ordering, None)?;
         Some(schema)
     }
 
@@ -287,15 +313,21 @@ impl Schema {
         self.names.get(name).copied()
     }
 
-    fn orders(&self, keys: Vec<String>) -> Option<Vec<Order>> {
+    pub(super) fn orders(
+        &self,
+        keys: Vec<String>,
+        annotations: Option<&Annotations>,
+    ) -> Option<Vec<Order>> {
         keys.into_iter()
             .map(|key| {
                 let descending = key.starts_with('-');
                 let name = key.strip_prefix('-').unwrap_or(&key);
-                let field = self.find(name)?;
-                let attr = &self.fields[field];
+                let field = self.find(name).or_else(|| annotations?.find(self, name))?;
                 // Ordering by the relation can import the related model's ordering.
-                if attr.name != attr.attname && name == attr.name {
+                if let Some(attr) = self.fields.get(field)
+                    && attr.name != attr.attname
+                    && name == attr.name
+                {
                     return None;
                 }
                 Some(Order {
@@ -308,14 +340,15 @@ impl Schema {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Projection {
     pub(super) names: Vec<String>,
     pub(super) fields: Vec<usize>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub(super) struct Select {
+    pub(super) annotations: Option<Arc<Annotations>>,
     pub(super) projection: Option<Arc<Projection>>,
     ordering: Option<Arc<[Order]>>,
     pub(super) reversed: bool,
@@ -327,12 +360,19 @@ impl Select {
     pub fn project(&mut self, schema: &Schema, names: Vec<String>) -> Option<()> {
         let mut fields = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
-            let field = schema.find(name)?;
+            let field = schema.find(name).or_else(|| {
+                let annotations = self.annotations.as_ref()?;
+                let field = annotations.find(schema, name)?;
+                annotations.visible(schema, field).then_some(field)
+            })?;
             // Django creates new aliases for duplicate values_list() columns.
             if names[..i].contains(name) {
                 return None;
             }
             fields.push(field);
+        }
+        if let Some(annotations) = &mut self.annotations {
+            Arc::make_mut(annotations).mask(schema, &fields, self.projection.is_none());
         }
         self.projection = Some(Arc::new(Projection { names, fields }));
         Some(())
@@ -350,7 +390,7 @@ impl Select {
         if self.is_sliced() {
             return None;
         }
-        self.ordering = Some(schema.orders(keys)?.into());
+        self.ordering = Some(schema.orders(keys, self.annotations.as_deref())?.into());
         Some(())
     }
 
@@ -365,15 +405,23 @@ impl Select {
         Some(())
     }
 
+    fn grouped(&self) -> bool {
+        self.annotations
+            .as_ref()
+            .is_some_and(|a| a.groups.as_ref().is_some_and(|g| !g.is_empty()))
+    }
+
+    pub fn explicit_ordering(&self) -> bool {
+        self.ordering.is_some()
+    }
+
     /// Django can serve first() from a populated cache if it needn't reorder.
     pub fn first_from_cache(&self, schema: &Schema) -> bool {
         self.high == Some(self.low)
-            || self
-                .ordering
-                .as_ref()
-                .map_or(!schema.ordering.is_empty(), |order| {
-                    !order.is_empty() || schema.features.respect_cleared_ordering
-                })
+            || self.ordering.as_ref().map_or_else(
+                || !self.grouped() && !schema.ordering.is_empty(),
+                |order| !order.is_empty() || schema.features.respect_cleared_ordering,
+            )
     }
 
     pub fn is_sliced(&self) -> bool {
@@ -381,15 +429,34 @@ impl Select {
     }
 
     pub fn orders<'a>(&'a self, schema: &'a Schema, terminal: Terminal) -> Option<&'a [Order]> {
-        let order = self.ordering.as_deref().unwrap_or(&schema.ordering);
+        let order = self.ordering.as_deref().unwrap_or_else(|| {
+            if self.grouped() {
+                &[]
+            } else {
+                &schema.ordering
+            }
+        });
         match terminal {
             Terminal::Summary(_) if self.is_sliced() || self.projection.is_some() => None,
             Terminal::Exists | Terminal::Summary(_) => Some(&[]),
+            Terminal::Count
+                if self.grouped() && schema.features.preserve_group_ordering_in_count =>
+            {
+                Some(order)
+            }
             Terminal::Count | Terminal::Get if !self.is_sliced() => Some(&[]),
             Terminal::Last if self.is_sliced() => None,
             Terminal::First | Terminal::Last if order.is_empty() => {
                 if self.first_from_cache(schema) {
                     Some(&[])
+                } else if self
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.groups.as_ref())
+                    .is_some_and(|groups| !groups.contains(&schema.pk_order.field))
+                {
+                    // first()/last() on unordered groups without the primary key raise.
+                    None
                 } else if self.is_sliced() {
                     // Django rejects a new ORDER BY after slicing.
                     None

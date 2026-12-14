@@ -3,21 +3,28 @@
 //! Each clone shares the model schema and previous operations. Keep validated
 //! inputs for Django only until a caller inspects or extends the query.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
+use super::annotated_sql;
+use super::annotations::Comparison;
+use super::joins::Link;
 use super::plan::{Aggregate, AggregateInput, Field, Function, Kind, Schema, Select, Terminal};
 use super::predicate::Filter;
 use super::sql;
 
 enum Step {
     Filter(Filter, bool),
+    Annotate(Range<usize>, bool),
+    Compare(Comparison),
     Order(Py<PyTuple>),
     Reverse,
     Project(Py<PyTuple>),
+    Related(Py<PyTuple>),
     Slice(usize, Option<usize>),
 }
 
@@ -33,6 +40,13 @@ impl Query {
     fn filters(&self) -> impl Iterator<Item = &Filter> {
         self.steps.iter().filter_map(|step| match &**step {
             Step::Filter(filter, _) => Some(filter),
+            _ => None,
+        })
+    }
+
+    fn comparisons(&self) -> impl Iterator<Item = &Comparison> {
+        self.steps.iter().filter_map(|step| match &**step {
+            Step::Compare(test) => Some(test),
             _ => None,
         })
     }
@@ -121,8 +135,58 @@ fn _orm_query(
     })
 }
 
+type LinkInfo = (String, usize, usize, usize, bool, bool, Py<Query>);
+
 #[pymethods]
 impl Query {
+    #[pyo3(signature = (links, selected, ordering))]
+    fn join_graph(
+        &self,
+        py: Python<'_>,
+        links: Vec<LinkInfo>,
+        selected: Vec<usize>,
+        ordering: Option<Vec<String>>,
+    ) -> Option<Self> {
+        if !self.steps.is_empty() {
+            return None;
+        }
+        let links = links
+            .into_iter()
+            .map(|(path, parent, left, right, reverse, many, child)| Link {
+                path,
+                parent,
+                left,
+                right,
+                reverse,
+                many,
+                child: child.bind(py).get().schema.clone(),
+            })
+            .collect();
+        let schema = Schema::join_graph(&self.schema, links, selected, ordering)?;
+        Some(Self {
+            schema: Arc::new(schema),
+            select: Select::default(),
+            steps: Vec::new(),
+        })
+    }
+
+    fn with_joins(&self, expanded: &Self) -> Option<Self> {
+        if self.has_annotations() || !expanded.schema.joins.as_ref()?.extends(&self.schema) {
+            return None;
+        }
+        Some(Self {
+            schema: expanded.schema.clone(),
+            ..self.clone()
+        })
+    }
+
+    fn select_related(&self, keys: &Bound<'_, PyTuple>) -> Option<Self> {
+        if self.has_annotations() || self.select.projection.is_some() {
+            return None;
+        }
+        self.push(self.select.clone(), Step::Related(keys.clone().unbind()))
+    }
+
     fn filter(
         &self,
         q_cls: &Bound<'_, PyType>,
@@ -134,7 +198,69 @@ impl Query {
             return Ok(None);
         }
         let filter = Filter::parse(&self.schema, q_cls, args, kwargs, negate)?;
-        Ok(filter.and_then(|f| self.push(self.select.clone(), Step::Filter(f, negate))))
+        if let Some(filter) = filter {
+            if let Some(joins) = &self.schema.joins
+                && !joins.can_filter(
+                    &self.select,
+                    self.filters().map(|previous| &previous.predicate),
+                    &filter.predicate,
+                )
+            {
+                return Ok(None);
+            }
+            return Ok(self.push(self.select.clone(), Step::Filter(filter, negate)));
+        }
+        if !negate
+            && args.is_empty()
+            && let Some(annotations) = &self.select.annotations
+            && let Some(test) = annotations.comparison(&self.schema, kwargs)
+        {
+            return Ok(self.push(self.select.clone(), Step::Compare(test)));
+        }
+        Ok(None)
+    }
+
+    fn annotate(
+        &self,
+        q_cls: &Bound<'_, PyType>,
+        inputs: &Bound<'_, PyTuple>,
+        visible: bool,
+    ) -> PyResult<Option<Self>> {
+        let mut select = self.select.clone();
+        if self.schema.joins.is_some() {
+            return Ok(None);
+        }
+        let Some(range) = select.annotate(&self.schema, q_cls, inputs, visible)? else {
+            return Ok(None);
+        };
+        Ok(self.push(select, Step::Annotate(range, visible)))
+    }
+
+    #[getter]
+    fn has_annotations(&self) -> bool {
+        self.select.annotations.is_some()
+    }
+
+    fn annotation_shape<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<(Bound<'py, PyTuple>, Bound<'py, PyTuple>)>> {
+        self.select
+            .annotations
+            .as_ref()
+            .map(|annotations| {
+                annotations.shape(&self.schema, self.select.projection.as_deref(), py)
+            })
+            .transpose()
+    }
+
+    fn expression_lookups<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let lookups: Vec<_> = self
+            .comparisons()
+            .filter(|t| t.target.is_none())
+            .map(|t| (t.kind == Kind::Float, t.lookup))
+            .collect();
+        PyTuple::new(py, lookups)
     }
 
     fn reverse(&self) -> Option<Self> {
@@ -160,6 +286,11 @@ impl Query {
     }
 
     fn project(&self, columns: &Bound<'_, PyTuple>) -> Option<Self> {
+        if let Some(joins) = &self.schema.joins
+            && !joins.can_project(&self.select)
+        {
+            return None;
+        }
         let mut select = self.select.clone();
         select.project(&self.schema, names(columns)?)?;
         self.push(select, Step::Project(columns.clone().unbind()))
@@ -174,6 +305,33 @@ impl Query {
 
     #[pyo3(signature = (latest=false))]
     fn lookups<'py>(&self, py: Python<'py>, latest: bool) -> PyResult<Bound<'py, PyTuple>> {
+        if let Some(annotations) = &self.select.annotations {
+            let start = if latest {
+                self.steps.len().saturating_sub(1)
+            } else {
+                0
+            };
+            let mut keys = Vec::new();
+            for step in &self.steps[start..] {
+                match &**step {
+                    Step::Filter(filter, _) => keys.extend_from_slice(filter.lookups()),
+                    Step::Annotate(range, _) => {
+                        for item in &annotations.items[range.clone()] {
+                            if let Some((filter, _)) = &item.filter {
+                                keys.extend_from_slice(filter.lookups());
+                            }
+                        }
+                    }
+                    Step::Compare(test) => {
+                        if let Some(index) = test.target {
+                            keys.push((index, test.lookup));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return PyTuple::new(py, keys);
+        }
         if latest {
             return match self.steps.last().map(Arc::as_ref) {
                 Some(Step::Filter(filter, _)) => PyTuple::new(py, filter.lookups().iter().copied()),
@@ -197,9 +355,26 @@ impl Query {
                     let (args, kwargs) = filter.replay(q_cls)?;
                     ops.append((if *negate { "exclude" } else { "filter" }, args, kwargs))?;
                 }
+                Step::Annotate(range, select) => {
+                    let items = self.select.annotations.as_ref().expect("annotated step");
+                    let bindings = items.replay(range.clone(), q_cls)?;
+                    ops.append((
+                        if *select { "annotate" } else { "alias" },
+                        bindings,
+                        PyDict::new(py),
+                    ))?;
+                }
+                Step::Compare(test) => {
+                    let kwargs = PyDict::new(py);
+                    kwargs.set_item(&test.key, test.value.python(py)?)?;
+                    ops.append(("compare", PyTuple::empty(py), kwargs))?;
+                }
                 Step::Reverse => ops.append(("reverse", PyTuple::empty(py), PyDict::new(py)))?,
                 Step::Order(keys) => ops.append(("order_by", keys.bind(py), PyDict::new(py)))?,
                 Step::Project(names) => ops.append(("values", names.bind(py), PyDict::new(py)))?,
+                Step::Related(names) => {
+                    ops.append(("select_related", names.bind(py), PyDict::new(py)))?
+                }
                 Step::Slice(start, stop) => {
                     ops.append(("slice", (start, stop), PyDict::new(py)))?
                 }
@@ -251,6 +426,18 @@ impl Query {
         integers: &Bound<'py, PyTuple>,
     ) -> PyResult<Option<(String, Bound<'py, PyTuple>)>> {
         let filters: Vec<_> = self.filters().collect();
+        if let Some(annotations) = &self.select.annotations {
+            let comparisons: Vec<_> = self.comparisons().collect();
+            return annotated_sql::compile(
+                &self.schema,
+                &self.select,
+                annotations,
+                &filters,
+                &comparisons,
+                terminal,
+                integers,
+            );
+        }
         let predicates: Vec<_> = filters.iter().map(|f| &f.predicate).collect();
         let Some(statement) = sql::compile(&self.schema, &self.select, &predicates, terminal)
         else {

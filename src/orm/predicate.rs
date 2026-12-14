@@ -124,8 +124,16 @@ impl Inputs {
         value: &Bound<'_, PyAny>,
         negated: bool,
     ) -> Option<Predicate> {
-        let (name, suffix) = key.split_once("__").unwrap_or((&key, "exact"));
-        let field = schema.find(name)?;
+        let (field, suffix) = if schema.joins.is_none() {
+            let (name, suffix) = key.split_once("__").unwrap_or((&key, "exact"));
+            (schema.find(name)?, suffix)
+        } else if let Some(field) = schema.find(&key) {
+            // A related field can have the same name as a lookup.
+            (field, "exact")
+        } else {
+            let (name, suffix) = key.rsplit_once("__")?;
+            (schema.find(name)?, suffix)
+        };
         let attr = &schema.fields[field];
         let kind = attr.kind;
         let relation = attr.name != attr.attname;
@@ -343,16 +351,6 @@ impl Filter {
         let value = &leaf.input.values()[item];
         let py = integers.py();
         match value {
-            Scalar::Int(n) => {
-                let width = match leaf.kind {
-                    Kind::Int2 | Kind::Positive2 => 0,
-                    Kind::Int4 | Kind::Positive4 => 1,
-                    Kind::Int8 | Kind::Positive8 => 2,
-                    _ => return value.python(py),
-                };
-                integers.get_borrowed_item(width)?.call1((*n,))
-            }
-            Scalar::Decimal(amount) => Ok(amount.bound.clone_ref(py).into_bound(py)),
             Scalar::Text(s) => {
                 let (prefix, suffix) = match leaf.op {
                     Op::Contains | Op::IContains => (true, true),
@@ -375,7 +373,7 @@ impl Filter {
                 }
                 Ok(PyString::new(py, &pattern).into_any())
             }
-            _ => value.python(py),
+            _ => value.bind(leaf.kind, integers),
         }
     }
 

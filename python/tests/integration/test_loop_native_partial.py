@@ -142,13 +142,16 @@ def test_full_and_partial_projections_preserve_django_converters(sample):
             (lambda q: q.values("payload"), [{"payload": r["payload"]} for r in projected]),
             (lambda q: q.values("payload", "code"), [{"payload": r["payload"], "code": r["code"]} for r in projected]),
             (lambda q: q.values_list("payload__color", flat=True), ["a", "b"]),
-            (lambda q: q.values_list("owner__name", flat=True), ["Ada", "Ada"]),
         ):
             with django_calls() as calls:
                 qs = factory(rows())
                 assert not _orm_native.is_plan(qs)
                 actual = [row async for row in qs]
             assert calls and actual == expected, (calls, actual, expected)
+        with django_calls() as calls:
+            owners = rows().values_list("owner__name", flat=True)
+            assert [name async for name in owners] == ["Ada", "Ada"]
+        assert not calls, calls
         if django.VERSION >= (6, 1):
             assert await rows().values("code").ain_bulk(field_name="attachment") == {
                 "a.txt": {"code": "blue"},

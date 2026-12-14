@@ -396,9 +396,11 @@ def test_extending_a_local_filter_reuses_its_resolved_field(on_loop):
             with django_calls() as calls:
                 base = Author.objects.using(pg.ALIAS).filter(**params)
                 actual = base.annotate(copy=F("name")).order_by("pk")
+                assert not calls
+                resolved = actual.query
             assert calls["Query.__init__"] == 1
             assert not calls["Query.build_filter"]
-            assert actual.query.sql_with_params() == expected.query.sql_with_params()
+            assert resolved.sql_with_params() == expected.query.sql_with_params()
             assert base.all().query.used_aliases == reference.all().query.used_aliases
             assert base.query.used_aliases == reference.query.used_aliases
         return {"ok": True}
@@ -460,7 +462,7 @@ def test_transaction_native_reads_use_the_leased_connection_and_preserve_caches(
 
 
 @pytest.mark.parametrize("operation", ["filter", "exclude", "order_by", "invalid"])
-def test_join_materializes_only_the_branch_that_needs_it(on_loop, operation):
+def test_unsupported_join_materializes_only_the_branch_that_needs_it(on_loop, operation):
     api = BoltAPI()
 
     @api.get("/read")
@@ -468,11 +470,11 @@ def test_join_materializes_only_the_branch_that_needs_it(on_loop, operation):
         published = BlogPost.objects.using(pg.ALIAS).filter(published=True)
         with django_calls(BlogPost) as calls:
             if operation == "filter":
-                child = published.filter(author__name="Ada")
+                child = published.filter(author__name__regex="^Ada$")
             elif operation == "exclude":
-                child = published.exclude(author__name="Ada")
+                child = published.exclude(author__name__regex="^Ada$")
             elif operation == "order_by":
-                child = published.order_by("author__name")
+                child = published.order_by(F("author__name").asc(nulls_last=True))
             else:
                 with pytest.raises(FieldError):
                     published.filter(author__unknown="Ada")

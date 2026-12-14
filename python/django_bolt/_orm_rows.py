@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 from functools import _lru_cache_wrapper
-from typing import Any
+from typing import Any, Protocol
 
 from django.db import connections, models
 from django.db.models import DEFERRED, Model, QuerySet, query, utils
@@ -237,6 +237,12 @@ def native_shape(queryset: QuerySet, names: tuple[str, ...], conversions=None):
     return shape
 
 
+class RowShape(Protocol):
+    """Metadata for SELECTs with additional columns or conversions."""
+
+    def build(self, queryset: QuerySet, rows: list, alias: str, *, defer_hooks: bool) -> list | None: ...
+
+
 # RelatedPopulator visits each selected model and sets both caches for a
 # one-to-one relation. Preserve those hooks if an application changes them.
 _related_guard = _core._OrmGuard(
@@ -365,7 +371,7 @@ def related_shape(queryset, names, children):
 
 def native_rows(
     queryset: QuerySet,
-    shape: tuple[str, ...] | type[tuple] | _RelatedShape | _Converted,
+    shape: tuple[str, ...] | type[tuple] | _RelatedShape | _Converted | RowShape,
     rows: list,
     alias: str,
     *,
@@ -387,6 +393,8 @@ def native_rows(
     if type(shape) is type:
         new = tuple.__new__
         return [new(shape, row) for row in rows]
+    if type(shape) is not tuple:
+        return shape.build(queryset, rows, alias, defer_hooks=defer_hooks)
     names = shape
     iterable = queryset._iterable_class
     if not rows or iterable is ValuesListIterable:

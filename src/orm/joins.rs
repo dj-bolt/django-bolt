@@ -1,0 +1,403 @@
+//! Compile relation paths once per schema. Each query references a subset
+//! of that graph. Its predicates determine which joins can discard NULLs.
+
+use std::fmt::Write;
+use std::sync::Arc;
+
+use super::plan::{Op, Order, Predicate, Schema, Select, Terminal};
+
+/// A Django relationship. Field numbers are local to their respective tables.
+/// Empty paths are the intermediate tables of many-to-many relationships.
+#[derive(Debug)]
+pub(super) struct Link {
+    pub path: String,
+    pub parent: usize,
+    pub left: usize,
+    pub right: usize,
+    pub reverse: bool,
+    pub many: bool,
+    pub child: Arc<Schema>,
+}
+
+#[derive(Debug)]
+struct Table {
+    link: Link,
+    sql: String,
+    nullable: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct Joins {
+    root: Arc<Schema>,
+    tables: Vec<Table>,
+    /// Bit i represents the i-th join. Each column depends on the entire
+    /// path to its table except where a forward key can use its local column.
+    paths: Vec<u64>,
+    many: u64,
+    related: u64,
+    pub related_columns: String,
+}
+
+impl Schema {
+    pub fn width(&self) -> usize {
+        self.joins
+            .as_ref()
+            .map_or(self.fields.len(), |j| j.root.fields.len())
+    }
+
+    pub fn join_graph(
+        root: &Arc<Self>,
+        links: Vec<Link>,
+        selected: Vec<usize>,
+        ordering: Option<Vec<String>>,
+    ) -> Option<Self> {
+        if root.joins.is_some() || links.len() > u64::BITS as usize {
+            return None;
+        }
+        let mut schema = (**root).clone();
+        let mut joins = Joins {
+            root: root.clone(),
+            tables: Vec::with_capacity(links.len()),
+            paths: vec![0; root.fields.len()],
+            many: 0,
+            related: 0,
+            related_columns: String::new(),
+        };
+        let mut aliases = vec![root.table.clone()];
+        let mut paths = vec![0u64];
+        let mut nullable = vec![false];
+        for (i, link) in links.into_iter().enumerate() {
+            let parent = if link.parent == 0 {
+                root
+            } else {
+                &joins.tables.get(link.parent - 1)?.link.child
+            };
+            let child = &link.child;
+            let left = parent.fields.get(link.left)?;
+            let right = child.fields.get(link.right)?;
+            if child.joins.is_some()
+                || left.kind != right.kind
+                || (!link.path.is_empty()
+                    && !link.path.split("__").all(|s| {
+                        !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    }))
+            {
+                return None;
+            }
+            let bit = 1u64 << i;
+            if link.many {
+                joins.many |= bit;
+            }
+            let path = paths[link.parent] | bit;
+            let optional = link.reverse || left.nullable;
+            let path_nullable = optional || nullable[link.parent];
+            let mut sql = child.table.clone();
+            let alias = if aliases.contains(&child.table) {
+                let name = if root.features.quote_join_aliases {
+                    format!(r#""T{}""#, i + 2)
+                } else {
+                    format!("T{}", i + 2)
+                };
+                if aliases.contains(&name) || aliases.contains(&format!(r#""t{}""#, i + 2)) {
+                    return None;
+                }
+                write!(sql, " {name}").unwrap();
+                name
+            } else {
+                child.table.clone()
+            };
+            let source = format!(r#"{}."{}""#, aliases[link.parent], left.column);
+            write!(sql, r#" ON ({source} = {alias}."{}")"#, right.column).unwrap();
+
+            let offset = schema.fields.len();
+            if !link.path.is_empty() {
+                for (name, &index) in &child.names {
+                    if schema
+                        .names
+                        .insert(format!("{}__{name}", link.path), offset + index)
+                        .is_some()
+                    {
+                        return None;
+                    }
+                }
+            }
+            for (index, field) in child.fields.iter().enumerate() {
+                let mut field = field.clone();
+                field.name = format!("{}__{}", link.path, field.name);
+                field.attname = format!("{}__{}", link.path, field.attname);
+                if !link.reverse && index == link.right {
+                    // Django trims the last forward join for author__pk,
+                    // including when the source is a through table.
+                    schema.columns.push(source.clone());
+                    joins.paths.push(paths[link.parent]);
+                    field.nullable = nullable[link.parent] || left.nullable;
+                } else {
+                    schema
+                        .columns
+                        .push(format!(r#"{alias}."{}""#, field.column));
+                    joins.paths.push(path);
+                    field.nullable |= path_nullable;
+                }
+                schema.fields.push(field);
+            }
+            paths.push(path);
+            nullable.push(path_nullable);
+            aliases.push(alias);
+            joins.tables.push(Table {
+                link,
+                sql,
+                nullable: optional,
+            });
+        }
+        for index in selected {
+            let table = joins.tables.get(index.checked_sub(1)?)?;
+            joins.related |= paths[index];
+            for field in &table.link.child.fields {
+                write!(
+                    joins.related_columns,
+                    r#", {}."{}""#,
+                    aliases[index], field.column
+                )
+                .unwrap();
+            }
+        }
+        if let Some(keys) = ordering {
+            schema.ordering = schema.orders(keys, None)?;
+        }
+        schema.joins = Some(Arc::new(joins));
+        Some(schema)
+    }
+}
+
+impl Joins {
+    /// Reused predicates store column numbers, so only append tables.
+    pub fn extends(&self, schema: &Arc<Schema>) -> bool {
+        let Some(old) = &schema.joins else {
+            return Arc::ptr_eq(schema, &self.root);
+        };
+        Arc::ptr_eq(&old.root, &self.root)
+            && self.tables.len() >= old.tables.len()
+            && self.tables.iter().zip(&old.tables).all(|(a, b)| {
+                let (a, b) = (&a.link, &b.link);
+                a.path == b.path
+                    && a.parent == b.parent
+                    && a.left == b.left
+                    && a.right == b.right
+                    && a.reverse == b.reverse
+                    && a.many == b.many
+                    && Arc::ptr_eq(&a.child, &b.child)
+            })
+    }
+
+    /// Return joins used by this expression and joins required on every
+    /// matching branch. OR intersects requirements, AND combines them.
+    fn requirements(&self, expr: &Predicate, negated: bool) -> Option<(u64, u64)> {
+        match expr {
+            Predicate::Test { field, op, .. } => {
+                let path = *self.paths.get(*field)?;
+                let required = if negated {
+                    *op == Op::IsNull
+                } else {
+                    *op != Op::IsNull
+                };
+                Some((path, if required { path } else { 0 }))
+            }
+            Predicate::Group {
+                negated: invert,
+                or,
+                children,
+            } => {
+                let negated = negated ^ invert;
+                let union = or ^ negated;
+                let mut used = 0;
+                let mut required = if union && !children.is_empty() {
+                    u64::MAX
+                } else {
+                    0
+                };
+                for child in children {
+                    let (path, needs) = self.requirements(child, negated)?;
+                    used |= path;
+                    if union {
+                        required &= needs;
+                    } else {
+                        required |= needs;
+                    }
+                }
+                // Negative multi-valued tests need Django's split_exclude().
+                if *invert && used & self.many != 0 {
+                    return None;
+                }
+                Some((used, required))
+            }
+        }
+    }
+
+    fn projection(&self, select: &Select) -> u64 {
+        select.projection.as_ref().map_or(0, |p| {
+            p.fields
+                .iter()
+                .fold(0, |mask, &index| mask | self.paths[index])
+        })
+    }
+
+    pub fn can_project(&self, select: &Select) -> bool {
+        // Replacing a values() projection can leave a previous multi-valued
+        // join alive, changing the result cardinality.
+        self.many == 0 || self.projection(select) & self.many == 0
+    }
+
+    pub fn can_filter<'a>(
+        &self,
+        select: &Select,
+        mut prior: impl Iterator<Item = &'a Predicate>,
+        expr: &Predicate,
+    ) -> bool {
+        if self.many == 0 {
+            return true;
+        }
+        let Some((used, _)) = self.requirements(expr, false) else {
+            return false;
+        };
+        // Separate filter() calls on the same multi-valued path allocate
+        // distinct aliases in Django. Only reuse within one predicate.
+        let many = used & self.many;
+        many == 0
+            || (many & self.projection(select) == 0
+                && prior.all(|p| {
+                    self.requirements(p, false)
+                        .is_some_and(|(paths, _)| paths & many == 0)
+                }))
+    }
+
+    pub fn append(
+        &self,
+        sql: &mut String,
+        select: &Select,
+        filters: &[&Predicate],
+        order: &[Order],
+        terminal: Terminal,
+    ) -> Option<()> {
+        let mut used = self.projection(select);
+        let mut required = 0;
+        for expr in filters {
+            let (paths, needs) = self.requirements(expr, false)?;
+            used |= paths;
+            required |= needs;
+        }
+        for item in order {
+            used |= self.paths.get(item.field)?;
+        }
+        match terminal {
+            Terminal::Summary(items) => {
+                for index in items.iter().filter_map(|item| item.field) {
+                    used |= self.paths.get(index)?;
+                }
+            }
+            Terminal::Count | Terminal::Exists => (),
+            _ if select.projection.is_none() => used |= self.related,
+            _ => (),
+        }
+        let mut outer = 0u64;
+        for (i, table) in self.tables.iter().enumerate() {
+            let bit = 1u64 << i;
+            if used & bit == 0 {
+                continue;
+            }
+            let parent = table.link.parent;
+            let parent_outer = parent != 0 && outer & (1u64 << (parent - 1)) != 0;
+            if parent_outer || table.nullable && required & bit == 0 {
+                sql.push_str(" LEFT OUTER JOIN ");
+                outer |= bit;
+            } else {
+                sql.push_str(" INNER JOIN ");
+            }
+            sql.push_str(&table.sql);
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::plan::{Field, Kind};
+    use super::super::sql::compile;
+    use super::*;
+
+    fn node(version: (u8, u8)) -> Arc<Schema> {
+        let id = Field {
+            name: "id".into(),
+            attname: "id".into(),
+            column: "id".into(),
+            kind: Kind::Auto,
+            nullable: false,
+        };
+        let parent = Field {
+            name: "parent".into(),
+            attname: "parent_id".into(),
+            column: "parent_id".into(),
+            kind: Kind::Auto,
+            nullable: true,
+        };
+        Arc::new(Schema::new("node".into(), vec![id, parent], 0, vec![], version).unwrap())
+    }
+
+    fn link(child: &Arc<Schema>) -> Link {
+        Link {
+            path: "parent".into(),
+            parent: 0,
+            left: 1,
+            right: 0,
+            reverse: false,
+            many: false,
+            child: child.clone(),
+        }
+    }
+
+    #[test]
+    fn trim_forward_keys_but_select_actual_related_columns() {
+        for (version, alias) in [((5, 2), "T2"), ((6, 0), "T2"), ((6, 1), "\"T2\"")] {
+            let root = node(version);
+            let schema = Schema::join_graph(&root, vec![link(&root)], vec![1], None).unwrap();
+            let mut select = Select::default();
+            let statement = compile(&schema, &select, &[], Terminal::All).unwrap();
+            assert!(
+                statement
+                    .sql
+                    .contains(&format!(r#", {alias}."id", {alias}."parent_id""#))
+            );
+            assert!(
+                statement
+                    .sql
+                    .contains(&format!(r#"LEFT OUTER JOIN "node" {alias} ON"#))
+            );
+            assert_eq!(
+                compile(&schema, &select, &[], Terminal::Count).unwrap().sql,
+                r#"SELECT COUNT(*) AS "__count" FROM "node""#
+            );
+            select.project(&schema, vec!["parent__pk".into()]).unwrap();
+            assert_eq!(
+                compile(&schema, &select, &[], Terminal::All).unwrap().sql,
+                r#"SELECT "node"."parent_id" AS "parent__pk" FROM "node""#
+            );
+        }
+    }
+
+    #[test]
+    fn reject_invalid_graphs_and_unrelated_schema_extensions() {
+        let root = node((6, 1));
+        let other = node((6, 1));
+        let schema = Schema::join_graph(&root, vec![link(&root)], vec![], None).unwrap();
+        let joins = schema.joins.as_ref().unwrap();
+        assert!(joins.extends(&root));
+        assert!(!joins.extends(&other));
+        let mut invalid = link(&root);
+        invalid.parent = 1;
+        assert!(Schema::join_graph(&root, vec![invalid], vec![], None).is_none());
+        let mut invalid = link(&root);
+        invalid.path = "parent\";".into();
+        assert!(Schema::join_graph(&root, vec![invalid], vec![], None).is_none());
+        assert!(Schema::join_graph(&root, vec![link(&root)], vec![2], None).is_none());
+        assert!(Schema::join_graph(&root, vec![link(&root), link(&root)], vec![], None).is_none());
+    }
+}

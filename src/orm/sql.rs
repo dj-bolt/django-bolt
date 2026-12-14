@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::ops::Range;
 
-use super::plan::{Aggregate, Function, Op, Order, Predicate, Schema, Select, Terminal};
+use super::plan::{Aggregate, Op, Order, Predicate, Schema, Select, Terminal};
 
 #[derive(Debug, Default)]
 pub(super) struct Statement {
@@ -201,7 +201,14 @@ impl Select {
                     write!(sql, r#"{} AS "{name}""#, schema.columns[field]).unwrap();
                 }
             }
-            _ if !subquery => sql.push_str(&schema.all),
+            _ if !subquery => {
+                sql.push_str(&schema.all);
+                if self.projection.is_none()
+                    && let Some(joins) = &schema.joins
+                {
+                    sql.push_str(&joins.related_columns);
+                }
+            }
             None => write!(
                 sql,
                 r#"{} AS "col1""#,
@@ -210,7 +217,7 @@ impl Select {
             .unwrap(),
             Some(_) => {
                 // values() selects all fields, including inside a sliced count.
-                for (i, column) in schema.columns.iter().enumerate() {
+                for (i, column) in schema.columns[..schema.width()].iter().enumerate() {
                     if i != 0 {
                         sql.push_str(", ");
                     }
@@ -236,7 +243,7 @@ impl Select {
             let suffix = key.name.strip_prefix("col")?;
             let index = suffix.parse::<usize>().ok()?.checked_sub(1)?;
             let width = if self.projection.is_some() {
-                schema.fields.len()
+                schema.width()
             } else {
                 1
             };
@@ -270,18 +277,57 @@ fn summary(schema: &Schema, sql: &mut String, items: &[Aggregate]) {
         if i != 0 {
             sql.push_str(", ");
         }
-        sql.push_str(match item.function {
-            Function::Count => "COUNT(",
-            Function::Sum => "SUM(",
-            Function::Average => "AVG(",
-            Function::Minimum => "MIN(",
-            Function::Maximum => "MAX(",
-        });
+        sql.push_str(item.function.sql());
+        sql.push('(');
         if item.distinct {
             sql.push_str("DISTINCT ");
         }
         sql.push_str(item.field.map_or("*", |field| &schema.columns[field]));
         write!(sql, r#") AS "{}""#, item.alias).unwrap();
+    }
+}
+
+/// Return false if Django would skip execution for an empty result.
+pub(super) fn where_clause(
+    schema: &Schema,
+    filters: &[&Predicate],
+    result: &mut Statement,
+) -> Option<bool> {
+    if !filters.is_empty() {
+        let before = result.sql.len();
+        result.sql.push_str(" WHERE ");
+        let mut conditions = Conditions {
+            schema,
+            statement: result,
+        };
+        match conditions.group(
+            filters.iter().copied().enumerate(),
+            false,
+            false,
+            None,
+            false,
+        )? {
+            Clause::Constant(false) => return Some(false),
+            Clause::Omitted | Clause::Constant(true) => result.sql.truncate(before),
+            Clause::Terms(_) => {}
+        }
+    }
+    Some(true)
+}
+
+pub(super) fn limits(select: &Select, terminal: Terminal, sql: &mut String) {
+    let remaining = select.high.map(|high| high - select.low);
+    let limit = match terminal {
+        Terminal::First | Terminal::Last | Terminal::Exists => Some(1),
+        // Django uses MAX_GET_RESULTS to detect MultipleObjectsReturned.
+        Terminal::Get => Some(remaining.unwrap_or(21).min(21)),
+        _ => remaining,
+    };
+    if let Some(limit) = limit {
+        write!(sql, " LIMIT {limit}").unwrap();
+    }
+    if select.low != 0 {
+        write!(sql, " OFFSET {}", select.low).unwrap();
     }
 }
 
@@ -313,41 +359,16 @@ pub(super) fn compile(
         _ => select.columns(schema, sql, subquery),
     }
     write!(sql, " FROM {}", schema.table).unwrap();
+    if let Some(joins) = &schema.joins {
+        joins.append(sql, select, filters, order, terminal)?;
+    }
 
-    if !filters.is_empty() {
-        let before = sql.len();
-        sql.push_str(" WHERE ");
-        let mut conditions = Conditions {
-            schema,
-            statement: &mut result,
-        };
-        match conditions.group(
-            filters.iter().copied().enumerate(),
-            false,
-            false,
-            None,
-            false,
-        )? {
-            Clause::Constant(false) => return Some(Statement::default()),
-            Clause::Omitted | Clause::Constant(true) => result.sql.truncate(before),
-            Clause::Terms(_) => {}
-        }
+    if !where_clause(schema, filters, &mut result)? {
+        return Some(Statement::default());
     }
     let sql = &mut result.sql;
     select.ordering(schema, sql, order, terminal);
-    let remaining = select.high.map(|high| high - select.low);
-    let limit = match terminal {
-        Terminal::First | Terminal::Last | Terminal::Exists => Some(1),
-        // Django uses MAX_GET_RESULTS to detect MultipleObjectsReturned.
-        Terminal::Get => Some(remaining.unwrap_or(21).min(21)),
-        _ => remaining,
-    };
-    if let Some(limit) = limit {
-        write!(sql, " LIMIT {limit}").unwrap();
-    }
-    if select.low != 0 {
-        write!(sql, " OFFSET {}", select.low).unwrap();
-    }
+    limits(select, terminal, sql);
     if subquery {
         sql.push_str(") subquery");
     }
