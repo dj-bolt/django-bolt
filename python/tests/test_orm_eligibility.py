@@ -281,6 +281,32 @@ def test_locks_stay_on_the_owning_connection(query_type):
     assert not can_compile_query(query)
 
 
+@pytest.mark.parametrize("direction", ["asc", "desc", None])
+def test_related_ordering_checks_the_path_and_live_hooks(monkeypatch, direction):
+    ref = models.F("author__name")
+    order = getattr(ref, direction)(nulls_last=True) if direction else ref
+    query = BlogPost.objects.order_by(order).query
+    assert can_compile_query(query)
+    hash(order)  # Django caches expression identity after comparing query shapes.
+    assert can_compile_query(query)
+
+    def hook(*args, **kwargs):
+        raise AssertionError("The ordering check called an expression hook.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(models.F, "resolve_expression", hook)
+        assert not can_compile_query(query)
+    with monkeypatch.context() as patch:
+        patch.setattr(ref, "resolve_expression", hook)
+        assert not can_compile_query(query)
+    with monkeypatch.context() as patch:
+        patch.setattr(models.F, "name", property(hook), raising=False)
+        assert not can_compile_query(query)
+    assert not can_compile_query(BlogPost.objects.order_by(models.F("author__name__custom")).query)
+    assert not can_compile_query(WithForeignKey.objects.order_by(models.F("related__value")).query)
+    assert not safe_value(ref)
+
+
 def test_unresolved_ordering_cannot_call_custom_transform():
     class CustomTransform(models.Transform):
         lookup_name = "custom"
@@ -295,6 +321,42 @@ def test_unresolved_ordering_cannot_call_custom_transform():
         assert not can_compile_query(Tag.objects.order_by(models.F("name__custom").asc()).query)
     finally:
         field._unregister_lookup(CustomTransform)
+
+
+@pytest.mark.parametrize("target", ["instance", "query", "compiler", "field", "column", "predicate", "ordering"])
+def test_compile_checks_do_not_invoke_custom_dictionaries(monkeypatch, target):
+    class CustomDict(dict):
+        def hook(self, *args):
+            raise AssertionError("Eligibility called a custom dictionary.")
+
+        __contains__ = __getitem__ = get = items = hook
+
+    obj = Tag(name="one")
+    field = Tag._meta.get_field("name")
+    query = InsertQuery(Tag)
+    query.insert_values([field], [obj])
+    compiler = SQLInsertCompiler(query, connection, "default")
+    predicate = models.Q(name="one")
+    order = models.F("author__name").desc()
+    select = BlogPost.objects.order_by(order).query
+    assert can_compile(compiler)
+    assert safe_filters(Tag, (predicate,), {})
+    value = {
+        "instance": obj,
+        "query": query,
+        "compiler": compiler,
+        "field": field,
+        "column": field.cached_col,
+        "predicate": predicate,
+        "ordering": order,
+    }[target]
+    monkeypatch.setattr(value, "__dict__", CustomDict(vars(value)))
+    if target == "predicate":
+        assert not safe_filters(Tag, (predicate,), {})
+    elif target == "ordering":
+        assert not can_compile_query(select)
+    else:
+        assert not can_compile(compiler)
 
 
 def test_insert_rejects_replaced_class_hook(monkeypatch):

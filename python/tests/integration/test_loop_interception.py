@@ -1,5 +1,7 @@
 """Intercept ORM SQL independently of the public method that triggered it."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
@@ -275,6 +277,31 @@ def test_intercepted_compiler_and_io_share_one_return_to_the_loop(on_loop, state
 
     with TestClient(api) as client:
         response = client.get("/compile")
+        assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_related_field_ordering_compiles_on_the_caller_loop(on_loop, statements, monkeypatch):
+    api = BoltAPI()
+    order = models.F("author__name").desc(nulls_last=True)
+
+    @sync_to_async
+    def read():
+        rows = pg._posts().values_list("title", flat=True)
+        return [list(rows), list(rows.order_by(models.F("author__name"), "title"))]
+
+    @api.get("/order")
+    async def ordered():
+        owner = threading.get_ident()
+        with monkeypatch.context() as patch, trace_compilation() as calls:
+            patch.setattr(BlogPost._meta, "ordering", [order, "title"])
+            assert await read() == [["Pools", "Lanes", "Loops"], ["Lanes", "Loops", "Pools"]]
+        assert len(statements) == 2
+        assert [thread for name, thread in calls if name == "SQLCompiler"] == [owner, owner]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/order")
         assert response.status_code == 200, response.text
 
 

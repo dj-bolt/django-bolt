@@ -31,7 +31,8 @@ from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQ
 from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
 from django.utils.functional import cached_property
 
-from ._orm_hooks import _native, standard_q
+from . import _core
+from ._orm_hooks import _native, constants, django_hooks, standard_q
 
 _COMPILERS = {
     Query: pg.SQLCompiler,
@@ -131,7 +132,7 @@ def _column(opts, name):
     if type(name) is not str:
         return None
     if (columns := vars(opts).get("_forward_fields_map")) is not None:
-        return columns.get(name)
+        return columns.get(name) if type(columns) is dict else None
     for field in opts.local_fields:
         cls = type(field)
         if cls is not models.AutoField and (type(cls) is not type or cls not in _FIELDS):
@@ -146,7 +147,7 @@ def _field(field, path=()) -> bool:
     if cls is not models.AutoField and (type(cls) is not type or cls not in _FIELDS):
         return False
     data = field.__dict__
-    if not _FIELD_HOOKS.isdisjoint(data):
+    if type(data) is not dict or not _FIELD_HOOKS.isdisjoint(data):
         return False
     if cls is models.JSONField and (field.encoder is not None or field.decoder is not None):
         return False
@@ -171,6 +172,12 @@ def _field(field, path=()) -> bool:
                 if not _field(_column(field.opts, name), path):
                     return False
     col = data.get("cached_col")
+    if col is not None:
+        if type(col) not in (expressions.Col, expressions.ColPairs):
+            return False
+        attrs = vars(col)
+        if type(attrs) is not dict or not _COLUMN_HOOKS.isdisjoint(attrs):
+            return False
     if cls is models.GeneratedField:
         # Django selects the column and uses its output field for conversion.
         # The database computes the value from the schema expression.
@@ -179,11 +186,58 @@ def _field(field, path=()) -> bool:
             return False
         if col is not None and (
             type(col) is not expressions.Col
-            or vars(col).get("target") is not field
-            or vars(col).get("output_field") is not output
+            or attrs.get("target") is not field
+            or attrs.get("output_field") is not output
         ):
             return False
-    return col is None or (type(col) in (expressions.Col, expressions.ColPairs) and _COLUMN_HOOKS.isdisjoint(vars(col)))
+    return True
+
+
+_ORDER_HOOKS = _core._OrmGuard(
+    (
+        *django_hooks(
+            (expressions.F, expressions.OrderBy),
+            (
+                "__getattribute__",
+                "resolve_expression",
+                "get_source_expressions",
+                "as_sql",
+                "as_postgresql",
+                "copy",
+                "reverse_ordering",
+                "asc",
+                "desc",
+            ),
+        ).values(),
+        constants(vars(expressions.F), ("name",)),
+        constants(vars(expressions.OrderBy), ("expression", "descending", "nulls_first", "nulls_last")),
+    )
+)
+_ORDER_KEYS = frozenset(("_constructor_args", "expression", "descending", "nulls_first", "nulls_last"))
+_ORDER_SHAPES = (_ORDER_KEYS, _ORDER_KEYS | {"identity"})
+_REFERENCE_KEYS = frozenset(("_constructor_args", "name"))
+
+
+def _order_path(key):
+    """Extract a related F() path only when the model can validate it below."""
+    if type(key) is expressions.OrderBy:
+        data = vars(key)
+        if (
+            type(data) is not dict
+            or data.keys() not in _ORDER_SHAPES
+            or type(data["descending"]) is not bool
+            or type(data["nulls_first"]) not in (bool, NoneType)
+            or type(data["nulls_last"]) not in (bool, NoneType)
+        ):
+            return None
+        key = data["expression"]
+    if type(key) is expressions.F:
+        data = vars(key)
+        if type(data) is dict and data.keys() == _REFERENCE_KEYS:
+            name = data["name"]
+            if type(name) is str and "__" in name:
+                return name
+    return None
 
 
 def _ordering(model, keys, pending, seen, aliases=()) -> bool:
@@ -194,10 +248,16 @@ def _ordering(model, keys, pending, seen, aliases=()) -> bool:
         return True
     seen.add((id(model), id(keys)))
     for key in keys:
-        if type(key) is not str:
+        if type(key) is str:
+            name = key.removeprefix("-")
+        elif type(key) in (expressions.OrderBy, expressions.F) and not _ORDER_HOOKS.unchanged():
+            return False
+        elif (name := _order_path(key)) is None:
             pending.append(key)
             continue
-        name = key.removeprefix("-")
+        elif name.partition("__")[0] in aliases:
+            # Django can apply a custom transform to an annotation.
+            return False
         if name in ("pk", "?") or name in aliases:
             continue
         target = model
@@ -345,6 +405,8 @@ def _insert(query, pending) -> bool:
         if type(obj) is not model:
             return False
         data = vars(obj)
+        if type(data) is not dict:
+            return False
         for field in query.fields:
             if field.attname not in data:
                 return False
@@ -354,8 +416,10 @@ def _insert(query, pending) -> bool:
 
 def _query(query, pending, seen) -> bool:
     cls = type(query)
+    data = vars(query)
     if (
-        query.select_for_update is not False
+        type(data) is not dict
+        or query.select_for_update is not False
         or not _standard_sql(cls, seen)
         or not _standard_sql(_COMPILERS[cls], seen)
         or not _standard_sql(expressions.Col, seen)
@@ -389,7 +453,11 @@ def _query(query, pending, seen) -> bool:
             ):
                 return False
             pending.extend((change[0], change[2]))
-    for key, item in vars(query).items():
+    for key, item in data.items():
+        # The ordering check traversed related F() paths with this model.
+        # A generic expression walk cannot distinguish fields from transforms.
+        if key in ("order_by", "extra_order_by") and item is ordering:
+            continue
         if key not in ("model", "values", "objs"):
             pending.append(item)
     return True
@@ -427,15 +495,22 @@ def safe_value(value: Any, *, database=None) -> bool:
         elif cls in _NODES:
             if not _standard_sql(cls, seen):
                 return False
+            if cls in (expressions.OrderBy, expressions.F) and not _ORDER_HOOKS.unchanged():
+                return False
+            data = vars(value)
+            if type(data) is not dict:
+                return False
             if cls is ExtraWhere:
-                sqls = vars(value).get("sqls")
+                sqls = data.get("sqls")
                 if type(sqls) not in (list, tuple) or any(type(sql) is not str for sql in sqls):
                     return False
             # Django resolves F references in ORDER BY at compile time.
             # A path can contain an application transform.
-            if cls in _REFERENCES and type(value.name) is str and "__" in value.name:
-                return False
-            for name, item in vars(value).items():
+            if cls in _REFERENCES:
+                name = data.get("name")
+                if type(name) is str and "__" in name:
+                    return False
+            for name, item in data.items():
                 if name == "convert_value":
                     if not _django_converter(item):
                         return False
@@ -445,7 +520,7 @@ def safe_value(value: Any, *, database=None) -> bool:
             if not _query(value, pending, seen):
                 return False
         elif cls in (ManyToOneRel, OneToOneRel, ForeignObjectRel):
-            if "get_extra_restriction" in vars(value):
+            if type(data := vars(value)) is not dict or "get_extra_restriction" in data:
                 return False
             pending.append(value.field)
         elif cls in (dt.time, dt.datetime):
@@ -476,14 +551,13 @@ def can_compile_query(query: Query) -> bool:
 def can_compile(compiler: Any) -> bool:
     """Django compilers only. A custom compiler can change execution semantics."""
     cls = type(compiler)
-    if type(cls) is not type or cls not in _COMPILERS.values() or not _COMPILER_HOOKS.isdisjoint(vars(compiler)):
+    if type(cls) is not type or cls not in _COMPILERS.values():
+        return False
+    data = vars(compiler)
+    if type(data) is not dict or not _COMPILER_HOOKS.isdisjoint(data):
         return False
     query = compiler.query
-    return (
-        can_compile_query(query)
-        and _COMPILERS[type(query)] is cls
-        and safe_value(vars(compiler).get("returning_fields"))
-    )
+    return can_compile_query(query) and _COMPILERS[type(query)] is cls and safe_value(data.get("returning_fields"))
 
 
 def can_bind(params, database) -> bool:

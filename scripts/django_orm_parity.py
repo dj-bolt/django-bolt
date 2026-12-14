@@ -1234,6 +1234,8 @@ class CompilerCoverage:
         else:
             update = "update.tests.AdvancedTests.test_update_multiple_fields"
             insert = "custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name"
+            if EXTENDED:
+                self.require("ordering.tests.OrderingTests.test_default_ordering", compiler.SQLCompiler)
             self.require("bulk_create.tests.BulkCreateTests.test_simple", compiler.SQLCompiler)
             self.require(update, compiler.SQLCompiler)
             self.require(update, compiler.SQLUpdateCompiler, on_loop=WRITES)
