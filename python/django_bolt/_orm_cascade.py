@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from django.core.exceptions import SynchronousOnlyOperation
+from django.core.exceptions import EmptyResultSet, SynchronousOnlyOperation
 from django.db import NotSupportedError
 from django.db.models import CASCADE, DO_NOTHING, ForeignKey, Model, OneToOneField, QuerySet
 from django.db.models.deletion import Collector, get_candidate_relations_to_delete
@@ -68,7 +68,17 @@ def supported(qs: QuerySet, collector: Collector) -> bool:
     return True
 
 
-def _statements(collector: Collector, objects: list[Model]) -> list[tuple]:
+def _statement(query: DeleteQuery, using: str) -> tuple | None:
+    """Django's compiler sends no DELETE when its predicate cannot match."""
+    compiler = query.get_compiler(using=using)
+    try:
+        sql, params = compiler.as_sql()
+    except EmptyResultSet:
+        return None
+    return query.model._meta.label, sql, params
+
+
+def _statements(collector: Collector, objects: list[Model]) -> list[tuple] | None:
     """Django groups multiple relations to the same table into one OR filter."""
     if not objects:
         return []
@@ -77,8 +87,9 @@ def _statements(collector: Collector, objects: list[Model]) -> list[tuple]:
     statements = []
     for child in collector.fast_deletes:
         query = child.query.chain(DeleteQuery)
-        sql, params = query.get_compiler(using=collector.using).as_sql()
-        statements.append((child.model._meta.label, sql, params))
+        # Collector ignores a missing count from a child's _raw_delete().
+        if (statement := _statement(query, collector.using)) is not None:
+            statements.append(statement)
 
     # Collector.delete() sorts the collected set, reverses it, and calls
     # DeleteQuery.delete_batch(). Here there is exactly one non-fast model.
@@ -87,8 +98,11 @@ def _statements(collector: Collector, objects: list[Model]) -> list[tuple]:
     for start in range(0, len(keys), GET_ITERATOR_CHUNK_SIZE):
         query = DeleteQuery(model)
         query.add_filter(f"{opts.pk.attname}__in", keys[start : start + GET_ITERATOR_CHUNK_SIZE])
-        sql, params = query.get_compiler(using=collector.using).as_sql()
-        statements.append((opts.label, sql, params))
+        # delete_batch() adds each count to its total. Let Django handle a
+        # missing count before we send any of the child deletes.
+        if (statement := _statement(query, collector.using)) is None:
+            return None
+        statements.append(statement)
     return statements
 
 
@@ -105,7 +119,8 @@ async def cascade(
             # A listener may have connected during acquisition or the read.
             if not supported(qs, collector):
                 return None
-            statements = _statements(collector, objects)
+            if (statements := _statements(collector, objects)) is None:
+                return None
             writing = True
             for label, sql, params in statements:
                 count = await tx.execute(sql, params)

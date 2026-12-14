@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from django.db import DatabaseError, IntegrityError, NotSupportedError
+from asgiref.sync import sync_to_async
+from django.db import DatabaseError, IntegrityError, NotSupportedError, transaction
 from django.db.models import AutoField, BigAutoField, Field, Model, QuerySet, SmallAutoField
 from django.db.models.query import ModelIterable
-from django.db.models.signals import post_init, pre_init
+from django.db.models.signals import post_init, post_save, pre_init, pre_save
 from django.db.models.sql import Query
 from django.db.models.utils import resolve_callables
 
@@ -61,8 +62,6 @@ def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict |
         or model._prepare_related_fields_for_save is not Model._prepare_related_fields_for_save
         or model._is_pk_set is not Model._is_pk_set
         or model.get_deferred_fields is not Model.get_deferred_fields
-        or pre_init.has_listeners(model)
-        or post_init.has_listeners(model)
         or opts.order_with_respect_to
         or type(opts.pk) not in (AutoField, BigAutoField, SmallAutoField)
         or opts.pk.has_default()
@@ -71,7 +70,16 @@ def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict |
         or any(f.generated or f.has_db_default() or "pre_save" in vars(f) for f in opts.concrete_fields)
     ):
         return False
-    for values in (kwargs, defaults, updates):
+    return _can_save(model, kwargs, defaults, updates)
+
+
+def _can_save(model: type[Model], kwargs: dict | None, defaults: dict | None, updates: dict | None) -> bool:
+    """Recheck mutable inputs and receivers without repeating the model and queryset checks."""
+    for signal in (pre_init, post_init, pre_save, post_save):
+        if signal.receivers and signal.has_listeners(model):
+            return False
+    opts = model._meta
+    for values in (kwargs, defaults, updates if updates is not defaults else None):
         if values is None:
             continue
         if type(values) is not dict:
@@ -93,11 +101,24 @@ def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict |
     return True
 
 
-class _Unavailable(Exception):  # noqa: N818 - no transaction could be acquired
+class _Unavailable(Exception):  # noqa: N818 - no write or application save hook has run
     pass
 
 
-async def _get_or_create(qs: QuerySet, kwargs: dict, defaults: dict | None, tx: Any = None) -> tuple[Model, bool]:
+@sync_to_async
+def _create(qs: QuerySet, params: dict) -> Model:
+    """Complete Django's missing-row branch without repeating its lookup."""
+    with transaction.atomic(using=qs.db):
+        return qs.create(**dict(resolve_callables(params)))
+
+
+async def _get_or_create(
+    qs: QuerySet, kwargs: dict, defaults: dict | None, tx: Any = None, updates: dict | None = None
+) -> tuple[Model, bool]:
+    # A router or connection receiver can change the write before the lookup.
+    if not _can_save(qs.model, kwargs, defaults, updates):
+        raise _Unavailable
+
     async def get() -> Model:
         return await tx.get(qs, **kwargs) if tx is not None else await qs.aget(**kwargs)
 
@@ -113,16 +134,22 @@ async def _get_or_create(qs: QuerySet, kwargs: dict, defaults: dict | None, tx: 
     try:
         async with scope as lease:
             entered = True
-            obj = qs.model(**dict(resolve_callables(params)))
-            obj._prepare_related_fields_for_save(operation_name="save")
-            fields = _orm_writes._insert_fields(qs, [obj])
-            if not fields or not await _orm_save._insert(obj, fields, lease.orm_pool):
-                raise NotSupportedError("The insert requires Django's synchronous save path.")
-            obj._state.adding = False
-            obj._state.db = qs.db
-            if hasattr(qs, "_fetch_mode"):
-                obj._state.fetch_mode = qs._fetch_mode
-            return obj, True
+            # Check again after the lookup and lease, before calling factories or model hooks.
+            if _can_save(qs.model, None, params, None):
+                obj = qs.model(**dict(resolve_callables(params)))
+                obj._prepare_related_fields_for_save(operation_name="save")
+                fields = _orm_writes._insert_fields(qs, [obj])
+                if not fields or not await _orm_save._insert(obj, fields, lease.orm_pool):
+                    raise NotSupportedError("The insert requires Django's synchronous save path.")
+                obj._state.adding = False
+                obj._state.db = qs.db
+                if hasattr(qs, "_fetch_mode"):
+                    obj._state.fetch_mode = qs._fetch_mode
+                return obj, True
+            if tx is not None:
+                # Django must acquire its own lock after the private transaction ends.
+                raise _Unavailable
+        return await _orm_transaction.fallback(_create, qs, params), True
     except NotSupportedError as error:
         if not entered and tx is None:
             raise _Unavailable from error
@@ -182,10 +209,12 @@ async def aupdate_or_create(
                 async with _orm_transaction.write_transaction(pool.alias) as tx:
                     entered = True
                     qs = self.using(pool.alias).select_for_update()
-                    obj, created = await _get_or_create(qs, kwargs, initial, tx)
+                    obj, created = await _get_or_create(qs, kwargs, initial, tx, defaults)
                     if not created:
                         await _update(tx, qs, obj, defaults)
                     return obj, created
+            except _Unavailable:
+                pass
             except NotSupportedError:
                 if entered:
                     raise

@@ -1,11 +1,14 @@
 """Concurrent PostgreSQL lookup/create and locked update/create on a Bolt worker."""
 
+from __future__ import annotations
+
 import asyncio
 from datetime import date
 from uuid import uuid4
 
 import pytest
 from django.db import IntegrityError, NotSupportedError, OperationalError, models
+from django.db.backends.signals import connection_created
 from django.db.models.signals import post_save
 from django.test import override_settings
 
@@ -95,6 +98,8 @@ def test_concurrent_insert_loser_fetches_winner_without_replaying(statements, mo
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "3")
     api = BoltAPI()
     execute = async_orm._Pool._execute_on
+    tags = Tag.objects.using(pg.ALIAS)
+    last_pk = tags.latest("pk").pk
 
     @api.get("/race")
     async def race():
@@ -132,6 +137,9 @@ def test_concurrent_insert_loser_fetches_winner_without_replaying(statements, mo
 
     with TestClient(api) as client:
         assert client.get("/race").json() == {"ok": True}
+    assert tags.filter(name="race").count() == 1
+    # PostgreSQL consumes a sequence value even when the losing insert rolls back.
+    assert tags.create(name="after race").pk == last_pk + 3
 
 
 def test_upsert_fallback_for_callable_defaults_and_signals(statements):
@@ -158,6 +166,91 @@ def test_upsert_fallback_for_callable_defaults_and_signals(statements):
 
     with TestClient(api) as client:
         assert client.get("/fallback").json() == {"ok": True}
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_upsert_rechecks_non_callable_values_after_routing(statements, locked):
+    api = BoltAPI()
+    calls = []
+    defaults = {"name": "initial"}
+
+    class QueryingName:
+        def __str__(self):
+            calls.append("converted")
+            return Tag.objects.using(pg.ALIAS).get(name="rust").name
+
+    class Router:
+        def db_for_write(self, model, **hints):
+            # A router runs after the initial eligibility check, before the lookup.
+            defaults["name"] = QueryingName()
+            return pg.ALIAS
+
+    @api.get("/binding")
+    async def binding():
+        write = Author.objects.aupdate_or_create if locked else Author.objects.aget_or_create
+        authors = Author.objects.using(pg.ALIAS)
+        defaults["name"] = "initial"
+        obj, created = await write(email="bolt@example.com", defaults=defaults)
+        assert created and obj.pk == reference.pk + 1
+        assert (await authors.aget(pk=obj.pk)).name == expected
+        assert calls == ["converted"]
+        defaults["name"] = "initial"
+        async with async_orm.atomic(pg.ALIAS):
+            with pytest.raises(NotSupportedError):
+                await write(email="atomic@example.com", defaults=defaults)
+        assert calls == ["converted"]
+        assert not await authors.filter(email="atomic@example.com").aexists()
+        return {"ok": True}
+
+    with override_settings(DATABASE_ROUTERS=[Router()]):
+        write = Author.objects.update_or_create if locked else Author.objects.get_or_create
+        reference, created = write(email="django@example.com", defaults=defaults)
+        expected = Author.objects.using(pg.ALIAS).get(pk=reference.pk).name
+        assert created and expected == "rust" and calls == ["converted"]
+        calls.clear()
+        with TestClient(api) as client:
+            assert client.get("/binding").json() == {"ok": True}
+    assert Author.objects.using(pg.ALIAS).filter(email="bolt@example.com").count() == 1
+
+
+@pytest.mark.parametrize(
+    ("locked", "name", "new"), [(False, "late", True), (True, "late", True), (True, "rust", False)]
+)
+def test_upsert_honors_save_receiver_connected_while_opening_the_lease(statements, locked, name, new):
+    api = BoltAPI()
+    events = []
+    connections_opened = 0
+
+    def receiver(sender, instance, using, created, **kwargs):
+        events.append((created, sender.objects.using(using).get(pk=instance.pk).name))
+
+    def install(connection, **kwargs):
+        nonlocal connections_opened
+        if connection.alias == pg.ALIAS:
+            connections_opened += 1
+            # The worker prepares its read pool first, then opens the private transaction.
+            if connections_opened == 2:
+                post_save.connect(receiver, sender=Tag)
+
+    @api.get("/signal")
+    async def signal():
+        tags = Tag.objects.using(pg.ALIAS)
+        write = tags.aupdate_or_create if locked else tags.aget_or_create
+        connection_created.connect(install)
+        try:
+            obj, created = await write(name=name, defaults={"description": "saved"})
+            assert created is new and obj.description == "saved"
+            assert events == [(new, name)]
+        finally:
+            connection_created.disconnect(install)
+            post_save.disconnect(receiver, sender=Tag)
+        if locked:
+            assert not any("FOR UPDATE" in sql for sql in statements)
+        assert await tags.filter(name=name).acount() == 1
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/signal").json() == {"ok": True}
 
 
 def test_upsert_uses_write_router_and_never_replays_uncertain_commit(statements, monkeypatch):
@@ -219,8 +312,9 @@ def test_upsert_on_helper_queryset_preserves_filters_and_factory_defaults(statem
     @api.get("/helpers")
     async def helpers():
         labels = saved_label.labels.using(pg.ALIAS)
+        before = date.today()
         first, created = await labels.aget_or_create(name="first", defaults={"created": date.today})
-        assert created and first.created == date.today()
+        assert created and before <= first.created <= date.today()
         filtered = labels.named("first")
         updated, created = await filtered.aupdate_or_create(pk=first.pk, defaults={"token": uuid4})
         assert not created and updated.token != first.token

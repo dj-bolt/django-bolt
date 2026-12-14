@@ -1,5 +1,7 @@
 """Single-object saves on an opt-in PostgreSQL worker."""
 
+from __future__ import annotations
+
 import threading
 from datetime import date
 from uuid import UUID, uuid4
@@ -135,6 +137,7 @@ def test_save_hooks_overrides_and_deferred_models_keep_django_path(writes, monke
         partial = await qs.only("name").aget(pk=tag.pk)
         partial.name = "renamed"
         await partial.asave()
+        assert (await qs.aget(pk=tag.pk)).name == "renamed"
         original = Tag.save
 
         def custom_save(obj, **kwargs):
@@ -280,8 +283,10 @@ def test_abstract_model_with_query_helpers_and_factory_defaults(writes, saved_la
     @api.get("/abstract")
     async def abstract():
         labels = saved_label.labels.using(pg.ALIAS)
+        before = date.today()
         obj = await labels.acreate(name="new")
-        assert obj.pk and obj.created == date.today() and isinstance(obj.token, UUID)
+        assert before <= obj.created <= date.today()
+        assert obj.pk and isinstance(obj.token, UUID)
         obj.name = "changed"
         await obj.asave(update_fields=["name"])
         fetched = await labels.named("changed").aget()

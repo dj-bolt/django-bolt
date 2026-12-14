@@ -8,9 +8,11 @@ import pytest
 from django.core.exceptions import EmptyResultSet
 from django.db import NotSupportedError
 from django.db.backends.signals import connection_created
+from django.db.backends.utils import CursorWrapper
 from django.db.models.fields.related_lookups import RelatedIn
 from django.db.models.lookups import In
 from django.db.models.signals import post_delete, pre_delete
+from django.db.models.sql import DeleteQuery
 from django.test import override_settings
 from django.test.utils import register_lookup
 
@@ -85,6 +87,76 @@ def test_empty_custom_child_delete_keeps_parent_delete_and_worker(deletes):
     assert data["result"] == [1, {Tag._meta.label: 1}]
     assert len(calls) == 1 and calls[0] != data["loop"]
     assert not Tag.objects.using(pg.ALIAS).filter(name="unused-0").exists()
+
+
+def _empty_delete(monkeypatch, model):
+    # Keep the stock lookups and compiler. Only the selected DELETE has an empty predicate.
+    get_compiler = DeleteQuery.get_compiler
+    execute = CursorWrapper.execute
+    sent = []
+
+    def compile_delete(query, *args, **kwargs):
+        if query.model is model:
+            query.set_empty()
+        return get_compiler(query, *args, **kwargs)
+
+    def record(cursor, sql, params=None):
+        if cursor.db.alias == pg.ALIAS and sql.startswith("DELETE "):
+            sent.append(sql)
+        return execute(cursor, sql, params)
+
+    monkeypatch.setattr(DeleteQuery, "get_compiler", compile_delete)
+    monkeypatch.setattr(CursorWrapper, "execute", record)
+    return sent
+
+
+def test_empty_child_delete_keeps_parent_on_loop(deletes, monkeypatch):
+    api = BoltAPI()
+    sent = _empty_delete(monkeypatch, BlogPost.tags.through)
+    tags = Tag.objects.using(pg.ALIAS)
+    expected = tags.filter(name="unused-0").delete()
+    assert expected == (1, {Tag._meta.label: 1})
+    [parent_delete] = sent
+    sent.clear()
+
+    @api.get("/cascade")
+    async def cascade():
+        async with async_orm.atomic(pg.ALIAS):
+            assert await tags.filter(name="unused-1").adelete() == expected
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/cascade").json() == {"ok": True}
+    assert sent == [parent_delete]
+    assert not tags.filter(name="unused-1").exists()
+
+
+def test_empty_root_delete_defers_to_django_before_writing(deletes, monkeypatch):
+    api = BoltAPI()
+    sent = _empty_delete(monkeypatch, Tag)
+    tags = Tag.objects.using(pg.ALIAS).filter(name="rust")
+    links = BlogPost.tags.through.objects.using(pg.ALIAS)
+    # Django adds the missing row count to the batch total and rolls back.
+    with pytest.raises(TypeError) as expected:
+        tags.delete()
+    [child_delete] = sent
+    sent.clear()
+
+    @api.get("/cascade")
+    async def cascade():
+        async with async_orm.atomic(pg.ALIAS):
+            with pytest.raises(NotSupportedError, match="fall back"):
+                await tags.adelete()
+            assert not sent
+        with pytest.raises(TypeError) as actual:
+            await tags.adelete()
+        assert str(actual.value) == str(expected.value)
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/cascade").json() == {"ok": True}
+    assert sent == [child_delete]
+    assert tags.exists() and links.count() == 5
 
 
 @pytest.mark.parametrize("kind", ["queryset", "instance", "cascade"])
