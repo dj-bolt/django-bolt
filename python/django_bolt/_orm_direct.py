@@ -476,9 +476,12 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
             return MISS
         if name in ("get", "first", "last", "earliest", "latest") and not _standard_evaluation():
             return MISS
-        # Native lookups accept only exact, supported inputs. On a miss
-        # inspect the full call before running any of Django's builders.
         if simple:
+            # Django never compiles count() or exists() on a cached queryset.
+            if name in ("count", "exists") and type(cached := receiver._result_cache) is list:
+                return len(cached) if name == "count" else bool(cached)
+            # Native lookups accept only exact, supported inputs. On a miss
+            # inspect the full call before running any of Django's builders.
             result = await _native_read(receiver, name, kwargs)
             if result is not MISS:
                 return result

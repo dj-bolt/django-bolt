@@ -333,3 +333,24 @@ def test_direct_fetch_all_fills_the_cache_and_keeps_django_fallback(on_loop, han
         return {"ok": True}
 
     check(api)
+
+
+def test_cached_count_and_exists_do_not_need_a_compilable_query(on_loop, handoffs, monkeypatch):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        authors = Author.objects.using(pg.ALIAS)
+        one, empty = authors.filter(name="Ada"), authors.filter(name="missing")
+        assert [row.name async for row in one] == ["Ada"]
+        assert [row async for row in empty] == []
+        handoffs.clear()
+        with monkeypatch.context() as patch:
+            patch.setitem(vars(Author._meta.get_field("name")), "get_col", object())
+            for cached, count in ((one, 1), (empty, 0)):
+                assert await sync_to_async(cached.count)() == count
+                assert await sync_to_async(cached.exists)() is bool(count)
+        assert not handoffs
+        return {"ok": True}
+
+    check(api)
