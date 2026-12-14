@@ -253,6 +253,7 @@ def test_upsert_honors_save_receiver_connected_while_opening_the_lease(statement
         assert client.get("/signal").json() == {"ok": True}
 
 
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
 def test_upsert_uses_write_router_and_never_replays_uncertain_commit(statements, monkeypatch):
     class Router:
         def db_for_write(self, model, **hints):
@@ -272,9 +273,16 @@ def test_upsert_uses_write_router_and_never_replays_uncertain_commit(statements,
     @api.get("/lost")
     async def lost():
         with pytest.raises(OperationalError, match="lost commit"):
-            await Author.objects.aupdate_or_create(name="uncertain")
-        assert await Author.objects.using(pg.ALIAS).filter(name="uncertain").acount() == 1
+            await Author.objects.aupdate_or_create(
+                name="uncertain", defaults={"bio": "updated"}, create_defaults={"bio": "created"}
+            )
+        # A replay can update the committed row without a second INSERT.
+        authors = Author.objects.using(pg.ALIAS).filter(name="uncertain")
+        assert await authors.acount() == 1
+        assert (await authors.aget()).bio == "created"
         assert sum(s.startswith("INSERT") for s in statements) == 1
+        assert not any(s.startswith("UPDATE") for s in statements)
+        assert statements.count("COMMIT") == 1
         return {"ok": True}
 
     with override_settings(DATABASE_ROUTERS=[Router()]), TestClient(api) as client:
