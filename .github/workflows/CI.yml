@@ -422,6 +422,7 @@ jobs:
           args=()
           if [[ "${{ matrix.python-version }}" == "${{ needs.python-versions.outputs.oldest-version }}" ]]; then
             args+=(--extended)
+            uv run --no-sync python scripts/django_orm_parity.py --models --standalone --compiler --server-binding --writes
           fi
           uv run --no-sync python scripts/django_orm_parity.py "${args[@]}"
           uv run --no-sync python scripts/django_orm_parity.py "${args[@]}" --server-binding --writes

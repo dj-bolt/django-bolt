@@ -7,8 +7,11 @@ Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
     uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding
     uv run --no-sync python scripts/django_orm_parity.py --extended --server-binding
     uv run --no-sync python scripts/django_orm_parity.py --extra --server-binding --writes
+    uv run --no-sync python scripts/django_orm_parity.py --models --standalone --compiler --server-binding --writes
 
 The --extra selection is independent of the focused and --extended suites.
+Use --models for fields, forms, sessions, database routing, and time zones.
+It also runs some of the focused field and deletion cases in their modules.
 Use --compiler to dispatch whole synchronous test bodies via sync_to_async.
 No QuerySet calls in those tests are rewritten to their async equivalents.
 Report compiler calls separately from statements sent to PostgreSQL.
@@ -216,6 +219,7 @@ SUITES.extend(NO_SQL_TESTS)
 SUITES.append("prefetch_related.tests.MultiTableInheritanceTest.test_child_link_prefetch")
 EXTENDED = "--extended" in sys.argv
 EXTRA = "--extra" in sys.argv
+MODELS = "--models" in sys.argv
 WRITES = "--writes" in sys.argv
 STANDALONE = "--standalone" in sys.argv
 COMPILER = "--compiler" in sys.argv
@@ -341,6 +345,67 @@ if EXTRA:
         "validation.test_constraints.PerformConstraintChecksTest.test_full_clean_with_unique_constraints",
     ]
 
+if MODELS:
+    # Keep these fixture-heavy modules out of the --extended database.
+    # Exclude the SHA functions and generated-field tests that require
+    # PostgreSQL extensions or ICU collations.
+    field_modules = """
+        autofield binaryfield booleanfield charfield datetimefield decimalfield
+        durationfield field_flags filefield filepathfield floatfield foreignkey
+        genericipaddressfield integerfield jsonfield manytomanyfield mixins
+        promises slugfield textfield uuid
+    """
+    text_functions = "chr concat left length lower md5 ord pad repeat replace reverse right strindex substr trim upper"
+    ATOMIC_TESTS = {}
+    SUITES = [
+        "async.test_async_auth",
+        "constraints.tests.BaseConstraintTests",
+        "constraints.tests.CheckConstraintTests",
+        *("db_functions.text.test_" + name for name in text_functions.split()),
+        "delete.tests.DeletionTests",
+        "delete.tests.FastDeleteTests",
+        "delete_regress.tests.DeleteTests",
+        "delete_regress.tests.DeleteDistinct",
+        "delete_regress.tests.LargeDeleteTests",
+        "delete_regress.tests.Ticket19102Tests",
+        "delete_regress.tests.SetCallableCollectorDefaultTests",
+        "delete_regress.tests.SetQueryCountTests",
+        "m2m_signals",
+        "model_enums",
+        "model_fields.tests",
+        "model_fields.test_generatedfield.BaseGeneratedFieldTests",
+        *("model_fields.test_" + name for name in field_modules.split()),
+        "model_forms",
+        "model_formsets",
+        "model_formsets_regress",
+        "model_meta",
+        "model_package",
+        "model_utils",
+        "multiple_database",
+        "mutually_referential",
+        "pagination",
+        "properties",
+        "proxy_model_inheritance",
+        "proxy_models.tests.ProxyModelTests",
+        "signals",
+        "timezones.tests.LegacyDatabaseTests",
+        "timezones.tests.NewDatabaseTests",
+        "timezones.tests.ForcedTimeZoneDatabaseTests",
+        "validation.tests",
+    ]
+    SYNC_TESTS = [
+        "async.test_async_auth.AsyncAuthTest.test_aauthenticate",
+        "db_functions.text.test_chr.ChrTests.test_annotate",
+        "model_fields.test_filefield.FileFieldTests.test_defer",
+        "model_fields.test_jsonfield.TestQuerying.test_key_values_boolean",
+        "model_fields.test_textfield.TextFieldTests.test_emoji",
+        "model_forms.test_modelchoicefield.ModelChoiceFieldTests.test_basics",
+        "multiple_database.tests.QueryTestCase.test_select_related",
+        "pagination.tests.ModelPaginationTests.test_aget_object_list",
+        "proxy_models.tests.ProxyModelTests.test_select_related",
+        "timezones.tests.LegacyDatabaseTests.test_auto_now_and_auto_now_add",
+    ]
+
 # Each of the methods Bolt replaces must complete a read. Check both
 # calls for cases that also query an empty set, and cache reuse for acount.
 READS = {
@@ -402,9 +467,15 @@ WRITE_SQL = {
     "update.tests.AdvancedTests.test_update_fk": "UPDATE",
     "update.tests.AdvancedTests.test_update_multiple_fields": "UPDATE",
 }
-if EXTRA:
+if EXTRA or MODELS:
     READS = {}
     WRITE_SQL = {}
+if MODELS:
+    WRITE_SQL = {
+        "async.test_async_auth.AsyncAuthTest.test_aauthenticate": "UPDATE",
+        "async.test_async_auth.AsyncAuthTest.test_alogin_new_user": "DELETE UPDATE INSERT DELETE UPDATE",
+        "async.test_async_auth.AsyncAuthTest.test_alogout": "DELETE UPDATE DELETE",
+    }
 WRITE_SQL.update({name: " ".join(["INSERT"] * count) for name, count in ATOMIC_TESTS.items()})
 if EXTENDED:
     WRITE_SQL.update(
@@ -427,11 +498,11 @@ if COMPILER:
             "bulk_create.tests.BulkCreateTests.test_simple",
             "update.tests.AdvancedTests.test_update_multiple_fields",
         }
-        if not EXTRA
+        if not (EXTRA or MODELS)
         else set(SYNC_TESTS)
     )
     WRITE_SQL = {name: verbs for name, verbs in WRITE_SQL.items() if name.startswith("async.") or name in ATOMIC_TESTS}
-    if not EXTRA:
+    if not (EXTRA or MODELS):
         WRITE_SQL["update.tests.AdvancedTests.test_update_multiple_fields"] = "UPDATE"
         WRITE_SQL["custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name"] = "INSERT"
 
@@ -780,8 +851,12 @@ def sync_operations(case, method):
         return result
 
     def local(qs):
-        db = connections[qs.db]
-        return db.in_atomic_block or (db.queries_logged and not capture_queries) or db.execute_wrappers
+        # Asking qs.db here would invoke a custom router twice.
+        aliases = (qs._db,) if qs._db else case.databases
+        return any(
+            db.in_atomic_block or (db.queries_logged and not capture_queries) or db.execute_wrappers
+            for db in (connections[alias] for alias in aliases)
+        )
 
     def fetch(qs):
         if local(qs) or qs._result_cache is not None:
@@ -929,7 +1004,12 @@ class CompilerCoverage:
         for location, calls in (("on", self.on_loop), ("off", self.off_loop)):
             cases = len({name for name, _ in calls})
             print(f"Sync test bodies made {calls.total()} as_sql() calls {location} the caller loop in {cases} cases")
-        if EXTRA:
+        if MODELS:
+            self.require("db_functions.text.test_chr.ChrTests.test_annotate", compiler.SQLCompiler)
+            self.require(
+                "model_fields.test_textfield.TextFieldTests.test_emoji", compiler.SQLInsertCompiler, on_loop=WRITES
+            )
+        elif EXTRA:
             self.require("get_object_or_404.tests.GetObjectOr404Tests.test_get_object_or_404", compiler.SQLCompiler)
         else:
             update = "update.tests.AdvancedTests.test_update_multiple_fields"
@@ -1087,6 +1167,12 @@ def bolt_test(case, method, runner):
         overrides = feature_overrides(case) if COMPILER else {}
 
         def sync_body():
+            if case.id().startswith("timezones."):
+                # Django's setting_changed signal only invalidates wrappers
+                # on the test thread. A reused asgiref thread has its own.
+                from django.test.signals import update_connections_time_zone  # noqa: PLC0415
+
+                update_connections_time_zone(setting="USE_TZ")
             with ExitStack() as stack:
                 for alias, flags in overrides.items():
                     stack.enter_context(patch.multiple(connections[alias].features, **flags))
@@ -1136,6 +1222,14 @@ class ParityRunner(DiscoverRunner):
         return super().suite_result(suite, result, **kwargs)
 
 
+class AuthFixtures:
+    def _fixture_teardown(self):
+        # AuthRouter deliberately denies migrations on one database. Flush
+        # both databases after the test so usernames cannot leak across cases.
+        with override_settings(DATABASE_ROUTERS=[]):
+            super()._fixture_teardown()
+
+
 class BoltRunner(ParityRunner):
     def run_tests(self, *args, **kwargs):
         self.compilation = CompilerCoverage()
@@ -1160,14 +1254,25 @@ class BoltRunner(ParityRunner):
             cls = type(case)
             if cls not in classes:
                 apps = [cls.__module__.split(".")[0]]
-                if "m2m_through_regress" in apps:
+                if MODELS and "async" in apps:
+                    apps.extend(("django.contrib.sessions", "django.contrib.auth"))
+                if apps[0] in {"m2m_through_regress", "multiple_database", "proxy_models"}:
                     apps.extend(("django.contrib.auth", "django.contrib.contenttypes"))
                 if "extra_regress" in apps:
                     apps = None  # Auth fixtures require the full post_migrate signal.
+                bases = (cls,)
+                options = {}
+                if cls.__module__ == "multiple_database.tests":
+                    if cls.__name__ == "AuthTestCase":
+                        bases = (AuthFixtures, cls)
+                    elif cls.__name__ == "RouterTestCase":
+                        # This suite simulates replicas with matching ContentType IDs.
+                        options["reset_sequences"] = True
                 classes[cls] = type(
                     cls.__name__,
-                    (cls,),
+                    bases,
                     {
+                        **options,
                         "__module__": cls.__module__,
                         "available_apps": apps,
                         "_databases_support_transactions": staticmethod(lambda: False),
@@ -1191,7 +1296,7 @@ class BoltRunner(ParityRunner):
             or inspect.iscoroutinefunction(method)
         ):
             return True
-        if not (EXTENDED or EXTRA) or case.id().startswith("async.") or not isinstance(case, TestCase):
+        if not (EXTENDED or EXTRA or MODELS) or case.id().startswith("async.") or not isinstance(case, TestCase):
             return False
         # Preserve transaction, query-count, thread-local feature overrides,
         # and GC assertions in their original execution environment.
@@ -1211,6 +1316,8 @@ class FieldTables:
 
     def allow_migrate(self, db, app_label, model_name=None, **hints):
         if app_label == "model_fields":
+            if MODELS:
+                return not (model_name or "").startswith("generatedmodeloutputfielddbcollation")
             return model_name in {
                 "foo",
                 "bigd",
@@ -1246,6 +1353,7 @@ def configure(*, standalone=False):
     selection.add_argument(
         "--extra", action="store_true", help="Run additional database functions, validation, deletion and hook cases"
     )
+    selection.add_argument("--models", action="store_true", help="Run field, form, routing and time zone suites")
     args = parser.parse_args()
     params = conninfo_to_dict(os.environ["DJANGO_BOLT_TEST_POSTGRES_DSN"])
     settings.configure(
@@ -1277,11 +1385,13 @@ def configure(*, standalone=False):
         # activate reads, just as it would in an ordinary Django deployment.
         settings.INSTALLED_APPS.append("django_bolt.orm")
         settings.BOLT_ASYNC_ORM_WRITES_ON_LOOP = WRITES
-    if EXTRA:
+    if MODELS:
+        settings.INSTALLED_APPS.append("django.contrib.sessions")
+    if EXTRA or MODELS:
         # The upstream db_functions migration installs pgcrypto for its
         # SHA text tests. These independent suites only need the models.
         settings.MIGRATION_MODULES["db_functions"] = None
-    if EXTENDED or EXTRA:
+    if EXTENDED or EXTRA or MODELS:
         for category in (RemovedAfterNextVersionWarning, RemovedInNextVersionWarning, RuntimeWarning):
             warnings.simplefilter("error", category)
         settings.TEMPLATES = [{"BACKEND": "django.template.backends.django.DjangoTemplates"}]
