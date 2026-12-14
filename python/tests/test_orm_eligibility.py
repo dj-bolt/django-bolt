@@ -16,12 +16,13 @@ from django.db.backends.postgresql.compiler import (
 )
 from django.db.models.constants import OnConflict
 from django.db.models.functions import Coalesce, Concat, Lower
+from django.db.models.sql.compiler import PositionRef
 from django.db.models.sql.query import Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
 from django.test.utils import isolate_apps
 
 from django_bolt._orm_eligibility import can_bind, can_compile, can_compile_query, safe_filters, safe_value
-from tests.test_models import BlogPost, Tag
+from tests.test_models import BlogPost, Tag, User, UserProfile
 
 
 class CustomExpression(models.Func):
@@ -609,3 +610,85 @@ def test_binding_checks_typed_postgres_arrays_recursively():
     assert can_bind(([[payload]],), psycopg)
     payload.dumps = lambda _value: "custom"
     assert not can_bind(([[payload]],), psycopg)
+
+
+def test_reverse_one_to_one_selection_verifies_each_related_field(monkeypatch):
+    forward = UserProfile._meta.get_field("user")
+    query = User.objects.select_related("profile__user").query
+    assert can_compile_query(query)
+    assert not can_compile_query(User.objects.select_related("not_a_relation").query)
+    assert not can_compile_query(User.objects.select_related("profile__missing").query)
+    assert not can_compile_query(UserProfile.objects.select_related("user_id").query)
+
+    def hook(*args, **kwargs):
+        raise AssertionError("Eligibility called a relation hook.")
+
+    for owner, name in (
+        (UserProfile._meta.get_field("bio"), "select_format"),
+        (forward, "related_query_name"),
+        (forward.remote_field, "get_extra_restriction"),
+        (type(forward.remote_field), "get_joining_fields"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, hook)
+            assert not can_compile_query(query)
+    with monkeypatch.context() as patch:
+        patch.setattr(User, "profile", property(hook))
+        assert not can_compile_query(query)
+
+
+@isolate_apps("tests")
+def test_inherited_columns_do_not_depend_on_a_warm_model_cache(monkeypatch):
+    class Book(models.Model):
+        editor = models.ForeignKey(Tag, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "tests"
+
+    class Edition(Book):
+        class Meta:
+            app_label = "tests"
+
+    class View(Book):
+        class Meta:
+            app_label = "tests"
+            proxy = True
+
+    for cls in (Edition, View):
+        related = cls.objects.select_related("editor").query
+        ordered = cls.objects.order_by("editor__name").query
+        monkeypatch.delitem(vars(cls._meta), "_forward_fields_map", raising=False)
+        assert can_compile_query(related)
+        assert can_compile_query(ordered)
+        assert "_forward_fields_map" not in vars(cls._meta)
+        with monkeypatch.context() as patch:
+            patch.setattr(Tag._meta.get_field("name"), "get_col", lambda *_: None)
+            assert not can_compile_query(related)
+            assert not can_compile_query(ordered)
+
+
+def test_order_by_extra_alias_checks_raw_sql_hooks_and_arguments(monkeypatch):
+    rows = Tag.objects.extra(select={"ordinal": "%s"}, select_params=[1])
+    query = rows.order_by("ordinal").query
+    assert can_compile_query(query)
+    assert can_compile_query(rows.values("name").extra(order_by=["-ordinal"]).query)
+    assert not can_compile_query(rows.extra(order_by=["ordinal__custom"]).query)
+    assert not can_compile_query(rows.distinct("ordinal").query)
+    assert not can_compile_query(rows.extra(select={"bad": "%s"}, select_params=[CustomExpression()]).query)
+
+    def hook(*args, **kwargs):
+        raise AssertionError("Eligibility called an SQL hook.")
+
+    for cls in (models.expressions.RawSQL, models.expressions.Ref, PositionRef):
+        with monkeypatch.context() as patch:
+            patch.setattr(cls, "as_postgresql", hook, raising=False)
+            assert not can_compile_query(query)
+
+
+def test_qualified_extra_ordering_accepts_local_columns_only():
+    rows = Tag.objects.all()
+    column = Tag._meta.db_table + ".name"
+    assert can_compile_query(rows.extra(order_by=[column]).query)
+    assert can_compile_query(rows.extra(order_by=["-" + column]).query)
+    for raw in (column + "__transform", "other.name", "other.missing", column + " + 1"):
+        assert not can_compile_query(rows.extra(order_by=[raw]).query)

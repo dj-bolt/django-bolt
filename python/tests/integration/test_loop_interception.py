@@ -27,7 +27,7 @@ from django.utils.asyncio import async_unsafe
 
 from django_bolt import BoltAPI, async_orm
 from django_bolt.testing import TestClient
-from tests.test_models import BlogPost, Tag
+from tests.test_models import BlogPost, Tag, User, UserProfile
 
 from . import test_async_orm_on_loop_postgres as pg
 
@@ -627,3 +627,38 @@ def test_encoding_before_cursor_or_transaction(on_loop, operation):
             assert response.status_code == 200, response.text
     finally:
         async_orm.configure()
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_reverse_selection_and_extra_alias_use_the_loop_compiler(on_loop, statements):
+    with connections[pg.ALIAS].schema_editor() as editor:
+        editor.create_model(User)
+        editor.create_model(UserProfile)
+    users = User.objects.using(pg.ALIAS)
+    ada = users.create(username="Ada", email="ada@example.com")
+    users.create(username="Bob", email="bob@example.com")
+    UserProfile.objects.using(pg.ALIAS).create(user=ada, bio="Hello")
+    api = BoltAPI()
+
+    @sync_to_async
+    def read():
+        rows = users.select_related("profile").order_by("username")
+        first, second = list(rows)
+        assert first.profile.user is first and first.profile.bio == "Hello"
+        with pytest.raises(UserProfile.DoesNotExist):
+            _ = second.profile
+        aliases = users.extra(select={"priority": "CASE WHEN username = %s THEN 0 ELSE 1 END"}, select_params=["Bob"])
+        assert list(aliases.order_by("priority").values_list("username", flat=True)) == ["Bob", "Ada"]
+
+    @api.get("/related")
+    async def related():
+        owner = threading.get_ident()
+        with trace_compilation() as calls:
+            await read()
+        assert len(statements) == 2
+        assert [thread for name, thread in calls if name == "SQLCompiler"] == [owner, owner]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/related")
+        assert response.status_code == 200, response.text

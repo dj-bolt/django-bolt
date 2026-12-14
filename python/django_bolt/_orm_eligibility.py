@@ -22,9 +22,11 @@ from django.db.models.base import ModelBase
 from django.db.models.constants import OnConflict
 from django.db.models.fields import related_lookups, tuple_lookups
 from django.db.models.fields.proxy import OrderWrt
+from django.db.models.fields.related_descriptors import ReverseOneToOneDescriptor
 from django.db.models.fields.reverse_related import ForeignObjectRel, ManyToOneRel, OneToOneRel
 from django.db.models.options import Options
 from django.db.models.query_utils import RegisterLookupMixin
+from django.db.models.sql.compiler import PositionRef
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import ExplainInfo, Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
@@ -125,7 +127,7 @@ def _standard_sql(cls, seen) -> bool:
     return True
 
 
-def _column(opts, name):
+def _column(opts, name, parents=()):
     """Find a forward field without asking Django to resolve application fields."""
     if name is None:
         return opts.pk
@@ -139,6 +141,12 @@ def _column(opts, name):
             return None
         if name in (field.name, field.attname):
             return field
+    # Match inherited names even before Django builds _forward_fields_map.
+    # Let Django resolve ambiguous paths through multiple concrete parents.
+    if type(opts.parents) is dict and len(opts.parents) == 1 and id(opts) not in parents:
+        parent = next(iter(opts.parents))
+        if type(parent) is ModelBase and type(base := vars(parent).get("_meta")) is Options:
+            return _column(base, name, (*parents, id(opts)))
     return None
 
 
@@ -240,16 +248,51 @@ def _order_path(key):
     return None
 
 
-def _ordering(model, keys, pending, seen, aliases=()) -> bool:
+_EXTRA_HOOKS = _core._OrmGuard(
+    tuple(
+        django_hooks(
+            (expressions.RawSQL, expressions.Ref, PositionRef),
+            ("__init__", "resolve_expression", "as_sql", "as_postgresql"),
+        ).values()
+    )
+)
+
+
+def _ordering(model, keys, pending, seen, aliases=(), query=None) -> bool:
     """Django expands related models' default ordering during compilation."""
     if type(keys) not in (list, tuple):
         return False
-    if not keys or (id(model), id(keys)) in seen:
+    if not keys or (id(model), id(keys), id(query)) in seen:
         return True
-    seen.add((id(model), id(keys)))
+    seen.add((id(model), id(keys), id(query)))
     for key in keys:
         if type(key) is str:
             name = key.removeprefix("-")
+            if query is not None and name in query.extra and "__" not in name:
+                # Django can order by a hidden extra column through RawSQL.
+                # The query walk still checks its bound parameters.
+                value = query.extra[name]
+                if (
+                    type(value) is not tuple
+                    or len(value) != 2
+                    or type(value[0]) is not str
+                    or type(value[1]) not in (list, tuple)
+                    or not _EXTRA_HOOKS.unchanged()
+                ):
+                    return False
+                continue
+            if query is not None and keys is query.extra_order_by and "." in name:
+                # Only extra(order_by=...) accepts a table-qualified column.
+                table, _, column = name.partition(".")
+                if (
+                    model is None
+                    or table != model._meta.db_table
+                    or not column.isidentifier()
+                    or "__" in column
+                    or not _EXTRA_HOOKS.unchanged()
+                ):
+                    return False
+                name = column
         elif type(key) in (expressions.OrderBy, expressions.F) and not _ORDER_HOOKS.unchanged():
             return False
         elif (name := _order_path(key)) is None:
@@ -349,6 +392,56 @@ def safe_filters(model, args: tuple, kwargs: dict) -> bool:
     return True
 
 
+_REVERSE_METHODS = frozenset(
+    (
+        "__getattribute__",
+        "get_joining_fields",
+        "get_reverse_joining_fields",
+        "get_path_info",
+        "get_reverse_path_info",
+        "get_extra_restriction",
+    )
+)
+_JOIN_METHODS = (*_REVERSE_METHODS, "path_infos", "reverse_path_infos")
+_REVERSE_HOOKS = _core._OrmGuard(
+    (
+        *django_hooks((models.OneToOneField,), (*_JOIN_METHODS, "related_query_name", "unique")).values(),
+        *django_hooks((OneToOneRel,), (*_JOIN_METHODS, "name")).values(),
+        *django_hooks((ReverseOneToOneDescriptor,), ("__getattribute__", "__get__")).values(),
+    )
+)
+
+
+def _reverse_model(model, name):
+    """Recognize an ordinary reverse one-to-one path without evaluating the descriptor."""
+    descriptor = vars(model).get(name)
+    if type(descriptor) is not ReverseOneToOneDescriptor or not _REVERSE_HOOKS.unchanged():
+        return None
+    attrs = vars(descriptor)
+    if type(attrs) is not dict or type(rel := attrs.get("related")) is not OneToOneRel:
+        return None
+    data = vars(rel)
+    if (
+        type(data) is not dict
+        or not _REVERSE_METHODS.isdisjoint(data)
+        or data.get("model") is not model
+        or type(field := data.get("field")) is not models.OneToOneField
+        or not _field(field)
+        or field.remote_field is not rel
+        or type(target := field.model) is not ModelBase
+        or type(options := vars(target).get("_meta")) is not Options
+    ):
+        return None
+    alias = data.get("related_query_name")
+    if alias is None:
+        alias = data.get("related_name")
+    if alias is None:
+        alias = options.model_name
+    if type(alias) is str and alias == name and type(current := data.get("name", name)) is str and current == name:
+        return target
+    return None
+
+
 def _model(model, related, seen, projected=False) -> bool:
     """Check columns that Django can add during compilation, including implicit joins."""
     if type(model) is not ModelBase or type(opts := vars(model).get("_meta")) is not Options:
@@ -357,10 +450,11 @@ def _model(model, related, seen, projected=False) -> bool:
     if key in seen:
         return True
     seen.add(key)
+    if type(opts.parents) is not dict or type(related) not in (bool, dict):
+        return False
     for parent in opts.parents:
-        if not _model(parent, False, seen):
+        if not _model(parent, related is True, seen):
             return False
-    found = 0
     attrs = vars(model)
     for field in opts.local_fields:
         cls = type(field)
@@ -380,18 +474,27 @@ def _model(model, related, seen, projected=False) -> bool:
         if type(attrs.get(field.attname)) is not descriptor:
             return False
         seen.add(id(field))
-        if type(field) not in _RELATIONS:
-            continue
-        if related is True and not field.null:
-            child = True
-        elif type(related) is dict and field.name in related:
-            found += 1
-            child = related[field.name]
-        else:
-            continue
-        if not _model(field.remote_field.model, child, seen):
+        if (
+            related is True
+            and cls in _RELATIONS
+            and not field.null
+            and not _model(field.remote_field.model, True, seen)
+        ):
             return False
-    return type(related) is not dict or len(related) == found
+    if type(related) is dict:
+        for name, child in related.items():
+            if type(name) is not str or type(child) is not dict:
+                return False
+            field = _column(opts, name)
+            if field is None:
+                target = _reverse_model(model, name)
+            elif type(field) in _RELATIONS and id(field) in seen and field.name == name:
+                target = field.remote_field.model
+            else:
+                return False
+            if not _model(target, child, seen):
+                return False
+    return True
 
 
 def _insert(query, pending) -> bool:
@@ -462,9 +565,10 @@ def _query(query, pending, seen) -> bool:
         )
         if not _model(query.model, query.select_related, seen, projected):
             return False
-    for keys in (ordering, query.distinct_fields):
-        if not _ordering(query.model, keys, pending, seen, query.annotations):
-            return False
+    if type(query.extra) is not dict or not _ordering(query.model, ordering, pending, seen, query.annotations, query):
+        return False
+    if not _ordering(query.model, query.distinct_fields, pending, seen, query.annotations):
+        return False
     if cls is InsertQuery and not _insert(query, pending):
         return False
     if cls is UpdateQuery:

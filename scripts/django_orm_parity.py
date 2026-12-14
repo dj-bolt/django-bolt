@@ -1250,6 +1250,14 @@ class CompilerCoverage:
             insert = "custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name"
             if EXTENDED:
                 self.require("ordering.tests.OrderingTests.test_default_ordering", compiler.SQLCompiler)
+                self.require("ordering.tests.OrderingTests.test_extra_ordering", compiler.SQLCompiler)
+                self.require("ordering.tests.OrderingTests.test_extra_ordering_with_table_name", compiler.SQLCompiler)
+                self.require(
+                    "nested_foreign_keys.tests.DeeplyNestedForeignKeysTests.test_inheritance", compiler.SQLCompiler
+                )
+                self.require(
+                    "select_related_regress.tests.SelectRelatedRegressTests.test_regression_12851", compiler.SQLCompiler
+                )
                 self.require("lookup.tests.LookupQueryingTests.test_annotate", compiler.SQLCompiler)
                 self.require(
                     "expressions_window.tests.WindowFunctionTests.test_row_range_rank_exclude_current_row",
