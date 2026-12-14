@@ -276,7 +276,11 @@ class _Graph:
                 # A trailing field name can precede a lookup, e.g.
                 # author__name__startswith. Rust validates the full key.
                 return True
-            if relation.name != name or (parent := self.join(parent, prefix, relation)) is None:
+            if relation.name != name:
+                # writer_id is already a scalar. Other keys in this filter
+                # can still require joins.
+                return type(relation) in _FORWARD and relation.attname == name
+            if (parent := self.join(parent, prefix, relation)) is None:
                 return False
         return True
 

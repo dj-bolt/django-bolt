@@ -132,6 +132,8 @@ def test_nullable_paths_promote_joins_and_preserve_negative_filters(bylines):
             qs.filter(parent__writer__name__isnull=True),
             qs.filter(Q(writer__name="Bob") | Q(parent__writer__email="bob@example.com")),
             qs.filter(Q(writer__email="mail") | Q(code="D")),
+            qs.filter(Q(writer_id__gt=0) | Q(parent__writer_id__in=[1, None])),
+            qs.filter(writer_id__isnull=True, parent__writer__name="Bob"),
             qs.exclude(writer__name="Ada"),
             qs.exclude(Q(writer__name="Bob") | Q(parent__writer__name="Bob")),
             qs.exclude(parent__writer__name__in=[None, "Bob"]),
@@ -529,6 +531,32 @@ def test_loaded_relation_instances_are_snapshotted_at_filter_time(on_loop, monke
         with monkeypatch.context() as patch:
             patch.setattr(Author, "id", property(lambda _self: pk))
             assert [row.title async for row in posts.filter(author=ada)] == ["Lanes", "Loops"]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_nested_negation_observes_join_type_at_each_lookup(bylines):
+    def queries():
+        rows = Byline.objects.using(pg.ALIAS).order_by("code")
+        # The inner Q temporarily demotes a join. Django determines the
+        # later lookup's null guard before the outer Q promotes it again.
+        return [
+            rows.filter(~(~Q(writer__pk__isnull=False) & Q(writer__name="Ada"))),
+            rows.filter(~(~Q(writer__name__isnull=False) & Q(writer__name__in=[None]))),
+            rows.filter(~(~Q(parent__writer__pk__isnull=False) & Q(parent__writer__name__in=["Ada", None]))),
+        ]
+
+    expected = [list(qs.values_list("code", flat=True)) for qs in queries()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            for qs, reference in zip(queries(), expected, strict=True):
+                assert [code async for code in qs.values_list("code", flat=True)] == reference
+                assert await qs.acount() == len(reference)
+        assert not calls, calls
         return {"ok": True}
 
     check(api)

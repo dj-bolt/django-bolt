@@ -102,6 +102,7 @@ pub(super) enum Predicate {
         field: usize,
         op: Op,
         values: Range<usize>,
+        guard: bool,
     },
     Group {
         negated: bool,
