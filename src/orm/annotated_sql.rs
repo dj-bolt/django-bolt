@@ -20,7 +20,7 @@ struct Compiler<'a, 'py> {
 
 impl<'a, 'py> Compiler<'a, 'py> {
     fn expression(&mut self, field: usize, selected: bool) -> PyResult<()> {
-        if let Some(item) = self.annotations.get(self.schema, field) {
+        if let Some(item) = self.annotations.get(field) {
             item.render(&mut self.sql, self.integers, &mut self.params, selected)?;
         } else {
             self.sql.push_str(&self.schema.columns[field]);
@@ -101,7 +101,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
     }
 
     fn group_key(&self, field: usize) -> Option<usize> {
-        match self.annotations.get(self.schema, field) {
+        match self.annotations.get(field) {
             None => Some(field),
             Some(a) if a.group_key() => Some(a.source.as_ref()?.field.unwrap_or(field)),
             _ => None,
@@ -130,7 +130,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
         // A managed table's primary key determines its other columns.
         let pk = self.schema.pk_order.field;
         if groups.contains(&pk) {
-            groups.retain(|&field| field == pk || field >= self.schema.fields.len());
+            groups.retain(|&field| field == pk || field >= self.schema.width());
         }
         for (i, key) in groups.into_iter().enumerate() {
             self.sql.push_str(if i == 0 { " GROUP BY " } else { ", " });
@@ -216,11 +216,11 @@ pub(super) fn compile<'py>(
     } else if subquery {
         let selected_expression = columns.iter().any(|column| {
             annotations
-                .get(schema, column.field)
+                .get(column.field)
                 .is_some_and(|a| a.function.is_none())
         });
         columns.retain(|column| {
-            if let Some(item) = annotations.get(schema, column.field) {
+            if let Some(item) = annotations.get(column.field) {
                 return item.function.is_none();
             }
             select.projection.is_some()
@@ -228,7 +228,7 @@ pub(super) fn compile<'py>(
         });
     }
     if order.iter().any(|key| {
-        annotations.get(schema, key.field).is_some_and(|a| {
+        annotations.get(key.field).is_some_and(|a| {
             a.function.is_none() && a.source.as_ref().is_some_and(|s| s.literal_only())
         }) && !columns.iter().any(|c| c.name == key.name)
     }) {
@@ -248,6 +248,13 @@ pub(super) fn compile<'py>(
         compiler.sql.push_str("SELECT COUNT(*) FROM (");
     }
     compiler.select(terminal, subquery)?;
+    if let Some(joins) = &schema.joins
+        && joins
+            .append(&mut compiler.sql, select, &predicates, order, terminal)
+            .is_none()
+    {
+        return Ok(None);
+    }
     for (filter, value) in predicate.binds {
         compiler.params.push(filters[filter].bind(value, integers)?);
     }

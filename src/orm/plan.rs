@@ -322,7 +322,7 @@ impl Schema {
             .map(|key| {
                 let descending = key.starts_with('-');
                 let name = key.strip_prefix('-').unwrap_or(&key);
-                let field = self.find(name).or_else(|| annotations?.find(self, name))?;
+                let field = self.find(name).or_else(|| annotations?.find(name))?;
                 // Ordering by the relation can import the related model's ordering.
                 if let Some(attr) = self.fields.get(field)
                     && attr.name != attr.attname
@@ -362,8 +362,8 @@ impl Select {
         for (i, name) in names.iter().enumerate() {
             let field = schema.find(name).or_else(|| {
                 let annotations = self.annotations.as_ref()?;
-                let field = annotations.find(schema, name)?;
-                annotations.visible(schema, field).then_some(field)
+                let field = annotations.find(name)?;
+                annotations.visible(field).then_some(field)
             })?;
             // Django creates new aliases for duplicate values_list() columns.
             if names[..i].contains(name) {

@@ -4,6 +4,7 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use super::annotations::ALIAS;
 use super::plan::{Op, Order, Predicate, Schema, Select, Terminal};
 
 /// A Django relationship. Field numbers are local to their respective tables.
@@ -233,11 +234,38 @@ impl Joins {
         }
     }
 
+    pub fn path(&self, field: usize) -> u64 {
+        if field >= ALIAS { 0 } else { self.paths[field] }
+    }
+
+    fn annotations(&self, select: &Select) -> u64 {
+        let Some(annotations) = &select.annotations else {
+            return 0;
+        };
+        let mut paths = 0;
+        for item in &annotations.items {
+            if let Some(source) = &item.source {
+                paths |= source.paths;
+            }
+            if let Some((filter, _)) = &item.filter {
+                for &(field, _) in filter.lookups() {
+                    paths |= self.path(field);
+                }
+            }
+        }
+        if let Some(groups) = &annotations.groups {
+            for &field in groups {
+                paths |= self.path(field);
+            }
+        }
+        paths
+    }
+
     fn projection(&self, select: &Select) -> u64 {
         select.projection.as_ref().map_or(0, |p| {
             p.fields
                 .iter()
-                .fold(0, |mask, &index| mask | self.paths[index])
+                .fold(0, |mask, &index| mask | self.path(index))
         })
     }
 
@@ -263,7 +291,7 @@ impl Joins {
         // distinct aliases in Django. Only reuse within one predicate.
         let many = used & self.many;
         many == 0
-            || (many & self.projection(select) == 0
+            || (many & (self.projection(select) | self.annotations(select)) == 0
                 && prior.all(|p| {
                     self.requirements(p, false)
                         .is_some_and(|(paths, _)| paths & many == 0)
@@ -278,7 +306,7 @@ impl Joins {
         order: &[Order],
         terminal: Terminal,
     ) -> Option<()> {
-        let mut used = self.projection(select);
+        let mut used = self.projection(select) | self.annotations(select);
         let mut required = 0;
         for expr in filters {
             let (paths, needs) = self.requirements(expr, false)?;
@@ -286,7 +314,7 @@ impl Joins {
             required |= needs;
         }
         for item in order {
-            used |= self.paths.get(item.field)?;
+            used |= self.path(item.field);
         }
         match terminal {
             Terminal::Summary(items) => {

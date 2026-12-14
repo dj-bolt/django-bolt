@@ -374,11 +374,26 @@ def _reverse_rows(self):
     return _reverse(self)
 
 
+def _annotation_plan(state, args, kwargs, select):
+    inputs = _orm_expressions.bindings(state, args, kwargs, select)
+    if inputs is None:
+        return state, None
+    plan = _orm_expressions.plan_for(state, inputs, select)
+    if plan is None:
+        schema = _orm_relations.for_fields(state.schema, _orm_expressions.fields(inputs))
+        if (extended := _expand(state, schema)) is not None:
+            state = extended
+            plan = _orm_expressions.plan_for(state, inputs, select)
+    return state, plan
+
+
 @wraps(_annotate)
 def _annotate_rows(self, args, kwargs, select=True):
     state = pending(self)
-    if state is not None and (plan := _orm_expressions.plan_for(state, args, kwargs, select)) is not None:
-        return _copy(self, state, plan)
+    if state is not None:
+        state, plan = _annotation_plan(state, args, kwargs, select)
+        if plan is not None:
+            return _copy(self, state, plan)
     return _annotate(self, args, kwargs, select=select)
 
 
@@ -387,17 +402,17 @@ def _project(self, *fields, **expressions):
     # Django validates flat, named, duplicate aliases and expressions before _values().
     state = pending(self)
     if state is not None and (fields or state.schema.names):
-        initial = _orm_expressions.plan_for(state, (), expressions, True) if expressions else state.plan
-        if initial is None:
-            return _values(self, *fields, **expressions)
+        initial = state.plan
+        if expressions:
+            state, initial = _annotation_plan(state, (), expressions, True)
+            if initial is None:
+                return _values(self, *fields, **expressions)
         plan = initial.project(fields)
-        if (
-            plan is None
-            and not expressions
-            and (extended := _expand(state, _orm_relations.for_fields(state.schema, fields))) is not None
-        ):
-            state = extended
-            plan = state.plan.project(fields)
+        if plan is None:
+            source = _Pending(self.model, state.schema, initial) if expressions else state
+            if (extended := _expand(source, _orm_relations.for_fields(state.schema, fields))) is not None:
+                state = extended
+                plan = state.plan.project(fields)
         if plan is not None:
             clone = _copy(self, state, plan)
             clone._fields = fields
