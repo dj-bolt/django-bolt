@@ -542,3 +542,64 @@ def test_related_field_names_take_precedence_over_lookup_names(key, value):
     plan = schema.plan.filter(models.Q, (), kwargs, False)
     assert not schema.can_filter(plan.lookups())
     assert not schema.accepts(plan.lookups())
+
+
+@pytest.mark.parametrize("owner", ["field", "column"])
+def test_live_schema_guard_never_calls_custom_mapping_hooks(monkeypatch, owner):
+    class Hooks(dict):
+        def get(self, *args):
+            raise AssertionError("Read through a custom mapping")
+
+    field = Tag._meta.get_field("name")
+    schema = schema_for(Tag)
+    obj = field if owner == "field" else field.cached_col
+    assert schema.accepts(((1, "exact"),))
+    with monkeypatch.context() as patch:
+        patch.setattr(obj, "__dict__", Hooks(vars(obj)))
+        assert not schema.accepts(((1, "exact"),))
+        assert not schema.can_filter(((1, "exact"),))
+    assert schema.accepts(((1, "exact"),))
+
+
+def test_live_schema_guard_tracks_replaced_field_and_column_dicts(monkeypatch):
+    field = Tag._meta.get_field("name")
+    schema = schema_for(Tag)
+    lookups = ((1, "exact"),)
+    assert schema.accepts(lookups)
+    for obj, name in ((field, "get_col"), (field.cached_col, "as_sql")):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, "__dict__", vars(obj) | {name: Hook()})
+            assert not schema.accepts(lookups)
+            assert not schema.can_filter(lookups)
+        assert schema.accepts(lookups)
+
+
+def test_live_schema_guard_rejects_replaced_column_hooks(monkeypatch):
+    schema = schema_for(Tag)
+    lookups = ((1, "exact"),)
+    assert schema.accepts(lookups)
+    with monkeypatch.context() as patch:
+        patch.setattr(Col, "__getattribute__", Hook())
+        assert not schema.accepts(lookups)
+        assert not schema.can_filter(lookups)
+    assert schema.accepts(lookups)
+
+
+def test_schema_construction_avoids_custom_metadata_dicts(monkeypatch):
+    class Hooks(dict):
+        def get(self, *args):
+            raise AssertionError("Read through a custom mapping")
+
+    opts = Stock._meta
+    fk = opts.get_field("warehouse")
+    for obj in (opts, opts.pk, fk, fk.remote_field):
+        schema = schema_for(Stock)
+        assert schema.accepts(())
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(obj, "__dict__", Hooks(vars(obj)))
+                assert not schema.accepts(())
+                clear()
+                assert schema_for(Stock) is None
+        finally:
+            clear()

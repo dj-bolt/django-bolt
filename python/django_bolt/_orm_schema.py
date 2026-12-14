@@ -108,11 +108,15 @@ _SQL_CLASSES = (
     models.Count,
 )
 _FIELD_OVERRIDES = _FIELD_HOOKS | {"target_field", "as_sql", "as_postgresql"}
+_FIELD_GUARD = _core._OrmFieldGuard(expressions.Col, _FIELD_OVERRIDES, _COLUMN_HOOKS)
+_ordinary = _FIELD_GUARD.ordinary
 _MISSING = object()
 _DECIMAL = vars(decimal).get("Decimal")
 
 
+_COLUMN_CLASS = tuple(django_hooks((expressions.Col,), ("__getattribute__",)).values())
 _COMMON = (
+    *_COLUMN_CLASS,
     *django_hooks(_SQL_CLASSES, ("as_sql", "as_postgresql")).values(),
     *django_hooks(
         (SQLCompiler,),
@@ -155,7 +159,8 @@ _FIELD_METHODS = (
 )
 _FIELD_CLASSES = django_hooks((*_KINDS, *_RELATIONS), _FIELD_METHODS)
 _FILTER_CHECKS = {
-    cls: _core._OrmGuard(tuple(_FIELD_CLASSES[base] for base in cls.__mro__[:-1])) for cls in (*_KINDS, *_RELATIONS)
+    cls: _core._OrmGuard((*_COLUMN_CLASS, *(_FIELD_CLASSES[base] for base in cls.__mro__[:-1])))
+    for cls in (*_KINDS, *_RELATIONS)
 }
 _LOOKUP_METHODS = (
     "as_sql",
@@ -208,7 +213,10 @@ _REGISTRIES = {cls: tuple(_registries(cls)) for cls in (*_KINDS, *_RELATIONS)}
 
 
 def _registered(field, name):
-    if (instance := vars(field).get("instance_lookups", _MISSING)) is not _MISSING:
+    data = vars(field)
+    if type(data) is not dict:
+        return None
+    if (instance := data.get("instance_lookups", _MISSING)) is not _MISSING:
         if type(instance) is not dict:
             return None
         if (lookup := instance.get(name, _MISSING)) is not _MISSING:
@@ -228,7 +236,8 @@ def _options(model):
         return None
     data = object.__getattribute__(opts, "__dict__")
     if (
-        data.get("model") is not model
+        type(data) is not dict
+        or data.get("model") is not model
         or data["abstract"] is not False
         or type(data["parents"]) is not dict
         or data["parents"]
@@ -247,6 +256,8 @@ def _options(model):
 def _target(field):
     """Read a scalar foreign key without resolving descriptors or following joins."""
     data = object.__getattribute__(field, "__dict__")
+    if type(data) is not dict:
+        return None
     rel = data.get("remote_field")
     names = data.get("to_fields")
     if type(rel) is not _RELATIONS[type(field)] or (type(names) is not list and type(names) is not tuple):
@@ -254,7 +265,10 @@ def _target(field):
     names = tuple(names)
     if len(names) != 1:
         return None
-    opts = _options(object.__getattribute__(rel, "__dict__").get("model"))
+    attrs = object.__getattribute__(rel, "__dict__")
+    if type(attrs) is not dict:
+        return None
+    opts = _options(attrs.get("model"))
     if opts is None:
         return None
     if names[0] is None:
@@ -265,35 +279,13 @@ def _target(field):
                 return None
             if type(candidate) not in _KINDS and type(candidate) not in _RELATIONS:
                 return None
-            name = object.__getattribute__(candidate, "__dict__").get("name")
+            attrs = object.__getattribute__(candidate, "__dict__")
+            if type(attrs) is not dict:
+                return None
+            name = attrs.get("name")
             if type(name) is str and name == names[0]:
                 return candidate, opts
     return None
-
-
-def _ordinary(field, cls, table, model, column=None) -> bool:
-    if type(field) is not cls:
-        return False
-    data = vars(field)
-    if data.get("model") is not model or data.get("concrete") is not True or not _FIELD_OVERRIDES.isdisjoint(data):
-        return False
-    if column is not None and (
-        data.get("name") is not column[0]
-        or data.get("attname") is not column[1]
-        or data.get("column") is not column[2]
-        or data.get("null") is not column[4]
-    ):
-        return False
-    col = data.get("cached_col", _MISSING)
-    if col is _MISSING:
-        return True
-    return (
-        type(col) is expressions.Col
-        and (attrs := object.__getattribute__(col, "__dict__")).get("target") is field
-        and attrs.get("output_field") is field
-        and attrs.get("alias") is table
-        and _COLUMN_HOOKS.isdisjoint(attrs)
-    )
 
 
 def _same_target(field, target, cls) -> bool:
@@ -421,14 +413,11 @@ class Schema:
         fields = tuple(opts["local_fields"])
         if not self.names:
             fields = _native_fields(fields)
-        if len(fields) != len(self._fields):
-            return False
         for i, key in enumerate(self._ordering):
             if order[i] is not key:
                 return False
-        for i, (field, cls, column, _) in enumerate(self._fields):
-            if field is not fields[i] or not _ordinary(field, cls, self._table, self._model, column):
-                return False
+        if not _FIELD_GUARD.unchanged(fields, self._fields, self._table, self._model):
+            return False
         for field, target, cls in self._targets.values():
             if not _same_target(field, target, cls):
                 return False
@@ -477,7 +466,8 @@ def _schema(model, use_tz: bool) -> Schema | None:
         # __getattribute__. Check the class before using normal access.
         data = object.__getattribute__(field, "__dict__")
         if (
-            type(name := data.get("name")) is not str
+            type(data) is not dict
+            or type(name := data.get("name")) is not str
             or type(attname := data.get("attname")) is not str
             or type(column := data.get("column")) is not str
             or type(nullable := data.get("null")) is not bool

@@ -1,8 +1,9 @@
 //! Check live Django class dictionaries without binding their descriptors.
 
 use pyo3::exceptions::PyKeyError;
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyFrozenSet, PyMappingProxy, PyString};
+use pyo3::types::{PyBool, PyDict, PyFrozenSet, PyMappingProxy, PyString, PyTuple, PyType};
 
 type Entries = Vec<(Py<PyString>, Py<PyAny>)>;
 type Input<'py> = (Py<PyMappingProxy>, Bound<'py, PyFrozenSet>, Entries);
@@ -56,14 +57,170 @@ impl Guard {
     }
 }
 
+/// Python checks the classes before inspecting instance dictionaries. A
+/// field or its cached Col may be mutated or replaced between queries.
+#[pyclass(frozen, name = "_OrmFieldGuard", module = "django_bolt._core")]
+struct FieldGuard {
+    col: Py<PyType>,
+    field_ok: Py<PyAny>,
+    col_ok: Py<PyAny>,
+}
+
+fn matches(
+    data: &Bound<'_, PyDict>,
+    name: &Bound<'_, PyString>,
+    expected: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    Ok(data.get_item(name)?.is_some_and(|value| value.is(expected)))
+}
+
+#[pymethods]
+impl FieldGuard {
+    #[new]
+    fn new(
+        col: Py<PyType>,
+        fields: &Bound<'_, PyFrozenSet>,
+        columns: &Bound<'_, PyFrozenSet>,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            col,
+            field_ok: fields.getattr("isdisjoint")?.unbind(),
+            col_ok: columns.getattr("isdisjoint")?.unbind(),
+        })
+    }
+
+    #[pyo3(signature = (field, cls, table, model, column=None))]
+    fn ordinary(
+        &self,
+        field: &Bound<'_, PyAny>,
+        cls: &Bound<'_, PyAny>,
+        table: &Bound<'_, PyAny>,
+        model: &Bound<'_, PyAny>,
+        column: Option<&Bound<'_, PyTuple>>,
+    ) -> PyResult<bool> {
+        if !field.get_type().is(cls) {
+            return Ok(false);
+        }
+        let py = field.py();
+        let dict = intern!(py, "__dict__");
+        let attrs = field.getattr(dict)?;
+        let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
+            return Ok(false);
+        };
+        if !matches(attrs, intern!(py, "model"), model)?
+            || !matches(attrs, intern!(py, "concrete"), &PyBool::new(py, true))?
+            || !self.field_ok.bind(py).call1((attrs,))?.is_truthy()?
+        {
+            return Ok(false);
+        }
+        if let Some(column) = column {
+            for (name, i) in [
+                (intern!(py, "name"), 0),
+                (intern!(py, "attname"), 1),
+                (intern!(py, "column"), 2),
+                (intern!(py, "null"), 4),
+            ] {
+                let expected = column.get_borrowed_item(i)?;
+                if !matches(attrs, name, &expected)? {
+                    return Ok(false);
+                }
+            }
+        }
+        let Some(col) = attrs.get_item(intern!(py, "cached_col"))? else {
+            return Ok(true);
+        };
+        if !col.is_exact_instance(self.col.bind(py)) {
+            return Ok(false);
+        }
+        let attrs = col.getattr(dict)?;
+        let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
+            return Ok(false);
+        };
+        Ok(matches(attrs, intern!(py, "target"), field)?
+            && matches(attrs, intern!(py, "output_field"), field)?
+            && matches(attrs, intern!(py, "alias"), table)?
+            && self.col_ok.bind(py).call1((attrs,))?.is_truthy()?)
+    }
+
+    fn unchanged(
+        &self,
+        fields: &Bound<'_, PyTuple>,
+        columns: &Bound<'_, PyTuple>,
+        table: &Bound<'_, PyAny>,
+        model: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if fields.len() != columns.len() {
+            return Ok(false);
+        }
+        for (field, row) in fields.iter_borrowed().zip(columns.iter_borrowed()) {
+            let row = row.cast::<PyTuple>()?;
+            let cls = row.get_borrowed_item(1)?;
+            let column = row.get_borrowed_item(2)?.cast::<PyTuple>()?;
+            if !field.is(row.get_borrowed_item(0)?)
+                || !self.ordinary(&field, &cls, table, model, Some(&column))?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<Guard>()
+    m.add_class::<Guard>()?;
+    m.add_class::<FieldGuard>()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use pyo3::types::PyDict;
+
+    #[test]
+    fn checks_the_current_field_and_column_without_calling_equality() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "guard")?;
+            register(&module)?;
+            py.run(
+                cr#"
+class Field:
+    def __eq__(self, other):
+        raise AssertionError("called equality")
+
+class Col:
+    pass
+
+guard = _OrmFieldGuard(Col, frozenset({"get_col"}), frozenset({"as_sql"}))
+table, model = "table", object()
+field = Field()
+field.model, field.concrete = model, True
+field.name, field.attname, field.column, field.null = "id", "id", "id", False
+columns = ((field, Field, (field.name, field.attname, field.column, "auto", False), {}),)
+assert guard.unchanged((field,), columns, table, model)
+assert not guard.unchanged((Field(),), columns, table, model)
+assert not guard.unchanged((), columns, table, model)
+field.column = Field()
+assert not guard.unchanged((field,), columns, table, model)
+field.column = field.name
+col = field.cached_col = Col()
+col.target, col.output_field, col.alias = field, field, table
+assert guard.unchanged((field,), columns, table, model)
+col.output_field = Field()
+assert not guard.ordinary(field, Field, table, model)
+col.output_field = field
+col.as_sql = object()
+assert not guard.unchanged((field,), columns, table, model)
+del col.as_sql
+assert guard.ordinary(field, Field, table, model)
+field.get_col = object()
+assert not guard.ordinary(field, Field, table, model)
+"#,
+                Some(&module.dict()),
+                None,
+            )
+        })
+    }
 
     #[test]
     fn detects_added_removed_and_replaced_hooks_without_binding_them() -> PyResult<()> {
