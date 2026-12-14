@@ -1922,7 +1922,9 @@ async def _fetch_all(queryset: QuerySet, pool: _Pool) -> None:
         _orm_transaction.allow_fallback()
         await SyncToAsync(queryset._fetch_all)()
         return
-    if queryset._prefetch_related_lookups and not queryset._prefetch_done:
+    # Another task can finish its prefetch while this query waits.
+    # Each new set of rows needs its own related objects.
+    if queryset._prefetch_related_lookups:
         await _prefetch(items, queryset._prefetch_related_lookups)
         queryset._prefetch_done = True
     queryset._result_cache = items
@@ -1940,7 +1942,7 @@ async def load(queryset: QuerySet) -> bool:
         return (
             standard_queryset(queryset)
             and type(queryset)._fetch_all is _django_fetch_all
-            and not queryset._prefetch_related_lookups
+            and (not queryset._prefetch_related_lookups or queryset._prefetch_done)
         )
     pool = _pool_for(queryset)
     if pool is None:
@@ -2048,6 +2050,9 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
                 pool._cursors.add(tx_cursor.name)
         else:
             statement = await _compiled(pool, compiler)
+            # Both cursor paths bind the parameters during DECLARE.
+            if statement and not can_bind(statement[1], wrapper.Database):
+                statement = None
             if statement:
                 if transactional:
                     chunk_size = operator.index(chunk_size)
@@ -2244,10 +2249,8 @@ async def _afirst(self: QuerySet) -> Any:
         # An unordered first() may need a new query ordered by primary key.
         if not standard_queryset(self) or type(self).first is not _django_first:
             return await _orm_transaction.fallback(_django_afirst, self)
-        if self.ordered:
+        if self.ordered or (django.VERSION >= (6, 1) and not self.query.default_ordering):
             return self._result_cache[0] if self._result_cache else None
-        if not self.query.default_ordering:
-            return await _orm_transaction.fallback(_django_afirst, self)
     pool = _pool_for(self) if type(self).first is _django_first else None
     if pool is None:
         return await _orm_transaction.fallback(_django_afirst, self)
@@ -2350,9 +2353,13 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
         type(self).in_bulk is not _django_in_bulk
         or type(self).__iter__ is not _django_iter
         or type(self).filter is not _django_filter
-        or self.query.is_sliced
         or (id_list is not None and type(id_list) not in (list, tuple, set, frozenset, range, dict))
     ):
+        return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
+    if self.query.is_sliced or (id_list is not None and not id_list):
+        # Django handles both cases without SQL. It changed the order of validation in 6.1.
+        if type(field_name) is str and standard_queryset(self):
+            return _django_in_bulk(self, id_list, field_name=field_name)
         return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
     pool = _pool_for(self)
     if pool is None or not _bulk_key_loaded(self, field_name):
@@ -2365,8 +2372,6 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
         not in (ValuesIterable, ValuesListIterable, NamedValuesListIterable, FlatValuesListIterable)
     ):
         return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
-    if id_list is not None and not id_list:
-        return {}
 
     def index(rows: list) -> dict:
         return {getattr(obj, field_name): obj for obj in rows}

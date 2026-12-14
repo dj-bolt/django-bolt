@@ -47,6 +47,51 @@ class WithForeignKey(models.Model):
         app_label = "orm_eligibility"
 
 
+class Attachment(models.Model):
+    document = models.FileField()
+    picture = models.ImageField()
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+class OrderedItem(models.Model):
+    tag = models.ForeignKey(Tag, on_delete=models.CASCADE)
+    label = models.CharField(max_length=50)
+
+    class Meta:
+        app_label = "orm_eligibility"
+        order_with_respect_to = "tag"
+
+
+def test_read_file_columns_without_moving_file_saves_onto_the_loop():
+    query = Attachment.objects.filter(document="report.pdf").query
+    assert can_compile_query(query)
+    update = query.chain(UpdateQuery)
+    update.add_update_values({"document": "renamed.pdf"})
+    assert can_compile_query(update)
+    insert = InsertQuery(Attachment)
+    insert.insert_values([Attachment._meta.get_field("document")], [Attachment(document="report.pdf")])
+    assert not can_compile_query(insert)
+
+
+def test_order_with_respect_to_uses_the_builtin_integer_column():
+    assert can_compile_query(OrderedItem.objects.filter(tag_id=1).query)
+    insert = InsertQuery(OrderedItem)
+    item = OrderedItem(tag_id=1, label="record", _order=3)
+    insert.insert_values([OrderedItem._meta.get_field("_order")], [item])
+    assert can_compile_query(insert)
+
+
+def test_extra_where_requires_ordinary_sql_and_parameters():
+    query = Tag.objects.extra(where=["id > %s"], params=[1]).query
+    assert can_compile_query(query)
+    assert not can_compile_query(Tag.objects.extra(where=["id > %s"], params=[CustomExpression()]).query)
+    assert not can_compile_query(Tag.objects.extra(where=[CustomExpression()]).query)
+    # ExtraWhere interpolates fragments with str(). A query can compile more SQL there.
+    assert not can_compile_query(Tag.objects.extra(where=[Tag.objects.all().query]).query)
+
+
 def test_select_join_projection_and_summary():
     posts = BlogPost.objects.select_related("author").filter(author__name="Ada", pk__in=[1, 2])
     assert can_compile(SQLCompiler(posts.query, connection, "default"))

@@ -21,13 +21,14 @@ from django.db.models import aggregates, expressions, fields, functions, lookups
 from django.db.models.base import ModelBase
 from django.db.models.constants import OnConflict
 from django.db.models.fields import related_lookups, tuple_lookups
+from django.db.models.fields.proxy import OrderWrt
 from django.db.models.fields.reverse_related import ForeignObjectRel, ManyToOneRel, OneToOneRel
 from django.db.models.options import Options
 from django.db.models.query_utils import RegisterLookupMixin
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import ExplainInfo, Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
-from django.db.models.sql.where import NothingNode, WhereNode
+from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
 
 _COMPILERS = {
     Query: pg.SQLCompiler,
@@ -45,7 +46,8 @@ _FIELDS = {
     for cls in vars(fields).values()
     if type(cls) is type and issubclass(cls, models.Field) and cls.__module__ == fields.__name__
 }
-_FIELDS.update((models.AutoField, models.JSONField, models.CompositePrimaryKey, *_RELATIONS))
+_FILE_FIELDS = (models.FileField, models.ImageField)
+_FIELDS.update((models.AutoField, models.JSONField, models.CompositePrimaryKey, OrderWrt, *_FILE_FIELDS, *_RELATIONS))
 _NODES = {
     cls
     for module in (expressions, aggregates, functions, lookups, related_lookups, tuple_lookups)
@@ -54,7 +56,7 @@ _NODES = {
     and issubclass(cls, (expressions.BaseExpression, models.F))
     and cls.__module__.startswith("django.db.models.")
 }
-_NODES.update((models.Q, WhereNode, NothingNode, BaseTable, Join, models.FilteredRelation))
+_NODES.update((models.Q, WhereNode, NothingNode, ExtraWhere, BaseTable, Join, models.FilteredRelation))
 _NODES.difference_update(_COMPILERS)
 
 
@@ -306,7 +308,9 @@ def _insert(query, pending) -> bool:
     if type(query.objs) not in (list, tuple) or type(query.fields) not in (list, tuple):
         return False
     for field in query.fields:
-        if not _field(field) or type(field).pre_save is not _PRE_SAVE[type(field)]:
+        # A file column is an ordinary path in SQL. FileField.pre_save()
+        # can call storage.save() while compiling an INSERT.
+        if type(field) in _FILE_FIELDS or not _field(field) or type(field).pre_save is not _PRE_SAVE[type(field)]:
             return False
     for obj in query.objs:
         if type(obj) is not model:
@@ -389,6 +393,10 @@ def safe_value(value: Any, *, database=None) -> bool:
         elif cls in _NODES:
             if not _standard_sql(cls, seen):
                 return False
+            if cls is ExtraWhere:
+                sqls = vars(value).get("sqls")
+                if type(sqls) not in (list, tuple) or any(type(sql) is not str for sql in sqls):
+                    return False
             # Django resolves F references in ORDER BY at compile time.
             # A path can contain an application transform.
             if cls in _REFERENCES and type(value.name) is str and "__" in value.name:

@@ -308,11 +308,24 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
             or QuerySet.__iter__ is not _iter
             or QuerySet.__len__ is not _len
             or QuerySet.__bool__ is not _bool
-            or not _eligible(args[0])
-            or not await async_orm.load(args[0])
+            or not standard_queryset(args[0])
         ):
             return MISS
-        return func(args[0]._result_cache)
+        qs = args[0]
+        cached = qs._result_cache
+        if cached is not None:
+            # Django uses these rows directly. A method such as get() can still clone the query.
+            if (
+                type(cached) is not list
+                or not _postgres(qs._db)
+                or type(qs._prefetch_related_lookups) is not tuple
+                or (qs._prefetch_related_lookups and qs._prefetch_done is not True)
+            ):
+                return MISS
+            return func(cached)
+        if not _eligible(qs) or not await async_orm.load(qs):
+            return MISS
+        return func(qs._result_cache)
 
     if type(func) is MethodType and type(func.__func__) is FunctionType:
         adapter = _adapters.get(func.__func__)

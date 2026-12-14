@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from django.db.models import Manager, QuerySet
 
-# The class body adds these names even if it defines no methods. A manager
-# created with from_queryset() also names its QuerySet class explicitly.
-_METADATA = {"__module__", "__doc__", "__annotations__", "__firstlineno__", "__static_attributes__"}
+# Python adds class metadata even when a subclass defines no methods.
+# Copying a manager can cache __slotnames__ before or after Bolt loads.
+_METADATA = {"__module__", "__doc__", "__annotations__", "__firstlineno__", "__static_attributes__", "__slotnames__"}
 _QUERYSET_API = frozenset(dir(QuerySet)) - _METADATA
 _MANAGER_API = frozenset(dir(Manager)) - _METADATA - {"creation_counter", "auto_created", "use_in_migrations"}
 

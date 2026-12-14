@@ -97,6 +97,9 @@ if __name__ == "__main__":
     monitor.register_callback(tool, monitor.events.PY_START, observe)
     for code in traces:
         monitor.set_local_events(tool, code, monitor.events.PY_START)
+    # Django can copy managers before Bolt loads, which caches slot
+    # metadata on the base class as well as later manager subclasses.
+    models.Manager().db_manager()
     django.setup()
 
     from django_bolt import async_orm
@@ -205,9 +208,10 @@ if __name__ == "__main__":
         handoffs.clear()
         assert await sync_to_async(qs.count)() == 1
         assert await sync_to_async(qs.get)(pk=product.pk) == product
+        assert await sync_to_async(Product.objects.get)(pk=product.pk) == product
         assert await sync_to_async(list)(qs.all()) == [product]
-        assert len(handoffs) == (0 if reads else 3), handoffs
-        assert [verb for _, _, verb in calls[start:]] == (["SELECT"] * 3 if reads else [])
+        assert len(handoffs) == (0 if reads else 4), handoffs
+        assert [verb for _, _, verb in calls[start:]] == (["SELECT"] * 4 if reads else [])
         start = len(calls)
         assert (await qs.aget(pk=product.pk)).quantity == 1
         assert [verb for _, _, verb in calls[start:]] == (["SELECT"] if reads else [])
