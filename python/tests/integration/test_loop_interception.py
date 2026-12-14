@@ -20,7 +20,7 @@ from django.db.backends.postgresql.compiler import (
 from django.db.backends.signals import connection_created
 from django.db.models.sql.constants import CURSOR
 from django.test import override_settings
-from django.test.utils import CaptureQueriesContext
+from django.test.utils import CaptureQueriesContext, isolate_apps
 from django.utils.asyncio import async_unsafe
 
 from django_bolt import BoltAPI, async_orm
@@ -468,7 +468,9 @@ def test_compilation_respects_connection_local_backend_features(on_loop, stateme
         assert response.status_code == 200, response.text
 
 
-class EncodedPayload(models.Model):
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+@isolate_apps()
+def test_deferred_parameter_encoding_stays_on_the_sync_thread(on_loop):
     class Encoder(json.JSONEncoder):
         @async_unsafe
         def default(self, value):
@@ -476,14 +478,12 @@ class EncodedPayload(models.Model):
                 return value.decode()
             return super().default(value)
 
-    payload = models.JSONField(encoder=Encoder)
+    class EncodedPayload(models.Model):
+        payload = models.JSONField(encoder=Encoder)
 
-    class Meta:
-        app_label = "django_bolt"
+        class Meta:
+            app_label = "loop_interception"
 
-
-@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
-def test_deferred_parameter_encoding_stays_on_the_sync_thread(on_loop):
     api = BoltAPI()
     items = EncodedPayload.objects.using(pg.ALIAS)
     with connections[pg.ALIAS].schema_editor() as editor:
