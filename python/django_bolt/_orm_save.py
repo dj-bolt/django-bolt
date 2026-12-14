@@ -152,6 +152,7 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None) -> bool:
 async def _insert(obj: Model, fields: list, pool: Any) -> bool:
     """Insert once. False means the pool never sent a statement."""
     wrapper = connections[pool.alias]
+    compiler = None
     try:
         statement = _orm_native_writes.compile_insert(type(obj), fields, [obj], wrapper, {})
         if statement is None:
@@ -166,8 +167,8 @@ async def _insert(obj: Model, fields: list, pool: Any) -> bool:
     if rows is None:
         return False
     if rows:
-        # Only a built-in AutoField can be returned on this path.
-        obj.pk = rows[0][0]
+        converted = _orm_native_writes.returning_rows(type(obj), wrapper, rows, compiler)
+        obj.pk = next(iter(converted))[0]
     return True
 
 

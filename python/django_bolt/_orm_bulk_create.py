@@ -24,6 +24,7 @@ class _Group(NamedTuple):
     statements: list
     conflict: OnConflict | None
     last_single: bool
+    wrapper: Any
 
     @property
     def returning(self):
@@ -72,7 +73,9 @@ def _compile(
                     return None
                 statement = batch[0]
             statements.append(statement)
-        groups.append(_Group(group, has_pk, compiler, statements, options.get("on_conflict"), len(objects) == 1))
+        groups.append(
+            _Group(group, has_pk, compiler, statements, options.get("on_conflict"), len(objects) == 1, wrapper)
+        )
     return groups
 
 
@@ -83,15 +86,7 @@ def _apply(group: _Group, rows: list, alias: str) -> None:
         # generated keys on an ordinary INSERT.
         if not group.explicit and group.conflict is None:
             assert len(rows) == len(group.items)
-        if compiler is None:
-            model = type(group.items[0])
-            if not _orm_native_writes.plain_returning(model, connections[alias]):
-                compiler = InsertQuery(model).get_compiler(using=alias)
-        if compiler is not None:
-            opts = compiler.query.model._meta
-            converters = compiler.get_converters([opts.pk.get_col(opts.db_table)])
-            if converters:
-                rows = compiler.apply_converters(rows, converters)
+        rows = _orm_native_writes.returning_rows(type(group.items[0]), group.wrapper, rows, compiler)
         assign_key = not group.explicit or django.VERSION >= (6, 1)
         for obj, (key,) in zip(group.items, rows, strict=False):
             if assign_key:

@@ -10,7 +10,7 @@ from threading import get_ident
 from uuid import UUID
 
 import pytest
-from django.core.exceptions import FieldDoesNotExist
+from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import IntegrityError, connections, models
 from django.db.backends.postgresql.compiler import SQLDeleteCompiler, SQLInsertCompiler, SQLUpdateCompiler
 from django.db.backends.utils import CursorWrapper
@@ -256,6 +256,12 @@ def test_write_validation_precedes_value_preparation(record):
         with observe() as (_, statements), pytest.raises(FieldDoesNotExist):
             await rows.aupdate(count="not-an-integer", missing=1)
         assert statements == []
+        with observe() as (_, statements), pytest.raises(FieldError):
+            await rows.aupdate(count="not-an-integer", price=F("missing") + 1)
+        assert statements == []
+        with observe() as (_, statements), pytest.raises(FieldError):
+            await rows.abulk_update([record(pk=1, count="bad"), record(pk=2, count=F("missing"))], ["count"])
+        assert statements == []
         return {"ok": True}
 
     run(api)
@@ -330,7 +336,8 @@ def test_django_compiler_and_field_hooks_still_run_once(record, monkeypatch):
     run(api)
 
 
-def test_converter_installed_while_awaiting_bulk_insert(record, monkeypatch):
+@pytest.mark.parametrize("bulk", [False, True])
+def test_converter_installed_while_awaiting_insert(record, monkeypatch, bulk):
     api = BoltAPI()
     inserted = []
     converted = []
@@ -354,7 +361,10 @@ def test_converter_installed_while_awaiting_bulk_insert(record, monkeypatch):
             previous = sys.getprofile()
             sys.setprofile(watch)
             try:
-                objs = await rows.abulk_create([record(label=s) for s in "ab"])
+                if bulk:
+                    objs = await rows.abulk_create([record(label=s) for s in "ab"])
+                else:
+                    objs = [await rows.acreate(label="a")]
             finally:
                 sys.setprofile(previous)
         assert len(inserted) == 1
