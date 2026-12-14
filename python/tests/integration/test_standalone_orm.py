@@ -49,7 +49,10 @@ def run_django(database, **flags):
 
 @pytest.mark.postgres
 @pytest.mark.parametrize("mode", ["reads", "writes", "disabled"])
-def test_register_orm_app_on_postgresql(postgres_database, mode):
+def test_register_orm_app_on_postgresql(postgres_database, mode, monkeypatch):
+    if mode == "reads":
+        monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "4")
+        monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", "8")
     params = postgres_database.copy()
     database = {
         "ENGINE": "django.db.backends.postgresql",
@@ -301,6 +304,28 @@ if __name__ == "__main__":
         assert await Product.objects.stocked().acount() == 1
         return loop
 
+    async def cancel_one_read():
+        async def read(n):
+            [(pid, value, _)] = await async_orm.fetch(
+                "default", "SELECT pg_backend_pid(), %s::int, pg_advisory_xact_lock(42)", (n,)
+            )
+            return pid, value
+
+        for n in range(4):
+            pid, _ = await read(n)
+        # Keep the pipeline busy until one waiter cancels. The other
+        # replies must still reach their original tasks on this loop.
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks, async_orm.transaction() as tx:
+            await tx.fetch("SELECT pg_advisory_xact_lock(42)")
+            burst = [tasks.create_task(read(n)) for n in range(8)]
+            probe = "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))"
+            while await tx.fetch(probe, (pid,)) != [(True,)]:
+                await asyncio.sleep(0)
+            burst[3].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await burst[3]
+        assert [task.result() for task in burst if not task.cancelled()] == [(pid, n) for n in range(8) if n != 3]
+
     def run_loop():
         return asyncio.run(concurrent_read(), debug=True)
 
@@ -339,4 +364,8 @@ if __name__ == "__main__":
         monitor.set_local_events(tool, code, 0)
     monitor.register_callback(tool, monitor.events.PY_START, None)
     monitor.free_tool_id(tool)
+    if reads and not writes:
+        with pytest.MonkeyPatch.context() as timing:
+            timing.setattr(async_orm, "_SLOW_MARGIN", 1.0)
+            asyncio.run(cancel_one_read(), debug=True)
     connection.close()
