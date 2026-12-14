@@ -1,0 +1,65 @@
+# Maintain the PostgreSQL query builder
+
+Django owns the public `QuerySet`, database routing, field behavior, transactions and exception types.
+Bolt can replace query construction, compilation and row processing for a subset of reads.
+Each stage can defer to Django. The [user guide](src/topics/async-orm.md#build-a-query-on-the-event-loop) lists the supported operations.
+
+## Follow a query
+
+| Stage | Entry point | Responsibility |
+| --- | --- | --- |
+| Start a QuerySet | `python/django_bolt/_orm_native.py` | Install hooks only for enabled loop reads. Keep public methods and Django's lazy evaluation. |
+| Describe a model | `_orm_schema.py`, `_orm_hooks.py`, `src/orm/guard.rs` | Share field metadata and an empty plan. Check live hooks and lookup registrations. |
+| Build a plan | `src/orm/plan.rs`, `predicate.rs`, `value.rs` | Resolve columns, copy mutable inputs, preserve null semantics and record the original operations. |
+| Compile a terminal operation | `src/orm/query.rs`, `sql.rs`, `_orm_postgres.py` | Check the actual backend. Return SQL, separate bound values and a description of the result. |
+| Execute the statement | `async_orm.py`, `_orm_transaction.py` | Use the existing pool or the transaction's connection. Preserve logging, cancellation and cursor ownership. |
+| Build results | `_orm_rows.py`, `src/orm/rows.rs` | Use decoded values. Preserve Django's model state, row class, result cache and prefetch behavior. |
+
+A QuerySet branch shares immutable steps with its parent. Its filter values belong to the branch.
+The process can retain up to 128 model schemas. Eviction leaves existing plans valid.
+A plan can have up to 64 operations. Django handles a longer chain.
+
+The Django compiler can reuse a separate cache of SELECT templates.
+PostgreSQL can also prepare a statement on a physical connection.
+The native compiler needs neither cache. None of these caches store query results.
+
+## Extend the supported subset
+
+1. Start with an ordinary QuerySet on the supported Django releases.
+   Compare the SQL, parameter types, results and exceptions on PostgreSQL.
+2. Check the corresponding methods in Django's `db/models/query.py`, `db/models/sql/query.py`, `lookups.py` and `db/models/sql/compiler.py`.
+   Check the PostgreSQL backend for casts, operators and connection features.
+3. Represent the operation in the plan. Keep identifier resolution separate from parameter binding.
+   Check overrides before deferring a call that Django would make immediately.
+4. Test the same query after an unsupported operation and after access to `queryset.query`.
+   Django must be able to extend the query and use the original filter values.
+   Keep a partial schema away from operations that return all columns.
+5. Verify execution through the existing pool. Cover an empty result, cancellation, transactions and both cursor binding modes.
+   Never retry a statement once the driver may have sent it.
+6. Check model hooks and converters. If a receiver connects during a read, process the fetched rows only once.
+   Keep a transaction on its own connection.
+
+## Check a new Django release
+
+Unknown Django series use Django's compiler. Compare the upstream implementation before adding a series to `Features::for_django`.
+Keep version differences in that feature map where possible. For example, Django 6.1 changed how negated membership handles a nullable column.
+
+Run the upstream tests with the matching Django installation and a disposable PostgreSQL server.
+The harness checks the source archive against `uv.lock` or the pinned release hashes in `scripts/django_orm_parity.py`.
+Review each expected query count when Django changes a test.
+
+```bash
+python scripts/django_orm_parity.py --native
+python scripts/django_orm_parity.py --native --standalone --compiler --server-binding
+python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --extended
+python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --extra
+```
+
+The native suite checks successful compilation, execution and row processing.
+The broader suites compare Django's test outcomes and count operations on the loop.
+A query can run on the loop even when Django compiles it.
+Run the local differential tests on each supported Django series and on free-threaded Python.
+
+For performance measurements, build release wheels with the same compiler settings.
+Compare fresh QuerySets, end-to-end reads and changing query shapes. Trace a separate run to verify which stages execute.
+See the [benchmark commands](src/topics/async-orm.md#postgresql-parameters-and-prepared-statements).

@@ -9,6 +9,12 @@ operations per second across that many tasks on the same worker.
 Add --prefetch to run the relation workloads in isolation.
 Add --scalars to measure count, existence and membership queries.
 Use --combined to exercise construction, hydration, joins and aggregates.
+Use --construction --iterations 2000 for fresh QuerySets without a database.
+Use --builder for checked reads from Group.objects with changing parameters.
+Each mixed_4 operation includes a lookup, count, page and annotation.
+Use --trace-builder for a separate pass that counts Django query construction,
+compiler calls, successful native SELECTs and batches of native rows.
+Add --no-native to keep loop execution and disable the native builder.
 Use --writes to compare single-statement updates and bulk inserts.
 Use --mutations to compare asave(), acreate() and eight-row abulk_update().
 Use --lifecycle to measure get-or-create, updates, deletes, split batches
@@ -29,6 +35,8 @@ Use --standalone to exercise app registration with asyncio.run(), without a
 Bolt server. Use --standalone --django to disable loop queries on that loop.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import json
@@ -45,8 +53,9 @@ from django.conf import settings
 from django.db import connection, connections
 from django.db.backends.signals import connection_created
 from django.db.backends.utils import CursorWrapper
-from django.db.models import F
+from django.db.models import Avg, Count, F, Q, Sum
 from django.db.models.sql.compiler import SQLCompiler, SQLUpdateCompiler
+from django.db.models.sql.query import Query
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 urlpatterns = []
@@ -96,7 +105,7 @@ def scalar_checks(qs, obj):
 
 def combined_checks(qs, collect):
     from django.contrib.auth.models import Permission  # noqa: PLC0415
-    from django.db.models import Count, Max, Min  # noqa: PLC0415
+    from django.db.models import Max, Min  # noqa: PLC0415
 
     permissions = Permission.objects.order_by("id")
     return {
@@ -185,7 +194,98 @@ def interception_checks(qs):
     }
 
 
-async def trace_dispatch(checks):
+def builder_checks(Group, collect, construction):
+    """Start each query at the manager. Use the same builders for timed reads."""
+
+    def filtered(i):
+        return Group.objects.filter(pk__gte=i + 1)
+
+    def models(i):
+        return filtered(i).order_by("pk")[:32]
+
+    def values(i):
+        return (
+            Group.objects.filter(Q(pk__gte=i + 1, pk__lt=i + 10) | Q(name=f"group {i + 9}"))
+            .exclude(pk=i + 5)
+            .order_by("pk")
+            .values("name", "id")[1:9]
+        )
+
+    def tuples(i):
+        keys = list(range(i + 1, i + 9))
+        return Group.objects.filter(pk__in=keys).order_by("-pk").values_list("id", "name")
+
+    def flat(i):
+        return filtered(i).order_by("pk").values_list("name", flat=True)[:32]
+
+    def annotation(i):
+        return filtered(i).annotate(next_id=F("pk") + 1).order_by("pk").values_list("next_id", flat=True)[:8]
+
+    def joined(i):
+        return Group.objects.filter(pk=i % 4 + 1, permissions__codename=f"view_{i % 3}")
+
+    if construction:
+        return {
+            "filter": filtered,
+            "models_32": models,
+            "values_8": values,
+            "tuples_8": tuples,
+            "flat_32": flat,
+            "annotation": annotation,
+            "joined": joined,
+        }
+
+    names = [f"group {i}" for i in range(ROWS)]
+    pairs = list(enumerate(names, 1))
+    dictionaries = [{"name": name, "id": pk} for pk, name in pairs]
+
+    async def one(result):
+        row = await result
+        return row.pk, row.name
+
+    async def page(i):
+        return [(row.pk, row.name) async for row in models(i)]
+
+    def checked(run, expected):
+        async def check(i):
+            actual = await run(i)
+            wanted = expected(i)
+            if actual != wanted:
+                raise RuntimeError(f"Input {i} gave {actual!r}, expected {wanted!r}.")
+
+        return check
+
+    checks = {
+        "aget": checked(lambda i: one(Group.objects.aget(pk=i + 1)), pairs.__getitem__),
+        "acount": checked(lambda i: filtered(i).acount(), lambda i: ROWS - i),
+        "aaggregate": checked(
+            lambda i: Group.objects.filter(pk__range=(i + 1, i + 8)).aaggregate(
+                n=Count("pk"), total=Sum("pk"), mean=Avg("pk")
+            ),
+            lambda i: {"n": 8, "total": 8 * i + 36, "mean": i + 4.5},
+        ),
+        "aexists": checked(lambda i: Group.objects.filter(pk=i + 1 + ROWS * (i % 2)).aexists(), lambda i: i % 2 == 0),
+        "afirst": checked(lambda i: one(filtered(i).afirst()), pairs.__getitem__),
+        "alast": checked(lambda i: one(Group.objects.filter(pk__lte=i + 1).alast()), pairs.__getitem__),
+        "models_32": checked(page, lambda i: pairs[i : i + 32]),
+        "values_8": checked(
+            lambda i: collect(values(i)), lambda i: dictionaries[i + 1 : i + 4] + dictionaries[i + 5 : i + 10]
+        ),
+        "tuples_8": checked(lambda i: collect(tuples(i)), lambda i: pairs[i : i + 8][::-1]),
+        "flat_32": checked(lambda i: collect(flat(i)), lambda i: names[i : i + 32]),
+        "annotation": checked(lambda i: collect(annotation(i)), lambda i: list(range(i + 2, i + 10))),
+        "joined": checked(lambda i: one(joined(i).aget()), lambda i: pairs[i % 4]),
+    }
+
+    async def mixed(i):
+        for name in ("aget", "acount", "values_8", "annotation"):
+            await checks[name](i)
+
+    checks["mixed_4"] = mixed
+    return checks
+
+
+async def trace_dispatch(checks, *, builder=False):
     """Count asgiref dispatches, SQL generation, expression nodes and cursor calls.
 
     Template hits can skip as_sql(). The compile() count includes each
@@ -210,6 +310,27 @@ async def trace_dispatch(checks):
 
     for run in checks.values():
         await run(0)
+    native = None
+    if builder:
+        dispatch.update(
+            {
+                Query.__init__.__code__: "query",
+                Query.clone.__code__: "clone",
+                Query.build_lookup.__code__: "lookup",
+                Query.get_compiler.__code__: "compiler",
+                SQLCompiler.results_iter.__code__: "results_iter",
+            }
+        )
+        # Inspect loaded modules after warmup to support wheels without the native builder.
+        native = getattr(sys.modules.get("django_bolt._orm_native"), "compile_select", None)
+        rows = getattr(sys.modules.get("django_bolt._orm_rows"), "native_rows", None)
+        if rows is not None:
+            dispatch[rows.__code__] = "native_rows"
+
+    def compiled(_code, _offset, result):
+        if isinstance(result, tuple):
+            counts["native_sql"] += 1
+
     results = {}
     monitoring = sys.monitoring
     tool = monitoring.PROFILER_ID
@@ -219,14 +340,22 @@ async def trace_dispatch(checks):
         monitoring.register_callback(tool, event, record)
         for code in (*dispatch, *locations):
             monitoring.set_local_events(tool, code, event)
+        if native is not None:
+            monitoring.register_callback(tool, monitoring.events.PY_RETURN, compiled)
+            monitoring.set_local_events(tool, native.__code__, monitoring.events.PY_RETURN)
         for name, run in checks.items():
-            counts = {"to_thread": 0, "to_loop": 0}
+            counts = dict.fromkeys(dispatch.values(), 0)
+            if builder:
+                counts.update(native_sql=0, native_rows=0)
             counts.update({f"{kind}_{where}": 0 for kind in locations.values() for where in ("loop", "thread")})
             await run(1)
             results[name] = counts
     finally:
         for code in (*dispatch, *locations):
             monitoring.set_local_events(tool, code, 0)
+        if native is not None:
+            monitoring.set_local_events(tool, native.__code__, 0)
+            monitoring.register_callback(tool, monitoring.events.PY_RETURN, None)
         monitoring.register_callback(tool, event, None)
         monitoring.free_tool_id(tool)
     return results
@@ -562,8 +691,9 @@ def measure(args):
     seed_count = concurrency * 9 if args.mutations else ROWS
     if args.extended:
         seed_count = STREAM_ROWS
-    Group.objects.bulk_create([Group(name=f"group {n}") for n in range(seed_count)])
-    if args.prefetch or args.scalars or args.combined:
+    if not args.construction:
+        Group.objects.bulk_create([Group(name=f"group {n}") for n in range(seed_count)])
+    if args.prefetch or args.scalars or args.combined or args.builder or args.trace_builder:
         seed_relations()
     if args.lifecycle:
         lifecycle = lifecycle_checks(iterations, concurrency, not args.django)
@@ -573,13 +703,17 @@ def measure(args):
     async def bench() -> dict:
         if async_orm.enabled != settings.BOLT_ASYNC_ORM_ON_LOOP:
             raise RuntimeError("This worker does not support the requested async ORM mode.")
-        qs = Group.objects.order_by("id")
-        obj = await qs.aget(pk=1)
-        cached = qs[:10]
 
         async def collect(queryset):
             return [row async for row in queryset]
 
+        if args.construction or args.builder or args.trace_builder:
+            return await sample(builder_checks(Group, collect, args.construction))
+
+        verify = None
+        qs = Group.objects.order_by("id")
+        obj = await qs.aget(pk=1)
+        cached = qs[:10]
         await collect(cached)
         checks = {
             "cached_first": lambda _: cached.afirst(),
@@ -628,29 +762,42 @@ def measure(args):
             # Raw loop driver calls have no Django ORM equivalent.
             del checks["scalar"], checks["mixed_512"]
 
-        async def worker(run, offset):
-            for i in range(offset, iterations, concurrency):
+        return await sample(checks, verify)
+
+    async def sample(checks, verify=None):
+        async def worker(run, inputs):
+            for i in inputs:
                 await run(i)
 
         samples = {name: [] for name in checks}
         try:
-            if args.trace_dispatch:
-                return await trace_dispatch(checks)
+            if args.trace_dispatch or args.trace_builder:
+                return await trace_dispatch(checks, builder=args.trace_builder)
             for batch in range(6):
+                inputs = range(iterations)
+                if args.construction or args.builder:
+                    # Vary binds across batches. Leave room for the largest page.
+                    inputs = [(batch * iterations + i) % (ROWS - 31) for i in inputs]
+                if concurrency > 1:
+                    tasks = [inputs[offset::concurrency] for offset in range(concurrency)]
                 for name, run in checks.items():
                     start = time.perf_counter_ns()
-                    if concurrency == 1:
-                        await worker(run, 0)
+                    if args.construction:
+                        for i in inputs:
+                            run(i)
+                    elif concurrency == 1:
+                        await worker(run, inputs)
                     else:
-                        await asyncio.gather(*(worker(run, offset) for offset in range(concurrency)))
+                        await asyncio.gather(*(worker(run, chunk) for chunk in tasks))
                     elapsed = time.perf_counter_ns() - start
                     if batch:  # Discard the first batch of every operation.
                         rate = iterations * 1e9 / elapsed
                         samples[name].append(elapsed / iterations / 1000 if concurrency == 1 else rate)
-                if args.mutations or args.lifecycle or args.extended:
+                if verify is not None:
                     await verify()
         finally:
-            await sync_to_async(connections.close_all)()
+            if not args.construction:
+                await sync_to_async(connections.close_all)()
         return {name: round(statistics.median(times), 1) for name, times in samples.items()}
 
     if args.standalone:
@@ -671,11 +818,15 @@ def measure(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--django", action="store_true", help="Disable Bolt's on-loop ORM for comparison")
+    parser.add_argument("--no-native", action="store_true", help="Disable the native SELECT builder")
     parser.add_argument("--standalone", action="store_true", help="Use django_bolt.orm on a standard asyncio loop")
     workloads = parser.add_mutually_exclusive_group()
     workloads.add_argument("--prefetch", action="store_true", help="Measure relation prefetches")
     workloads.add_argument("--scalars", action="store_true", help="Measure count, existence and membership queries")
     workloads.add_argument("--combined", action="store_true", help="Measure joined reads, row building and aggregates")
+    workloads.add_argument("--construction", action="store_true", help="Build fresh QuerySets without database access")
+    workloads.add_argument("--builder", action="store_true", help="Build and execute fresh SELECTs with changing binds")
+    workloads.add_argument("--trace-builder", action="store_true", help="Trace one warm call per builder workload")
     workloads.add_argument("--writes", action="store_true", help="Measure updates and eight-row inserts")
     workloads.add_argument("--mutations", action="store_true", help="Measure model saves, creates and bulk updates")
     workloads.add_argument(
@@ -697,6 +848,8 @@ def main():
     )
     parser.add_argument("--stream-chunk", type=int, default=STREAM_CHUNK, help="Chunk size for --extended")
     args = parser.parse_args()
+    if args.construction and (args.concurrency != 1 or args.db_delay_ms):
+        parser.error("--construction runs on one task without database I/O")
     if args.full_compiler and (args.django or not (args.churn or args.interception or args.trace_dispatch)):
         parser.error("--full-compiler requires --churn, --interception or --trace-dispatch with the Bolt ORM enabled")
     if not 1 <= args.concurrency <= args.iterations:
@@ -707,6 +860,9 @@ def main():
         parser.error(f"--stream-chunk must be between 1 and {STREAM_ROWS}")
     if not math.isfinite(args.db_delay_ms) or args.db_delay_ms < 0:
         parser.error("Use a non-negative, finite --db-delay-ms")
+    if args.construction:
+        run(args, {})
+        return
     dsn = os.environ["DJANGO_BOLT_TEST_POSTGRES_DSN"]
     params = conninfo_to_dict(dsn)
     if not args.db_delay_ms:
@@ -733,6 +889,7 @@ def run(args, params):
         INSTALLED_APPS=apps,
         ROOT_URLCONF=__name__,
         BOLT_ASYNC_ORM_ON_LOOP=not args.django,
+        BOLT_ASYNC_ORM_NATIVE=not (args.no_native or args.django or args.full_compiler),
         BOLT_ASYNC_ORM_WRITES_ON_LOOP=(
             args.writes or args.mutations or args.lifecycle or args.extended or args.interception or args.trace_dispatch
         )
@@ -755,6 +912,9 @@ def run(args, params):
         },
     )
     django.setup()
+    if args.construction:
+        measure(args)
+        return
     original_name = connection.settings_dict["NAME"]
     connection.creation.create_test_db(verbosity=0)
     # A revision under test may fall back to several ORM pool threads.

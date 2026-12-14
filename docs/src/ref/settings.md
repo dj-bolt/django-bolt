@@ -337,6 +337,15 @@ Bolt can run these reads directly on the loop.
 It has no effect on Windows.
 See [Async ORM](../topics/async-orm.md#run-async-reads-on-the-event-loop).
 
+### BOLT_ASYNC_ORM_NATIVE
+
+This boolean defaults to `True`. It applies only when you enable loop reads on PostgreSQL.
+Bolt can build and compile supported single-table queries in Rust on Django 5.2, 6.0 and 6.1.
+Set it to `False` to use Django's query builder and compiler while keeping loop execution.
+A value of another type raises `ImproperlyConfigured` at startup.
+
+See [Build a query on the event loop](../topics/async-orm.md#build-a-query-on-the-event-loop).
+
 ### BOLT_ASYNC_ORM_WRITES_ON_LOOP
 
 Default: `False`. Type: `bool`.

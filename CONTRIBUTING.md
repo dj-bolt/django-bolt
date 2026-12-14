@@ -105,6 +105,8 @@ See [`CLAUDE.md`](CLAUDE.md) for a deeper architecture overview, request flow, a
 Anything on the per-request path (`api.py:_dispatch`, `serialization.py`, `_kwargs/`, `dependencies.py`, `src/handler.rs`, `src/response_builder.rs`) follows one rule: **do it once at registration, reuse forever at runtime.** Avoid per-request allocations, `meta.get()` with defaults, `hasattr()` checks, and string dispatch in loops. If you touch these files, run `
 ## Testing
 
+For the PostgreSQL query builder, see [ORM architecture and Django parity tests](docs/ORM.md).
+
 ```bash
 just test-py                                         # everything
 uv run pytest python/tests/test_syntax.py -s -vv     # one file
