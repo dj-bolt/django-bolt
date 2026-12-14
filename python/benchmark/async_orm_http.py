@@ -8,11 +8,16 @@ Use --locked-update to compare an atomic read-modify-save with Django's
 synchronous transaction in a single sync_to_async call per request.
 --db-delay-ms adds an emulated round-trip delay via a local proxy process.
 This models added latency only, without external traffic or bandwidth limits.
-Run with the built wheel installed, then repeat with --django for comparison.
+Run with the built wheel installed. Repeat with --no-native for Django's
+builder on the loop and --django for Django's regular async ORM.
+Use --workload mixed for 3 point reads, 2 joins, 1 annotation, 1 grouped
+aggregate and 1 atomic counter increment per 8 requests per client.
 Each client sends one request at a time over a persistent HTTP/1.1 connection.
 JSON lines report successful requests and nearest-rank percentiles. A failed
 request or incorrect payload aborts the run. RSS measurements require Linux.
 """
+
+from __future__ import annotations
 
 import argparse
 import asyncio
@@ -37,6 +42,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 HOST = "127.0.0.1"
 ROWS = 128
+MIX = ("group", "joined", "annotated", "group", "grouped", "joined", "group", "increment")
 urlpatterns = []
 
 
@@ -110,12 +116,14 @@ def database_link(dsn, delay_ms):
             proxy.join()
 
 
-def serve(dsn, port, use_django, create, locked):
+def serve(dsn, args):
     import django  # noqa: PLC0415
     from django.conf import settings  # noqa: PLC0415
     from django.core.management import call_command  # noqa: PLC0415
 
     database = os.environ["DJANGO_BOLT_BENCH_DATABASE"]
+    use_django, create, locked = args.django, args.create, args.locked_update
+    writes = create or locked or args.workload in ("mixed", "increment")
     if not re.fullmatch(r"bolt_http_[0-9a-f]{16}", database):
         raise RuntimeError("Expected a disposable benchmark database")
     params = conninfo_to_dict(dsn)
@@ -137,12 +145,13 @@ def serve(dsn, port, use_django, create, locked):
         },
         BOLT_API=[f"{__name__}:api"],
         BOLT_ASYNC_ORM_ON_LOOP=not use_django,
-        BOLT_ASYNC_ORM_WRITES_ON_LOOP=(create or locked) and not use_django,
+        BOLT_ASYNC_ORM_NATIVE=not (use_django or args.no_native),
+        BOLT_ASYNC_ORM_WRITES_ON_LOOP=writes and not use_django,
     )
     django.setup()
     from asgiref.sync import sync_to_async  # noqa: PLC0415
     from django.contrib.auth.models import Group  # noqa: PLC0415
-    from django.db import connections, transaction  # noqa: PLC0415
+    from django.db import connections, models, transaction  # noqa: PLC0415
 
     from django_bolt import BoltAPI, async_orm  # noqa: PLC0415
 
@@ -155,6 +164,21 @@ def serve(dsn, port, use_django, create, locked):
         Group.objects.bulk_create([Group(pk=i, name=f"{i}-0") for i in range(1, ROWS + 1)])
     elif not create:
         Group.objects.bulk_create([Group(pk=i, name=f"group-{i}") for i in range(1, ROWS + 1)])
+    if args.workload:
+
+        class Item(models.Model):
+            group = models.ForeignKey(Group, on_delete=models.CASCADE)
+            rank = models.IntegerField()
+            hits = models.BigIntegerField(default=0)
+
+            class Meta:
+                app_label = "bench"
+
+        with connections["default"].schema_editor() as editor:
+            editor.create_model(Item)
+        Item.objects.bulk_create(
+            [Item(pk=i + j * ROWS, group_id=i, rank=i + j) for j in range(8) for i in range(1, ROWS + 1)]
+        )
     connections.close_all()
     api = BoltAPI(enable_logging=False)
     sys.modules[__name__].api = api
@@ -165,6 +189,28 @@ def serve(dsn, port, use_django, create, locked):
             raise RuntimeError("Unexpected async ORM mode")
         row = await Group.objects.aget(pk=pk)
         return {"id": row.pk, "name": row.name}
+
+    if args.workload:
+
+        @api.get("/joined/{pk}")
+        async def joined(pk: int):
+            row = await Item.objects.select_related("group").aget(pk=pk, group__name=f"group-{pk}")
+            return {"id": row.pk, "name": row.group.name, "rank": row.rank}
+
+        @api.get("/annotated/{pk}")
+        async def annotated(pk: int):
+            row = await Item.objects.annotate(score=models.F("rank") + 1).values("id", "score").aget(pk=pk)
+            return row
+
+        @api.get("/grouped/{pk}")
+        async def grouped(pk: int):
+            groups = Item.objects.filter(group_id=pk).values("group_id")
+            return await groups.annotate(size=models.Count("id"), highest=models.Max("rank")).aget()
+
+        @api.post("/increment/{pk}", status_code=200)
+        async def update(pk: int):
+            count = await Item.objects.filter(pk=pk).aupdate(hits=models.F("hits") + 1)
+            return {"id": pk, "updated": count}
 
     def increment(row):
         value = int(row.name.split("-")[1]) + 1
@@ -198,7 +244,9 @@ def serve(dsn, port, use_django, create, locked):
         row = await Group.objects.acreate(name=f"group-{key}")
         return {"id": row.pk, "name": row.name}
 
-    call_command("runbolt", "--no-admin", "--host", HOST, "--port", str(port), "--processes", "1", "--workers", "1")
+    call_command(
+        "runbolt", "--no-admin", "--host", HOST, "--port", str(args.worker_port), "--processes", "1", "--workers", "1"
+    )
 
 
 REQUESTS = [
@@ -206,10 +254,38 @@ REQUESTS = [
 ]
 
 
-async def client(reader, writer, offset, deadline, samples, keys, locked):
+def workload_requests():
+    """Build all request and response pairs outside the timed section."""
+    pairs = {}
+    for pk in range(1, ROWS + 1):
+        for op, expected in (
+            ("group", {"id": pk, "name": f"group-{pk}"}),
+            ("joined", {"id": pk, "name": f"group-{pk}", "rank": pk}),
+            ("annotated", {"id": pk, "score": pk + 1}),
+            ("grouped", {"group_id": pk, "size": 8, "highest": pk + 7}),
+            ("increment", {"id": pk, "updated": 1}),
+        ):
+            if op == "group":
+                request = REQUESTS[pk - 1]
+            else:
+                method = "POST" if op == "increment" else "GET"
+                request = (
+                    f"{method} /{op}/{pk} HTTP/1.1\r\nHost: {HOST}\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n"
+                ).encode()
+            pairs[op, pk] = request, expected
+    return pairs
+
+
+async def client(reader, writer, offset, deadline, samples, keys, args, pairs):
     while time.perf_counter() < deadline:
         index = offset % ROWS
-        if keys is None:
+        if args.workload:
+            op = MIX[offset % len(MIX)] if args.workload == "mixed" else args.workload
+            # Rotate keys across mixes so every operation touches every group.
+            key = next(keys) - 1 if op == "increment" else offset + offset // len(MIX)
+            pk = key % ROWS + 1
+            request, expected = pairs[op, pk]
+        elif keys is None:
             request = REQUESTS[index]
         else:
             key = next(keys)
@@ -226,7 +302,10 @@ async def client(reader, writer, offset, deadline, samples, keys, locked):
             payload = await reader.readexactly(int(length))
         elapsed = time.perf_counter_ns() - started
         row = json.loads(payload)
-        if locked:
+        if args.workload:
+            if row != expected:
+                raise RuntimeError(f"Incorrect response for {op} {pk}: {payload[:200]!r}")
+        elif args.locked_update:
             if row["id"] != (key - 1) % ROWS + 1 or type(row["value"]) is not int or row["value"] < 1:
                 raise RuntimeError(f"Incorrect locked UPDATE response: {payload[:200]!r}")
         elif keys is not None:
@@ -249,12 +328,13 @@ def rss_mib(pid):
 
 async def measure(port, pid, count, args, keys):
     sockets = []
+    pairs = workload_requests() if args.workload else None
 
     async def batch(duration, samples):
         deadline = time.perf_counter() + duration
         async with asyncio.TaskGroup() as tasks:
             for i, (reader, writer) in enumerate(sockets):
-                tasks.create_task(client(reader, writer, i, deadline, samples, keys, args.locked_update))
+                tasks.create_task(client(reader, writer, i, deadline, samples, keys, args, pairs))
 
     try:
         for _ in range(count):
@@ -277,7 +357,8 @@ async def measure(port, pid, count, args, keys):
         raise RuntimeError("Increase --duration to allow at least one request")
     return {
         "mode": "django" if args.django else "loop",
-        "operation": "locked_update" if args.locked_update else "acreate" if args.create else "aget",
+        "native": not (args.django or args.no_native),
+        "operation": args.workload or ("locked_update" if args.locked_update else "acreate" if args.create else "aget"),
         "remote_db": args.remote_db,
         "emulated_db_rtt_ms": args.db_delay_ms,
         "concurrency": count,
@@ -304,7 +385,8 @@ async def benchmark(process, port, args):
                 writer.close()
                 await writer.wait_closed()
                 break
-    keys = iter(range(1, sys.maxsize)) if args.create or args.locked_update else None
+    writes = args.create or args.locked_update or args.workload in ("mixed", "increment")
+    keys = iter(range(1, sys.maxsize)) if writes else None
     for count in args.concurrency:
         print(json.dumps(await measure(port, process.pid, count, args, keys)), flush=True)
     return next(keys) - 1 if keys is not None else None
@@ -317,11 +399,14 @@ def stop(signum, frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--django", action="store_true", help="Turn off BOLT_ASYNC_ORM_ON_LOOP")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--django", action="store_true", help="Turn off BOLT_ASYNC_ORM_ON_LOOP")
+    modes.add_argument("--no-native", action="store_true", help="Keep Django's builder with on-loop execution")
     parser.add_argument("--remote-db", action="store_true", help="Use DJANGO_BOLT_BENCH_REMOTE_DSN")
-    writes = parser.add_mutually_exclusive_group()
-    writes.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
-    writes.add_argument("--create", action="store_true", help="Benchmark one Group.acreate() per HTTP POST")
+    operations = parser.add_mutually_exclusive_group()
+    operations.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
+    operations.add_argument("--create", action="store_true", help="Benchmark one Group.acreate() per HTTP POST")
+    operations.add_argument("--workload", choices=("joined", "annotated", "grouped", "increment", "mixed"))
     parser.add_argument("--duration", type=float, default=10, help="Timed seconds per concurrency level")
     parser.add_argument("--warmup", type=float, default=2, help="Warmup seconds per level")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[64, 128, 256])
@@ -354,7 +439,7 @@ def main():
             parser.error("Use a local DSN with host=127.0.0.1 or explicitly select --remote-db")
         dsn = make_conninfo(dsn, hostaddr=HOST, port=port)
     if args.worker_port:
-        serve(dsn, args.worker_port, args.django, args.create, args.locked_update)
+        serve(dsn, args)
         return
 
     signal.signal(signal.SIGTERM, stop)
@@ -364,6 +449,10 @@ def main():
     command = [sys.executable, __file__, "--worker-port", str(port)]
     if args.django:
         command.append("--django")
+    if args.no_native:
+        command.append("--no-native")
+    if args.workload:
+        command.extend(("--workload", args.workload))
     if args.remote_db:
         command.append("--remote-db")
     if args.create:
@@ -391,7 +480,17 @@ def main():
                     changes = asyncio.run(benchmark(process, port, args))
                     if changes is not None:
                         with psycopg.connect(dsn, dbname=database) as check:
-                            if args.locked_update:
+                            if args.workload:
+                                runs, extra = divmod(changes, ROWS)
+                                expected = {i: runs + (i <= extra) for i in range(1, ROWS + 1)}
+                                if (
+                                    dict(check.execute("SELECT id, hits FROM bench_item WHERE id <= %s", (ROWS,)))
+                                    != expected
+                                ):
+                                    raise RuntimeError("Incorrect committed increments including warmup")
+                                if check.execute("SELECT SUM(hits) FROM bench_item").fetchone() != (changes,):
+                                    raise RuntimeError("Unexpected committed increments outside the selected rows")
+                            elif args.locked_update:
                                 runs, extra = divmod(changes, ROWS)
                                 expected = {i: f"{i}-{runs + (i <= extra)}" for i in range(1, ROWS + 1)}
                                 if dict(check.execute("SELECT id, name FROM auth_group")) != expected:
