@@ -208,7 +208,7 @@ impl RowGuard {
             if !name.is_exact_instance_of::<PyString>() {
                 return Ok(false);
             }
-            let descriptor = match attrs.get_item(&name) {
+            let descriptor = match attrs.get_item(name) {
                 Ok(d) if d.is_exact_instance(expected.bind(py)) => d,
                 Ok(_) => return Ok(false),
                 Err(e) if e.is_instance_of::<PyKeyError>(py) => return Ok(false),
@@ -216,7 +216,7 @@ impl RowGuard {
             };
             if !descriptor
                 .getattr_opt(intern!(py, "field"))?
-                .is_some_and(|f| f.is(&field))
+                .is_some_and(|f| f.is(field))
             {
                 return Ok(false);
             }
@@ -230,8 +230,8 @@ impl RowGuard {
             let Some(attname) = data.get_item(intern!(py, "attname"))? else {
                 return Ok(false);
             };
-            if !attname.is(&name)
-                && (!attname.is_exact_instance_of::<PyString>() || !attname.eq(&name)?)
+            if !attname.is(name)
+                && (!attname.is_exact_instance_of::<PyString>() || !attname.eq(name)?)
             {
                 return Ok(false);
             }
