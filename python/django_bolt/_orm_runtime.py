@@ -21,6 +21,8 @@ installed = False
 class _Affinity:
     """Track the connection state on one serial asgiref executor."""
 
+    __slots__ = ("busy", "pending")
+
     def __init__(self):
         self.pending = set()
         self.busy = False
@@ -51,14 +53,7 @@ class TrackedCall:
         try:
             return self.call.thread_handler(*args, **kwargs)
         finally:
-            self.owner.busy = any(
-                db.in_atomic_block
-                or db.needs_rollback
-                or (db.connection is not None and not db.autocommit)
-                or db.force_debug_cursor
-                or any(wrapper is not _guard_sql for wrapper in db.execute_wrappers)
-                for db in connections.all(initialized_only=True)
-            )
+            self.owner.busy = any(_needs_connection(db) for db in connections.all(initialized_only=True))
 
 
 # Plain asyncio uses one asgiref executor. An ASGI request has its own.
@@ -73,6 +68,16 @@ def _guard_sql(execute, sql, params, many, context):
     if concurrency._atomic.get() is not None:
         concurrency._reject_thread_query()
     return execute(sql, params, many, context)
+
+
+def _needs_connection(db):
+    return (
+        db.in_atomic_block
+        or db.needs_rollback
+        or (db.connection is not None and not db.autocommit)
+        or db.force_debug_cursor
+        or any(wrapper is not _guard_sql for wrapper in db.execute_wrappers)
+    )
 
 
 def _guard_connection(sender, connection, **kwargs):
@@ -93,11 +98,11 @@ def _request_started(sender, **kwargs):
     context = SyncToAsync.thread_sensitive_context.get(None)
     if context is not None:
         # An outer user context can outlive a request. Respect any
-        # existing thread-bound transaction and restore affinity on exit.
+        # existing transaction or execute wrapper for the whole request.
         wrappers = connections.all(initialized_only=True)
-        if any(c.in_atomic_block or (c.connection is not None and not c.autocommit) for c in wrappers):
-            return
         if not getattr(context, "_bolt_django_request", 0):
+            if any(_needs_connection(db) for db in wrappers):
+                return
             context._bolt_orm_affinity = _Affinity()
         context._bolt_django_request = getattr(context, "_bolt_django_request", 0) + 1
         for connection in wrappers:

@@ -232,12 +232,18 @@ if __name__ == "__main__":
         await exercise()
         return JsonResponse({"ok": True})
 
-    urlpatterns = [path("", view)]
+    async def counts(request):
+        qs = Product.objects.stocked()
+        assert await sync_to_async(qs.count)() == 1
+        assert await qs.acount() == 1
+        return JsonResponse({"ok": True})
 
-    async def request_asgi():
+    urlpatterns = [path("", view), path("counts", counts)]
+
+    async def request_asgi(url="/"):
         transport = httpx.ASGITransport(app=get_asgi_application())
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-            response = await client.get("/")
+            response = await client.get(url)
             assert response.status_code == 200, response.text
             assert response.json() == {"ok": True}
 
@@ -254,6 +260,26 @@ if __name__ == "__main__":
             before = len(calls)
             assert await Product.objects.stocked().acount() == 1
             assert len(calls) == before
+
+            # A wrapper can also predate the nested ASGI request.
+            observed = []
+
+            def record(execute, sql, params, many, context):
+                observed.append(sql)
+                return execute(sql, params, many, context)
+
+            @contextmanager
+            def watch():
+                with connection.execute_wrapper(record):
+                    yield
+
+            scope = watch()
+            await sync_to_async(scope.__enter__)()
+            try:
+                await request_asgi("/counts")
+                assert len(observed) == 2 and len(calls) == before, observed
+            finally:
+                await sync_to_async(scope.__exit__)(None, None, None)
 
     async def close_early():
         stream = Product.objects.stocked().aiterator(chunk_size=1)
