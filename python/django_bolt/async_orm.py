@@ -80,7 +80,7 @@ from ._orm_construction import filter_for_read, one_row
 from ._orm_eligibility import can_bind
 from ._orm_prefetch import prefetch
 from ._orm_queryset import standard_queryset
-from ._orm_rows import model_rows, native_rows, standard_iterator
+from ._orm_rows import ConvertedRows, RowShape, model_rows, native_rows, standard_iterator
 from ._orm_runtime import close_loop_connections as close_loop_connections
 from ._orm_transaction import atomic as atomic
 from ._orm_transaction import on_commit as on_commit
@@ -1995,13 +1995,24 @@ async def _prefetch(objects: list, lookups: tuple, *, cursor_open: bool = False)
 
 async def _build_native(
     queryset: QuerySet,
-    shape: tuple[str, ...] | type[tuple],
+    shape: tuple[str, ...] | type[tuple] | RowShape,
     rows: list,
     pool: _Pool | _orm_transaction._TransactionPool,
 ) -> list:
+    # Keep the converted rows for a late signal receiver. A user decoder
+    # that appeared during I/O must run on the worker with the raw rows.
+    if type(shape) is ConvertedRows:
+        decoded = shape.decode(rows, pool.alias, True)
+        if decoded is None:
+            return await _build_with_hooks(queryset, shape, rows, pool)
+        shape, rows = shape.shape, decoded
     items = native_rows(queryset, shape, rows, pool.alias, defer_hooks=True)
     if items is not None:
         return items
+    return await _build_with_hooks(queryset, shape, rows, pool)
+
+
+async def _build_with_hooks(queryset, shape, rows, pool):
     # A receiver can connect while we await PostgreSQL or yield a chunk.
     # Run it once, on the fetched rows, without sending the statement again.
     _orm_transaction.allow_fallback()

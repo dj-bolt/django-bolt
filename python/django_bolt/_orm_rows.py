@@ -201,7 +201,7 @@ def native_supported(queryset: QuerySet, names: tuple[str, ...]) -> bool:
     )
 
 
-class _Converted:
+class ConvertedRows:
     """Apply Django's JSON semantics before any model, tuple or dictionary sees the row."""
 
     __slots__ = ("columns", "shape")
@@ -209,6 +209,12 @@ class _Converted:
     def __init__(self, shape, columns):
         self.shape = shape
         self.columns = columns
+
+    def build(self, queryset, rows, alias, *, defer_hooks):
+        decoded = self.decode(rows, alias, defer_hooks)
+        if decoded is None:
+            return None
+        return native_rows(queryset, self.shape, decoded, alias, defer_hooks=defer_hooks)
 
     def decode(self, rows, alias, defer_hooks):
         if defer_hooks and (
@@ -225,15 +231,19 @@ class _Converted:
         return _core._orm_convert_rows(rows, converters, connections[alias])
 
 
-def native_shape(queryset: QuerySet, names: tuple[str, ...], conversions=None):
+def native_shape(queryset: QuerySet, names: tuple[str, ...]):
     """Django validates names before SQL and uses the same row class for every chunk."""
-    shape = _row_factory(*names) if queryset._iterable_class is NamedValuesListIterable else names
+    return _row_factory(*names) if queryset._iterable_class is NamedValuesListIterable else names
+
+
+def with_converters(shape, names, conversions):
+    """Map SQL result positions to converters after resolving every projection."""
     if conversions:
         columns = tuple(
             (i, field, field.cached_col) for i, name in enumerate(names) if (field := conversions.get(name)) is not None
         )
         if columns:
-            return _Converted(shape, columns)
+            return ConvertedRows(shape, columns)
     return shape
 
 
@@ -276,6 +286,14 @@ class _RelatedShape:
         self.root = root
         self.links = links
         self.fields = fields
+
+    def build(self, queryset, rows, alias, *, defer_hooks):
+        if not rows:
+            return []
+        mode = getattr(queryset, "_fetch_mode", None)
+        if not self.unchanged():
+            return None if defer_hooks else self.django_rows(rows, alias, mode)
+        return _core._orm_related_rows(self.root, self.links, rows, alias, ModelState, mode, DEFERRED)
 
     def unchanged(self):
         if not _related_guard.unchanged() or not _plain(*self.root):
@@ -371,25 +389,13 @@ def related_shape(queryset, names, children):
 
 def native_rows(
     queryset: QuerySet,
-    shape: tuple[str, ...] | type[tuple] | _RelatedShape | _Converted | RowShape,
+    shape: tuple[str, ...] | type[tuple] | RowShape,
     rows: list,
     alias: str,
     *,
     defer_hooks: bool = False,
 ) -> list | None:
     """Build decoded rows. With defer_hooks, return None before running new hooks that can query on a thread."""
-    if type(shape) is _Converted:
-        rows = shape.decode(rows, alias, defer_hooks)
-        if rows is None:
-            return None
-        shape = shape.shape
-    if type(shape) is _RelatedShape:
-        if not rows:
-            return []
-        mode = getattr(queryset, "_fetch_mode", None)
-        if not shape.unchanged():
-            return None if defer_hooks else shape.django_rows(rows, alias, mode)
-        return _core._orm_related_rows(shape.root, shape.links, rows, alias, ModelState, mode, DEFERRED)
     if type(shape) is type:
         new = tuple.__new__
         return [new(shape, row) for row in rows]

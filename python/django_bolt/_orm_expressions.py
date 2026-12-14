@@ -309,7 +309,6 @@ def plan_for(state, args, kwargs, select):
         or type(select) is not bool
         or not (args or kwargs)
         or type(state.schema) is not _orm_schema.Schema
-        or getattr(state.schema, "conversions", None)
         or not unchanged(state.plan)
         or (opts := _orm_schema._options(state.model)) is None
         or opts.get("managed") is not True
@@ -464,6 +463,6 @@ def row_shape(qs, schema, plan):
     if extras and not _safe_attributes(qs.model, extras):
         return None
     shape = _orm_rows.native_shape(qs, names)
-    if not casts and not extras:
-        return shape
-    return AnnotationRows(shape, casts, schema.names, extras)
+    if casts or extras:
+        shape = AnnotationRows(shape, casts, schema.names, extras)
+    return _orm_rows.with_converters(shape, names, schema.conversions)

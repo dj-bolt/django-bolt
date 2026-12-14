@@ -47,9 +47,20 @@ _CHECKS = _core._OrmGuard(
 class RelatedSchema:
     """Translate Rust's stable column numbers back to live Django fields."""
 
-    __slots__ = ("_checks", "_columns", "base", "children", "names", "ordering", "paths", "plan", "selection", "tables")
-
-    conversions = None
+    __slots__ = (
+        "_checks",
+        "_columns",
+        "base",
+        "children",
+        "conversions",
+        "names",
+        "ordering",
+        "paths",
+        "plan",
+        "related_names",
+        "selection",
+        "tables",
+    )
 
     def __init__(self, graph, plan, selection, ordering):
         self.names = graph.tables[0].names
@@ -64,6 +75,19 @@ class RelatedSchema:
             (index, local) for index, table in enumerate(self.tables) for local in range(len(table._fields))
         )
         self._checks = _core._OrmGuard(tuple(graph.checks))
+        self.conversions = self.base.conversions
+        self.related_names = self.names
+        if any(table.conversions for table in self.tables):
+            # A repeated model can occupy several aliases in the same SELECT.
+            # Keep relation paths until the compiler fixes the final column order.
+            prefixes = {index: path + "__" for path, index in graph.paths.items()}
+            self.conversions = dict(self.conversions or {})
+            for index, prefix in prefixes.items():
+                if fields := self.tables[index].conversions:
+                    self.conversions.update((prefix + name, field) for name, field in fields.items())
+            self.related_names += tuple(
+                prefixes[index] + name for index in graph.selected for name in self.tables[index].names
+            )
 
     def _lookups(self, lookups):
         grouped = [[] for _ in self.tables]
@@ -118,7 +142,7 @@ class _Graph:
         self.checks = []
 
     def add(self, path, parent, field, reverse, child):
-        if child is None or len(self.links) >= 64 or getattr(child, "conversions", None):
+        if child is None or len(self.links) >= 64:
             return None
         source, target = (child, self.tables[parent]) if reverse else (self.tables[parent], child)
         left = _column(source, field)
@@ -231,7 +255,7 @@ class _Graph:
 
 @lru_cache(maxsize=128)
 def _build(base, paths, selection, ordering):
-    if getattr(base, "conversions", None) or not _CHECKS.unchanged():
+    if not _CHECKS.unchanged():
         return None
     graph = _Graph(base)
     for path in paths:

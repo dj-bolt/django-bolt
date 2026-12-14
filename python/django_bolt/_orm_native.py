@@ -23,7 +23,7 @@ from django.db.models.sql.query import Query
 from . import _core, _orm_aggregates, _orm_expressions, _orm_postgres, _orm_relations, _orm_runtime, _orm_schema
 from ._orm_hooks import constants, django_hooks, stock
 from ._orm_queryset import add_local_lookup, standard_queryset
-from ._orm_rows import native_shape, native_supported, related_shape
+from ._orm_rows import native_shape, native_supported, related_shape, with_converters
 from ._worker_loop import WorkerLoop
 
 SETTING = "BOLT_ASYNC_ORM_NATIVE"
@@ -477,10 +477,13 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
         return None
     if names is not None and qs._fields is None and type(schema) is _orm_relations.RelatedSchema and schema.children:
         shape = related_shape(qs, names, schema.children)
+        names = schema.related_names
         if shape is None:
             return None
     else:
-        shape = native_shape(qs, names, schema.conversions) if names is not None else None
+        shape = native_shape(qs, names) if names is not None else None
+    if names is not None and schema.conversions:
+        shape = with_converters(shape, names, schema.conversions)
     return *statement, shape
 
 
