@@ -29,6 +29,7 @@ from django.db.models.sql.compiler import SQLCompiler
 
 from . import _core
 from ._orm_hooks import constants, django_hooks, original, stock
+from ._orm_schema import _KINDS
 
 
 def _uses(cls, name, original):
@@ -60,15 +61,37 @@ _model_guard = _core._OrmGuard(
             __init__=original(Model, "__init__"),
             from_db=_from_db,
         ),
-        constants(vars(DeferredAttribute), ("__set__",)),
+        constants(vars(DeferredAttribute), ("__set__", "__getattribute__", "field")),
     )
 )
-_file_guard = _core._OrmGuard(tuple(django_hooks((FileDescriptor, ImageFileDescriptor), ("__set__",)).values()))
+_file_guard = _core._OrmGuard(
+    tuple(django_hooks((FileDescriptor, ImageFileDescriptor), ("__set__", "__getattribute__", "field")).values())
+)
 _json_guard = _core._OrmGuard(tuple(django_hooks((models.JSONField,), ("from_db_value", "__getattribute__")).values()))
 _fk_guard = _core._OrmGuard(
     (
         *django_hooks((models.ForeignKey, models.OneToOneField), ("is_cached",)).values(),
-        constants(vars(ForeignKeyDeferredAttribute), __set__=original(ForeignKeyDeferredAttribute, "__set__")),
+        constants(
+            vars(ForeignKeyDeferredAttribute),
+            ("__getattribute__", "field"),
+            __set__=original(ForeignKeyDeferredAttribute, "__set__"),
+        ),
+    )
+)
+
+# On a fresh instance a foreign key has no cached relation to invalidate.
+# File descriptors store the path and construct the FieldFile on first access.
+_row_guard = _core._OrmRowGuard(
+    (
+        (models.ForeignKey, ForeignKeyDeferredAttribute, _fk_guard, True),
+        (models.OneToOneField, ForeignKeyDeferredAttribute, _fk_guard, True),
+        (models.FileField, FileDescriptor, _file_guard, False),
+        (models.ImageField, ImageFileDescriptor, _file_guard, False),
+        *(
+            (cls, DeferredAttribute, None, False)
+            for cls in _KINDS
+            if cls is not models.FileField and cls is not models.ImageField
+        ),
     )
 )
 
@@ -152,30 +175,7 @@ def _plain(model: type[Model], names: tuple[str, ...] | list[str]) -> bool:
     ):
         return False
     fields = model._meta.concrete_fields
-    if len(fields) != len(names):
-        return False
-    has_fk = False
-    for name, field in zip(names, fields, strict=True):
-        descriptor = attrs.get(name)
-        cls = type(field)
-        if cls is models.ForeignKey or cls is models.OneToOneField:
-            # On a fresh model Django's setter cannot invalidate a cached relation.
-            has_fk = True
-            if type(descriptor) is not ForeignKeyDeferredAttribute or "is_cached" in vars(field):
-                return False
-        elif cls is models.FileField or cls is models.ImageField:
-            # Django sets the raw path on a new instance. The descriptor
-            # constructs a FieldFile on first access. Signals still take priority.
-            expected = FileDescriptor if cls is models.FileField else ImageFileDescriptor
-            if type(descriptor) is not expected or not _file_guard.unchanged():
-                return False
-        elif (cls is not models.JSONField and cls.__module__ != "django.db.models.fields") or type(
-            descriptor
-        ) is not DeferredAttribute:
-            return False
-        if name != field.attname or descriptor.field is not field:
-            return False
-    return not has_fk or _fk_guard.unchanged()
+    return isinstance(fields, tuple) and _row_guard.unchanged(attrs, fields, tuple(names))
 
 
 def native_supported(queryset: QuerySet, names: tuple[str, ...]) -> bool:

@@ -17,6 +17,7 @@ from django.db.models.query import (
     ValuesIterable,
     ValuesListIterable,
 )
+from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import post_init, pre_init
 from django.test.utils import isolate_apps
 
@@ -423,3 +424,38 @@ def test_unexpected_column_count_is_an_error(bad_row):
     for queryset in [Reading.objects.all(), Reading.objects.values(*FIELDS)]:
         with pytest.raises(ValueError, match="column"):
             _orm_rows.native_rows(queryset, FIELDS, [bad_row], "default")
+
+
+def test_descriptor_field_hook_is_never_bound_during_eligibility(monkeypatch):
+    class Custom:
+        def __get__(self, instance, cls):
+            raise AssertionError("Row eligibility called an application descriptor.")
+
+        def __set__(self, instance, value):
+            raise AssertionError("Unexpected field assignment.")
+
+    queryset = Reading.objects.all()
+    assert _orm_rows.native_supported(queryset, FIELDS)
+    monkeypatch.setattr(DeferredAttribute, "field", Custom(), raising=False)
+    assert not _orm_rows.native_supported(queryset, FIELDS)
+
+
+@isolate_apps("tests")
+def test_field_class_identity_takes_precedence_over_module_name():
+    class Custom(models.CharField):
+        __module__ = models.CharField.__module__
+
+    class CustomReading(models.Model):
+        label = Custom(max_length=12)
+
+        class Meta:
+            app_label = "tests"
+
+    assert not _orm_rows.native_supported(CustomReading.objects.all(), ("id", "label"))
+
+
+def test_missing_descriptor_field_defers_to_django(monkeypatch):
+    queryset = Reading.objects.all()
+    assert _orm_rows.native_supported(queryset, FIELDS)
+    monkeypatch.delattr(vars(Reading)["label"], "field")
+    assert not _orm_rows.native_supported(queryset, FIELDS)

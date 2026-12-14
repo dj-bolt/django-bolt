@@ -166,8 +166,83 @@ impl FieldGuard {
     }
 }
 
+/// Match classes by identity. Looking up an unknown type as a dictionary
+/// key can invoke a custom metaclass's hash or comparison method.
+type FieldRule = (Py<PyType>, Py<PyType>, Option<Py<Guard>>, bool);
+
+#[pyclass(frozen, name = "_OrmRowGuard", module = "django_bolt._core")]
+struct RowGuard(Vec<FieldRule>);
+
+#[pymethods]
+impl RowGuard {
+    #[new]
+    fn new(rules: Vec<FieldRule>) -> Self {
+        Self(rules)
+    }
+
+    /// Django can replace a field or its descriptor while a query is in flight.
+    fn unchanged(
+        &self,
+        attrs: &Bound<'_, PyMappingProxy>,
+        fields: &Bound<'_, PyTuple>,
+        names: &Bound<'_, PyTuple>,
+    ) -> PyResult<bool> {
+        if fields.len() != names.len() {
+            return Ok(false);
+        }
+        let py = attrs.py();
+        let mut checked = None;
+        for (field, name) in fields.iter_borrowed().zip(names.iter_borrowed()) {
+            let cls = field.get_type();
+            let Some((_, expected, hooks, relation)) =
+                self.0.iter().find(|(kind, ..)| cls.is(kind.bind(py)))
+            else {
+                return Ok(false);
+            };
+            if let Some(guard) = hooks {
+                if checked != Some(guard.as_ptr()) && !guard.get().unchanged(py)? {
+                    return Ok(false);
+                }
+                checked = Some(guard.as_ptr());
+            }
+            if !name.is_exact_instance_of::<PyString>() {
+                return Ok(false);
+            }
+            let descriptor = match attrs.get_item(&name) {
+                Ok(d) if d.is_exact_instance(expected.bind(py)) => d,
+                Ok(_) => return Ok(false),
+                Err(e) if e.is_instance_of::<PyKeyError>(py) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            if !descriptor
+                .getattr_opt(intern!(py, "field"))?
+                .is_some_and(|f| f.is(&field))
+            {
+                return Ok(false);
+            }
+            let data = field.getattr(intern!(py, "__dict__"))?;
+            let Ok(data) = data.cast_exact::<PyDict>() else {
+                return Ok(false);
+            };
+            if *relation && data.contains(intern!(py, "is_cached"))? {
+                return Ok(false);
+            }
+            let Some(attname) = data.get_item(intern!(py, "attname"))? else {
+                return Ok(false);
+            };
+            if !attname.is(&name)
+                && (!attname.is_exact_instance_of::<PyString>() || !attname.eq(&name)?)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Guard>()?;
+    m.add_class::<RowGuard>()?;
     m.add_class::<FieldGuard>()
 }
 
@@ -175,6 +250,56 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use pyo3::types::PyDict;
+
+    #[test]
+    fn compares_row_descriptors_again_for_each_batch() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = PyModule::new(py, "guard")?;
+            register(&module)?;
+            py.run(
+                cr#"
+class Field:
+    pass
+
+class Descriptor:
+    pass
+
+class Model:
+    key = Descriptor()
+
+class Surprise:
+    def __eq__(self, other):
+        raise AssertionError("unexpected comparison")
+
+field = Model.key.field = Field()
+field.attname = "key"
+hooks = _OrmGuard(((vars(Descriptor), frozenset({"__set__"}), ()),))
+guard = _OrmRowGuard(((Field, Descriptor, hooks, True),))
+args = (vars(Model), (field,), ("key",))
+assert guard.unchanged(*args)
+assert not guard.unchanged(vars(Model), (), ("key",))
+assert not guard.unchanged(vars(Model), (field,), (Surprise(),))
+field.is_cached = object()
+assert not guard.unchanged(*args)
+del field.is_cached
+Descriptor.__set__ = object()
+assert not guard.unchanged(*args)
+del Descriptor.__set__
+field.attname = Surprise()
+assert not guard.unchanged(*args)
+field.attname = "key"
+assert guard.unchanged(*args)
+Model.key = Descriptor()
+assert not guard.unchanged(*args)
+del Model.key
+assert not guard.unchanged(*args)
+"#,
+                Some(&module.dict()),
+                None,
+            )
+        })
+    }
 
     #[test]
     fn checks_the_current_field_and_column_without_calling_equality() -> PyResult<()> {
