@@ -11,6 +11,7 @@ from bolt_mcp import MCP, ProtectedResource, mount_mcp, principal
 from bolt_mcp._dispatch import make_verify_token
 
 from django_bolt import BoltAPI, Request, Requires
+from django_bolt.auth import IsAuthenticated
 from django_bolt.testing import TestClient
 
 SECRET = "tier2-secret-key-0123456789-abcdefgh"
@@ -249,3 +250,136 @@ def test_claim_encoding_failure_is_logged_and_keeps_empty_claims_json(monkeypatc
     assert principal is not None
     assert principal["claims_json"] is None
     assert "Failed to encode OAuth token claims" in caplog.text
+
+
+def _build_optional(seen: list[str]):
+    """A mount with ``allow_anonymous=True``. ``seen`` gets each token that the verifier receives."""
+    api = BoltAPI()
+    mcp = MCP("oauth-optional")
+
+    @mcp.tool
+    async def whoami(request: Request) -> dict:
+        return {"user_id": principal(request).get("user_id")}
+
+    @mcp.tool
+    async def plan_journey() -> dict:
+        return {"public": True}
+
+    @mcp.tool(guards=[IsAuthenticated()])
+    async def my_trips() -> dict:
+        return {"trips": []}
+
+    @mcp.tool(guards=[Requires("is_staff", True)])
+    async def staff_only() -> dict:
+        return {"ok": True}
+
+    def verify(token: str):
+        seen.append(token)
+        return _verify(token)
+
+    resource = ProtectedResource(
+        resource_url=RESOURCE_URL,
+        authorization_servers=["https://idp.test"],
+        token_verifier=verify,
+        allow_anonymous=True,
+    )
+    mount_mcp(api, mcp, oauth=resource)
+    return api
+
+
+def test_allow_anonymous_runs_a_call_with_no_authorization_header():
+    seen: list[str] = []
+    with TestClient(_build_optional(seen)) as client:
+        resp, session_id = initialize(client)
+        assert resp.status_code == 200
+        assert _call(client, None, session_id, "whoami") == {"user_id": None}
+    assert seen == []
+
+
+def test_allow_anonymous_gives_the_raw_token_to_the_verifier():
+    seen: list[str] = []
+    token = mint_jwt(SECRET, audience=RESOURCE_URL, is_staff=True)
+    bearer = f"Bearer {token}"
+    with TestClient(_build_optional(seen)) as client:
+        resp, session_id = initialize(client, authorization=bearer)
+        assert resp.status_code == 200
+        assert _call(client, bearer, session_id, "whoami") == {"user_id": "1"}
+        assert _call(client, bearer, session_id, "staff_only") == {"ok": True}
+    assert seen and set(seen) == {token}
+
+
+@pytest.mark.parametrize(
+    "authorization",
+    ["Bearer not-a-valid-token", "Bearer ", "Basic dXNlcjpwYXNz", "Token abc"],
+)
+def test_allow_anonymous_refuses_a_credential_that_fails(authorization):
+    """A sent credential that fails gets 401. The call never runs as anonymous."""
+    with TestClient(_build_optional([])) as client:
+        resp, _ = initialize(client, authorization=authorization)
+        assert resp.status_code == 401
+        assert 'resource_metadata="https://api.test/.well-known/oauth-protected-resource/mcp"' in resp.headers.get(
+            "www-authenticate", ""
+        )
+
+
+def test_allow_anonymous_serves_the_protected_resource_metadata():
+    with TestClient(_build_optional([])) as client:
+        resp = client.get(WELL_KNOWN)
+        assert resp.status_code == 200
+        assert resp.json()["authorization_servers"] == ["https://idp.test"]
+
+
+def _tool_names(client, bearer: str | None, session_id: str) -> set[str]:
+    body = parse_rpc(post_rpc(client, "tools/list", {}, session_id=session_id, authorization=bearer))
+    return {tool["name"] for tool in body["result"]["tools"]}
+
+
+def test_allow_anonymous_serves_public_and_signed_in_tools_on_one_mount():
+    """A tool guard decides per tool. An anonymous caller sees and calls only the public tools."""
+    bearer = f"Bearer {mint_jwt(SECRET, audience=RESOURCE_URL)}"
+    with TestClient(_build_optional([])) as client:
+        _, anonymous = initialize(client)
+        assert _tool_names(client, None, anonymous) == {"whoami", "plan_journey"}
+        assert _call(client, None, anonymous, "plan_journey") == {"public": True}
+
+        _, signed_in = initialize(client, authorization=bearer)
+        assert _tool_names(client, bearer, signed_in) == {"whoami", "plan_journey", "my_trips"}
+        assert _call(client, bearer, signed_in, "my_trips") == {"trips": []}
+
+
+CHALLENGE = 'resource_metadata="https://api.test/.well-known/oauth-protected-resource/mcp"'
+
+
+@pytest.mark.parametrize("name", ["my_trips", "staff_only"])
+def test_allow_anonymous_challenges_an_anonymous_call_to_a_tool_that_needs_a_user(name):
+    """The client gets 401 with the challenge of the mount, so it can sign in and call again."""
+    with TestClient(_build_optional([])) as client:
+        _, session_id = initialize(client)
+        resp = post_rpc(client, "tools/call", {"name": name}, session_id=session_id)
+        assert resp.status_code == 401
+        assert CHALLENGE in resp.headers.get("www-authenticate", "")
+
+
+def test_allow_anonymous_keeps_the_error_result_for_a_signed_in_caller_that_a_guard_refuses():
+    """A signed-in caller already has a token. A sign-in does not help, so the call gets the error result."""
+    bearer = f"Bearer {mint_jwt(SECRET, audience=RESOURCE_URL)}"
+    with TestClient(_build_optional([])) as client:
+        _, session_id = initialize(client, authorization=bearer)
+        resp = post_rpc(client, "tools/call", {"name": "staff_only"}, session_id=session_id, authorization=bearer)
+        assert resp.status_code == 200
+        assert parse_rpc(resp)["result"]["isError"] is True
+
+
+@pytest.mark.parametrize("name", ["plan_journey", "no_such_tool"])
+def test_allow_anonymous_does_not_challenge_a_public_or_unknown_tool(name):
+    with TestClient(_build_optional([])) as client:
+        _, session_id = initialize(client)
+        resp = post_rpc(client, "tools/call", {"name": name}, session_id=session_id)
+        assert resp.status_code == 200
+
+
+def test_without_allow_anonymous_a_signed_in_caller_that_a_guard_refuses_gets_the_error_result():
+    bearer = f"Bearer {mint_jwt(SECRET, audience=RESOURCE_URL)}"
+    with TestClient(_build_with_guards()) as client:
+        _, session_id = initialize(client, authorization=bearer)
+        assert _call(client, bearer, session_id, "staff_only") is None

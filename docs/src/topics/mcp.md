@@ -813,6 +813,57 @@ A client then finds the authorization server and starts the OAuth flow.
 
 With `oauth`, Bolt ignores the `guards` of the mount. Use tool guards.
 
+### Allow anonymous calls with `ProtectedResource`
+
+Set `allow_anonymous=True` to serve public and private tools on one endpoint:
+
+```python
+from bolt_mcp import MCP, ProtectedResource
+
+from django_bolt.auth import IsAuthenticated
+
+travel = MCP("travel")
+
+
+@travel.tool
+async def plan_journey(origin: str, destination: str) -> dict:
+    """Plan a journey. Anyone can call this tool."""
+    return {"from": origin, "to": destination}
+
+
+@travel.tool(guards=[IsAuthenticated()])
+async def my_trips() -> dict:
+    """List the trips of the user. The user must sign in."""
+    return {"trips": []}
+
+
+def verify_token(token: str) -> dict | None:
+    # Check the signature, the audience and the expiry with your provider.
+    return None
+
+
+api.mount_mcp(
+    travel,
+    "/mcp/travel",
+    oauth=ProtectedResource(
+        resource_url="https://travel.example.com/mcp/travel",
+        authorization_servers=["https://login.example.com"],
+        token_verifier=verify_token,
+        allow_anonymous=True,
+    ),
+)
+```
+
+- A request with no `Authorization` header runs with no principal. `token_verifier` does not run.
+- A request with an `Authorization` header must have a valid bearer token. Bolt gives the token to `token_verifier`, as without `allow_anonymous`. A token that `token_verifier` refuses, an empty token and another scheme get `401`. The call never runs as anonymous.
+- Tool guards decide which tools need a user. An anonymous client does not see `my_trips` in `tools/list`.
+- An anonymous call to `my_trips` gets `401` with the `WWW-Authenticate` header of the mount. The client can then sign in and call again. This applies to each tool whose guards refuse a request with no credential, for example `IsAuthenticated()` or `Requires(...)`.
+- A signed-in client that a tool guard refuses gets the error result `Permission denied for tool 'my_trips'`, as before. A new sign-in does not help this client.
+- Bolt serves the metadata of RFC 9728 as before, so a client can find the authorization server and sign in.
+
+Use this when Rust cannot check the tokens, for example opaque tokens that need the introspection of the provider ([RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)).
+For a JWT that a key or a JWKS can check, `auth=[JWTAuthentication(...)]` with no mount guards also serves public and private tools, and checks the token in Rust.
+
 ### Run the built-in authorization server
 
 `AuthorizationServer` makes your Django project the OAuth 2.1 authorization server.

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **bolt-mcp: `ProtectedResource(allow_anonymous=True)`** - One MCP endpoint can now verify tokens from an identity provider and also serve anonymous clients. A request with no `Authorization` header runs with no principal. A request with an `Authorization` header still needs a bearer token that `token_verifier` accepts, or it gets `401`. Tool guards, for example `guards=[IsAuthenticated()]`, decide which tools need a user. An anonymous `tools/call` of such a tool gets `401` with the `WWW-Authenticate` header of the mount, so the client can sign in and call again. A signed-in caller that a tool guard refuses still gets the error result. Before, `ProtectedResource` refused each request with no token with `401`. The other way to serve both, `auth=[JWTAuthentication()]` with no mount guards, needs a JWT that Rust can check with a key or a JWKS over HTTPS. Now a Python verifier can also check an opaque token with the introspection of the provider, and Bolt serves the metadata of RFC 9728 for the endpoint. The default is `False`, so a mount that does not set it does not change. See [Allow anonymous calls with `ProtectedResource`](docs/src/topics/mcp.md#allow-anonymous-calls-with-protectedresource).
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

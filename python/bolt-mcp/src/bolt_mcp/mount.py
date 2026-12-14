@@ -29,12 +29,18 @@ WELL_KNOWN_PROTECTED_RESOURCE = "/.well-known/oauth-protected-resource"
 
 @dataclass
 class ProtectedResource:
-    """OAuth 2.1 Resource Server configuration (Tier 2 auth)."""
+    """OAuth 2.1 Resource Server configuration (Tier 2 auth).
+
+    With ``allow_anonymous=True``, a request with no ``Authorization`` header
+    runs with no principal. A request that sends a credential must still pass
+    ``token_verifier``, or it gets 401.
+    """
 
     resource_url: str
     authorization_servers: list[str] = field(default_factory=list)
     required_scopes: tuple[str, ...] = ()
     token_verifier: Any = None
+    allow_anonymous: bool = False
 
 
 def _protected_resource_metadata(oauth: ProtectedResource) -> dict[str, Any]:
@@ -180,7 +186,9 @@ def mount_mcp(
 
     verify_token = None
     www_authenticate = None
+    oauth_allow_anonymous = False
     if oauth_resource is not None:
+        oauth_allow_anonymous = oauth_resource.allow_anonymous is True
         verify_token = make_verify_token(oauth_resource)
         # RFC 9728 metadata location: the well-known segment goes between the
         # origin and the resource's path — for resource "https://host/mcp" the
@@ -216,6 +224,7 @@ def mount_mcp(
         guards_metadata=guards_metadata,
         verify_token=verify_token,
         www_authenticate=www_authenticate,
+        oauth_allow_anonymous=oauth_allow_anonymous,
         allowed_hosts=list(allowed_hosts) if allowed_hosts is not None else None,
         allowed_origins=list(allowed_origins) if allowed_origins is not None else None,
         # A tool that takes the request gets the user of the mount principal, as a route does.
