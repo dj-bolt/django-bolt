@@ -1,10 +1,10 @@
 //! PostgreSQL SELECT with annotations. Emit parameters as each clause is
 //! rendered. An alias expanded in ORDER BY or HAVING binds its values again.
 
-use super::annotations::{Annotations, Comparison, Output};
-use super::plan::{Order, Schema, Select, Terminal};
+use super::annotations::{Annotations, Comparison, Output, Right};
+use super::plan::{Order, Predicate, Schema, Select, Terminal};
 use super::predicate::Filter;
-use super::sql::{Statement, limits, where_clause};
+use super::sql::{Clause, Statement, conjunction, limits};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use std::fmt::Write;
@@ -56,49 +56,80 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(())
     }
 
-    fn compare(
-        &mut self,
-        comparisons: &[&Comparison],
-        having: bool,
-        predicate: Option<&str>,
-    ) -> PyResult<()> {
-        let mut tests = comparisons
-            .iter()
-            .filter(|test| test.having == having)
-            .peekable();
-        if tests.peek().is_none() {
-            if let Some(sql) = predicate {
-                self.sql.push_str(sql);
+    fn comparison(&mut self, test: &Comparison) -> PyResult<()> {
+        self.expression(test.field, false)?;
+        self.sql.push_str(test.operator);
+        match &test.value {
+            Right::Scalar(value) => {
+                self.sql.push_str("%s");
+                self.params.push(value.bind(test.kind, self.integers)?);
             }
-            return Ok(());
-        }
-        self.sql
-            .push_str(if having { " HAVING " } else { " WHERE " });
-        let mut first = true;
-        let start = self.sql.len();
-        if let Some(sql) = predicate.and_then(|sql| sql.strip_prefix(" WHERE ")) {
-            self.sql.push_str(sql);
-            first = false;
-        }
-        let mut grouped = false;
-        for test in tests {
-            if !first {
-                if !grouped {
-                    self.sql.insert(start, '(');
-                    grouped = true;
+            Right::Expression(expr, _) => {
+                if expr.field.is_some() {
+                    write!(self.sql, "({})", expr.sql).unwrap();
+                } else {
+                    self.sql.push_str(&expr.sql);
                 }
-                self.sql.push_str(" AND ");
+                expr.bind(self.integers, &mut self.params)?;
             }
-            first = false;
-            self.expression(test.field, false)?;
-            self.sql.push_str(test.operator);
-            self.sql.push_str("%s");
-            self.params.push(test.value.bind(test.kind, self.integers)?);
-        }
-        if grouped {
-            self.sql.push(')');
         }
         Ok(())
+    }
+
+    fn conditions(
+        &mut self,
+        filters: &[&Filter],
+        predicates: &[&Predicate],
+        comparisons: &[&Comparison],
+        having: bool,
+    ) -> PyResult<Option<Clause>> {
+        let prefix = if having { " HAVING " } else { " WHERE " };
+        let start = self.sql.len() + prefix.len();
+        let mut cursor = 0;
+        let mut terms = 0;
+        // A comparison can sit between two regular filters. Keep Django's
+        // conjunction order even when the right hand side adds its own binds.
+        for test in comparisons
+            .iter()
+            .copied()
+            .filter(|test| test.having == having)
+            .map(Some)
+            .chain(std::iter::once(None))
+        {
+            let end = if having {
+                0
+            } else {
+                test.map_or(filters.len(), |item| item.after)
+            };
+            if end > cursor {
+                let mut chunk = Statement::default();
+                match conjunction(self.schema, &predicates[cursor..end], &mut chunk, true) {
+                    None => return Ok(None),
+                    Some(Clause::Constant(false)) => return Ok(Some(Clause::Constant(false))),
+                    Some(Clause::Terms(n)) => {
+                        self.sql.push_str(if terms == 0 { prefix } else { " AND " });
+                        self.sql.push_str(&chunk.sql);
+                        for (filter, value) in chunk.binds {
+                            self.params
+                                .push(filters[cursor + filter].bind(value, self.integers)?);
+                        }
+                        terms += n;
+                    }
+                    _ => (),
+                }
+                cursor = end;
+            }
+            if let Some(test) = test {
+                self.sql.push_str(if terms == 0 { prefix } else { " AND " });
+                self.comparison(test)?;
+                terms += 1;
+            }
+        }
+        if terms > 1 {
+            self.sql.insert(start, '(');
+            self.sql.push(')');
+        }
+        Ok(Some(Clause::Terms(terms)))
     }
 
     fn group_key(&self, field: usize) -> Option<usize> {
@@ -206,11 +237,7 @@ pub(super) fn compile<'py>(
         .and_then(|joins| joins.expand_order(select, order));
     let order = expanded.as_deref().unwrap_or(order);
     let predicates: Vec<_> = filters.iter().map(|f| &f.predicate).collect();
-    let mut predicate = Statement::default();
-    let Some(matches) = where_clause(schema, &predicates, &mut predicate) else {
-        return Ok(None);
-    };
-    if !matches || select.high == Some(select.low) {
+    if select.high == Some(select.low) {
         return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
     }
 
@@ -268,17 +295,20 @@ pub(super) fn compile<'py>(
     {
         return Ok(None);
     }
-    for (filter, value) in predicate.binds {
-        compiler.params.push(filters[filter].bind(value, integers)?);
+    match compiler.conditions(filters, &predicates, comparisons, false)? {
+        None => return Ok(None),
+        Some(Clause::Constant(false)) => {
+            return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
+        }
+        _ => (),
     }
-    compiler.compare(comparisons, false, Some(&predicate.sql))?;
     compiler.group_by(order)?;
     if let Some(joins) = related
         && annotations.groups.is_some()
     {
         compiler.sql.push_str(&joins.related_groups);
     }
-    compiler.compare(comparisons, true, None)?;
+    compiler.conditions(&[], &[], comparisons, true)?;
     compiler.ordering(order, select.reversed ^ (terminal == Terminal::Last))?;
     limits(select, terminal, &mut compiler.sql);
     if subquery {

@@ -66,16 +66,7 @@ impl Annotation {
             (None, None, Kind::Int4)
         } else {
             let tree = raw.cast_into_exact::<PyTuple>().ok()?;
-            let expr = Expression::parse(&tree, &|name| {
-                if let Some(field) = schema.find(name) {
-                    return Expression::column(schema, field);
-                }
-                let reference = existing.get(existing.find(name)?)?;
-                if reference.function.is_some() {
-                    return None;
-                }
-                reference.source.clone()
-            })?;
+            let expr = existing.expression(schema, &tree)?;
             let input_kind = expr.kind?;
             let output = match function {
                 Some(f) if !input_kind.supports(f) => return None,
@@ -181,6 +172,7 @@ pub(super) struct Annotations {
     // The minimum GROUP BY at the time an aggregate was added. A later
     // values() may hide one of these columns without removing a group key.
     pub groups: Option<Vec<usize>>,
+    pub comparison_paths: u64,
 }
 
 impl Annotations {
@@ -365,16 +357,45 @@ impl Annotations {
         Ok(bindings)
     }
 
-    pub fn comparison(&self, schema: &Schema, kwargs: &Bound<'_, PyDict>) -> Option<Comparison> {
+    fn expression(&self, schema: &Schema, tree: &Bound<'_, PyTuple>) -> Option<Arc<Expression>> {
+        Expression::parse(tree, &|name| {
+            if let Some(field) = schema.find(name) {
+                return Expression::column(schema, field);
+            }
+            let reference = self.get(self.find(name)?)?;
+            if reference.function.is_some() {
+                return None;
+            }
+            reference.source.clone()
+        })
+    }
+
+    pub fn scalar_comparison(
+        &self,
+        schema: &Schema,
+        kwargs: &Bound<'_, PyDict>,
+        after: usize,
+    ) -> Option<Comparison> {
         if !kwargs.is_exact_instance_of::<PyDict>() || kwargs.len() != 1 {
             return None;
         }
         let (raw, value) = kwargs.iter().next()?;
-        let key = string(&raw)?;
-        let (alias, lookup) = if self.find(key).is_some() {
-            (key, "exact")
+        self.comparison(schema, string(&raw)?, Input::Scalar(&value), after)
+    }
+
+    pub fn comparison(
+        &self,
+        schema: &Schema,
+        key: &str,
+        input: Input<'_, '_>,
+        after: usize,
+    ) -> Option<Comparison> {
+        let resolve = |name: &str| self.find(name).or_else(|| schema.find(name));
+        let (field, lookup) = if let Some(field) = resolve(key) {
+            (field, "exact")
         } else {
-            key.rsplit_once("__")?
+            let (name, lookup) = key.rsplit_once("__")?;
+            (resolve(name)?, lookup)
         };
         let (lookup, operator) = match lookup {
             "exact" => ("exact", " = "),
@@ -384,30 +405,54 @@ impl Annotations {
             "lte" => ("lte", " <= "),
             _ => return None,
         };
-        let field = self.find(alias)?;
-        let item = self.get(field)?;
-        if value.is_none() || matches!(item.kind, Kind::Bool | Kind::Other) {
+        let (kind, target, having) = if let Some(item) = self.get(field) {
+            // Use the output field's registry unless Django synthesizes one.
+            let target = item.source.as_ref().and_then(|source| {
+                (item.function != Some(Function::Count) && source.kind == Some(item.kind))
+                    .then_some(source.field)
+                    .flatten()
+            });
+            (item.kind, target, item.function.is_some())
+        } else {
+            // Scalar predicates on ordinary fields go through Filter::parse.
+            if !matches!(input, Input::Expression(_)) {
+                return None;
+            }
+            (schema.fields.get(field)?.kind, Some(field), false)
+        };
+        if kind == Kind::Other {
             return None;
         }
-        let value_kind = if item.kind == Kind::Float && value.is_exact_instance_of::<PyInt>() {
-            Kind::Int8
-        } else {
-            item.kind
+        let value = match input {
+            Input::Scalar(value) => {
+                if value.is_none() || kind == Kind::Bool {
+                    return None;
+                }
+                let value_kind = if kind == Kind::Float && value.is_exact_instance_of::<PyInt>() {
+                    Kind::Int8
+                } else {
+                    kind
+                };
+                Right::Scalar(Scalar::read(value_kind, value)?)
+            }
+            Input::Expression(tree) => {
+                // Nonaggregate columns in HAVING also affect the grouping.
+                if having {
+                    return None;
+                }
+                let expr = self.expression(schema, tree)?;
+                if expr.literal_only() || expr.kind.is_none() {
+                    return None;
+                }
+                Right::Expression(expr, tree.clone().unbind())
+            }
         };
-        let value = Scalar::read(value_kind, &value)?;
-        // Use the original output field's lookup registry wherever possible.
-        // Count, Avg(integer), Value and arithmetic synthesize output fields.
-        let target = item.source.as_ref().and_then(|source| {
-            (item.function != Some(Function::Count) && source.kind == Some(item.kind))
-                .then_some(source.field)
-                .flatten()
-        });
         if let Some(index) = target {
             let field = &schema.fields[index];
             if field.name != field.attname {
                 return None;
             }
-        } else if !matches!(item.kind, Kind::Int4 | Kind::Float) {
+        } else if !matches!(kind, Kind::Int4 | Kind::Float) {
             return None;
         }
         Some(Comparison {
@@ -416,11 +461,22 @@ impl Annotations {
             operator,
             lookup,
             target,
-            kind: item.kind,
+            kind,
             value,
-            having: item.function.is_some(),
+            having,
+            after,
         })
     }
+}
+
+pub(super) enum Input<'a, 'py> {
+    Scalar(&'a Bound<'py, PyAny>),
+    Expression(&'a Bound<'py, PyTuple>),
+}
+
+pub(super) enum Right {
+    Scalar(Scalar),
+    Expression(Arc<Expression>, Py<PyTuple>),
 }
 
 pub(super) struct Comparison {
@@ -430,7 +486,9 @@ pub(super) struct Comparison {
     pub lookup: &'static str,
     pub target: Option<usize>,
     pub kind: Kind,
-    pub value: Scalar,
+    pub value: Right,
+    /// Number of preceding regular filters, used to preserve bind order.
+    pub after: usize,
     pub having: bool,
 }
 

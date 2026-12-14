@@ -345,7 +345,7 @@ impl Joins {
         let Some(annotations) = &select.annotations else {
             return 0;
         };
-        let mut paths = 0;
+        let mut paths = annotations.comparison_paths;
         for item in &annotations.items {
             if let Some(source) = &item.source {
                 paths |= source.paths;
@@ -381,7 +381,7 @@ impl Joins {
     pub fn can_filter<'a>(
         &self,
         select: &Select,
-        mut prior: impl Iterator<Item = &'a Predicate>,
+        prior: impl Iterator<Item = &'a Predicate>,
         expr: &Predicate,
     ) -> bool {
         if self.many == 0 {
@@ -390,6 +390,15 @@ impl Joins {
         let Some((used, _)) = self.requirements(expr, false) else {
             return false;
         };
+        self.can_reuse(select, prior, used)
+    }
+
+    pub fn can_reuse<'a>(
+        &self,
+        select: &Select,
+        mut prior: impl Iterator<Item = &'a Predicate>,
+        used: u64,
+    ) -> bool {
         // Separate filter() calls on the same multi-valued path allocate
         // distinct aliases in Django. Only reuse within one predicate.
         let many = used & self.many;
@@ -410,7 +419,10 @@ impl Joins {
         terminal: Terminal,
     ) -> Option<()> {
         let mut used = self.projection(select) | self.annotations(select);
-        let mut required = 0;
+        let mut required = select
+            .annotations
+            .as_ref()
+            .map_or(0, |a| a.comparison_paths);
         for expr in filters {
             let (paths, needs) = self.requirements(expr, false)?;
             used |= paths;
