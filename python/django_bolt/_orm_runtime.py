@@ -149,8 +149,11 @@ def _make_scheduler(loop: asyncio.AbstractEventLoop):
         for callback, token, result, service in batch:
             try:
                 callback(token, result, service)
-            except Exception as exc:
-                # A callback failure must not strand the following replies.
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                # As in asyncio.Handle, cancellation or an error in one
+                # callback must not strand the following replies.
                 loop.call_exception_handler({"message": "Error delivering a PostgreSQL reply", "exception": exc})
 
     def schedule(*reply):

@@ -24,6 +24,11 @@ async def _quick(value):
     return pid
 
 
+async def _lock(key):
+    [(pid, _)] = await async_orm.fetch(pg.ALIAS, "SELECT pg_backend_pid(), pg_advisory_xact_lock(%s)", (key,))
+    return pid
+
+
 def _exercise(handler):
     api = BoltAPI()
     api.get("/sessions")(handler)
@@ -68,8 +73,8 @@ def test_warm_reads_share_one_connection_before_opening_another(on_loop, monkeyp
     assert _exercise(reads) == {"sessions": sessions}
 
 
-@pytest.mark.parametrize("limit", [2, 8])
-def test_unknown_or_blocked_work_keeps_independent_capacity(on_loop, monkeypatch, limit):
+@pytest.mark.parametrize(("limit", "cancel_opener"), [(2, False), (2, True), (8, False)])
+def test_unknown_or_blocked_work_keeps_independent_capacity(on_loop, monkeypatch, limit, cancel_opener):
     """A blocked query must not hold the short query's next batch."""
     monkeypatch.setenv(async_orm.CONNECTIONS_VARIABLE, str(limit))
     monkeypatch.setenv(async_orm.PIPELINE_VARIABLE, "8")
@@ -90,7 +95,16 @@ def test_unknown_or_blocked_work_keeps_independent_capacity(on_loop, monkeypatch
                         if blockers:
                             break
                         await asyncio.sleep(0)
-                    fast = await asyncio.gather(*(_quick(n) for n in range(6)))
+                    burst = [asyncio.create_task(_quick(n)) for n in range(6)]
+                    if cancel_opener:
+                        # Cancel the task opening the spare socket. The
+                        # queued readers must still get a connection.
+                        await asyncio.sleep(0)
+                        opener = burst.pop(0)
+                        opener.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await opener
+                    fast = await asyncio.gather(*burst)
                     assert blockers[0][0] not in fast
                 finally:
                     blocked.cancel()
@@ -104,7 +118,7 @@ def test_unknown_or_blocked_work_keeps_independent_capacity(on_loop, monkeypatch
 
 @pytest.mark.parametrize("margin", [0.001, 0.03])
 def test_a_query_that_slows_down_returns_to_separate_sessions(on_loop, monkeypatch, margin):
-    monkeypatch.setattr(async_orm, "_SLOW_MARGIN", margin)
+    monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 1.0)
     monkeypatch.setenv(async_orm.CONNECTIONS_VARIABLE, "4")
     monkeypatch.setenv(async_orm.PIPELINE_VARIABLE, "8")
 
@@ -115,6 +129,9 @@ def test_a_query_that_slows_down_returns_to_separate_sessions(on_loop, monkeypat
 
         for _ in range(8):
             await run(0.0)
+        hot = await asyncio.gather(run(0.0), run(0.0))
+        assert hot[0] == hot[1]
+        monkeypatch.setattr(async_orm, "_SLOW_MARGIN", margin)
         await run(0.05)
         slow = await asyncio.gather(*(run(0.05) for _ in range(4)))
         return {"sessions": len(set(slow))}
@@ -126,19 +143,25 @@ def test_slow_follower_stops_short_read_scheduling(on_loop, monkeypatch):
     """A parameter can make the second call in an established pipeline slow."""
     monkeypatch.setenv(async_orm.CONNECTIONS_VARIABLE, "4")
     monkeypatch.setenv(async_orm.PIPELINE_VARIABLE, "8")
-    monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 0.01)
+    monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 1.0)
 
     async def reads():
-        async def run(delay):
-            [(pid,)] = await async_orm.fetch(pg.ALIAS, "SELECT pg_backend_pid() FROM pg_sleep(%s)", (delay,))
-            return pid
-
-        for _ in range(8):
-            await run(0.0)
-        first, second = await asyncio.gather(run(0.0), run(0.08))
-        assert first == second
-        slow = await asyncio.gather(*(run(0.05) for _ in range(4)))
-        return {"sessions": len(set(slow))}
+        for n in range(6):
+            await _lock(n)
+        async with asyncio.timeout(15):
+            async with async_orm.transaction(pg.ALIAS) as tx:
+                await tx.fetch("SELECT pg_advisory_xact_lock(42)")
+                first = asyncio.create_task(_lock(1))
+                second = asyncio.create_task(_lock(42))
+                first_pid = await first
+                # The second query must wait for COMMIT. Count any
+                # gap after the first reply so CPU load cannot affect
+                # the warmup or the result of the test.
+                monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 0.0)
+            assert first_pid == await second
+        monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 1.0)
+        cold = await asyncio.gather(*(_lock(n) for n in range(4)))
+        return {"sessions": len(set(cold))}
 
     assert _exercise(reads) == {"sessions": 4}
 
@@ -173,17 +196,13 @@ def test_a_cancelled_read_loses_the_short_read_hint(on_loop, monkeypatch):
     monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 1.0)
 
     async def reads():
-        async def lock(key):
-            [(pid, _)] = await async_orm.fetch(pg.ALIAS, "SELECT pg_backend_pid(), pg_advisory_xact_lock(%s)", (key,))
-            return pid
-
         for n in range(6):
-            await lock(n)
-        hot = await asyncio.gather(*(lock(n) for n in range(4)))
+            await _lock(n)
+        hot = await asyncio.gather(*(_lock(n) for n in range(4)))
         assert len(set(hot)) == 1
         async with asyncio.timeout(15), async_orm.transaction(pg.ALIAS) as tx:
             await tx.fetch("SELECT pg_advisory_xact_lock(42)")
-            blocked = asyncio.create_task(lock(42))
+            blocked = asyncio.create_task(_lock(42))
             probe = "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))"
             while await tx.fetch(probe, (hot[0],)) != [(True,)]:
                 await asyncio.sleep(0)
@@ -192,7 +211,7 @@ def test_a_cancelled_read_loses_the_short_read_hint(on_loop, monkeypatch):
                 await blocked
             while await tx.fetch(probe, (hot[0],)) != [(False,)]:
                 await asyncio.sleep(0)
-        cold = await asyncio.gather(*(lock(n) for n in range(4)))
+        cold = await asyncio.gather(*(_lock(n) for n in range(4)))
         return {"before": len(set(hot)), "after": len(set(cold))}
 
     assert _exercise(reads) == {"before": 1, "after": 4}

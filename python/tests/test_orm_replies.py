@@ -30,6 +30,8 @@ def test_replies_share_a_wakeup_and_run_on_the_loop_in_order():
         def receive(token, rows, seconds):
             if token == 3:
                 raise ValueError("one callback failed")
+            if token == 5:
+                raise asyncio.CancelledError("another callback was cancelled")
             replies.append((token, threading.get_ident()))
 
         def send():
@@ -41,8 +43,8 @@ def test_replies_share_a_wakeup_and_run_on_the_loop_in_order():
             reactor.start()
             reactor.join()
             loop.run_until_complete(asyncio.sleep(0))
-            assert [str(error) for error in failures] == ["one callback failed"] * i
-            assert replies == [(token, threading.get_ident()) for token in range(8) if token != 3] * i
+            assert [str(error) for error in failures] == ["one callback failed", "another callback was cancelled"] * i
+            assert replies == [(token, threading.get_ident()) for token in range(8) if token not in (3, 5)] * i
             assert loop.wakes == i
     finally:
 
