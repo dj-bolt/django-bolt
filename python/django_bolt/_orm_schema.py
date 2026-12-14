@@ -312,20 +312,22 @@ def _native_fields(fields):
 class Schema:
     """Share only the empty plan and column metadata across requests."""
 
-    __slots__ = ("_checks", "_fields", "_model", "_ordering", "_pk", "_table", "_targets", "names", "plan")
+    __slots__ = ("_checks", "_fields", "_indirect", "_model", "_ordering", "_pk", "_table", "_targets", "names", "plan")
 
-    def __init__(self, model, opts, fields, targets, ordering, plan):
+    def __init__(self, model, opts, fields, targets, ordering, plan, indirect=()):
         self._model = model
         self._table = opts["db_table"]
         self._pk = opts["pk"]
         self._ordering = ordering
         self._fields = tuple(fields)
         self._targets = targets
+        self._indirect = indirect
         # An empty tuple disallows implicit all-column projections on a partial schema.
         self.names = tuple(column[1] for _, _, column, _ in fields) if len(fields) == len(opts["local_fields"]) else ()
         self.plan = plan
         classes = {cls for _, cls, _, _ in fields}
         classes.update(cls for _, _, cls in targets.values())
+        classes.update(cls for _, _, cls in indirect)
         # A field class can share several base classes with another column.
         bases = {base for cls in classes for base in cls.__mro__[:-1]}
         self._checks = _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases)))
@@ -417,12 +419,13 @@ class Schema:
 
 
 @lru_cache(maxsize=128)
-def _schema(model, use_tz: bool) -> Schema | None:
+def _schema(model, use_tz: bool, for_join=False) -> Schema | None:
     opts = _options(model)
     if opts is None or any(type(key) is not str for key in opts["ordering"]):
         return None
     columns = []
     targets = {}
+    indirect = []
     pk = None
     for i, field in enumerate(_native_fields(opts["local_fields"])):
         cls = type(field)
@@ -438,6 +441,15 @@ def _schema(model, use_tz: bool) -> Schema | None:
             targets[i] = (field, target, type(target))
             kind = _KINDS.get(type(target))
             allowed = _RELATED
+            # A one-to-one primary key may itself be the target of a join.
+            # Read its scalar value but leave nested key coercion to Django.
+            if for_join and type(target) in _RELATIONS:
+                leaf = _target(target)
+                if leaf is None or type(leaf[0]) is not models.AutoField and type(type(leaf[0])) is not type:
+                    return None
+                indirect.append((target, leaf[0], type(leaf[0])))
+                kind = _KINDS.get(type(leaf[0]))
+                allowed = {}
         else:
             kind = _KINDS.get(cls)
             allowed = _INTEGER if kind is not None and issubclass(cls, models.IntegerField) else _PLAIN
@@ -465,13 +477,17 @@ def _schema(model, use_tz: bool) -> Schema | None:
     ordering = tuple(opts["ordering"])
     try:
         plan = _core._orm_query(
-            opts["db_table"], tuple(column for _, _, column, _ in columns), pk, ordering, django.VERSION[:2]
+            opts["db_table"],
+            tuple(column for _, _, column, _ in columns),
+            pk,
+            () if for_join else ordering,
+            django.VERSION[:2],
         )
     except UnicodeEncodeError:
         # A lone surrogate cannot cross the Rust boundary. Let Django report
         # the driver's error at execution time.
         return None
-    return None if plan is None else Schema(model, opts, columns, targets, ordering, plan)
+    return None if plan is None else Schema(model, opts, columns, targets, ordering, plan, tuple(indirect))
 
 
 def schema_for(model: type) -> Schema | None:

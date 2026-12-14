@@ -124,8 +124,16 @@ impl Inputs {
         value: &Bound<'_, PyAny>,
         negated: bool,
     ) -> Option<Predicate> {
-        let (name, suffix) = key.split_once("__").unwrap_or((&key, "exact"));
-        let field = schema.find(name)?;
+        let (field, suffix) = if schema.joins.is_none() {
+            let (name, suffix) = key.split_once("__").unwrap_or((&key, "exact"));
+            (schema.find(name)?, suffix)
+        } else if let Some(field) = schema.find(&key) {
+            // A related field can have the same name as a lookup.
+            (field, "exact")
+        } else {
+            let (name, suffix) = key.rsplit_once("__")?;
+            (schema.find(name)?, suffix)
+        };
         let attr = &schema.fields[field];
         let kind = attr.kind;
         let relation = attr.name != attr.attname;

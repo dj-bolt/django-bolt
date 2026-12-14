@@ -12,6 +12,7 @@ use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use super::annotated_sql;
 use super::annotations::Comparison;
+use super::joins::Link;
 use super::plan::{Aggregate, AggregateInput, Field, Function, Kind, Schema, Select, Terminal};
 use super::predicate::Filter;
 use super::sql;
@@ -23,6 +24,7 @@ enum Step {
     Order(Py<PyTuple>),
     Reverse,
     Project(Py<PyTuple>),
+    Related(Py<PyTuple>),
     Slice(usize, Option<usize>),
 }
 
@@ -133,8 +135,58 @@ fn _orm_query(
     })
 }
 
+type LinkInfo = (String, usize, usize, usize, bool, bool, Py<Query>);
+
 #[pymethods]
 impl Query {
+    #[pyo3(signature = (links, selected, ordering))]
+    fn join_graph(
+        &self,
+        py: Python<'_>,
+        links: Vec<LinkInfo>,
+        selected: Vec<usize>,
+        ordering: Option<Vec<String>>,
+    ) -> Option<Self> {
+        if !self.steps.is_empty() {
+            return None;
+        }
+        let links = links
+            .into_iter()
+            .map(|(path, parent, left, right, reverse, many, child)| Link {
+                path,
+                parent,
+                left,
+                right,
+                reverse,
+                many,
+                child: child.bind(py).get().schema.clone(),
+            })
+            .collect();
+        let schema = Schema::join_graph(&self.schema, links, selected, ordering)?;
+        Some(Self {
+            schema: Arc::new(schema),
+            select: Select::default(),
+            steps: Vec::new(),
+        })
+    }
+
+    fn with_joins(&self, expanded: &Self) -> Option<Self> {
+        if self.has_annotations() || !expanded.schema.joins.as_ref()?.extends(&self.schema) {
+            return None;
+        }
+        Some(Self {
+            schema: expanded.schema.clone(),
+            ..self.clone()
+        })
+    }
+
+    fn select_related(&self, keys: &Bound<'_, PyTuple>) -> Option<Self> {
+        if self.has_annotations() || self.select.projection.is_some() {
+            return None;
+        }
+        self.push(self.select.clone(), Step::Related(keys.clone().unbind()))
+    }
+
     fn filter(
         &self,
         q_cls: &Bound<'_, PyType>,
@@ -147,6 +199,15 @@ impl Query {
         }
         let filter = Filter::parse(&self.schema, q_cls, args, kwargs, negate)?;
         if let Some(filter) = filter {
+            if let Some(joins) = &self.schema.joins
+                && !joins.can_filter(
+                    &self.select,
+                    self.filters().map(|previous| &previous.predicate),
+                    &filter.predicate,
+                )
+            {
+                return Ok(None);
+            }
             return Ok(self.push(self.select.clone(), Step::Filter(filter, negate)));
         }
         if !negate
@@ -166,6 +227,9 @@ impl Query {
         visible: bool,
     ) -> PyResult<Option<Self>> {
         let mut select = self.select.clone();
+        if self.schema.joins.is_some() {
+            return Ok(None);
+        }
         let Some(range) = select.annotate(&self.schema, q_cls, inputs, visible)? else {
             return Ok(None);
         };
@@ -222,6 +286,11 @@ impl Query {
     }
 
     fn project(&self, columns: &Bound<'_, PyTuple>) -> Option<Self> {
+        if let Some(joins) = &self.schema.joins
+            && !joins.can_project(&self.select)
+        {
+            return None;
+        }
         let mut select = self.select.clone();
         select.project(&self.schema, names(columns)?)?;
         self.push(select, Step::Project(columns.clone().unbind()))
@@ -303,6 +372,9 @@ impl Query {
                 Step::Reverse => ops.append(("reverse", PyTuple::empty(py), PyDict::new(py)))?,
                 Step::Order(keys) => ops.append(("order_by", keys.bind(py), PyDict::new(py)))?,
                 Step::Project(names) => ops.append(("values", names.bind(py), PyDict::new(py)))?,
+                Step::Related(names) => {
+                    ops.append(("select_related", names.bind(py), PyDict::new(py)))?
+                }
                 Step::Slice(start, stop) => {
                     ops.append(("slice", (start, stop), PyDict::new(py)))?
                 }

@@ -462,7 +462,7 @@ def test_transaction_native_reads_use_the_leased_connection_and_preserve_caches(
 
 
 @pytest.mark.parametrize("operation", ["filter", "exclude", "order_by", "invalid"])
-def test_join_materializes_only_the_branch_that_needs_it(on_loop, operation):
+def test_unsupported_join_materializes_only_the_branch_that_needs_it(on_loop, operation):
     api = BoltAPI()
 
     @api.get("/read")
@@ -470,11 +470,11 @@ def test_join_materializes_only_the_branch_that_needs_it(on_loop, operation):
         published = BlogPost.objects.using(pg.ALIAS).filter(published=True)
         with django_calls(BlogPost) as calls:
             if operation == "filter":
-                child = published.filter(author__name="Ada")
+                child = published.filter(author__name__regex="^Ada$")
             elif operation == "exclude":
-                child = published.exclude(author__name="Ada")
+                child = published.exclude(author__name__regex="^Ada$")
             elif operation == "order_by":
-                child = published.order_by("author__name")
+                child = published.order_by(F("author__name").asc(nulls_last=True))
             else:
                 with pytest.raises(FieldError):
                     published.filter(author__unknown="Ada")

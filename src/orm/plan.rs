@@ -1,4 +1,4 @@
-//! Resolve Django field names and build the logical plan for a single table.
+//! Resolve Django field names and build the logical plan for a read.
 //! Builders validate operations as they arrive. Terminals use a read-only view
 //! of the same plan, so a count or first never changes a shared QuerySet.
 
@@ -6,6 +6,8 @@ use super::annotations::Annotations;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+
+use super::joins::Joins;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -62,7 +64,7 @@ impl Kind {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Field {
     pub name: String,
     pub attname: String,
@@ -203,7 +205,7 @@ impl Schema {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Order {
     pub(super) name: String,
     pub(super) field: usize,
@@ -212,9 +214,10 @@ pub(super) struct Order {
 
 /// Select the release behavior once, when Django supplies model metadata.
 /// A new series must pass the upstream parity suite before it can use this compiler.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Features {
     pub exclude_null_in: bool,
+    pub quote_join_aliases: bool,
     respect_cleared_ordering: bool,
     preserve_group_ordering_in_count: bool,
 }
@@ -224,11 +227,13 @@ impl Features {
         match version {
             (5, 2) | (6, 0) => Some(Self {
                 exclude_null_in: false,
+                quote_join_aliases: false,
                 respect_cleared_ordering: false,
                 preserve_group_ordering_in_count: false,
             }),
             (6, 1) => Some(Self {
                 exclude_null_in: true,
+                quote_join_aliases: true,
                 respect_cleared_ordering: true,
                 preserve_group_ordering_in_count: true,
             }),
@@ -237,16 +242,17 @@ impl Features {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Schema {
     pub features: Features,
     pub fields: Vec<Field>,
-    names: HashMap<String, usize>,
+    pub(super) names: HashMap<String, usize>,
+    pub(super) joins: Option<Arc<Joins>>,
     pub(super) table: String,
     pub(super) columns: Vec<String>,
     pub(super) all: String,
     pub(super) pk_order: Order,
-    ordering: Vec<Order>,
+    pub(super) ordering: Vec<Order>,
 }
 
 impl Schema {
@@ -288,6 +294,7 @@ impl Schema {
             features,
             fields,
             names,
+            joins: None,
             table,
             all: columns.join(", "),
             columns,
@@ -306,7 +313,11 @@ impl Schema {
         self.names.get(name).copied()
     }
 
-    fn orders(&self, keys: Vec<String>, annotations: Option<&Annotations>) -> Option<Vec<Order>> {
+    pub(super) fn orders(
+        &self,
+        keys: Vec<String>,
+        annotations: Option<&Annotations>,
+    ) -> Option<Vec<Order>> {
         keys.into_iter()
             .map(|key| {
                 let descending = key.starts_with('-');

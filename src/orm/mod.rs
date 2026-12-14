@@ -6,6 +6,7 @@ mod annotated_sql;
 mod annotations;
 mod expressions;
 mod guard;
+mod joins;
 mod plan;
 mod predicate;
 mod query;

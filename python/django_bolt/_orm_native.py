@@ -1,4 +1,4 @@
-"""Build immutable single-table reads before Django allocates a SQL Query.
+"""Build immutable reads before Django allocates a SQL Query.
 
 The public object is still a QuerySet. Its first request for a Django Query
 replays the validated operations. All subsequent changes use that Query.
@@ -16,13 +16,14 @@ from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connections
 from django.db.models import Q, QuerySet
+from django.db.models import query as django_query
 from django.db.models.query import ModelIterable
 from django.db.models.sql.query import Query
 
-from . import _core, _orm_aggregates, _orm_expressions, _orm_postgres, _orm_runtime, _orm_schema
+from . import _core, _orm_aggregates, _orm_expressions, _orm_postgres, _orm_relations, _orm_runtime, _orm_schema
 from ._orm_hooks import constants, django_hooks, stock
 from ._orm_queryset import add_local_lookup, standard_queryset
-from ._orm_rows import native_shape, native_supported
+from ._orm_rows import native_shape, native_supported, related_shape
 from ._worker_loop import WorkerLoop
 
 SETTING = "BOLT_ASYNC_ORM_NATIVE"
@@ -34,6 +35,7 @@ _query = vars(QuerySet).get("query")
 _combined = QuerySet._not_support_combined_queries
 _filter = QuerySet._filter_or_exclude
 _order_by = QuerySet.order_by
+_select_related = QuerySet.select_related
 _reverse = QuerySet.reverse
 _values = QuerySet._values
 _annotate = QuerySet._annotate
@@ -75,19 +77,21 @@ def _restore_lookups(query, condition, changed, negated=False):
             _restore_lookups(query, child, changed, negated)
             continue
         key, value = child
-        name, _, lookup = key.partition("__")
-        field = opts.pk if name == "pk" else opts.get_field(name)
+        suffix, parts, _ = query.solve_lookup_type(key)
+        lookup = suffix[0] if suffix else "exact"
+        _, field, _, _ = query.names_to_path(parts, opts)
         if field not in changed:
             continue
         # An explicit Lookup in a Q bypasses the current registry. Include
         # Django's extra null test when negating a nullable column.
         classes = changed[field]
-        column = field.get_col(query.get_initial_alias())
+        column = query.resolve_ref("__".join(parts), reuse=query.used_aliases)
         if value is None:
             expression = classes["isnull"](column, True)
         else:
-            expression = classes[lookup or "exact"](column, value)
-            if negated and field.null and lookup != "isnull":
+            expression = classes[lookup](column, value)
+            nullable = field.null or query.alias_map[column.alias].join_type == "LEFT OUTER JOIN"
+            if negated and nullable and lookup != "isnull":
                 if django.VERSION >= (6, 1) and lookup == "in" and None in value:
                     expression = Q(expression) | Q(classes["isnull"](column, True))
                 else:
@@ -140,6 +144,13 @@ class _Pending:
                 )
             elif operation == "compare":
                 _orm_expressions.replay_comparison(query, kwargs)
+            elif operation == "select_related":
+                if args == (None,):
+                    query.select_related = False
+                elif args:
+                    query.add_select_related(args)
+                else:
+                    query.select_related = True
             else:
                 if operation == "filter" and not args and len(kwargs) == 1 and not changed:
                     # Use the same local lookup as get(). A relation or Q can
@@ -185,7 +196,7 @@ def _start(self, model=None, query=None, using=None, hints=None):
         and (type(loop) is WorkerLoop or _orm_runtime.installed)
         and QuerySet.query is _resolve
         and (type(self) is QuerySet or standard_queryset(self))
-        and (schema := _orm_schema.schema_for(model)) is not None
+        and (schema := _orm_schema.schema_for(model) or _orm_relations.ordered_schema_for(model)) is not None
     ):
         query = _Pending(model, schema, schema.plan)
     _init(self, model, query, using, hints)
@@ -202,7 +213,18 @@ def direct(qs, rows):
         state is not None
         and state.schema.accepts(state.plan.lookups())
         and (not state.plan.has_annotations or _orm_expressions.unchanged(state.plan))
-        and (not rows or native_supported(qs, qs._fields or state.schema.names))
+        and (
+            not rows
+            or (
+                native_supported(qs, qs._fields or state.schema.names)
+                and (
+                    qs._fields is not None
+                    or type(state.schema) is not _orm_relations.RelatedSchema
+                    or not state.schema.children
+                    or related_shape(qs, state.schema.names, state.schema.children) is not None
+                )
+            )
+        )
     )
 
 
@@ -227,7 +249,7 @@ def pending(qs, *, for_write=False):
 
 
 def _copy(qs, state, plan):
-    # Match QuerySet._clone for a read with no joins or sticky filters.
+    # Match QuerySet._clone for a read without sticky filters.
     if plan is None:
         # Materialize just the child. Its private query is already a fresh
         # copy, so no Query.chain() or change to the parent is necessary.
@@ -260,11 +282,44 @@ def _check_combined(self, operation_name):
         _combined(self, operation_name)
 
 
+def _expand(state, schema):
+    """Extend the graph only when the current plan couldn't resolve a path."""
+    if schema is None or schema is state.schema:
+        return None
+    plan = state.plan.with_joins(schema.plan)
+    return _Pending(state.model, schema, plan) if plan is not None else None
+
+
+def _filter_plan(state, args, kwargs, negate):
+    plan = state.plan.filter(Q, args, kwargs, negate)
+    if plan is None and not state.plan.is_sliced:
+        schema = _orm_relations.for_fields(state.schema, _orm_relations.filter_keys(args, kwargs))
+        if (extended := _expand(state, schema)) is not None:
+            state = extended
+            plan = state.plan.filter(Q, args, kwargs, negate)
+    return state, plan
+
+
+def _order_plan(state, fields):
+    plan = state.plan.order_by(fields)
+    if (
+        plan is None
+        and not state.plan.is_sliced
+        and (extended := _expand(state, _orm_relations.for_fields(state.schema, fields))) is not None
+    ):
+        state = extended
+        plan = state.plan.order_by(fields)
+    return state, plan
+
+
 @wraps(_filter)
 def filter_rows(self, negate, args, kwargs):
     state = pending(self)
     if state is not None and type(args) is tuple and type(kwargs) is dict:
-        plan = state.plan.filter(Q, args, kwargs, negate) if args or kwargs else state.plan
+        if args or kwargs:
+            state, plan = _filter_plan(state, args, kwargs, negate)
+        else:
+            plan = state.plan
         if (
             plan is not None
             and state.schema.can_filter(plan.lookups(True))
@@ -286,11 +341,29 @@ def order_rows(self, *field_names):
     state = pending(self)
     if state is None or state.plan.is_sliced:
         return _order_by(self, *field_names)
-    plan = state.plan.order_by(field_names)
+    state, plan = _order_plan(state, field_names)
     clone = _copy(self, state, plan)
     if plan is None:
         _apply_ordering(clone.query, field_names)
     return clone
+
+
+@wraps(_select_related)
+def _related(self, *fields):
+    state = pending(self)
+    if state is not None and self._fields is None:
+        schema = _orm_relations.select_related(state.schema, fields)
+        if schema is not state.schema:
+            state = _expand(state, schema)
+        if state is not None and (plan := state.plan.select_related(fields)) is not None:
+            if not fields and django.VERSION >= (6, 1):
+                django_query.warn_about_external_use(
+                    "Calling select_related() with no arguments is deprecated. Specify the fields to fetch instead.",
+                    category=django_query.RemovedInDjango2028Warning,
+                    skip_name_prefixes=("django.db.models", __name__),
+                )
+            return _copy(self, state, plan)
+    return _select_related(self, *fields)
 
 
 @wraps(_reverse)
@@ -314,12 +387,21 @@ def _project(self, *fields, **expressions):
     # Django validates flat, named, duplicate aliases and expressions before _values().
     state = pending(self)
     if state is not None and (fields or state.schema.names):
-        plan = _orm_expressions.plan_for(state, (), expressions, True) if expressions else state.plan
-        if plan is None or (plan := plan.project(fields)) is None:
+        initial = _orm_expressions.plan_for(state, (), expressions, True) if expressions else state.plan
+        if initial is None:
             return _values(self, *fields, **expressions)
-        clone = _copy(self, state, plan)
-        clone._fields = fields
-        return clone
+        plan = initial.project(fields)
+        if (
+            plan is None
+            and not expressions
+            and (extended := _expand(state, _orm_relations.for_fields(state.schema, fields))) is not None
+        ):
+            state = extended
+            plan = state.plan.project(fields)
+        if plan is not None:
+            clone = _copy(self, state, plan)
+            clone._fields = fields
+            return clone
     return _values(self, *fields, **expressions)
 
 
@@ -350,11 +432,14 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
             fields = (fields,)
         elif type(fields) is list:
             fields = tuple(fields)
-        if type(fields) is not tuple or not fields or (plan := plan.order_by(fields)) is None:
+        if type(fields) is not tuple or not fields:
+            return None
+        state, plan = _order_plan(state, fields)
+        if plan is None:
             return None
         terminal = "first" if terminal == "earliest" else "last"
     elif terminal == "get" and (args or kwargs):
-        plan = plan.filter(Q, args, kwargs, False)
+        state, plan = _filter_plan(state, args, kwargs, False)
         if plan is None:
             return None
     schema = state.schema
@@ -388,7 +473,12 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
     statement = plan.compile(terminal, adapters)
     if statement is None:
         return None
-    shape = native_shape(qs, names) if names is not None else None
+    if names is not None and qs._fields is None and type(schema) is _orm_relations.RelatedSchema and schema.children:
+        shape = related_shape(qs, names, schema.children)
+        if shape is None:
+            return None
+    else:
+        shape = native_shape(qs, names) if names is not None else None
     return *statement, shape
 
 
@@ -398,6 +488,7 @@ _HOOKS = (
     ("_not_support_combined_queries", _combined, _check_combined),
     ("_filter_or_exclude", _filter, filter_rows),
     ("order_by", _order_by, order_rows),
+    ("select_related", _select_related, _related),
     ("reverse", _reverse, _reverse_rows),
     ("_values", _values, _project),
     ("_annotate", _annotate, _annotate_rows),
@@ -420,6 +511,7 @@ def configure(reads: bool) -> None:
     if type(setting) is not bool:
         raise ImproperlyConfigured(f"{SETTING} must be a bool, got {type(setting).__name__} {setting!r}.")
     _orm_schema.clear()
+    _orm_relations.clear()
     _orm_postgres.clear()
     enabled = (
         reads
