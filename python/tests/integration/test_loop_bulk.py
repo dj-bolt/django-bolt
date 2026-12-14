@@ -1,5 +1,7 @@
 """Exercise real PostgreSQL in_bulk() batching and projection semantics."""
 
+from __future__ import annotations
+
 import django
 import pytest
 from django.db import connections, models

@@ -3347,24 +3347,26 @@ def test_membership_and_bulk_reads_match_django(on_loop):
     assert response.json() == expected
 
 
-def test_prefetch_existence_and_unique_bulk_lookup_run_on_loop(on_loop, monkeypatch):
+def test_prefetch_existence_and_unique_bulk_lookup_run_on_loop(on_loop):
     api = BoltAPI()
-
-    async def unexpected_fallback(*args, **kwargs):
-        pytest.fail("unexpected ORM thread fallback")
-
-    monkeypatch.setattr(async_orm, "_django_aexists", unexpected_fallback)
-    monkeypatch.setattr(async_orm, "_django_acontains", unexpected_fallback)
-    monkeypatch.setattr(async_orm, "_django_ain_bulk", unexpected_fallback)
 
     @api.get("/exists")
     async def exists():
+        # A read on an ORM thread goes into that thread's query log.
+        connection = connections[ALIAS]
         posts = _posts().prefetch_related("tags")
         tags = await Tag.objects.using(ALIAS).ain_bulk(["rust", "missing"], field_name="name")
-        return {"exists": await posts.aexists(), "contains": await posts.acontains(BlogPost(pk=-1)), "tags": list(tags)}
+        assert len(connection.queries) == 1
+        found = await posts.aexists()
+        assert len(connection.queries) == 2
+        contains = await posts.acontains(BlogPost(pk=-1))
+        assert len(connection.queries) == 3
+        return {"exists": found, "contains": contains, "tags": list(tags)}
 
-    with TestClient(api) as client:
-        assert client.get("/exists").json() == {"exists": True, "contains": False, "tags": ["rust"]}
+    with override_settings(DEBUG=True), TestClient(api) as client:
+        response = client.get("/exists")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"exists": True, "contains": False, "tags": ["rust"]}
 
 
 @pytest.mark.parametrize("on_loop", [{"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
@@ -3714,33 +3716,40 @@ def test_nested_cursor_prefetch_does_not_wait_for_its_own_slot(on_loop, loop_sel
     assert len(loop_selects) == (2 if size == depth == 1 else 5)
 
 
-def test_nested_cursor_prefetch_when_two_cursors_hold_all_slots(on_loop, loop_selects, monkeypatch):
+def test_nested_cursor_prefetch_when_two_cursors_hold_all_slots(recorded_link, monkeypatch):
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
     monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", "2")
     api = BoltAPI()
-    prefetch = async_orm._prefetch
-    ready = asyncio.Barrier(2)
-
-    async def synchronized(objects, lookups, *, cursor_open=False):
-        if cursor_open:
-            # Neither cursor can finish until both have reserved their slots.
-            await ready.wait()
-        await prefetch(objects, lookups, cursor_open=cursor_open)
-
-    monkeypatch.setattr(async_orm, "_prefetch", synchronized)
 
     @api.get("/concurrent")
     async def concurrent():
+        ready = asyncio.Barrier(2)
+
         async def collect():
             qs = Author.objects.using(ALIAS).order_by("id").prefetch_related("posts__tags")
-            return [sorted(len(p.tags.all()) for p in a.posts.all()) async for a in qs.aiterator()]
+            rows = []
+            async for author in qs.aiterator():
+                if not rows:
+                    # Keep the first cursor open until the other has also prefetched its rows.
+                    await ready.wait()
+                rows.append(sorted(len(p.tags.all()) for p in author.posts.all()))
+            return rows
 
         async with asyncio.timeout(5):
             return await asyncio.gather(collect(), collect())
 
     with TestClient(api) as client:
-        assert client.get("/concurrent").json() == [[[1, 2], [2], []]] * 2
-    assert sum(sql.startswith(b"FETCH ") for _, sql in loop_selects) == 2
+        recorded_link.traffic.clear()
+        response = client.get("/concurrent")
+    assert response.status_code == 200, response.text
+    assert response.json() == [[[1, 2], [2], []]] * 2
+    sent = b"".join(data for side, data in recorded_link.traffic if side == "client")
+    assert sent.count(b"FETCH FORWARD ") == 2
+    before_close = sent.partition(b'CLOSE "_bolt_curs_')[0]
+    assert before_close.count(b'DECLARE "_bolt_curs_') == 2
+    both_open = before_close.rpartition(b'DECLARE "_bolt_curs_')[2]
+    assert both_open.count(b'FROM "django_bolt_blogpost"') == 2
+    assert both_open.count(b'FROM "django_bolt_tag"') == 2
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)

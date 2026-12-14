@@ -1,5 +1,7 @@
 """SQL shape reuse across Django joins on a PostgreSQL worker."""
 
+from __future__ import annotations
+
 import pytest
 from django.core.exceptions import FieldError
 from django.db import connections

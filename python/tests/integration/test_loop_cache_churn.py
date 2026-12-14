@@ -1,5 +1,7 @@
 """Bounded compilation across changes to the WHERE clause."""
 
+from __future__ import annotations
+
 import pytest
 from django.db.models import Q
 from django.db.models.expressions import RawSQL

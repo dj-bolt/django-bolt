@@ -1,8 +1,9 @@
 """Connection scheduling when many tasks try to start a statement together."""
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
-from types import SimpleNamespace
 
 import pytest
 
@@ -12,9 +13,9 @@ from django_bolt.testing import TestClient
 from . import test_async_orm_on_loop_postgres as pg
 
 on_loop = pg.on_loop
+pytestmark = pytest.mark.postgres
 
 
-@pytest.mark.postgres
 def test_opening_a_connection_gives_free_pipeline_slots_to_existing_waiters(on_loop, monkeypatch):
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
     monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", "3")
@@ -51,69 +52,93 @@ def test_opening_a_connection_gives_free_pipeline_slots_to_existing_waiters(on_l
         assert client.get("/pipeline").json() == {"ok": True}
 
 
-def test_waiters_are_fifo_while_a_pipeline_is_stalled(monkeypatch):
+def test_waiters_are_fifo_while_a_pipeline_is_stalled(on_loop, monkeypatch):
     """A cancelled reservation must not send more work behind a slow query."""
-    monkeypatch.setattr(async_orm, "_connection_limit", 1)
-    pool = async_orm._Pool("test", None, {}, object, {})
-    pool.pipeline_depth = 3
-    pool.opened = 1
-    stalled = True
-    probes = 0
+    monkeypatch.setenv(async_orm.CONNECTIONS_VARIABLE, "1")
+    monkeypatch.setenv(async_orm.PIPELINE_VARIABLE, "2")
+    api = BoltAPI()
 
-    def is_stalled(after):
-        nonlocal probes
-        probes += 1
-        return stalled
+    @api.get("/fifo")
+    async def fifo():
+        pool = async_orm._pool_of(asyncio.get_running_loop(), pg.ALIAS)
+        async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+            async with async_orm.transaction(pg.ALIAS) as tx:
+                sql = "SELECT pg_advisory_xact_lock(1)"
+                await tx.fetch(sql)
+                link = await pool.acquire()
+                blocked = group.create_task(async_orm.fetch(pg.ALIAS, sql, ()))
+                pid = link.connection.info.backend_pid
+                while await tx.fetch("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))", (pid,)) != [(True,)]:
+                    await asyncio.sleep(0)
 
-    async def check():
-        nonlocal stalled
-        link = SimpleNamespace(
-            born=asyncio.get_running_loop().time(),
-            cancelling=False,
-            closed=False,
-            in_flight=2,
-            native=SimpleNamespace(stalled=is_stalled),
-        )
-        pool.links.append(link)
-        tasks = [asyncio.create_task(pool.acquire()) for _ in range(4)]
-        await asyncio.sleep(0)
-        # Additional arrivals queue instead of rescanning all stalled links.
-        assert probes == 1
-        tasks[1].cancel()
-        link.in_flight -= 1
-        pool.settle(link)
-        assert link.in_flight == 1
-        stalled = False
-        link.in_flight = 0
-        link.suspect = False
-        pool.settle(link)
-        assert [await tasks[i] for i in (0, 2, 3)] == [link] * 3
-        assert link.in_flight == 3
-        assert not pool.waiters
-        pool.expirer.cancel()
+                first = group.create_task(pool.acquire())
+                await asyncio.sleep(0)
+                assert len(pool.waiters) == 1
+                # Give back an unused reservation while PostgreSQL still waits.
+                threshold = pool.slow_after
+                pool.slow_after = 0
+                while not link.native.stalled(pool.slow_after):
+                    await asyncio.sleep(0)
+                pool.finished(link)
+                assert link.in_flight == 1 and not first.done()
 
-    asyncio.run(check())
+                # The socket is eligible again. New arrivals must queue behind
+                # the first waiter even though there is now an unused slot.
+                pool.slow_after = threshold
+                cancelled, third, fourth = [group.create_task(pool.acquire()) for _ in range(3)]
+                await asyncio.sleep(0)
+                assert len(pool.waiters) == 4
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+
+                pool.settle(link)
+                waiting = {first, third, fourth}
+                for expected in (first, third, fourth):
+                    done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+                    assert done == {expected}
+                    assert expected.result() is link and link.in_flight == 2
+                    pool.finished(link)
+                assert not pool.waiters
+            await blocked
+            assert not link.in_flight
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/fifo")
+        assert response.status_code == 200, response.text
 
 
-def test_exclusive_pool_never_pipelines_even_if_worker_allows_it(monkeypatch):
-    monkeypatch.setattr(async_orm, "_connection_limit", 1)
-    monkeypatch.setattr(async_orm, "_pipeline_depth", 8)
-    pool = async_orm._Pool("exclusive", None, {}, object, {})
-    pool.opened = 1
-    pool.pipeline_depth = 1
+def test_exclusive_pool_never_pipelines_even_if_worker_allows_it(on_loop, monkeypatch):
+    monkeypatch.setenv(async_orm.CONNECTIONS_VARIABLE, "1")
+    monkeypatch.setenv(async_orm.PIPELINE_VARIABLE, "8")
+    api = BoltAPI()
 
-    async def check():
-        link = SimpleNamespace(in_flight=1)
-        pool.links.append(link)
-        tasks = [asyncio.create_task(pool.acquire()) for _ in range(2)]
-        await asyncio.sleep(0)
-        assert len(pool.waiters) == 2
-        for pending, task in zip((1, 0), tasks, strict=True):
-            link.in_flight = 0
-            pool._serve_waiters(link)
-            assert link.in_flight == 1
-            assert len(pool.waiters) == pending
-            assert await task is link
-        pool.expirer.cancel()
+    @api.get("/exclusive")
+    async def exclusive():
+        entered = asyncio.Queue()
+        release = [asyncio.Event() for _ in range(3)]
 
-    asyncio.run(check())
+        async def hold(i):
+            async with async_orm.transaction(pg.ALIAS) as tx:
+                [(pid,)] = await tx.fetch("SELECT pg_backend_pid()")
+                entered.put_nowait((i, pid))
+                await release[i].wait()
+
+        async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+            for i in range(3):
+                group.create_task(hold(i))
+            first, pid = await entered.get()
+            assert first == 0
+            pool = asyncio.get_running_loop()._query_pools["transaction", pg.ALIAS]
+            for i in range(3):
+                if i:
+                    assert await entered.get() == (i, pid)
+                assert len(pool.waiters) == 2 - i
+                assert pool.links[0].in_flight == 1
+                release[i].set()
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/exclusive")
+        assert response.status_code == 200, response.text

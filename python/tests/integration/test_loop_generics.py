@@ -1,5 +1,7 @@
 """Generic relations use Django's content type cache and the worker's SELECTs."""
 
+from __future__ import annotations
+
 import pytest
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.contenttypes.prefetch import GenericPrefetch

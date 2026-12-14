@@ -1,5 +1,7 @@
 """Exercise the loop's row builders with actual Django compilers and PostgreSQL rows."""
 
+from __future__ import annotations
+
 import threading
 
 import pytest

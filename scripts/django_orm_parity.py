@@ -3,6 +3,8 @@
 Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
     uv run --no-sync python scripts/django_orm_parity.py
     uv run --no-sync python scripts/django_orm_parity.py --standalone --server-binding --writes
+    uv run --no-sync python scripts/django_orm_parity.py --native
+    uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding
     uv run --no-sync python scripts/django_orm_parity.py --extended --server-binding
     uv run --no-sync python scripts/django_orm_parity.py --extra --server-binding --writes
 
@@ -10,13 +12,18 @@ The --extra selection is independent of the focused and --extended suites.
 Use --compiler to dispatch whole synchronous test bodies via sync_to_async.
 No QuerySet calls in those tests are rewritten to their async equivalents.
 Report compiler calls separately from statements sent to PostgreSQL.
+Use --native to build QuerySets on the loop and require native SELECTs.
+With --native, --compiler evaluates those QuerySets via sync_to_async(list).
 Use --writes to exercise the on-loop transaction callbacks.
 Use --standalone to register django_bolt.orm and run the same operations
 on standard asyncio loops without starting a Bolt API or worker.
 
 The database user needs CREATEDB. Django creates and drops a randomly named
 test database for each run. The tests come from the locked Django sdist.
+The native suite also accepts Django 5.2.20 and 6.0.11.
 """
+
+from __future__ import annotations
 
 import argparse
 import asyncio
@@ -37,7 +44,7 @@ from asyncio.events import _get_running_loop
 from collections import Counter
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
-from functools import wraps
+from functools import partial, wraps
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestSuite
@@ -45,7 +52,7 @@ from unittest.mock import patch
 
 import django
 from asgiref.sync import sync_to_async
-from django.conf import settings
+from django.conf import global_settings, settings
 from django.db import connections
 from django.db.backends.postgresql import compiler
 from django.db.backends.signals import connection_created
@@ -212,6 +219,7 @@ EXTRA = "--extra" in sys.argv
 WRITES = "--writes" in sys.argv
 STANDALONE = "--standalone" in sys.argv
 COMPILER = "--compiler" in sys.argv
+NATIVE = "--native" in sys.argv
 if EXTENDED:
     modules = [
         "queries",
@@ -333,7 +341,6 @@ if EXTRA:
         "validation.test_constraints.PerformConstraintChecksTest.test_full_clean_with_unique_constraints",
     ]
 
-APPS = sorted({suite.split(".")[0] for suite in SUITES})
 # Each of the methods Bolt replaces must complete a read. Check both
 # calls for cases that also query an empty set, and cache reuse for acount.
 READS = {
@@ -429,17 +436,177 @@ if COMPILER:
         WRITE_SQL["custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name"] = "INSERT"
 
 
+if NATIVE:
+    # Each number counts SELECTs that must use the native compiler and driver.
+    # Zero requires Django's compiler unless all plans are empty.
+    # None requires an error before SQL.
+    native_cases = {
+        "async.test_async_queryset.AsyncQuerySetTest": {
+            "async_iteration": 1,
+            "aiterator": 1,
+            "aiterator_invalid_chunk_size": None,
+            "aiterator_prefetch_related": 1,
+            "acount": 1,
+            "acount_cached_result": 1,
+            "aaggregate": 1,
+            "ain_bulk": 3,
+            "aget": 1,
+            "aexists": 2,
+            "acontains": 2,
+            "afirst": 2,
+            "alast": 2,
+            "aearliest": 2,
+            "alatest": 2,
+            "acreate": 1,
+            "aget_or_create": 1,
+            "aupdate_or_create": 2,
+            "aupdate": 1,
+            "adelete": 1,
+            "abulk_update": 2,
+        },
+        "async.test_async_model_methods.AsyncModelOperationTest": {"asave": 1, "adelete": 1},
+        # Each shortcut also reads through a related manager.
+        "async.test_async_shortcuts.GetListObjectOr404Test": {"aget_object_or_404": 4, "get_list_or_404": 4},
+        "or_lookups.tests.OrLookupsTests": {
+            # Combined QuerySets use Django. A single Q can stay native.
+            "filter_or": 1,
+            "stages": 0,
+            "complex_filter": 1,
+            "pk_q": 2,
+            "pk_in": 3,
+            "q_negated": 3,
+            "q_and": 3,
+            "q_exclude": 1,
+            "empty_in": 1,
+        },
+        "xor_lookups.tests.XorLookupsTests": {"filter_negated": 0},
+        "custom_columns.tests.CustomColumnsTests": {
+            "query_all_available_authors": 1,
+            "author_querying": 1,
+            "filter_first_name": 1,
+            "field_error": None,
+        },
+        "custom_pk.tests.BasicCustomPKTests": {"querysets": 6, "querysets_relational": 0},
+        "one_to_one.tests.OneToOneTests": {"manager_all": 2},
+        "many_to_many.tests.ManyToManyTests": {"reverse_selects": 2},
+        "queries.tests.Queries1Tests": {
+            "negate_field": 2,
+            "tickets_4088_4306": 1,  # A local ForeignKey value, then four related lookups.
+            "ticket6074": 0,  # Both IN conditions have no values.
+            "ticket6154": 0,  # Nested Q objects across joins.
+            "ticket9985": 1,  # Repeated projections, then a subquery.
+        },
+        # Django rounds floats in IntegerField comparisons in ticket12239.
+        "queries.tests.Queries2Tests": {"ticket4289": 7, "ticket12239": 4},
+        "queries.tests.Queries5Tests": {"ticket5261": 5},  # Combinations of empty Q objects.
+        "queries.tests.NullInExcludeTest": {"null_in_exclude_qs": 3},
+        "queries.tests.ValuesQuerysetTests": {"flat_values_list": 1, "named_values_list_flat": None},
+        "queries.test_qs_combinators.QuerySetSetOperationTests": {"simple_union": 0},
+        "queryset_pickle.tests.PickleabilityTestCase": {
+            "datetime_callable_default_all": 1,
+            "datetime_callable_default_filter": 1,
+            "string_as_default": 1,
+            "specialized_queryset": 1,  # A projection, then dates() and a join.
+            "filter_reverse_fk": 0,
+        },
+        "test_utils.tests.AssertQuerySetEqualTests": {"empty": 1, "ordered": 1, "flat_values_list": 1},
+        "queries.tests.QuerySetSupportsPythonIdioms": {
+            "slicing_can_slice_again_after_slicing": 6,  # One slice has a zero limit.
+            "slicing_cannot_filter_queryset_once_sliced": None,
+            "slicing_cannot_reorder_queryset_once_sliced": None,
+            "slicing_cannot_combine_queries_once_sliced": None,
+            "slicing_negative_indexing_not_supported_for_single_element": None,
+            "slicing_negative_indexing_not_supported_for_range": None,
+        },
+        "lookup.tests.LookupTests": {
+            "isnull_textfield": 2,
+            "in": 1,
+            "in_empty_list": 0,
+            "lookup_int_as_str": 0,
+            "lookup_date_as_str": 0,
+            "chain_date_time_lookups": 0,
+            "exact_sliced_queryset_limit_one": 0,
+        },
+        "lookup.test_timefield.TimeFieldLookupTests": {"hour_lookups": 0},
+    }
+    projections = native_cases["lookup.tests.LookupTests"]
+    if django.VERSION >= (6, 1):
+        # Earlier releases mark this test as an expected failure.
+        native_cases["queries.tests.NullInExcludeTest"]["col_not_in_list_containing_null"] = 1
+        projections.update(
+            values_single_field=1,
+            values_two_fields=1,
+            values_filter_and_single_field=1,
+            values_filter_and_no_fields=1,
+            values_no_field_names=1,
+            values_relations=0,
+            values_list_single_field=1,
+            values_list_single_field_order_by=1,
+            values_list_flat_order_by=1,
+            values_list_flat_no_fields=1,
+            values_list_relations=0,
+            values_list_filter_and_no_fields=1,
+            values_list_flat_more_than_one_field=None,
+        )
+    else:
+        # These releases combine projections, joins, extra() and iteration.
+        # Django 6.0 adds a filtered projection to each method and a flat list.
+        projections.update(
+            values=5 if django.VERSION >= (6, 0) else 4, values_list=5 if django.VERSION >= (6, 0) else 3
+        )
+    NATIVE_READS = {f"{cls}.test_{name}": n for cls, methods in native_cases.items() for name, n in methods.items()}
+    NATIVE_EMPTY = {
+        "test_empty_in": 1,
+        "test_in_empty_list": 1,
+        "test_ticket6074": 2,
+        "test_slicing_can_slice_again_after_slicing": 1,
+    }
+    # The model delete test checks acount(). The QuerySet delete test fetches rows.
+    NATIVE_SCALARS = {
+        "async.test_async_model_methods.AsyncModelOperationTest.test_adelete",
+        *(
+            f"async.test_async_queryset.AsyncQuerySetTest.test_{name}"
+            for name in (
+                "aaggregate",
+                "acount",
+                "acreate",
+                "aget_or_create",
+                "aupdate_or_create",
+                "aexists",
+                "acontains",
+            )
+        ),
+    }
+    SUITES = list(NATIVE_READS)
+
+APPS = sorted({suite.split(".")[0] for suite in SUITES})
+
+
+# The old releases combine single-table projections and joins in one test.
+# Pin the hashes of their sdists just as uv.lock pins the current release.
+NATIVE_SDISTS = {
+    "5.2.20": "37a2895b4039ad388ffc8fb62603aba497b0c2fe884eb40ead3e8ad7a3ccad57",
+    "6.0.11": "54959d52de552eca94266c7d1ca5eff780245457432b0e8c4b26d43637bbc04e",
+}
+
+
 def upstream_tests(directory):
     lock = tomllib.loads((Path(__file__).resolve().parents[1] / "uv.lock").read_text())
     package = next(p for p in lock["package"] if p["name"] == "django")
-    if django.get_version() != package["version"]:
-        raise RuntimeError(f"Install Django {package['version']} to match uv.lock")
-    source = package["sdist"]
-    with urllib.request.urlopen(source["url"], timeout=60) as response:
+    version = django.get_version()
+    if version == package["version"]:
+        url, digest = package["sdist"]["url"], package["sdist"]["hash"]
+    elif NATIVE and version in NATIVE_SDISTS:
+        url = f"https://files.pythonhosted.org/packages/source/d/django/django-{version}.tar.gz"
+        digest = "sha256:" + NATIVE_SDISTS[version]
+    else:
+        versions = [package["version"], *NATIVE_SDISTS] if NATIVE else [package["version"]]
+        raise RuntimeError(f"Install Django {' or '.join(versions)} to match the upstream tests")
+    with urllib.request.urlopen(url, timeout=60) as response:
         data = response.read()
-    if "sha256:" + hashlib.sha256(data).hexdigest() != source["hash"]:
+    if "sha256:" + hashlib.sha256(data).hexdigest() != digest:
         raise RuntimeError("Django source distribution failed verification")
-    root = f"django-{package['version']}/tests"
+    root = f"django-{version}/tests"
     prefixes = tuple(f"{root}/{app}/" for app in APPS)
     if EXTENDED:
         # select_for_update imports TestRouter without installing its test app.
@@ -715,6 +882,21 @@ async def transaction_operations(method):
     await body
 
 
+@contextmanager
+def monitor_codes(event, codes, record):
+    monitor = sys.monitoring
+    tool = next(slot for slot in range(6) if monitor.get_tool(slot) is None)
+    with ExitStack() as stack:
+        monitor.use_tool_id(tool, "django-orm-parity")
+        stack.callback(monitor.free_tool_id, tool)
+        monitor.register_callback(tool, event, record)
+        stack.callback(monitor.register_callback, tool, event, None)
+        for code in codes:
+            monitor.set_local_events(tool, code, event)
+            stack.callback(monitor.set_local_events, tool, code, 0)
+        yield
+
+
 class CompilerCoverage:
     """Observe Django's as_sql() calls without changing compiler methods or cache eligibility."""
 
@@ -730,21 +912,9 @@ class CompilerCoverage:
             calls = self.on_loop if _get_running_loop() is loop else self.off_loop
             calls[name, code] += 1
 
-    @contextmanager
     def monitor(self):
-        monitor = sys.monitoring
-        tool = next(slot for slot in range(6) if monitor.get_tool(slot) is None)
-        event = monitor.events.PY_START
-        with ExitStack() as stack:
-            monitor.use_tool_id(tool, "django-orm-parity")
-            stack.callback(monitor.free_tool_id, tool)
-            monitor.register_callback(tool, event, self.record)
-            stack.callback(monitor.register_callback, tool, event, None)
-            for name in compiler.__all__:
-                code = getattr(compiler, name).as_sql.__code__
-                monitor.set_local_events(tool, code, event)
-                stack.callback(monitor.set_local_events, tool, code, 0)
-            yield
+        codes = [getattr(compiler, name).as_sql.__code__ for name in compiler.__all__]
+        return monitor_codes(sys.monitoring.events.PY_START, codes, self.record)
 
     async def run(self, name, body):
         # Cases run serially. Exclude fixtures, native async tests and transaction adapters.
@@ -774,6 +944,115 @@ class CompilerCoverage:
         if not calls[name, cls.as_sql.__code__]:
             location = "on" if on_loop else "off"
             raise RuntimeError(f"Expected {cls.__name__}.as_sql() {location} the caller loop in {name}")
+
+
+async def native_assertions(case, method):
+    """Build each QuerySet on the loop. Wait for its rows before the original assertion."""
+    pending = []
+
+    def defer(check, queryset, *args, **kwargs):
+        pending.append((check, queryset, args, kwargs))
+
+    with ExitStack() as stack:
+        for name in ("assertQuerySetEqual", "assertSequenceEqual", "assertCountEqual"):
+            stack.enter_context(patch.object(case, name, partial(defer, getattr(case, name))))
+        if case.__module__ == "queryset_pickle.tests":
+            # Pickle the same QuerySet, including its cache of rows from the loop.
+            stack.enter_context(patch.object(case, "assert_pickles", partial(defer, case.assert_pickles)))
+        if method.__name__ == "test_values":
+            # Django 5.2 and 6.0 also call list(qs.iterator()) in this test.
+            # Defer that one list() call, keeping the original iterator.
+            stack.enter_context(patch.object(sys.modules[case.__module__], "list", lambda items: items, create=True))
+        method()
+
+    case.assertTrue(pending, "no upstream QuerySet assertions")
+    for check, qs, args, kwargs in pending:
+        if isinstance(qs, QuerySet):
+            rows = await sync_to_async(list)(qs) if COMPILER else [item async for item in qs]
+            # Keep the original QuerySet so Django can check its ordering.
+            # The rows from iteration must also match its populated cache.
+            case.assertSequenceEqual(qs, rows)
+        else:
+            qs = await sync_to_async(list)(qs)
+        check(qs, *args, **kwargs)
+
+
+@contextmanager
+def native_coverage(calls):
+    """Count successful returns. A rejected plan or a failed read cannot satisfy the assertion."""
+    from django_bolt import _orm_native, _orm_rows, async_orm  # noqa: PLC0415 - keep baseline free of Bolt imports
+
+    loop = asyncio.get_running_loop()
+    codes = {
+        _orm_native._Pending.__init__.__code__: "plan",
+        _orm_native.compile_select.__code__: "compiled",
+        async_orm._native_select.__code__: "read",
+        _orm_rows.native_rows.__code__: "rows",
+        async_orm._Pool.fetch.__code__: "fetch",
+        async_orm._Pool.fetch_cursor.__code__: "cursor",
+        compiler.SQLCompiler.as_sql.__code__: "django",
+    }
+
+    def record(code, offset, result):
+        event = codes[code]
+        if event != "django" and _get_running_loop() is not loop:
+            return
+        if event == "compiled":
+            if result is None:
+                return
+            if not result[0]:
+                event = "empty"
+        if event == "read" and result is async_orm._MISSING:
+            return
+        calls[event] += 1
+
+    with monitor_codes(sys.monitoring.events.PY_RETURN, codes, record):
+        yield
+
+
+def native_test(case, method, runner):
+    @wraps(method)
+    def run():
+        calls = Counter()
+        expected = NATIVE_READS[case.id()]
+
+        async def parity():
+            with native_coverage(calls):
+                if inspect.iscoroutinefunction(method):
+                    await method()
+                elif expected is None:
+                    method()
+                else:
+                    await native_assertions(case, method)
+
+        with operation_runner(case, parity) as submit:
+            submit()
+        case.assertGreater(calls["plan"], 0, f"No native query construction. Observed {calls}")
+        if expected is None:
+            case.assertEqual(set(calls), {"plan"}, calls)
+        else:
+            # An empty plan can return without SQL. Mixed tests also fetch
+            # rows through Django's compiler on the same loop.
+            case.assertEqual(calls["compiled"], expected, calls)
+            empty = NATIVE_EMPTY.get(method.__name__, 0)
+            case.assertEqual(calls["empty"], empty, calls)
+            if method.__name__ in {"test_aiterator", "test_aiterator_prefetch_related"}:
+                # The first FETCH returns all three models.
+                case.assertEqual(calls["cursor"], 1, calls)
+                case.assertEqual(calls["read"], 0, calls)
+            else:
+                case.assertEqual(calls["read"], expected + calls["empty"], calls)
+                case.assertGreaterEqual(calls["fetch"], expected, calls)
+            case.assertEqual(calls["rows"], 0 if case.id() in NATIVE_SCALARS else expected + empty, calls)
+            if not expected and empty:
+                case.assertEqual(calls["fetch"], 0, calls)
+                case.assertEqual(calls["django"], 0, calls)
+            elif not expected:
+                case.assertGreater(calls["django"], 0, calls)
+        runner.native.update(calls)
+        runner.covered.add(case.id())
+
+    return run
 
 
 def bolt_test(case, method, runner):
@@ -860,7 +1139,8 @@ class ParityRunner(DiscoverRunner):
 class BoltRunner(ParityRunner):
     def run_tests(self, *args, **kwargs):
         self.compilation = CompilerCoverage()
-        with self.compilation.monitor() if COMPILER else nullcontext():
+        self.native = Counter()
+        with self.compilation.monitor() if COMPILER and not NATIVE else nullcontext():
             return super().run_tests(*args, **kwargs)
 
     def build_suite(self, *args, **kwargs):
@@ -894,11 +1174,14 @@ class BoltRunner(ParityRunner):
                     },
                 )
             case.__class__ = classes[cls]
-            setattr(case, name, bolt_test(case, method, self))
+            adapter = native_test if NATIVE else bolt_test
+            setattr(case, name, adapter(case, method, self))
             bridged.addTest(case)
         return TestSuite((local, bridged))
 
     def bridge(self, case, method):
+        if NATIVE:
+            return True
         if case.id() in ATOMIC_TESTS:
             return WRITES
         if (
@@ -958,6 +1241,7 @@ def configure(*, standalone=False):
     parser.add_argument("--compiler", action="store_true", help="Pass whole sync tests through sync_to_async")
     parser.add_argument("--standalone", action="store_true", help="Run django_bolt.orm on standard asyncio loops")
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--native", action="store_true", help="Require native SELECTs on loop-built QuerySets")
     selection.add_argument("--extended", action="store_true", help="Run complete upstream ORM test modules")
     selection.add_argument(
         "--extra", action="store_true", help="Run additional database functions, validation, deletion and hook cases"
@@ -966,10 +1250,12 @@ def configure(*, standalone=False):
     params = conninfo_to_dict(os.environ["DJANGO_BOLT_TEST_POSTGRES_DSN"])
     settings.configure(
         SECRET_KEY="orm-parity",
-        DATABASE_ROUTERS=[FieldTables()],
+        # A router makes implicit aliases ineligible for direct sync_to_async calls.
+        DATABASE_ROUTERS=[] if NATIVE else [FieldTables()],
         MIGRATION_MODULES={"auth": None, "contenttypes": None},
         INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth", *APPS],
         ROOT_URLCONF=__name__,
+        DEFAULT_AUTO_FIELD=global_settings.DEFAULT_AUTO_FIELD,
         USE_TZ=False,
         DATABASES={
             "default": {
@@ -1031,6 +1317,14 @@ def main(report):
         expected = json.loads(report.read_text())
         if runner.outcomes != expected:
             raise RuntimeError(f"Upstream test outcomes differ: {runner.outcomes} != {expected}")
+        if NATIVE:
+            if missing := set(SUITES) - runner.covered:
+                raise RuntimeError(f"Missing upstream native coverage: {missing}")
+            print(
+                f"Verified {runner.native['compiled']} native SELECTs and "
+                f"{runner.native['rows']} native row batches across {len(runner.covered)} cases"
+            )
+            return 0
         print("Verified loop reads in", len(runner.covered), "cases")
         if WRITES:
             print("Verified loop writes in", len(runner.written), "cases")
