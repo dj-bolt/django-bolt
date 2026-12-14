@@ -190,8 +190,7 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
             # A confirmed zero-row UPDATE is the one case where save()
             # proceeds to INSERT. Never reissue that UPDATE.
             if not await _insert(obj, fields, pool):
-                _orm_transaction.allow_fallback()
-                await _asave(obj, force_insert=True, using=pool.alias)
+                await _orm_transaction.fallback(_asave, obj, force_insert=True, using=pool.alias)
                 return True
     obj._state.db = pool.alias
     obj._state.adding = False
@@ -218,9 +217,14 @@ async def asave(
         qs = QuerySet(model=type(self), using=using, hints={"instance": self})
         if await _save(self, qs, force_insert, force_update, update_fields):
             return
-    _orm_transaction.allow_fallback()
-    return await _asave(
-        self, *args, force_insert=force_insert, force_update=force_update, using=using, update_fields=update_fields
+    return await _orm_transaction.fallback(
+        _asave,
+        self,
+        *args,
+        force_insert=force_insert,
+        force_update=force_update,
+        using=using,
+        update_fields=update_fields,
     )
 
 
@@ -229,8 +233,7 @@ asave.alters_data = True
 
 async def acreate(self: QuerySet, **kwargs: Any) -> Model:
     if async_orm._loop_for_reads() is None or not standard_queryset(self) or QuerySet.create is not _create:
-        _orm_transaction.allow_fallback()
-        return await _acreate(self, **kwargs)
+        return await _orm_transaction.fallback(_acreate, self, **kwargs)
     model = self.model
     if (
         not _ordinary(model, create_values=kwargs)
@@ -240,8 +243,7 @@ async def acreate(self: QuerySet, **kwargs: Any) -> Model:
         or post_init.has_listeners(model)
         or any(name != "pk" and name not in model._meta._forward_fields_map for name in kwargs)
     ):
-        _orm_transaction.allow_fallback()
-        return await _acreate(self, **kwargs)
+        return await _orm_transaction.fallback(_acreate, self, **kwargs)
     obj = model(**kwargs)
     self._for_write = True
     if not await _save(obj, self, True, False, None):

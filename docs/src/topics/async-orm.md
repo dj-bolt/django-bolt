@@ -232,7 +232,7 @@ python python/benchmark/async_orm.py --standalone --extended --iterations 16
 
 ### ORM calls inside synchronous helpers
 
-When loop reads are enabled, Bolt also intercepts Django’s PostgreSQL SQL compilers process-wide. An ordinary thread-sensitive `sync_to_async` call can issue several ORM queries without registering the helper, manager, or QuerySet subclass with Bolt. Django’s own `aexplain()` takes this path too.
+When you enable loop reads, Bolt intercepts Django’s PostgreSQL compilers across the process. A thread-sensitive `sync_to_async` call can issue several ORM queries. You do not need to register the helper, manager or QuerySet subclass with Bolt.
 
 ```python
 from asgiref.sync import sync_to_async
@@ -246,7 +246,11 @@ def article_summary():
     return articles.count(), list(counts)
 ```
 
-Call `await article_summary()` from an async view. Django compiles the statements and processes the rows on its sync thread. The thread waits while the calling event loop sends each eligible statement and receives the rows. Overrides, signals and custom expressions keep Django’s normal call order. The direct async operations below can also avoid this thread hop.
+Call `await article_summary()` from an async view. The helper runs once on a sync thread. For each eligible query, the calling event loop runs Django’s compiler, sends the SQL and receives the rows. The sync thread waits, then Django processes the rows. A custom expression or field can require sync code during compilation. In that case, Django compiles on the sync thread. Bolt can still send the resulting SQL on the loop.
+
+If you pass a standard Django method directly, Bolt can avoid the sync thread altogether. For example, `await sync_to_async(Article.objects.get)(pk=1)` can use the same path as `await Article.objects.aget(pk=1)`. This also applies to standard QuerySet methods, generated managers and calls such as `await sync_to_async(list)(articles)`. A custom method, signal or lazy argument can require a sync thread. Writes require [the separate write setting](#writing-on-the-event-loop).
+
+A sync transaction or execute wrapper can span several calls on one Django thread. In a standalone app, Bolt keeps subsequent reads on that thread until the block ends. Django records queries that a sync helper captures on the connection of that helper.
 
 The compiler hook only handles buffered ORM statements. Raw cursors, explicit `thread_sensitive=False` calls, synchronous transactions, locking reads, custom execute wrappers and server-side cursors retain Django’s connection. A helper that needs one database session for multiple operations should run inside Django’s `transaction.atomic()` on the sync thread. If a query needs a synchronous connection inside `async_orm.atomic()`, Bolt raises to protect the transaction.
 
@@ -261,6 +265,7 @@ Django's async ORM runs each call on a thread, and Bolt loads a QuerySet that a 
 - `aexists()` and `acontains()`, even with `prefetch_related()`,
 - `ain_bulk()` for model instances, including batches and composite primary keys, and for standard projections on Django 6.1 or newer,
 - `acount()` and `aaggregate()`,
+- `aexplain()`, `arefresh_from_db()` and `aprefetch_related_objects()` with standard models and relations,
 - the count of the rows and the rows of a page for `@paginate`,
 - `await request.auser()`, when the auth backend loads the user by primary key.
 
@@ -352,6 +357,16 @@ Use `--django` to turn the setting off on the same worker. This skips the two ra
 
 Use `--combined` to measure model construction, joins, annotations and bulk projections. Use `--writes` to benchmark one-row updates and eight-row inserts. Use `--mutations` for `asave()` inserts and updates, `acreate()` and eight-row `abulk_update()` calls. Use `--lifecycle` for conditional creates and updates, deletes, split batches and locked changes. Use `--extended --iterations 16` to compare bulk conflicts, mixed keys, direct cascades, eight single-row batches and transactional iteration. The iterator benchmark reads the first row, the first chunk and all 4,096 rows separately. Try `--stream-chunk 2000` to compare Django’s default chunk size with the benchmark’s 128 rows. Use `--db-delay-ms 2` with a local TCP connection to simulate extra round-trip time. Add `--django` to a write benchmark to use Django’s normal async ORM. Each run creates and drops a separate test database.
 
+Use `--interception` to compare direct async methods, `sync_to_async` calls and a sync helper that issues two reads. Run `--trace-dispatch` separately to count thread changes and compiler calls after warmup.
+
+```shell
+python python/benchmark/async_orm.py --standalone --interception --concurrency 8
+python python/benchmark/async_orm.py --standalone --django --interception --concurrency 8
+python python/benchmark/async_orm.py --standalone --trace-dispatch
+```
+
+The trace counts calls to asgiref in each direction. It also shows where Django compiles expressions and executes statements. A hit in the compilation cache can skip `as_sql()` and still compile a new filter.
+
 To check correctness against the upstream Django source distribution pinned in the lockfile, run both selections. The harness compares the selected tests against Django on PostgreSQL and records which cases exercised the loop driver. It needs a test role with permission to create databases.
 
 ```shell
@@ -363,7 +378,7 @@ python scripts/django_orm_parity.py --standalone --server-binding --writes
 python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes
 ```
 
-With `--compiler`, the harness runs selected synchronous test bodies through `sync_to_async` without translating individual QuerySet calls to async methods. It checks the results against Django and counts actual loop statements.
+With `--compiler`, the harness runs selected synchronous test bodies through `sync_to_async` without translating individual QuerySet calls to async methods. It compares the results with Django and counts statements on the loop. It also counts `as_sql()` calls on and off the loop. A subquery can call `as_sql()` again within one statement.
 
 For end-to-end HTTP timings, use a local PostgreSQL DSN with `host=127.0.0.1`. The following commands start a single-worker server and report request rates, latency percentiles and Linux process memory at 64, 128 and 256 concurrent clients. The last command emulates an extra two milliseconds of database round-trip time with a loopback proxy.
 

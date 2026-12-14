@@ -17,6 +17,11 @@ Use --extended --iterations 16 for conflicts, mixed keys, cascading deletes,
 eight-row writes and transactional iterators over 4,096 keys in chunks of 128.
 Use --churn --iterations 384 to cycle through 192 IN-list lengths and
 mix in eight hot lengths. Each query checks its expected result.
+Use --interception to compare native async calls, bound methods, list()
+and a synchronous helper that issues two queries. Use --trace-dispatch
+instead to trace one warm call per workload without timing it.
+The trace counts asgiref handoffs (to_thread and to_loop). It reports
+where Django builds statements (as_sql), compiles nodes and executes SQL.
 Add --full-compiler to --churn to measure the same loop queries with Django
 compiling every SELECT from scratch.
 Add --django to compare with Django's normal async ORM on the same worker.
@@ -31,13 +36,17 @@ import math
 import os
 import secrets
 import statistics
+import sys
 import time
 
 import django
-from asgiref.sync import sync_to_async
+from asgiref.sync import AsyncToSync, SyncToAsync, sync_to_async
 from django.conf import settings
 from django.db import connection, connections
 from django.db.backends.signals import connection_created
+from django.db.backends.utils import CursorWrapper
+from django.db.models import F
+from django.db.models.sql.compiler import SQLCompiler, SQLUpdateCompiler
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 urlpatterns = []
@@ -110,8 +119,6 @@ def combined_checks(qs, collect):
 def write_checks(qs):
     from itertools import count  # noqa: PLC0415
 
-    from django.db.models import F  # noqa: PLC0415
-
     sequence = count()
 
     async def update(i):
@@ -126,6 +133,103 @@ def write_checks(qs):
             raise RuntimeError("Missing INSERT result")
 
     return {"update": update, "insert_8": insert}
+
+
+def interception_checks(qs):
+    def lookup(get):
+        async def run(i):
+            pk = i % ROWS + 1
+            row = await get(pk=pk)
+            if row.pk != pk or row.name != f"group {pk - 1}":
+                raise RuntimeError("Wrong group")
+
+        return run
+
+    async def count(i):
+        pk = i % ROWS + 1
+        if await sync_to_async(qs.filter(pk__gte=pk).count)() != ROWS - pk + 1:
+            raise RuntimeError("Wrong count")
+
+    as_list = sync_to_async(list)
+
+    async def project(i):
+        pk = i % (ROWS - 7) + 1
+        keys = qs.filter(pk__gte=pk).values_list("pk", flat=True)[:8]
+        if await as_list(keys) != list(range(pk, pk + 8)):
+            raise RuntimeError("Wrong projected keys")
+
+    @sync_to_async
+    def summary(pk):
+        groups = qs.filter(pk__gte=pk)
+        return groups.count(), list(groups.values_list("pk", flat=True)[:8])
+
+    async def helper(i):
+        pk = i % (ROWS - 7) + 1
+        if await summary(pk) != (ROWS - pk + 1, list(range(pk, pk + 8))):
+            raise RuntimeError("Wrong summary")
+
+    async def update(i):
+        group = qs.filter(pk=i % ROWS + 1)
+        if await sync_to_async(group.update)(name=F("name")) != 1:
+            raise RuntimeError("Wrong UPDATE count")
+
+    return {
+        "aget": lookup(qs.aget),
+        "bound_get": lookup(sync_to_async(qs.get)),
+        "manager_get": lookup(sync_to_async(qs.model.objects.get)),
+        "bound_count": count,
+        "list_8": project,
+        "helper_2_reads": helper,
+        "aupdate": write_checks(qs)["update"],
+        "bound_update": update,
+    }
+
+
+async def trace_dispatch(checks):
+    """Count asgiref dispatches, SQL generation, expression nodes and cursor calls.
+
+    Template hits can skip as_sql(). The compile() count includes each
+    predicate node that Django still compiles. Observe code objects so
+    neither the compiler nor its callers see different method identities.
+    """
+    caller = asyncio.get_running_loop()
+    dispatch = {SyncToAsync.thread_handler.__code__: "to_thread", AsyncToSync.__call__.__code__: "to_loop"}
+    locations = {
+        SQLCompiler.as_sql.__code__: "as_sql",
+        SQLUpdateCompiler.as_sql.__code__: "as_sql",
+        SQLCompiler.compile.__code__: "nodes",
+        CursorWrapper.execute.__code__: "execute",
+    }
+
+    def record(code, _offset):
+        if code in dispatch:
+            counts[dispatch[code]] += 1
+        else:
+            where = "loop" if asyncio._get_running_loop() is caller else "thread"
+            counts[f"{locations[code]}_{where}"] += 1
+
+    for run in checks.values():
+        await run(0)
+    results = {}
+    monitoring = sys.monitoring
+    tool = monitoring.PROFILER_ID
+    event = monitoring.events.PY_START
+    monitoring.use_tool_id(tool, "ORM dispatch")
+    try:
+        monitoring.register_callback(tool, event, record)
+        for code in (*dispatch, *locations):
+            monitoring.set_local_events(tool, code, event)
+        for name, run in checks.items():
+            counts = {"to_thread": 0, "to_loop": 0}
+            counts.update({f"{kind}_{where}": 0 for kind in locations.values() for where in ("loop", "thread")})
+            await run(1)
+            results[name] = counts
+    finally:
+        for code in (*dispatch, *locations):
+            monitoring.set_local_events(tool, code, 0)
+        monitoring.register_callback(tool, event, None)
+        monitoring.free_tool_id(tool)
+    return results
 
 
 async def mutation_checks(qs, concurrency):
@@ -518,6 +622,8 @@ def measure(args):
             checks, verify = extended
         elif args.churn:
             checks = churn_checks(qs)
+        elif args.interception or args.trace_dispatch:
+            checks = interception_checks(qs)
         elif not async_orm.enabled:
             # Raw loop driver calls have no Django ORM equivalent.
             del checks["scalar"], checks["mixed_512"]
@@ -528,6 +634,8 @@ def measure(args):
 
         samples = {name: [] for name in checks}
         try:
+            if args.trace_dispatch:
+                return await trace_dispatch(checks)
             for batch in range(6):
                 for name, run in checks.items():
                     start = time.perf_counter_ns()
@@ -575,6 +683,10 @@ def main():
     )
     workloads.add_argument("--extended", action="store_true", help="Measure bulk writes, cascades and atomic iterators")
     workloads.add_argument("--churn", action="store_true", help="Measure hot, changing and mixed IN-list queries")
+    workloads.add_argument("--interception", action="store_true", help="Measure async calls and sync_to_async helpers")
+    workloads.add_argument(
+        "--trace-dispatch", action="store_true", help="Trace one warm call per interception workload"
+    )
     parser.add_argument("--full-compiler", action="store_true", help="Skip SELECT templates during --churn")
     parser.add_argument("--server-binding", action="store_true")
     parser.add_argument("--prepare-threshold", type=int)
@@ -620,7 +732,9 @@ def run(args, params):
         INSTALLED_APPS=apps,
         ROOT_URLCONF=__name__,
         BOLT_ASYNC_ORM_ON_LOOP=not args.django,
-        BOLT_ASYNC_ORM_WRITES_ON_LOOP=(args.writes or args.mutations or args.lifecycle or args.extended)
+        BOLT_ASYNC_ORM_WRITES_ON_LOOP=(
+            args.writes or args.mutations or args.lifecycle or args.extended or args.interception or args.trace_dispatch
+        )
         and not args.django,
         DATABASES={
             "default": {

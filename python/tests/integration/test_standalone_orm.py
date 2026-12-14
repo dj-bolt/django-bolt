@@ -1,22 +1,25 @@
 """Verify app registration in fresh Django processes without a Bolt server."""
 
 import asyncio
+import contextvars
 import json
 import os
 import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import django
 import httpx
 import pytest
-from asgiref.sync import ThreadSensitiveContext, async_to_sync, sync_to_async
+from asgiref.sync import SyncToAsync, ThreadSensitiveContext, async_to_sync, sync_to_async
 from django.conf import settings
 from django.core.asgi import get_asgi_application
 from django.db import NotSupportedError, connection, models, transaction
+from django.db.models.sql.compiler import SQLCompiler
 from django.http import JsonResponse
 from django.urls import path
 
@@ -74,12 +77,26 @@ if __name__ == "__main__":
     db, options = json.load(sys.stdin)
     settings.configure(
         SECRET_KEY="standalone",
+        DEBUG_PROPAGATE_EXCEPTIONS=True,
         ALLOWED_HOSTS=["testserver"],
         DATABASES={"default": db},
         INSTALLED_APPS=["django_bolt.orm"],
         ROOT_URLCONF=__name__,
         **options,
     )
+    # Observe Django and asgiref without replacing either entry point.
+    compiled, handoffs = [], []
+    monitor = sys.monitoring
+    tool = next(slot for slot in range(6) if monitor.get_tool(slot) is None)
+    monitor.use_tool_id(tool, "standalone ORM test")
+    traces = {SQLCompiler.as_sql.__code__: compiled, SyncToAsync.thread_handler.__code__: handoffs}
+
+    def observe(code, offset):
+        traces[code].append(threading.get_ident())
+
+    monitor.register_callback(tool, monitor.events.PY_START, observe)
+    for code in traces:
+        monitor.set_local_events(tool, code, monitor.events.PY_START)
     django.setup()
 
     from django_bolt import async_orm
@@ -118,14 +135,79 @@ if __name__ == "__main__":
         qs = Product.objects.stocked()
         return qs.update(quantity=1), list(qs.values_list("quantity", flat=True))
 
+    async def check_thread_state():
+        # One sync call enters a context. The next must see its thread's connection.
+        observed = []
+
+        def record(execute, sql, params, many, context):
+            observed.append(sql)
+            return execute(sql, params, many, context)
+
+        @contextmanager
+        def uncommitted():
+            with transaction.atomic():
+                Product.objects.create(quantity=2)
+                yield
+                transaction.set_rollback(True)
+
+        @contextmanager
+        def wrapped():
+            with connection.execute_wrapper(record):
+                yield
+
+        qs = Product.objects.stocked()
+        count = sync_to_async(qs.count)
+
+        class Custom(SyncToAsync):
+            def thread_handler(self, *args, **kwargs):
+                observed_handlers.append(threading.get_ident())
+                return super().thread_handler(*args, **kwargs)
+
+        observed_handlers = []
+        for state, expected, adapt in (
+            (uncommitted(), 2, sync_to_async),
+            (wrapped(), 1, sync_to_async),
+            (uncommitted(), 2, lambda fn: sync_to_async(fn, context=contextvars.copy_context())),
+            (uncommitted(), 2, Custom),
+        ):
+            start = len(calls)
+            # Both tasks share the same asgiref executor. The second call
+            # must queue behind the first even before __enter__ returns.
+            opening = asyncio.create_task(adapt(state.__enter__)())
+            queued = asyncio.create_task(count())
+            await opening
+            try:
+                assert await queued == expected
+                assert await count() == expected
+                assert await qs.acount() == expected
+                assert len(calls) == start, (expected, observed, calls[start:])
+            finally:
+                await sync_to_async(state.__exit__)(None, None, None)
+            assert await count() == 1
+            assert len(calls) == start + int(reads)
+        assert len(observed) == 3
+        assert len(observed_handlers) == 1 and observed_handlers[0] != threading.get_ident()
+
     async def exercise():
+        await check_thread_state()
         qs = Product.objects.stocked()
         before = len(calls)
+        compiled.clear()
+        handoffs.clear()
         assert await inventory() == (1, [1])
+        assert len(handoffs) == 1 and handoffs[0] != threading.get_ident()
+        assert compiled == [threading.get_ident() if reads else handoffs[0]], compiled
         expected = (["UPDATE"] if writes else []) + (["SELECT"] if reads else [])
         assert [(loop, verb) for loop, _, verb in calls[before:]] == [
             (asyncio.get_running_loop(), verb) for verb in expected
         ]
+        start = len(calls)
+        handoffs.clear()
+        assert await sync_to_async(qs.count)() == 1
+        assert await sync_to_async(qs.get)(pk=product.pk) == product
+        assert await sync_to_async(list)(qs.all()) == [product]
+        assert len(handoffs) == (0 if reads else 3), handoffs
+        assert [verb for _, _, verb in calls[start:]] == (["SELECT"] * 3 if reads else [])
         start = len(calls)
         assert (await qs.aget(pk=product.pk)).quantity == 1
         assert [verb for _, _, verb in calls[start:]] == (["SELECT"] if reads else [])
@@ -223,4 +305,8 @@ if __name__ == "__main__":
         for operation in (exercise, request_asgi, outer_context):
             asyncio.run(operation(), debug=True)
             assert all(link.closed for _, link, _ in calls)
+    for code in traces:
+        monitor.set_local_events(tool, code, 0)
+    monitor.register_callback(tool, monitor.events.PY_START, None)
+    monitor.free_tool_id(tool)
     connection.close()

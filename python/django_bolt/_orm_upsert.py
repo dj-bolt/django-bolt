@@ -142,8 +142,7 @@ async def aget_or_create(self: QuerySet, defaults: dict | None = None, **kwargs:
                 return await _get_or_create(self.using(pool.alias), kwargs, defaults)
             except _Unavailable:
                 pass
-    _orm_transaction.allow_fallback()
-    return await _aget_or_create(self, defaults=defaults, **kwargs)
+    return await _orm_transaction.fallback(_aget_or_create, self, defaults=defaults, **kwargs)
 
 
 aget_or_create.alters_data = True
@@ -187,8 +186,9 @@ async def aupdate_or_create(
             except NotSupportedError:
                 if entered:
                     raise
-    _orm_transaction.allow_fallback()
-    return await _aupdate_or_create(self, defaults=defaults, create_defaults=create_defaults, **kwargs)
+    return await _orm_transaction.fallback(
+        _aupdate_or_create, self, defaults=defaults, create_defaults=create_defaults, **kwargs
+    )
 
 
 aupdate_or_create.alters_data = True

@@ -1,0 +1,397 @@
+"""Check compilation safety without opening a PostgreSQL connection."""
+
+from __future__ import annotations
+
+import psycopg
+import pytest
+from django.db import connection, models
+from django.db.backends.postgresql.compiler import (
+    SQLAggregateCompiler,
+    SQLCompiler,
+    SQLDeleteCompiler,
+    SQLInsertCompiler,
+    SQLUpdateCompiler,
+)
+from django.db.models.functions import Concat, Lower
+from django.db.models.sql.query import Query
+from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
+
+from django_bolt._orm_eligibility import can_bind, can_compile, can_compile_query, safe_filters, safe_value
+from tests.test_models import BlogPost, Tag
+
+
+class CustomExpression(models.Func):
+    def as_sql(self, *args, **kwargs):
+        raise AssertionError("Eligibility must not compile expressions.")
+
+    def get_source_expressions(self):
+        raise AssertionError("Eligibility must not call application code.")
+
+
+class CustomField(models.IntegerField):
+    def get_col(self, *args, **kwargs):
+        raise AssertionError("Eligibility must not read columns.")
+
+
+class CustomModel(models.Model):
+    value = CustomField()
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+class WithForeignKey(models.Model):
+    related = models.ForeignKey(CustomModel, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+def test_select_join_projection_and_summary():
+    posts = BlogPost.objects.select_related("author").filter(author__name="Ada", pk__in=[1, 2])
+    assert can_compile(SQLCompiler(posts.query, connection, "default"))
+    grouped = posts.values("published").annotate(n=models.Count("pk")).order_by("-n")
+    assert can_compile_query(grouped.query)
+    summary = AggregateQuery(BlogPost, grouped.query)
+    summary.annotations["total"] = models.Sum("n")
+    assert can_compile(SQLAggregateCompiler(summary, connection, "default"))
+    grouped.query.annotations["n"] = models.Sum(CustomExpression("title"))
+    assert not can_compile(SQLAggregateCompiler(summary, connection, "default"))
+
+
+def test_builtin_expressions_and_query_combinations():
+    posts = BlogPost.objects.filter(models.Q(author__name="Bob") | models.Q(published=True))
+    titles = posts.annotate(normalized=Lower("title")).values("normalized").order_by("normalized")
+    assert can_compile_query(titles.query)
+    assert can_compile_query(posts.union(BlogPost.objects.none()).query)
+    assert safe_value((models.Q(pk__in=[3, 4]), {"price": models.F("n") + 1}))
+
+
+def test_update_and_delete():
+    source = BlogPost.objects.filter(author__name="Ada").query
+    update = source.chain(UpdateQuery)
+    update.add_update_values({"title": Concat("title", models.Value("!"))})
+    assert can_compile(SQLUpdateCompiler(update, connection, "default"))
+    assert can_compile(SQLDeleteCompiler(source.chain(DeleteQuery), connection, "default"))
+    update.related_updates[Tag] = []
+    assert not can_compile_query(update)
+    update.related_updates.clear()
+    update.values[0] = (BlogPost._meta.get_field("title"), BlogPost, CustomExpression("title"))
+    assert not can_compile_query(update)
+
+
+def test_insert_requires_loaded_plain_values_and_standard_descriptors(monkeypatch):
+    obj = Tag(name="one")
+    name = Tag._meta.get_field("name")
+    query = InsertQuery(Tag)
+    query.insert_values([name], [obj])
+    compiler = SQLInsertCompiler(query, connection, "default")
+    compiler.returning_fields = [Tag._meta.pk]
+    assert can_compile(compiler)
+    del obj.__dict__["name"]
+    assert not can_compile(compiler)
+    obj.name = CustomExpression("name")
+    assert not can_compile(compiler)
+    obj.name = "two"
+
+    def hook(*args, **kwargs):
+        raise AssertionError("Eligibility called an insert hook.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(name, "pre_save", hook)
+        assert not can_compile(compiler)
+    monkeypatch.setattr(Tag, "name", property(hook))
+    assert not can_compile(compiler)
+
+
+def test_reject_custom_field_and_related_field():
+    assert not can_compile_query(CustomModel.objects.all().query)
+    assert not can_compile_query(WithForeignKey.objects.select_related("related").query)
+    query = WithForeignKey.objects.all().query
+    query.select_related = True
+    assert not can_compile_query(query)
+
+
+def test_reject_instance_hooks_and_subclasses(monkeypatch):
+    class CustomQuery(Query):
+        def get_meta(self):
+            raise AssertionError("Custom query method called.")
+
+    class CustomCompiler(SQLCompiler):
+        pass
+
+    assert not can_compile_query(CustomQuery(Tag))
+    query = Tag.objects.filter(name="test").query
+    assert not can_compile(CustomCompiler(query, connection, "default"))
+    compiler = SQLCompiler(query, connection, "default")
+    assert can_compile(compiler)
+    with monkeypatch.context() as patch:
+        patch.setattr(compiler, "compile", lambda _node: ("", ()))
+        assert not can_compile(compiler)
+    monkeypatch.setattr(query.where.children[0], "as_postgresql", lambda: None, raising=False)
+    assert not can_compile(compiler)
+
+
+def test_unknown_value_must_not_execute_user_code():
+    class CustomList(list):
+        def __iter__(self):
+            raise AssertionError("Eligibility iterated an unknown list.")
+
+    class CustomValue:
+        def __getattribute__(self, name):
+            raise AssertionError("Eligibility read an unknown attribute.")
+
+    assert not safe_value(CustomValue())
+    assert not safe_value(models.Q(id__in=CustomList([1])))
+    assert not safe_value(models.Value([CustomValue()]))
+
+
+@pytest.mark.parametrize("query_type", [Query, DeleteQuery, UpdateQuery])
+def test_locks_stay_on_the_owning_connection(query_type):
+    query = query_type(Tag)
+    query.select_for_update = True
+    assert not can_compile_query(query)
+
+
+def test_unresolved_ordering_cannot_call_custom_transform():
+    class CustomTransform(models.Transform):
+        lookup_name = "custom"
+
+        def as_sql(self, compiler, connection):
+            raise AssertionError("Only Django may call this method.")
+
+    field = Tag._meta.get_field("name")
+    field.register_lookup(CustomTransform)
+    try:
+        assert not can_compile_query(Tag.objects.order_by("name__custom").query)
+        assert not can_compile_query(Tag.objects.order_by(models.F("name__custom").asc()).query)
+    finally:
+        field._unregister_lookup(CustomTransform)
+
+
+def test_insert_rejects_replaced_class_hook(monkeypatch):
+    obj = Tag(name="one")
+    name = Tag._meta.get_field("name")
+    query = InsertQuery(Tag)
+    query.insert_values([name], [obj])
+    compiler = SQLInsertCompiler(query, connection, "default")
+
+    def hook(*args, **kwargs):
+        raise AssertionError("Eligibility called a class hook.")
+
+    monkeypatch.setattr(models.CharField, "pre_save", hook)
+    assert not can_compile(compiler)
+
+
+def test_custom_mutation_container_is_not_iterated():
+    class CustomTriple(tuple):
+        def __iter__(self):
+            raise AssertionError("Unexpected iteration.")
+
+    query = UpdateQuery(Tag)
+    query.values.append(CustomTriple([Tag._meta.get_field("name"), Tag, "new"]))
+    assert not can_compile_query(query)
+
+
+def test_filter_arguments_respect_registered_lookups():
+    class CustomExact(models.Lookup):
+        lookup_name = "exact"
+
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("Eligibility instantiated a lookup.")
+
+    assert safe_filters(Tag, (), {"pk": 3})
+    assert safe_filters(BlogPost, (models.Q(title__icontains="bolt") | models.Q(author__name="Ada"),), {})
+    field = Tag._meta.get_field("name")
+    field.register_lookup(CustomExact)
+    try:
+        assert not safe_filters(Tag, (), {"name": "old"})
+        assert not safe_filters(Tag, (models.Q(name__exact="old"),), {})
+        assert safe_filters(Tag, (), {"name__in": ["old", "new"]})
+    finally:
+        field._unregister_lookup(CustomExact)
+
+
+class Composite(models.Model):
+    pk = models.CompositePrimaryKey("tenant", "number")
+    tenant = models.IntegerField()
+    number = models.IntegerField()
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+class ParentTag(models.Model):
+    name = models.CharField(max_length=32)
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+class ChildTag(ParentTag):
+    sequence = models.PositiveIntegerField()
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+class CustomPrimaryKey(models.Model):
+    key = CustomField(primary_key=True)
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+class RelatedToCustomKey(models.Model):
+    target = models.ForeignKey(CustomPrimaryKey, on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+def test_composite_pk_and_parent_fields():
+    query = Composite.objects.filter(pk__in=[(1, 2), (3, 4)]).query
+    assert isinstance(Composite._meta.pk.cached_col, models.expressions.ColPairs)
+    assert can_compile_query(query)
+    assert can_compile_query(ChildTag.objects.filter(name="test").query)
+    assert not can_compile_query(RelatedToCustomKey.objects.all().query)
+
+
+def test_reject_replaced_column_hooks_and_descriptors(monkeypatch):
+    query = Tag.objects.all().query
+    field = Tag._meta.get_field("name")
+
+    def hook(*args, **kwargs):
+        raise AssertionError("Eligibility called an application hook.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(field, "from_db_value", hook, raising=False)
+        assert not can_compile_query(query)
+    monkeypatch.setattr(Tag, "name", property(hook))
+    assert not can_compile_query(query)
+
+
+@pytest.mark.parametrize("name", ["get_lookup", "get_lookups", "get_class_lookups"])
+def test_lookup_check_does_not_call_replaced_hook(monkeypatch, name):
+    def hook(*args, **kwargs):
+        raise AssertionError("Eligibility called an application hook.")
+
+    monkeypatch.setattr(models.CharField, name, hook)
+    assert not safe_filters(Tag, (), {"name": "cached"})
+
+
+class RecursiveModel(models.Model):
+    parent = models.ForeignKey("self", on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+def test_repeated_relations_terminate():
+    query = RecursiveModel.objects.all().query
+    query.select_related = True
+    assert can_compile_query(query)
+    assert can_compile_query(RecursiveModel.objects.select_related("parent__parent").query)
+
+
+class GrandchildTag(models.Model):
+    parent = models.ForeignKey(ChildTag, on_delete=models.CASCADE)
+    alias = models.ForeignKey(Tag, to_field="name", on_delete=models.CASCADE)
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+class CompositeReference(models.Model):
+    tenant = models.IntegerField()
+    number = models.IntegerField()
+    target = models.ForeignObject(
+        Composite,
+        on_delete=models.CASCADE,
+        from_fields=("tenant", "number"),
+        to_fields=("tenant", "number"),
+    )
+
+    class Meta:
+        app_label = "orm_eligibility"
+
+
+def test_nested_and_alternate_foreign_keys(monkeypatch):
+    assert can_compile_query(GrandchildTag.objects.filter(parent=1, alias="tag").query)
+    assert can_compile_query(GrandchildTag.objects.select_related("parent", "alias").query)
+    recursive = RecursiveModel._meta.get_field("parent")
+    monkeypatch.setattr(recursive, "to_fields", ["parent"])
+    assert not can_compile_query(RecursiveModel.objects.all().query)
+
+
+def test_foreign_object_checks_both_sides(monkeypatch):
+    query = CompositeReference.objects.select_related("target").query
+    assert can_compile_query(query)
+
+    def hook(*args, **kwargs):
+        raise AssertionError("Eligibility called a remote field hook.")
+
+    monkeypatch.setattr(Composite._meta.get_field("number"), "get_col", hook)
+    assert not can_compile_query(CompositeReference.objects.all().query)
+
+
+def test_implicit_related_ordering_checks_nested_models(monkeypatch):
+    monkeypatch.setattr(ChildTag._meta, "ordering", ["parenttag_ptr"])
+    monkeypatch.setattr(ParentTag._meta, "ordering", ["name"])
+    query = GrandchildTag.objects.order_by("parent").query
+    assert can_compile_query(query)
+    monkeypatch.setattr(ParentTag._meta, "ordering", [CustomExpression("name")])
+    assert not can_compile_query(query)
+    assert not can_compile_query(GrandchildTag.objects.order_by("parent__parenttag_ptr").query)
+    assert can_compile_query(GrandchildTag.objects.order_by("parent_id").query)
+    query = GrandchildTag.objects.all().query
+    query.extra_order_by = ("parent",)
+    assert not can_compile_query(query)
+
+
+def test_explicit_order_suppresses_default_expressions(monkeypatch):
+    monkeypatch.setattr(Tag._meta, "ordering", [CustomExpression("name")])
+    assert not can_compile_query(Tag.objects.all().query)
+    assert can_compile_query(Tag.objects.order_by().query)
+    assert can_compile_query(Tag.objects.order_by("name").query)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [
+        (models.Expression, "as_postgresql"),
+        (models.expressions.Col, "as_postgresql"),
+        (Lower, "as_sql"),
+        (SQLCompiler, "as_sql"),
+    ],
+)
+def test_reject_sql_overrides_without_binding_descriptors(monkeypatch, owner, name):
+    class ApplicationHook:
+        def __get__(self, instance, cls):
+            raise AssertionError("Eligibility bound an application method.")
+
+    query = Tag.objects.annotate(lower=Lower("name")).query
+    assert can_compile_query(query)
+    monkeypatch.setattr(owner, name, ApplicationHook(), raising=False)
+    assert not can_compile_query(query)
+
+
+@pytest.mark.parametrize("lookup", [models.lookups.Exact, models.lookups.IsNull])
+def test_unresolved_filter_rejects_lookup_sql_overrides(monkeypatch, lookup):
+    def hook(*args, **kwargs):
+        raise AssertionError("Eligibility called application SQL.")
+
+    assert safe_filters(Tag, (), {"name": None})
+    monkeypatch.setattr(lookup, "as_postgresql", hook, raising=False)
+    assert not safe_filters(Tag, (), {"name": None})
+
+
+def test_binding_checks_typed_postgres_arrays_recursively():
+    numeric = psycopg.types.numeric
+    # PostgreSQL's bulk compiler transposes rows for UNNEST.
+    columns = ([numeric.Int2(1)], [numeric.Int4(2)], [numeric.Int8(3)])
+    assert can_bind(columns, psycopg)
+    payload = psycopg.types.json.Jsonb({"x": 1})
+    assert can_bind(([[payload]],), psycopg)
+    payload.dumps = lambda _value: "custom"
+    assert not can_bind(([[payload]],), psycopg)

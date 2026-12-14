@@ -1,13 +1,27 @@
 """Intercept ORM SQL independently of the public method that triggered it."""
 
 import asyncio
+import json
+import logging
+import sys
 import threading
+from contextlib import contextmanager
 
 import pytest
-from asgiref.sync import sync_to_async
-from django.db import OperationalError, connections, models, transaction
+from asgiref.sync import AsyncToSync, sync_to_async
+from django.db import IntegrityError, OperationalError, connections, models, transaction
+from django.db.backends.postgresql.compiler import (
+    SQLAggregateCompiler,
+    SQLCompiler,
+    SQLDeleteCompiler,
+    SQLInsertCompiler,
+    SQLUpdateCompiler,
+)
+from django.db.backends.signals import connection_created
 from django.db.models.sql.constants import CURSOR
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
+from django.utils.asyncio import async_unsafe
 
 from django_bolt import BoltAPI, async_orm
 from django_bolt.testing import TestClient
@@ -57,7 +71,7 @@ def test_custom_sync_code_and_queryset_override_share_loop_sql(on_loop, statemen
         assert [(loop, alias) for loop, alias, _ in statements] == [(asyncio.get_running_loop(), pg.ALIAS)] * 4
         assert "GROUP BY" in statements[0][2]
         assert "SUM(" in statements[1][2]
-        # Django's own aexplain() has no Bolt method adapter.
+        # Django's aexplain() delegates to the bound explain() method.
         assert await pg._posts().aexplain()
         assert len(statements) == 5 and statements[-1][2].startswith("EXPLAIN")
         return {"ok": True}
@@ -135,7 +149,8 @@ def test_compiler_keeps_open_cursors_and_expression_sql_local(on_loop, statement
     assert len(statements) == 1
 
 
-def test_compiler_never_replays_a_write_after_send(on_loop, statements, monkeypatch):
+@pytest.mark.parametrize("direct", [True, False])
+def test_compiler_never_replays_a_write_after_send(on_loop, statements, monkeypatch, direct):
     api = BoltAPI()
     insert = async_orm._Pool.insert
 
@@ -148,7 +163,11 @@ def test_compiler_never_replays_a_write_after_send(on_loop, statements, monkeypa
     @api.get("/save")
     async def save():
         with pytest.raises(OperationalError, match="lost reply"):
-            await sync_to_async(Tag.objects.using(pg.ALIAS).create)(name="sent")
+            create = Tag.objects.using(pg.ALIAS).create
+            if direct:
+                await sync_to_async(create)(name="sent")
+            else:
+                await sync_to_async(lambda: create(name="sent"))()
         return {"ok": True}
 
     try:
@@ -198,3 +217,295 @@ def test_cancelled_sync_to_async_call_cannot_reuse_its_loop(on_loop, statements)
     with TestClient(api) as client:
         response = client.get("/cancel")
         assert response.status_code == 200, response.text
+
+
+@contextmanager
+def trace_compilation():
+    """Observe the real compiler and return path without replacing Django methods."""
+    events = []
+    methods = (SQLCompiler, SQLAggregateCompiler, SQLInsertCompiler, SQLUpdateCompiler, SQLDeleteCompiler)
+    names = {cls.as_sql.__code__: cls.__name__ for cls in methods}
+    names[AsyncToSync.__call__.__code__] = "handoff"
+
+    def record(code, offset):
+        events.append((names[code], threading.get_ident()))
+
+    monitor = sys.monitoring
+    tool = next(slot for slot in range(6) if monitor.get_tool(slot) is None)
+    monitor.use_tool_id(tool, "compiler thread test")
+    try:
+        monitor.register_callback(tool, monitor.events.PY_START, record)
+        for code in names:
+            monitor.set_local_events(tool, code, monitor.events.PY_START)
+        yield events
+    finally:
+        for code in names:
+            monitor.set_local_events(tool, code, 0)
+        monitor.register_callback(tool, monitor.events.PY_START, None)
+        monitor.free_tool_id(tool)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_intercepted_compiler_and_io_share_one_return_to_the_loop(on_loop, statements):
+    api = BoltAPI()
+
+    @sync_to_async
+    def work():
+        qs = pg._posts()
+        item = qs.select_related("author").get(title="Loops")
+        assert item.author.name == "Ada"
+        assert qs.filter(published=True).count() == 2
+        groups = qs.values("published").annotate(n=models.Count("id"))
+        assert groups.aggregate(total=models.Sum("n")) == {"total": 3}
+        return threading.get_ident()
+
+    @api.get("/compile")
+    async def compile_on_loop():
+        owner = threading.get_ident()
+        with trace_compilation() as calls:
+            worker = await work()
+        assert owner != worker
+        assert len(statements) == 3
+        assert [thread for name, thread in calls if name == "handoff"] == [worker] * 3
+        compiled = [(name, thread) for name, thread in calls if name != "handoff"]
+        assert ("SQLAggregateCompiler", owner) in compiled, calls
+        assert ("SQLCompiler", owner) in compiled
+        assert all(thread == owner for _, thread in compiled), calls
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/compile")
+        assert response.status_code == 200, response.text
+
+
+def test_write_compilation_preserves_returning_and_row_counts(on_loop, statements):
+    api = BoltAPI()
+
+    @sync_to_async
+    def work():
+        tags = Tag.objects.using(pg.ALIAS)
+        obj = tags.create(name="compiled")
+        assert obj.pk
+        qs = tags.filter(pk=obj.pk)
+        assert qs.update(description="present") == 1
+        assert qs._raw_delete(pg.ALIAS) == 1
+        assert qs.update(description="absent") == 0
+
+    @api.get("/write")
+    async def write():
+        with trace_compilation() as calls:
+            await work()
+        compiled = [(name, thread) for name, thread in calls if name != "handoff"]
+        assert [name for name, _ in compiled] == [
+            "SQLInsertCompiler",
+            "SQLUpdateCompiler",
+            "SQLDeleteCompiler",
+            "SQLUpdateCompiler",
+        ]
+        assert all(thread == threading.get_ident() for _, thread in compiled), calls
+        assert len(statements) == 4
+        return {"ok": True}
+
+    try:
+        with override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True), TestClient(api) as client:
+            response = client.get("/write")
+            assert response.status_code == 200, response.text
+    finally:
+        async_orm.configure()
+
+
+def test_compiler_keeps_metadata_for_empty_predicates(on_loop, statements):
+    api = BoltAPI()
+
+    @sync_to_async
+    def read():
+        posts = pg._posts()
+        assert posts.in_bulk(iter([])) == {}
+        assert list(posts.select_related("author").filter(pk__in=[])) == []
+        assert list(posts.values_list("title", flat=True).filter(pk__in=[])) == []
+
+    @api.get("/empty")
+    async def empty():
+        await read()
+        assert not statements
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/empty")
+        assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_intercepted_query_capture_logs_on_the_owning_thread(on_loop, statements, caplog):
+    api = BoltAPI()
+    name = "O'Reilly"
+
+    def captured():
+        db = connections[pg.ALIAS]
+        with CaptureQueriesContext(db) as log:
+            assert not Tag.objects.using(pg.ALIAS).filter(name=name).exists()
+            with pytest.raises(IntegrityError):
+                Tag.objects.using(pg.ALIAS).create(name="rust")
+        return [entry["sql"] for entry in log], threading.get_ident()
+
+    # Get the backend's formatting of a success and a failed write.
+    expected, _ = captured()
+    assert len(expected) == 2
+    caplog.set_level(logging.DEBUG, logger="django.db.backends")
+
+    @api.get("/capture")
+    async def capture():
+        # Exclude server setup and the pool's own connection initialization.
+        await pg._posts().acount()
+        caplog.clear()
+        statements.clear()
+        with trace_compilation() as calls:
+            sql, worker = await sync_to_async(captured)()
+        assert sql == expected
+        records = [r for r in caplog.records if r.name == "django.db.backends"]
+        assert [r.sql for r in records] == expected
+        assert all(r.thread == worker and r.duration > 0 for r in records)
+        assert [verb.split()[0] for _, _, verb in statements] == ["SELECT", "INSERT"]
+        assert all(t == threading.get_ident() for name, t in calls if name != "handoff")
+        return {"ok": True}
+
+    try:
+        with override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True), TestClient(api) as client:
+            response = client.get("/capture")
+            assert response.status_code == 200, response.text
+    finally:
+        async_orm.configure()
+
+
+def test_debug_mode_records_sql_on_the_calling_sync_connection(on_loop, statements):
+    api = BoltAPI()
+
+    def read():
+        db = connections[pg.ALIAS]
+        before = len(db.queries)
+        assert pg._posts().filter(title="Loops").count() == 1
+        return db.queries[before:]
+
+    @api.get("/debug")
+    async def capture():
+        await pg._posts().acount()
+        statements.clear()
+        local = connections[pg.ALIAS]
+        start = len(local.queries)
+        queries = await sync_to_async(read)()
+        assert len(queries) == 1 and "'Loops'" in queries[0]["sql"]
+        assert len(statements) == 1 and len(local.queries) == start
+        return {"ok": True}
+
+    with override_settings(DEBUG=True), TestClient(api) as client:
+        response = client.get("/debug")
+        assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+@pytest.mark.parametrize("wrapped_replacement", [False, True])
+def test_capture_counts_a_reconnected_read_once(on_loop, wrapped_replacement):
+    api = BoltAPI()
+    wrapped = []
+
+    def wrapper(execute, sql, params, many, context):
+        return execute(sql, params, many, context)
+
+    def add_wrapper(sender, connection, **kwargs):
+        if connection.alias == pg.ALIAS and connection is not connections[pg.ALIAS]:
+            connection.execute_wrappers.append(wrapper)
+            wrapped.append(True)
+
+    def read():
+        with CaptureQueriesContext(connections[pg.ALIAS]) as log:
+            assert pg._posts().filter(title="Loops").count() == 1
+        return list(log)
+
+    @api.get("/warm")
+    async def warm():
+        return {"count": await pg._posts().acount()}
+
+    @api.get("/capture")
+    async def capture():
+        return {"queries": await sync_to_async(read)()}
+
+    with TestClient(api) as client:
+        assert client.get("/warm").json() == {"count": 3}
+        connections[pg.ALIAS].close()
+        assert pg.terminate_backends(on_loop.params, on_loop.application_name) >= 1
+        if wrapped_replacement:
+            connection_created.connect(add_wrapper)
+        try:
+            response = client.get("/capture")
+        finally:
+            connection_created.disconnect(add_wrapper)
+        assert response.status_code == 200, response.text
+        assert bool(wrapped) is wrapped_replacement
+        queries = response.json()["queries"]
+        assert len(queries) == 1 and "'Loops'" in queries[0]["sql"]
+
+
+def test_compilation_respects_connection_local_backend_features(on_loop, statements, monkeypatch):
+    api = BoltAPI()
+
+    @sync_to_async
+    def read():
+        db = connections[pg.ALIAS]
+        with monkeypatch.context() as changes:
+            changes.setattr(db.features, "supports_aggregate_filter_clause", False)
+            return pg._posts().aggregate(n=models.Count("pk", filter=models.Q(published=True)))
+
+    @api.get("/features")
+    async def features():
+        assert await read() == {"n": 2}
+        assert len(statements) == 1 and "CASE WHEN" in statements[0][-1]
+        assert (await pg._posts().aaggregate(n=models.Count("pk", filter=models.Q(published=True)))) == {"n": 2}
+        assert "FILTER (WHERE" in statements[1][-1]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/features")
+        assert response.status_code == 200, response.text
+
+
+class EncodedPayload(models.Model):
+    class Encoder(json.JSONEncoder):
+        @async_unsafe
+        def default(self, value):
+            if type(value) is bytes:
+                return value.decode()
+            return super().default(value)
+
+    payload = models.JSONField(encoder=Encoder)
+
+    class Meta:
+        app_label = "django_bolt"
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_deferred_parameter_encoding_stays_on_the_sync_thread(on_loop):
+    api = BoltAPI()
+    items = EncodedPayload.objects.using(pg.ALIAS)
+    with connections[pg.ALIAS].schema_editor() as editor:
+        editor.create_model(EncodedPayload)
+
+    @sync_to_async
+    def load():
+        data = {"name": b"one"}
+        item = items.create(payload=data)
+        assert items.get(payload=data).pk == item.pk
+
+    @api.get("/custom-encoder")
+    async def custom():
+        await load()
+        assert (await items.aget(payload={"name": b"one"})).payload == {"name": "one"}
+        await items.acreate(payload={"name": b"two"})
+        assert await items.filter(payload={"name": b"two"}).acount() == 1
+        return {"ok": True}
+
+    try:
+        with override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True), TestClient(api) as client:
+            response = client.get("/custom-encoder")
+            assert response.status_code == 200, response.text
+    finally:
+        async_orm.configure()

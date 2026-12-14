@@ -224,8 +224,7 @@ async def abulk_update(self: QuerySet, objs: Any, fields: Any, batch_size: int |
     """Keep Django's batch boundaries and run all statements on a single connection."""
 
     async def fallback() -> int:
-        _orm_transaction.allow_fallback()
-        return await _abulk_update(self, objs, fields, batch_size)
+        return await _orm_transaction.fallback(_abulk_update, self, objs, fields, batch_size)
 
     try:
         batch = _prepare_items(self, objs, fields, batch_size)

@@ -278,6 +278,20 @@ def allow_fallback() -> None:
         raise NotSupportedError("Cannot fall back to an ORM thread inside async_orm.atomic().")
 
 
+# A direct adapter can decline a query. Never send Django's own
+# sync_to_async fallback back through that same adapter.
+_in_fallback = ContextVar("bolt_orm_fallback", default=False)
+
+
+async def fallback(method, /, *args, **kwargs):
+    allow_fallback()
+    token = _in_fallback.set(True)
+    try:
+        return await method(*args, **kwargs)
+    finally:
+        _in_fallback.reset(token)
+
+
 def _same_database(tx: Transaction, alias: str) -> None:
     if tx.orm_pool.alias != alias:
         raise TransactionManagementError(f"Expected the transaction database {tx.orm_pool.alias!r}.")

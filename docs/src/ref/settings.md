@@ -323,11 +323,14 @@ It applies to each API with no `logging_config`. It is the `min_duration_ms` of 
 
 This boolean defaults to `False` unless you register [the standalone Django ORM app](../topics/async-orm.md#use-the-orm-in-a-standard-django-project). Adding `"django_bolt.orm"` to `INSTALLED_APPS` enables reads on ordinary asyncio loops and in Django ASGI views. An explicit `False` overrides registration.
 
-On PostgreSQL with psycopg 3, this setting enables process-wide [ORM compiler interception](../topics/async-orm.md#orm-calls-inside-synchronous-helpers) for eligible buffered queries inside thread-sensitive `sync_to_async` calls. The helper remains on its sync thread. Bolt also has direct async paths for these reads.
+On PostgreSQL with psycopg 3, this setting enables [ORM compiler interception](../topics/async-orm.md#orm-calls-inside-synchronous-helpers) across the process. The loop compiles and executes eligible buffered queries inside thread-sensitive `sync_to_async` calls. Your sync helper stays on its thread. Standard Django methods that you pass directly to `sync_to_async` can skip that thread.
+
+Bolt can run these reads directly on the loop.
 
 - A QuerySet returned by a handler, `async for` and `aiterator()`
 - `aget()`, `afirst()`, `alast()`, `aearliest()` and `alatest()`
 - `aexists()`, `acontains()`, `acount()` and `aaggregate()`
+- `aexplain()`, `arefresh_from_db()` and `aprefetch_related_objects()` with standard models and relations
 - `ain_bulk()` for model instances, including batches and composite primary keys, and for standard projections on Django 6.1 or newer
 - The count and page rows for `@paginate`, and `await request.auser()`
 

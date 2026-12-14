@@ -18,6 +18,57 @@ from . import concurrency
 installed = False
 
 
+class _Affinity:
+    """Track the connection state on one serial asgiref executor."""
+
+    def __init__(self):
+        self.pending = set()
+        self.busy = False
+
+    @property
+    def active(self) -> bool:
+        # Sibling tasks can start after submission but before the worker
+        # enters thread_handler(). Each submission owns one item, even across loops.
+        return bool(self.pending) or self.busy
+
+
+class TrackedCall:
+    """Keep asgiref's context, executor selection and any custom thread handler."""
+
+    __slots__ = ("call", "owner")
+
+    def __init__(self, call, owner):
+        self.call = call
+        self.owner = owner
+
+    def __getattr__(self, name):
+        return getattr(self.call, name)
+
+    def thread_handler(self, *args, **kwargs):
+        # The caller can be cancelled while this function is still running.
+        # Only the executor thread changes its state.
+        self.owner.busy = True
+        try:
+            return self.call.thread_handler(*args, **kwargs)
+        finally:
+            self.owner.busy = any(
+                db.in_atomic_block
+                or db.needs_rollback
+                or (db.connection is not None and not db.autocommit)
+                or db.force_debug_cursor
+                or any(wrapper is not _guard_sql for wrapper in db.execute_wrappers)
+                for db in connections.all(initialized_only=True)
+            )
+
+
+# Plain asyncio uses one asgiref executor. An ASGI request has its own.
+_default_affinity = _Affinity()
+
+
+def affinity(context):
+    return _default_affinity if context is None else context._bolt_orm_affinity
+
+
 def _guard_sql(execute, sql, params, many, context):
     if concurrency._atomic.get() is not None:
         concurrency._reject_thread_query()
@@ -46,6 +97,8 @@ def _request_started(sender, **kwargs):
         wrappers = connections.all(initialized_only=True)
         if any(c.in_atomic_block or (c.connection is not None and not c.autocommit) for c in wrappers):
             return
+        if not getattr(context, "_bolt_django_request", 0):
+            context._bolt_orm_affinity = _Affinity()
         context._bolt_django_request = getattr(context, "_bolt_django_request", 0) + 1
         for connection in wrappers:
             _guard_connection(sender, connection)
@@ -58,6 +111,7 @@ def _request_finished(sender, **kwargs):
     context._bolt_django_request -= 1
     if not context._bolt_django_request:
         del context._bolt_django_request
+        del context._bolt_orm_affinity
         for connection in connections.all(initialized_only=True):
             if _guard_sql in connection.execute_wrappers:
                 connection.execute_wrappers.remove(_guard_sql)

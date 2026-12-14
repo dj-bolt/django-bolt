@@ -9,6 +9,7 @@ Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
 The --extra selection is independent of the focused and --extended suites.
 Use --compiler to dispatch whole synchronous test bodies via sync_to_async.
 No QuerySet calls in those tests are rewritten to their async equivalents.
+Report compiler calls separately from statements sent to PostgreSQL.
 Use --writes to exercise the on-loop transaction callbacks.
 Use --standalone to register django_bolt.orm and run the same operations
 on standard asyncio loops without starting a Bolt API or worker.
@@ -32,6 +33,8 @@ import tempfile
 import tomllib
 import urllib.request
 import warnings
+from asyncio.events import _get_running_loop
+from collections import Counter
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import wraps
@@ -44,6 +47,7 @@ import django
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import connections
+from django.db.backends.postgresql import compiler
 from django.db.models import Model, QuerySet
 from django.test import TestCase, override_settings
 from django.test.runner import DiscoverRunner
@@ -687,7 +691,68 @@ async def transaction_operations(method):
     await body
 
 
-def bolt_test(case, method, covered, written):
+class CompilerCoverage:
+    """Observe Django's as_sql() calls without changing compiler methods or cache eligibility."""
+
+    def __init__(self):
+        self.active = None
+        self.on_loop = Counter()
+        self.off_loop = Counter()
+
+    def record(self, code, offset):
+        active = self.active
+        if active is not None:
+            name, loop = active
+            calls = self.on_loop if _get_running_loop() is loop else self.off_loop
+            calls[name, code] += 1
+
+    @contextmanager
+    def monitor(self):
+        monitor = sys.monitoring
+        tool = next(slot for slot in range(6) if monitor.get_tool(slot) is None)
+        event = monitor.events.PY_START
+        with ExitStack() as stack:
+            monitor.use_tool_id(tool, "django-orm-parity")
+            stack.callback(monitor.free_tool_id, tool)
+            monitor.register_callback(tool, event, self.record)
+            stack.callback(monitor.register_callback, tool, event, None)
+            for name in compiler.__all__:
+                code = getattr(compiler, name).as_sql.__code__
+                monitor.set_local_events(tool, code, event)
+                stack.callback(monitor.set_local_events, tool, code, 0)
+            yield
+
+    async def run(self, name, body):
+        # Cases run serially. Exclude fixtures, native async tests and transaction adapters.
+        self.active = name, asyncio.get_running_loop()
+        try:
+            await sync_to_async(body)()
+        finally:
+            self.active = None
+
+    def verify(self):
+        # A subquery can call as_sql() again. A cache hit can skip it.
+        for location, calls in (("on", self.on_loop), ("off", self.off_loop)):
+            cases = len({name for name, _ in calls})
+            print(f"Sync test bodies made {calls.total()} as_sql() calls {location} the caller loop in {cases} cases")
+        if EXTRA:
+            self.require("get_object_or_404.tests.GetObjectOr404Tests.test_get_object_or_404", compiler.SQLCompiler)
+        else:
+            update = "update.tests.AdvancedTests.test_update_multiple_fields"
+            insert = "custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name"
+            self.require("bulk_create.tests.BulkCreateTests.test_simple", compiler.SQLCompiler)
+            self.require(update, compiler.SQLCompiler)
+            self.require(update, compiler.SQLUpdateCompiler, on_loop=WRITES)
+            self.require(insert, compiler.SQLInsertCompiler, on_loop=WRITES)
+
+    def require(self, name, cls, *, on_loop=True):
+        calls = self.on_loop if on_loop else self.off_loop
+        if not calls[name, cls.as_sql.__code__]:
+            location = "on" if on_loop else "off"
+            raise RuntimeError(f"Expected {cls.__name__}.as_sql() {location} the caller loop in {name}")
+
+
+def bolt_test(case, method, runner):
     from django_bolt import async_orm  # noqa: PLC0415 - keep baseline free of Bolt imports
 
     @wraps(method)
@@ -730,7 +795,7 @@ def bolt_test(case, method, covered, written):
             elif inspect.iscoroutinefunction(method):
                 await run_operation(method())
             else:
-                await run_operation(sync_to_async(sync_body)())
+                await run_operation(runner.compilation.run(case.id(), sync_body))
 
         with (
             patch.object(async_orm._Statement, "fetchall", record),
@@ -748,12 +813,12 @@ def bolt_test(case, method, covered, written):
         if case.id() in WRITE_SQL:
             case.assertEqual(writes, WRITE_SQL[case.id()].split() if WRITES else [], "unexpected loop writes")
         if writes:
-            written.add(case.id())
+            runner.written.add(case.id())
         if type(case).__name__ == "AsyncQuerySetTest" and method.__name__ in READS:
             case.assertEqual(reads, READS[method.__name__], "unexpected number of loop reads")
-            covered.add(method.__name__)
+            runner.covered.add(method.__name__)
         elif reads:
-            covered.add(case.id())
+            runner.covered.add(case.id())
 
     return run
 
@@ -769,6 +834,11 @@ class ParityRunner(DiscoverRunner):
 
 
 class BoltRunner(ParityRunner):
+    def run_tests(self, *args, **kwargs):
+        self.compilation = CompilerCoverage()
+        with self.compilation.monitor() if COMPILER else nullcontext():
+            return super().run_tests(*args, **kwargs)
+
     def build_suite(self, *args, **kwargs):
         suite = super().build_suite(*args, **kwargs)
         self.covered = set()
@@ -800,7 +870,7 @@ class BoltRunner(ParityRunner):
                     },
                 )
             case.__class__ = classes[cls]
-            setattr(case, name, bolt_test(case, method, self.covered, self.written))
+            setattr(case, name, bolt_test(case, method, self))
             bridged.addTest(case)
         return TestSuite((local, bridged))
 
@@ -944,6 +1014,8 @@ def main(report):
             raise RuntimeError(f"Unexpected loop writes: {runner.written}")
         if missing := (READS.keys() | REQUIRED_READS) - runner.covered:
             raise RuntimeError(f"Missing upstream loop coverage: {missing}")
+        if COMPILER:
+            runner.compilation.verify()
     return 0
 
 

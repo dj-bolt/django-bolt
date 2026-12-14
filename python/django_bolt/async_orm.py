@@ -79,6 +79,7 @@ from django.db.utils import (
 from . import _core, _orm_intercept, _orm_runtime, _orm_transaction, _orm_writes
 from ._orm_compiler import SelectCache
 from ._orm_construction import filter_for_read, one_row
+from ._orm_eligibility import can_bind
 from ._orm_prefetch import prefetch
 from ._orm_queryset import standard_queryset
 from ._orm_rows import model_rows
@@ -1160,6 +1161,8 @@ class _Pool:
         it. The database can have run their statements, so the pool does not
         send them again.
         """
+        if params and not can_bind(params, self.database):
+            raise _OnThread
         database_error = self.database.Error
         while True:
             link = await self.acquire()
@@ -1182,6 +1185,8 @@ class _Pool:
 
     async def command(self, wrapper: Any, sql: str, params: Any) -> int | None:
         """Execute one autocommit command. Never replay a command after sending it."""
+        if params and not can_bind(params, self.database):
+            return None
         try:
             link = await self.acquire()
         except _OnThread:
@@ -1190,6 +1195,8 @@ class _Pool:
 
     async def insert(self, wrapper: Any, sql: str, params: Any) -> list[tuple[Any, ...]] | None:
         """Execute one INSERT RETURNING without retrying on connection failure."""
+        if params and not can_bind(params, self.database):
+            return None
         try:
             link = await self.acquire()
         except _OnThread:
@@ -1459,9 +1466,13 @@ async def _send(statement: _Statement, wrapper: Any, sql: str, params: Any) -> N
     with contextlib.ExitStack() as stack:
         execute = cursor.execute
         if wrapper.queries_logged:
-            stack.enter_context(
-                CursorDebugWrapper(statement, wrapper).debug_sql(sql, params, use_last_executed_query=True)
-            )
+            record = getattr(wrapper, "_bolt_record_query", None)
+            if record is None:
+                stack.enter_context(
+                    CursorDebugWrapper(statement, wrapper).debug_sql(sql, params, use_last_executed_query=True)
+                )
+            else:
+                record(statement, sql, params)
         if _query_span is not None:
             stack.enter_context(_query_span(statement, wrapper, sql, params))
             # ``CursorWrapper.execute`` is the method of Sentry, which would make one more span for the send only.
@@ -1522,7 +1533,7 @@ def _new_pool(loop: asyncio.AbstractEventLoop, alias: str) -> _Pool | None:
     return pool
 
 
-def _loop_for_reads() -> asyncio.AbstractEventLoop | None:
+def _loop_for_reads(*, check_affinity: bool = True) -> asyncio.AbstractEventLoop | None:
     """Return the event loop of this thread when a read can run on it, or None.
 
     A read uses a thread in these conditions:
@@ -1550,6 +1561,13 @@ def _loop_for_reads() -> asyncio.AbstractEventLoop | None:
         elif not getattr(context, "_bolt_django_request", False):
             return None
     if getattr(AsyncToSync.executors, "current", None) is not None:
+        return None
+    if (
+        not worker
+        and check_affinity
+        and _orm_runtime.affinity(context).active
+        and _orm_transaction.active_atomic() is None
+    ):
         return None
     return loop
 
@@ -1580,7 +1598,12 @@ def _pool_of(loop: asyncio.AbstractEventLoop, alias: str) -> _Pool | None:
     if pool is None or pool.wrapped:
         return None
     wrapper = connections[alias]
-    if wrapper.in_atomic_block or wrapper.execute_wrappers:
+    if (
+        wrapper.in_atomic_block
+        or wrapper.needs_rollback
+        or wrapper.execute_wrappers
+        or (wrapper.connection is not None and not wrapper.autocommit)
+    ):
         return None
     if wrapper.features.uses_server_side_binding and (
         wrapper.queries_logged or (_djdt_enabled and _djdt_sql_panel.get() is not None)
@@ -1869,7 +1892,7 @@ async def _prefetch(objects: list, lookups: tuple, *, cursor_open: bool = False)
         await prefetch(objects, lookups, _load_related)
         return
     if _connection_limit == _pipeline_depth == 1:
-        await aprefetch_related_objects(objects, *lookups)
+        await _orm_transaction.fallback(aprefetch_related_objects, objects, *lookups)
         return
     token = _no_slot_wait.set(True)
     try:
@@ -2099,12 +2122,10 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
 async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     """``QuerySet.aget``. The lines after the pool are those of ``QuerySet.get``, with the fetch awaited."""
     if (self.query.combinator and (args or kwargs)) or type(self).get is not _django_get:
-        _orm_transaction.allow_fallback()
-        return await _django_aget(self, *args, **kwargs)
+        return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
     pool = _pool_for(self)
     if pool is None:
-        _orm_transaction.allow_fallback()
-        return await _django_aget(self, *args, **kwargs)
+        return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
     try:
         clone = self._chain() if self.query.combinator else filter_for_read(self, *args, **kwargs)
         if self.query.can_filter() and not self.query.distinct_fields:
@@ -2116,8 +2137,7 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
                 clone = clone.order_by()
     except SynchronousOnlyOperation:
         # A method of the class queried, for example its own ``order_by``. Only a thread can run it.
-        _orm_transaction.allow_fallback()
-        return await _django_aget(self, *args, **kwargs)
+        return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
     # PostgreSQL takes a limit with ``select_for_update``, so ``get`` always sets the limit here.
     limit = MAX_GET_RESULTS
     clone.query.set_limits(high=limit)
@@ -2181,8 +2201,7 @@ async def _first_row(
         built = unfetched.queryset
         built.__class__ = type(queryset)
     except SynchronousOnlyOperation:
-        _orm_transaction.allow_fallback()
-        return await django_method(queryset, *(fields or ()))
+        return await _orm_transaction.fallback(django_method, queryset, *(fields or ()))
     await _fetch_all(built, pool)
     # ``for obj in queryset[:1]: return obj``
     for row in built._result_cache:
@@ -2202,8 +2221,7 @@ async def _aearliest(self: QuerySet, *fields: Any) -> Any:
         else None
     )
     if pool is None:
-        _orm_transaction.allow_fallback()
-        return await _django_aearliest(self, *fields)
+        return await _orm_transaction.fallback(_django_aearliest, self, *fields)
     return await _first_row(self, "earliest", pool, _django_aearliest, fields)
 
 
@@ -2216,8 +2234,7 @@ async def _alatest(self: QuerySet, *fields: Any) -> Any:
         else None
     )
     if pool is None:
-        _orm_transaction.allow_fallback()
-        return await _django_alatest(self, *fields)
+        return await _orm_transaction.fallback(_django_alatest, self, *fields)
     return await _first_row(self, "latest", pool, _django_alatest, fields)
 
 
@@ -2226,17 +2243,14 @@ async def _afirst(self: QuerySet) -> Any:
     if self._result_cache is not None:
         # An unordered first() may need a new query ordered by primary key.
         if not standard_queryset(self) or type(self).first is not _django_first:
-            _orm_transaction.allow_fallback()
-            return await _django_afirst(self)
+            return await _orm_transaction.fallback(_django_afirst, self)
         if self.ordered:
             return self._result_cache[0] if self._result_cache else None
         if not self.query.default_ordering:
-            _orm_transaction.allow_fallback()
-            return await _django_afirst(self)
+            return await _orm_transaction.fallback(_django_afirst, self)
     pool = _pool_for(self) if type(self).first is _django_first else None
     if pool is None:
-        _orm_transaction.allow_fallback()
-        return await _django_afirst(self)
+        return await _orm_transaction.fallback(_django_afirst, self)
     return await _first_row(self, "first", pool, _django_afirst)
 
 
@@ -2244,30 +2258,26 @@ async def _alast(self: QuerySet) -> Any:
     """``QuerySet.alast``."""
     pool = _pool_for(self) if type(self).last is _django_last else None
     if pool is None:
-        _orm_transaction.allow_fallback()
-        return await _django_alast(self)
+        return await _orm_transaction.fallback(_django_alast, self)
     return await _first_row(self, "last", pool, _django_alast)
 
 
 async def _aexists(self: QuerySet) -> bool:
     """``QuerySet.aexists``: the lines of ``QuerySet.exists`` and ``Query.has_results``, with the query awaited."""
     if type(self).exists is not _django_exists:
-        _orm_transaction.allow_fallback()
-        return await _django_aexists(self)
+        return await _orm_transaction.fallback(_django_aexists, self)
     if self._result_cache is not None:
         return bool(self._result_cache)
     # exists() doesn't instantiate models or perform prefetches.
     pool = _pool_of_queryset(self)
     if pool is None:
-        _orm_transaction.allow_fallback()
-        return await _django_aexists(self)
+        return await _orm_transaction.fallback(_django_aexists, self)
     result = await _scalar(self, pool, exists=True)
     if result is _MISSING:
         rows = await _rows(pool, self.query.exists().get_compiler(using=pool.alias))
         result = bool(rows) if rows is not None else None
     if result is None:
-        _orm_transaction.allow_fallback()
-        return await _django_aexists(self)
+        return await _orm_transaction.fallback(_django_aexists, self)
     return result
 
 
@@ -2279,8 +2289,7 @@ async def _acontains(self: QuerySet, obj: Any) -> bool:
         or type(self).filter is not _django_filter
         or _loop_for_reads() is None
     ):
-        _orm_transaction.allow_fallback()
-        return await _django_acontains(self, obj)
+        return await _orm_transaction.fallback(_django_acontains, self, obj)
     try:
         if self.query.combinator or self._fields is not None or self._result_cache is not None:
             return _django_contains(self, obj)
@@ -2288,8 +2297,7 @@ async def _acontains(self: QuerySet, obj: Any) -> bool:
             return _django_contains(self, obj)
         filtered = filter_for_read(self, pk=obj.pk)
     except (AttributeError, SynchronousOnlyOperation):
-        _orm_transaction.allow_fallback()
-        return await _django_acontains(self, obj)
+        return await _orm_transaction.fallback(_django_acontains, self, obj)
     return await _aexists(filtered)
 
 
@@ -2345,12 +2353,10 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
         or self.query.is_sliced
         or (id_list is not None and type(id_list) not in (list, tuple, set, frozenset, range, dict))
     ):
-        _orm_transaction.allow_fallback()
-        return await _django_ain_bulk(self, id_list, field_name=field_name)
+        return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
     pool = _pool_for(self)
     if pool is None or not _bulk_key_loaded(self, field_name):
-        _orm_transaction.allow_fallback()
-        return await _django_ain_bulk(self, id_list, field_name=field_name)
+        return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
     projected = self._iterable_class is not ModelIterable
     if projected and (
         django.VERSION < (6, 1)
@@ -2358,8 +2364,7 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
         or self._iterable_class
         not in (ValuesIterable, ValuesListIterable, NamedValuesListIterable, FlatValuesListIterable)
     ):
-        _orm_transaction.allow_fallback()
-        return await _django_ain_bulk(self, id_list, field_name=field_name)
+        return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
     if id_list is not None and not id_list:
         return {}
 
@@ -2381,8 +2386,7 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
                 size = db.ops.bulk_batch_size([opts.pk], ids)
             batches = (ids[i : i + size] for i in range(0, len(ids), size)) if size and size < len(ids) else (ids,)
     except SynchronousOnlyOperation:
-        _orm_transaction.allow_fallback()
-        return await _django_ain_bulk(self, id_list, field_name=field_name)
+        return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
 
     result = None
     for batch in batches:
@@ -2390,8 +2394,7 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
             qs = base._chain() if batch is None else base.filter(**{f"{field_name}__in": batch})
         except SynchronousOnlyOperation:
             if result is None:
-                _orm_transaction.allow_fallback()
-                return await _django_ain_bulk(self, id_list, field_name=field_name)
+                return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
             # Don't replay any reads already completed.
             _orm_transaction.allow_fallback()
             qs = await SyncToAsync(base.filter)(**{f"{field_name}__in": batch})
@@ -2587,8 +2590,7 @@ async def _acount(self: QuerySet) -> int:
     """``QuerySet.acount``."""
     result = await count(self)
     if result is None:
-        _orm_transaction.allow_fallback()
-        return await _django_acount(self)
+        return await _orm_transaction.fallback(_django_acount, self)
     return result
 
 
@@ -2596,12 +2598,10 @@ async def _aaggregate(self: QuerySet, *args: Any, **kwargs: Any) -> dict[str, An
     """``QuerySet.aaggregate``."""
     pool = _pool_of_queryset(self) if type(self).aggregate is _django_aggregate else None
     if pool is None:
-        _orm_transaction.allow_fallback()
-        return await _django_aaggregate(self, *args, **kwargs)
+        return await _orm_transaction.fallback(_django_aaggregate, self, *args, **kwargs)
     result = await _aggregation(self, pool, _django_aggregate, args, kwargs, None)
     if result is _MISSING:
-        _orm_transaction.allow_fallback()
-        return await _django_aaggregate(self, *args, **kwargs)
+        return await _orm_transaction.fallback(_django_aaggregate, self, *args, **kwargs)
     return result
 
 
@@ -2636,7 +2636,6 @@ def configure() -> None:
         logger.warning("%s has no effect on Windows. The async ORM uses the ORM thread pool.", SETTING)
         setting = False
     enabled = setting
-    _orm_intercept.configure(enabled, writes=getattr(settings, _orm_writes.SETTING, False))
     for name, method, django_method in (
         ("__aiter__", _aiter, _django_aiter),
         ("aiterator", _aiterator, _django_aiterator),
@@ -2656,6 +2655,7 @@ def configure() -> None:
         elif not enabled and QuerySet.__dict__[name] is method:
             # Only the method of this module goes away. Another library can have its own method here.
             setattr(QuerySet, name, django_method)
+    _orm_intercept.configure(enabled, writes=getattr(settings, _orm_writes.SETTING, False))
 
 
 def close_connections() -> None:

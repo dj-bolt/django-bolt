@@ -86,26 +86,22 @@ def _can_update(queryset: QuerySet) -> bool:
 async def aupdate(self: QuerySet, **kwargs: Any) -> int:
     """Django resolves expressions and joins. Multi-table updates stay on a thread."""
     if not _can_update(self):
-        _orm_transaction.allow_fallback()
-        return await _aupdate(self, **kwargs)
+        return await _orm_transaction.fallback(_aupdate, self, **kwargs)
     pool = await _writer(self)
     if pool is None:
-        _orm_transaction.allow_fallback()
-        return await _aupdate(self, **kwargs)
+        return await _orm_transaction.fallback(_aupdate, self, **kwargs)
     try:
         statement = _update_sql(self, pool.alias, kwargs)
     except SynchronousOnlyOperation:
         statement = None
     if statement is None:
-        _orm_transaction.allow_fallback()
-        return await _aupdate(self, **kwargs)
+        return await _orm_transaction.fallback(_aupdate, self, **kwargs)
     sql, params = statement
     # Outside the fallback block: a cancelled or failed write must never be replayed.
     count = await pool.command(connections[pool.alias], sql, params) if sql else 0
     if count is None:
         # Acquisition refused the slot before the command was sent.
-        _orm_transaction.allow_fallback()
-        return await _aupdate(self, **kwargs)
+        return await _orm_transaction.fallback(_aupdate, self, **kwargs)
     self._result_cache = None
     return count
 

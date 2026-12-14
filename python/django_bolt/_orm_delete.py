@@ -85,8 +85,7 @@ async def adelete(self: QuerySet) -> tuple[int, dict[str, int]]:
         if result is not None:
             self._result_cache = None
             return result
-    _orm_transaction.allow_fallback()
-    return await _qs_adelete(self)
+    return await _orm_transaction.fallback(_qs_adelete, self)
 
 
 adelete.alters_data = True
@@ -123,8 +122,7 @@ async def adelete_instance(
         if result is not None:
             setattr(self, field.attname, None)
             return result
-    _orm_transaction.allow_fallback()
-    return await _model_adelete(self, using=using, keep_parents=keep_parents)
+    return await _orm_transaction.fallback(_model_adelete, self, using=using, keep_parents=keep_parents)
 
 
 adelete_instance.alters_data = True

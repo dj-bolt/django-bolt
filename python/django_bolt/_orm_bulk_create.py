@@ -117,9 +117,15 @@ async def abulk_create(
     """Compile all batches before sending the first INSERT and share one transaction."""
 
     async def fallback() -> list:
-        _orm_transaction.allow_fallback()
-        return await _orm_writes._abulk_create(
-            self, objs, batch_size, ignore_conflicts, update_conflicts, update_fields, unique_fields
+        return await _orm_transaction.fallback(
+            _orm_writes._abulk_create,
+            self,
+            objs,
+            batch_size,
+            ignore_conflicts,
+            update_conflicts,
+            update_fields,
+            unique_fields,
         )
 
     if (
