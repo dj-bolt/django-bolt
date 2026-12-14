@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import wraps
+
 import psycopg
 import pytest
 from django.db import connection, models
@@ -12,9 +14,10 @@ from django.db.backends.postgresql.compiler import (
     SQLInsertCompiler,
     SQLUpdateCompiler,
 )
-from django.db.models.functions import Concat, Lower
+from django.db.models.functions import Coalesce, Concat, Lower
 from django.db.models.sql.query import Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
+from django.test.utils import isolate_apps
 
 from django_bolt._orm_eligibility import can_bind, can_compile, can_compile_query, safe_filters, safe_value
 from tests.test_models import BlogPost, Tag
@@ -64,6 +67,71 @@ class OrderedItem(models.Model):
         order_with_respect_to = "tag"
 
 
+@pytest.fixture
+def product():
+    with isolate_apps("tests"):
+
+        class Product(models.Model):
+            name = models.CharField(max_length=50)
+            price = models.IntegerField(null=True)
+            rebate = models.GeneratedField(
+                expression=Coalesce("price", 0) - 1, output_field=models.IntegerField(), db_persist=True
+            )
+            lower_name = models.GeneratedField(
+                expression=Lower("name"), output_field=models.CharField(max_length=50), db_persist=True
+            )
+
+            class Meta:
+                app_label = "tests"
+
+        yield Product
+
+
+def test_generated_columns_in_select_and_insert_returning(product):
+    assert can_compile_query(product.objects.all().query)
+    assert can_compile_query(product.objects.filter(rebate__gt=0).values("lower_name").query)
+    fields = [product._meta.get_field(name) for name in ("name", "price")]
+    query = InsertQuery(product)
+    query.insert_values(fields, [product(name="Desk", price=10)])
+    compiler = SQLInsertCompiler(query, connection, "default")
+    compiler.returning_fields = product._meta.db_returning_fields
+    assert [field.name for field in compiler.returning_fields] == ["id", "rebate", "lower_name"]
+    assert can_compile(compiler)
+
+
+def test_generated_output_must_be_a_standard_field_without_hooks(product, monkeypatch):
+    class CustomOutput(models.IntegerField):
+        def get_internal_type(self):
+            raise AssertionError("Eligibility called the output field.")
+
+    def hook(*args):
+        raise AssertionError("Eligibility ran a field hook.")
+
+    query = product.objects.all().query
+    field = product._meta.get_field("rebate")
+    assert can_compile_query(query)
+    with monkeypatch.context() as patch:
+        patch.setattr(field.output_field, "get_internal_type", hook)
+        assert not can_compile_query(query)
+    for output in (CustomOutput(), models.JSONField(encoder=hook), field):
+        with monkeypatch.context() as patch:
+            patch.setattr(field, "output_field", output)
+            assert not can_compile_query(query)
+    with monkeypatch.context() as patch:
+        patch.setattr(product, "rebate", property(hook))
+        assert not can_compile_query(query)
+    col = field.cached_col
+    assert can_compile_query(query)
+    with monkeypatch.context() as patch:
+        patch.setattr(col, "select_format", hook)
+        assert not can_compile_query(query)
+    with monkeypatch.context() as patch:
+        patch.setattr(col, "output_field", CustomOutput())
+        assert not can_compile_query(query)
+    monkeypatch.setattr(col, "target", CustomOutput())
+    assert not can_compile_query(query)
+
+
 def test_read_file_columns_without_moving_file_saves_onto_the_loop():
     query = Attachment.objects.filter(document="report.pdf").query
     assert can_compile_query(query)
@@ -110,6 +178,21 @@ def test_builtin_expressions_and_query_combinations():
     assert can_compile_query(titles.query)
     assert can_compile_query(posts.union(BlogPost.objects.none()).query)
     assert safe_value((models.Q(pk__in=[3, 4]), {"price": models.F("n") + 1}))
+
+
+@pytest.mark.parametrize("field", [models.CharField, models.IntegerField, models.FloatField, models.DecimalField])
+def test_expression_converter_cache_is_safe_only_for_django(field):
+    value = models.Value(1, output_field=field())
+    assert safe_value(value)
+    converter = value.convert_value
+    assert safe_value(value)
+
+    @wraps(converter)
+    def custom(*args):
+        raise AssertionError("Eligibility called a converter.")
+
+    value.convert_value = custom
+    assert not safe_value(value)
 
 
 def test_update_and_delete():

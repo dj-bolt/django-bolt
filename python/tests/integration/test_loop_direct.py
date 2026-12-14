@@ -9,6 +9,7 @@ from functools import partial
 import pytest
 from asgiref.sync import SyncToAsync, sync_to_async
 from django.db import models
+from django.db.models.functions import Length, Lower
 from django.db.models.signals import post_init
 from django.test import override_settings
 from django.utils.functional import lazy
@@ -104,6 +105,39 @@ def test_builtin_evaluation_fills_the_original_cache(on_loop, handoffs):
 
     with TestClient(api) as client:
         response = client.get("/evaluate")
+        assert response.status_code == 200, response.text
+
+
+def test_cloned_annotations_keep_django_converters_on_loop(on_loop, handoffs):
+    api = BoltAPI()
+    converted = []
+
+    def custom(value, expression, connection):
+        converted.append(threading.get_ident())
+        return value + 10
+
+    @api.get("/annotations")
+    async def annotations():
+        authors = (
+            Author.objects.using(pg.ALIAS)
+            .annotate(size=Length("name"), folded=Lower("name"))
+            .order_by("name")
+            .values_list("size", "folded")
+        )
+        handoffs.clear()
+        # Query clones share the annotation objects. The first evaluation
+        # populates Django's cached convert_value on each expression.
+        for _ in range(3):
+            assert await sync_to_async(list)(authors.all()) == [(3, "ada"), (3, "bob"), (2, "cy")]
+        assert not handoffs
+        authors.query.annotations["size"].convert_value = custom
+        assert await sync_to_async(list)(authors.all()) == [(13, "ada"), (13, "bob"), (12, "cy")]
+        assert handoffs == ["list"]
+        assert len(converted) == 3 and threading.get_ident() not in converted
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/annotations")
         assert response.status_code == 200, response.text
 
 

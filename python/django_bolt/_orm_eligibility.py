@@ -29,6 +29,7 @@ from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import ExplainInfo, Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
 from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
+from django.utils.functional import cached_property
 
 _COMPILERS = {
     Query: pg.SQLCompiler,
@@ -46,8 +47,12 @@ _FIELDS = {
     for cls in vars(fields).values()
     if type(cls) is type and issubclass(cls, models.Field) and cls.__module__ == fields.__name__
 }
+_FIELDS.add(models.JSONField)
+_GENERATED_OUTPUTS = frozenset(_FIELDS)
 _FILE_FIELDS = (models.FileField, models.ImageField)
-_FIELDS.update((models.AutoField, models.JSONField, models.CompositePrimaryKey, OrderWrt, *_FILE_FIELDS, *_RELATIONS))
+_FIELDS.update(
+    (models.AutoField, models.GeneratedField, models.CompositePrimaryKey, OrderWrt, *_FILE_FIELDS, *_RELATIONS)
+)
 _NODES = {
     cls
     for module in (expressions, aggregates, functions, lookups, related_lookups, tuple_lookups)
@@ -67,6 +72,7 @@ def _hooks(classes):
 
 
 _FIELD_HOOKS = _hooks(_FIELDS) | {"get_placeholder", "get_placeholder_sql", "get_lookups", "get_class_lookups"}
+_COLUMN_HOOKS = _hooks((expressions.Col, expressions.ColPairs)) | {"as_postgresql"}
 _COMPILER_HOOKS = _hooks(_COMPILERS.values())
 _PRE_SAVE = {cls: cls.pre_save for cls in _FIELDS}
 _LOOKUP_HOOKS = frozenset({"get_lookup", "_get_lookup", "get_lookups", "get_class_lookups", "get_instance_lookups"})
@@ -78,6 +84,25 @@ def _native(method):
     if type(method) is FunctionType and type(method.__module__) is str and method.__module__.startswith("django.db."):
         return method
     return None
+
+
+def _django_converter(value):
+    # Cloned queries share annotations. After the first evaluation Django
+    # stores its no-op or a freshly created numeric converter on each one.
+    # Recognize the factory's own functions without calling the property
+    # again (which could ask an application field for its internal type).
+    if type(value) is not FunctionType or value.__globals__ is not vars(expressions):
+        return False
+    attrs = vars(expressions.BaseExpression)
+    noop = attrs.get("_convert_value_noop")
+    if type(noop) is staticmethod and value is noop.__func__:
+        return True
+    factory = attrs.get("convert_value")
+    return (
+        type(factory) is cached_property
+        and _native(factory.func) is not None
+        and any(value.__code__ is code for code in factory.func.__code__.co_consts)
+    )
 
 
 # Django permits adding as_postgresql to an expression class. Keep live
@@ -150,11 +175,19 @@ def _field(field, path=()) -> bool:
                 if not _field(_column(field.opts, name), path):
                     return False
     col = data.get("cached_col")
-    return col is None or (
-        type(col) in (expressions.Col, expressions.ColPairs)
-        and "as_sql" not in vars(col)
-        and "as_postgresql" not in vars(col)
-    )
+    if cls is models.GeneratedField:
+        # Django selects the column and uses its output field for conversion.
+        # The database computes the value from the schema expression.
+        output = data.get("output_field")
+        if type(type(output)) is not type or type(output) not in _GENERATED_OUTPUTS or not _field(output):
+            return False
+        if col is not None and (
+            type(col) is not expressions.Col
+            or vars(col).get("target") is not field
+            or vars(col).get("output_field") is not output
+        ):
+            return False
+    return col is None or (type(col) in (expressions.Col, expressions.ColPairs) and _COLUMN_HOOKS.isdisjoint(vars(col)))
 
 
 def _ordering(model, keys, pending, seen, aliases=()) -> bool:
@@ -330,14 +363,19 @@ def _query(query, pending, seen) -> bool:
         or not _standard_sql(cls, seen)
         or not _standard_sql(_COMPILERS[cls], seen)
         or not _standard_sql(expressions.Col, seen)
-        or not _model(query.model, query.select_related, seen)
         or type(query.annotations) is not dict
         or type(query.extra_order_by) not in (tuple, list)
         or type(query.order_by) not in (tuple, list)
     ):
         return False
+    if query.model is None:
+        # Django uses a SELECT without a model for expression checks.
+        if cls is not Query or query.select_related is not False:
+            return False
+    elif not _model(query.model, query.select_related, seen):
+        return False
     ordering = query.extra_order_by or query.order_by
-    if not ordering and query.default_ordering is not False:
+    if not ordering and query.default_ordering is not False and query.model is not None:
         ordering = query.model._meta.ordering
     for keys in (ordering, query.distinct_fields):
         if not _ordering(query.model, keys, pending, seen, query.annotations):
@@ -402,7 +440,10 @@ def safe_value(value: Any, *, database=None) -> bool:
             if cls in _REFERENCES and type(value.name) is str and "__" in value.name:
                 return False
             for name, item in vars(value).items():
-                if name not in ("_constructor_args", "identity"):
+                if name == "convert_value":
+                    if not _django_converter(item):
+                        return False
+                elif name not in ("_constructor_args", "identity"):
                     pending.append(item)
         elif cls in _COMPILERS:
             if not _query(value, pending, seen):

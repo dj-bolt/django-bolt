@@ -250,6 +250,8 @@ Call `await article_summary()` from an async view. The helper runs once on a syn
 
 If you pass a standard Django method directly, Bolt can avoid the sync thread altogether. For example, `await sync_to_async(Article.objects.get)(pk=1)` can use the same path as `await Article.objects.aget(pk=1)`. This also applies to standard QuerySet methods, generated managers and calls such as `await sync_to_async(list)(articles)`. If the QuerySet has already loaded its rows and completed all prefetches, evaluation can use those same objects. A custom method, signal or lazy argument can require a sync thread. Writes require [the separate write setting](#writing-on-the-event-loop).
 
+A cloned QuerySet can reuse annotations after Django caches their built-in value converters. Bolt also recognizes ordinary database-generated columns and expression checks such as `Q.check()`. Application converters and custom output fields can still require a worker.
+
 A sync transaction or execute wrapper can span several calls on one Django thread. In a standalone app, Bolt keeps subsequent reads on that thread until the block ends. Django records queries that a sync helper captures on the connection of that helper.
 
 The compiler hook only handles buffered ORM statements. Raw cursors, explicit `thread_sensitive=False` calls, synchronous transactions, locking reads, custom execute wrappers and server-side cursors retain Django’s connection. A helper that needs one database session for multiple operations should run inside Django’s `transaction.atomic()` on the sync thread. If a query needs a synchronous connection inside `async_orm.atomic()`, Bolt raises to protect the transaction.

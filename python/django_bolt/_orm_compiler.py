@@ -112,6 +112,7 @@ def _shape(query: Query, *, skip_annotations: bool = False) -> tuple | None:
     """
     if (
         type(query) is not Query
+        or query.model is None
         or not query.alias_cols
         or query.combinator
         or (not skip_annotations and (query.annotations or query.group_by is not None))
