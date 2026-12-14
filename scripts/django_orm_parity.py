@@ -1413,11 +1413,9 @@ def native_test(case, method, runner):
         # or a different compiler cannot satisfy these expectations.
         writes = WRITE_SQL.get(case.id(), "").split() if WRITES else []
         case.assertEqual(statements, writes, calls)
-        if writes and method.__name__ != "test_adelete":
-            # Both async delete tests require Django's cascading collector.
-            for verb, count in Counter(writes).items():
-                action = "bulk_update" if "bulk_update" in case.id() else verb.lower()
-                case.assertEqual(calls[action], count, calls)
+        for verb, count in Counter(writes).items():
+            action = "bulk_update" if "bulk_update" in case.id() else verb.lower()
+            case.assertEqual(calls[action], count, calls)
         runner.native.update(calls)
         runner.covered.add(case.id())
 
