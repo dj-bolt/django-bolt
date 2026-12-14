@@ -71,6 +71,46 @@ def _static_method(owner, name):
     return _MISSING
 
 
+def _expression_checks():
+    """Django resolution and conversion hooks shared by scalars and aggregates."""
+    checks = list(django_hooks((Query,), ("check_alias", "resolve_ref")).values())
+    checks.append(
+        constants(
+            vars(models.QuerySet),
+            _validate_values_are_expressions=_static_method(models.QuerySet, "_validate_values_are_expressions"),
+        )
+    )
+    checks.extend(
+        django_hooks(
+            (IntegerField, FloatField, DecimalField),
+            (
+                "__getattribute__",
+                "__init__",
+                "__new__",
+                "get_internal_type",
+                "get_db_converters",
+                "from_db_value",
+                "select_format",
+            ),
+        ).values()
+    )
+    owner = BaseExpression
+    attrs = vars(owner)
+    expected = {}
+    expected["empty_result_set_value"] = NotImplemented
+    expected["_output_field_or_none"] = original(owner, "_output_field_or_none", property)
+    expected["_convert_value_noop"] = _static_method(owner, "_convert_value_noop")
+    for name in ("output_field", "convert_value", "contains_aggregate"):
+        value = attrs.get(name)
+        if type(value) is cached_property and stock(name, value.func):
+            expected[name] = value
+            checks.append(constants(vars(value), func=value.func))
+        else:
+            expected[name] = _MISSING
+    checks.append(constants(attrs, _STATIC.difference(expected), **expected))
+    return checks
+
+
 def _summary_guard():
     """Inspect live class dictionaries, including inherited SQL and conversion hooks."""
     methods = django_hooks(
@@ -98,27 +138,8 @@ def _summary_guard():
         ),
     )
     checks = list(methods.values())
-    checks.extend(django_hooks((Query,), ("get_aggregation", "check_alias", "resolve_ref")).values())
-    checks.append(
-        constants(
-            vars(models.QuerySet),
-            _validate_values_are_expressions=_static_method(models.QuerySet, "_validate_values_are_expressions"),
-        )
-    )
-    checks.extend(
-        django_hooks(
-            (IntegerField, FloatField, DecimalField),
-            (
-                "__getattribute__",
-                "__init__",
-                "__new__",
-                "get_internal_type",
-                "get_db_converters",
-                "from_db_value",
-                "select_format",
-            ),
-        ).values()
-    )
+    checks.extend(_expression_checks())
+    checks.extend(django_hooks((Query,), ("get_aggregation",)).values())
     for owner in methods:
         attrs = vars(owner)
         expected = {}
@@ -141,16 +162,7 @@ def _summary_guard():
         elif owner is Func:
             expected.update(function=None, template=_text(owner, "template", "%(function)s(%(expressions)s)"))
         elif owner is BaseExpression:
-            expected["empty_result_set_value"] = NotImplemented
-            expected["_output_field_or_none"] = original(owner, "_output_field_or_none", property)
-            expected["_convert_value_noop"] = _static_method(owner, "_convert_value_noop")
-            for name in ("output_field", "convert_value", "contains_aggregate"):
-                value = attrs.get(name)
-                if type(value) is cached_property and stock(name, value.func):
-                    expected[name] = value
-                    checks.append(constants(vars(value), func=value.func))
-                else:
-                    expected[name] = _MISSING
+            continue
         checks.append(constants(attrs, _STATIC.difference(expected), **expected))
     return _core._OrmGuard(checks)
 

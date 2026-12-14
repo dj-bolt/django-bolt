@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from itertools import chain
 
 import django
 from django.db.models import Avg, Count, F, FloatField, IntegerField, Q, Sum, Value
@@ -21,6 +22,7 @@ from ._orm_aggregates import (
     _FUNCTIONS,
     _SUMMARY_HOOKS,
     _attributes,
+    _expression_checks,
 )
 from ._orm_hooks import constants, django_hooks, original
 
@@ -44,6 +46,7 @@ _ATTRIBUTES = frozenset(
 )
 _SCALAR_HOOKS = _core._OrmGuard(
     (
+        *_expression_checks(),
         *django_hooks(
             (F, Value, CombinedExpression),
             (
@@ -62,6 +65,8 @@ _SCALAR_HOOKS = _core._OrmGuard(
                 "set_source_expressions",
                 "get_group_by_cols",
                 "get_db_converters",
+                "get_lookup",
+                "get_transform",
                 "select_format",
                 "copy",
                 "get_refs",
@@ -80,15 +85,14 @@ def _operations(cls):
     return _core._OrmGuard(tuple(django_hooks((cls,), ("combine_expression",)).values()))
 
 
+def _standard_ops(wrapper):
+    ops = wrapper.ops
+    return "combine_expression" not in vars(ops) and _operations(type(ops)).unchanged()
+
+
 def standard(wrapper) -> bool:
     """Check the backend after the PostgreSQL adapter guard validates its class."""
-    ops = wrapper.ops
-    return (
-        "combine_expression" not in vars(ops)
-        and _operations(type(ops)).unchanged()
-        and _SCALAR_HOOKS.unchanged()
-        and _SUMMARY_HOOKS.unchanged()
-    )
+    return _standard_ops(wrapper) and _SCALAR_HOOKS.unchanged()
 
 
 def _scalar(expr, depth):
@@ -136,7 +140,7 @@ def _scalar(expr, depth):
 
 def scalar(expr):
     """Copy pristine F(), Value(), and arithmetic inputs. Rust checks columns and operators."""
-    if not _SCALAR_HOOKS.unchanged() or not _SUMMARY_HOOKS.unchanged():
+    if not _SCALAR_HOOKS.unchanged():
         return None
     return _scalar(expr, 0)
 
@@ -270,13 +274,19 @@ def _aggregate(expr):
     return _FUNCTIONS[expr_type], tree, distinct, condition
 
 
+def _standard_aggregates():
+    return (
+        _SUMMARY_HOOKS.unchanged()
+        and type(_COUNT_OUTPUT) is IntegerField
+        and _FIELD_HOOKS.isdisjoint(vars(_COUNT_OUTPUT))
+    )
+
+
 def unchanged(plan) -> bool:
     if (
         not _ANNOTATION_HOOKS.unchanged()
         or not _SCALAR_HOOKS.unchanged()
-        or not _SUMMARY_HOOKS.unchanged()
-        or type(_COUNT_OUTPUT) is not IntegerField
-        or not _FIELD_HOOKS.isdisjoint(vars(_COUNT_OUTPUT))
+        or (plan.has_aggregates and not _standard_aggregates())
     ):
         return False
     for floating, lookup in plan.expression_lookups():
@@ -306,11 +316,17 @@ def plan_for(state, args, kwargs, select):
     ):
         return None
     inputs = {}
-    for alias, expr in [*((None, x) for x in args), *kwargs.items()]:
+    checked = state.plan.has_aggregates
+    values = chain(((None, x) for x in args), kwargs.items()) if args else kwargs.items()
+    for alias, expr in values:
         if alias is not None and (type(alias) is not str or "__" in alias):
             return None
         cls = type(expr)
         if type(cls) is type and cls in _FUNCTIONS:
+            if not checked:
+                if not _standard_aggregates():
+                    return None
+                checked = True
             if (aggregate := _aggregate(expr)) is None:
                 return None
             function, tree, distinct, condition = aggregate
@@ -326,9 +342,9 @@ def plan_for(state, args, kwargs, select):
             return None
         inputs[alias] = (alias, function, tree, distinct, condition)
     # Include reverse relations and unsupported fields absent from the SQL schema.
-    for field in state.model._meta.get_fields():
-        if field.name in inputs or getattr(field, "attname", None) in inputs:
-            return None
+    meta = state.model._meta
+    if any(alias in meta._forward_fields_map or alias in meta.fields_map for alias in inputs):
+        return None
     plan = state.plan.annotate(Q, tuple(inputs.values()), select)
     if plan is not None and state.schema.can_filter(plan.lookups(True)):
         return plan
@@ -376,13 +392,12 @@ def replay_comparison(query, kwargs):
 
 
 def backend_ok(plan, wrapper):
+    if not _standard_ops(wrapper) or not unchanged(plan):
+        return False
+    if not plan.has_aggregates:
+        return True
     features = wrapper.features
-    return (
-        standard(wrapper)
-        and unchanged(plan)
-        and _FEATURES.isdisjoint(vars(features))
-        and _features(type(features)).unchanged()
-    )
+    return _FEATURES.isdisjoint(vars(features)) and _features(type(features)).unchanged()
 
 
 def _safe_attributes(model, extras):

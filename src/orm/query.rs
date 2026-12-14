@@ -241,6 +241,14 @@ impl Query {
         self.select.annotations.is_some()
     }
 
+    #[getter]
+    fn has_aggregates(&self) -> bool {
+        self.select
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.groups.is_some())
+    }
+
     fn annotation_shape<'py>(
         &self,
         py: Python<'py>,
