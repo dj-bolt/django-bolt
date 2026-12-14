@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from collections import Counter
 from contextlib import contextmanager
@@ -11,16 +12,17 @@ from uuid import UUID
 
 import pytest
 from django.core.exceptions import FieldDoesNotExist, FieldError
-from django.db import IntegrityError, connections, models
+from django.db import IntegrityError, NotSupportedError, connections, models
 from django.db.backends.postgresql.compiler import SQLDeleteCompiler, SQLInsertCompiler, SQLUpdateCompiler
 from django.db.backends.utils import CursorWrapper
 from django.db.models import F, Q
+from django.db.models.deletion import Collector
 from django.db.models.lookups import In
 from django.db.models.sql.query import Query
 from django.test import override_settings
 from django.test.utils import isolate_apps, register_lookup
 
-from django_bolt import BoltAPI, async_orm
+from django_bolt import BoltAPI, _orm_transaction, async_orm
 from django_bolt.testing import TestClient
 
 from . import test_async_orm_on_loop_postgres as pg
@@ -369,6 +371,204 @@ def test_converter_installed_while_awaiting_insert(record, monkeypatch, bulk):
                 sys.setprofile(previous)
         assert len(inserted) == 1
         assert converted == [o.pk for o in objs]
+        return {"ok": True}
+
+    run(api)
+
+
+@pytest.fixture
+def related(on_loop):
+    with override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True), isolate_apps("tests"):
+
+        class Node(models.Model):
+            key = models.AutoField(primary_key=True, db_column="node key")
+            name = models.CharField(max_length=24)
+
+            class Meta:
+                app_label = "tests"
+
+        class Edge(models.Model):
+            left = models.ForeignKey(Node, models.CASCADE, related_name="+", db_column="left")
+            right = models.ForeignKey(Node, models.CASCADE, related_name="+", null=True, db_column="right")
+
+            class Meta:
+                app_label = "tests"
+
+        class Bucket(models.Model):
+            nodes = models.ManyToManyField(Node)
+
+            class Meta:
+                app_label = "tests"
+
+        with connections[pg.ALIAS].schema_editor() as editor:
+            for model in (Node, Edge, Bucket):
+                editor.create_model(model)
+        yield Node, Edge, Bucket
+    async_orm.configure()
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+@pytest.mark.parametrize("instance", [False, True])
+def test_cascade_compiles_collector_keys_and_preserves_dependencies(related, instance):
+    node, edge, bucket = related
+    api = BoltAPI()
+
+    @api.get("/write")
+    async def write():
+        nodes = node.objects.using(pg.ALIAS)
+        edges = edge.objects.using(pg.ALIAS)
+        links = bucket.nodes.through.objects.using(pg.ALIAS)
+        count = 1 if instance else 105
+        items = await nodes.abulk_create([node(name=str(i)) for i in range(count)])
+        keys = sorted((item.pk for item in items), reverse=True)
+        first = items[0]
+        other = await nodes.acreate(name="keep")
+        group = await bucket.objects.using(pg.ALIAS).acreate()
+        await links.abulk_create([links.model(bucket_id=group.pk, node_id=item.pk) for item in (first, other)])
+        await edges.abulk_create(
+            [
+                edge(left=first),
+                edge(left=other, right=first),
+                edge(left=first, right=first),
+                edge(left=other),
+            ]
+        )
+        target = first if instance else nodes.exclude(pk=other.pk)
+        with observe() as (calls, statements):
+            assert await target.adelete() == (
+                count + 4,
+                {node._meta.label: count, edge._meta.label: 3, links.model._meta.label: 1},
+            )
+        assert len(statements) == (3 if instance else 4)
+        assert calls["SQLDeleteCompiler"] == 0, calls
+        children, parents = statements[:2], statements[2:]
+        assert any(" OR " in sql and '"left"' in sql and '"right"' in sql for sql, _ in children)
+        assert all('."node key" IN (' in sql for sql, _ in parents)
+        assert [list(values) for _, values in parents] == [keys[i : i + 100] for i in range(0, len(keys), 100)]
+        assert (first.pk is None) == instance
+        assert [obj async for obj in nodes.all()] == [other]
+        assert await edges.acount() == await links.acount() == 1
+        return {"ok": True}
+
+    run(api)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_cascade_keeps_extra_collector_conditions(related, monkeypatch, native):
+    node, edge, _ = related
+    original = Collector.related_objects
+    api = BoltAPI()
+
+    def scoped(collector, related_model, related_fields, objs):
+        children = original(collector, related_model, related_fields, objs)
+        if related_model is edge:
+            return children.exclude(pk=999999)
+        return children
+
+    @api.get("/write")
+    async def write():
+        obj = await node.objects.using(pg.ALIAS).acreate(name="a")
+        await edge.objects.using(pg.ALIAS).acreate(left_id=obj.pk)
+        with observe() as (calls, statements):
+            assert (await obj.adelete())[0] == 2
+        assert calls["SQLDeleteCompiler"] == (1 if native else 3)
+        assert len(statements) == 3
+        assert any("NOT" in sql and 999999 in args for sql, args in statements)
+        return {"ok": True}
+
+    monkeypatch.setattr(Collector, "related_objects", scoped)
+    with override_settings(BOLT_ASYNC_ORM_NATIVE=native):
+        run(api)
+
+
+def test_cascade_does_not_skip_set_null(related):
+    node, _, _ = related
+
+    class Reference(models.Model):
+        target = models.ForeignKey(node, models.SET_NULL, null=True)
+
+        class Meta:
+            app_label = "tests"
+
+    with connections[pg.ALIAS].schema_editor() as editor:
+        editor.create_model(Reference)
+
+    api = BoltAPI()
+
+    @api.get("/write")
+    async def write():
+        obj = await node.objects.using(pg.ALIAS).acreate(name="a")
+        refs = Reference.objects.using(pg.ALIAS)
+        ref = await refs.acreate(target_id=obj.pk)
+        async with async_orm.atomic(pg.ALIAS):
+            with pytest.raises(NotSupportedError, match="fall back"):
+                await obj.adelete()
+            assert (await refs.aget(pk=ref.pk)).target_id == obj.pk
+        assert (await obj.adelete())[0] == 1
+        assert obj.pk is None and (await refs.aget(pk=ref.pk)).target_id is None
+        return {"ok": True}
+
+    run(api)
+
+
+def test_cancelled_cascade_rolls_back_child_without_replay(related):
+    node, edge, _ = related
+    api = BoltAPI()
+
+    @api.get("/write")
+    async def write():
+        nodes = node.objects.using(pg.ALIAS)
+        edges = edge.objects.using(pg.ALIAS)
+        obj = await nodes.acreate(name="a")
+        link = await edges.acreate(left_id=obj.pk)
+        sent = []
+
+        def cancel_after_child(frame, event, result):
+            if (
+                event == "return"
+                and frame.f_code is _orm_transaction.Transaction.execute.__code__
+                and type(result) is int
+            ):
+                sent.append(frame.f_locals["sql"])
+                if result:
+                    task.cancel()
+
+        previous = sys.getprofile()
+        task = asyncio.create_task(obj.adelete())
+        sys.setprofile(cancel_after_child)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            sys.setprofile(previous)
+        assert sum(edge._meta.db_table in sql for sql in sent) == 1
+        assert obj.pk is not None
+        assert await nodes.filter(pk=obj.pk).aexists()
+        assert await edges.filter(pk=link.pk).aexists()
+        return {"ok": True}
+
+    run(api)
+
+
+def test_cascade_does_not_construct_extra_custom_q_objects(related, monkeypatch):
+    node, edge, _ = related
+    api = BoltAPI()
+    original = Q.__init__
+    unexpected = []
+
+    def custom(self, *args, **kwargs):
+        if kwargs.get("_connector") == Q.OR:
+            unexpected.append(args)
+        original(self, *args, **kwargs)
+
+    @api.get("/write")
+    async def write():
+        obj = await node.objects.using(pg.ALIAS).acreate(name="a")
+        await edge.objects.using(pg.ALIAS).acreate(right_id=obj.pk, left_id=obj.pk)
+        with monkeypatch.context() as patch:
+            patch.setattr(Q, "__init__", custom)
+            assert (await obj.adelete())[0] == 2
+        assert not unexpected
         return {"ok": True}
 
     run(api)

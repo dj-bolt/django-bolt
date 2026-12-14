@@ -197,8 +197,10 @@ def _target(qs, wrapper, filters, compiler):
     ):
         return None
     plan = state.plan
-    if filters is not None and (plan := plan.filter(models.Q, (), filters, False)) is None:
-        return None
+    if filters is not None:
+        args, kwargs = ((filters,), {}) if type(filters) is models.Q else ((), filters)
+        if (plan := plan.filter(models.Q, args, kwargs, False)) is None:
+            return None
     adapters = _adapters(state.schema, plan, wrapper, compiler)
     return (plan, adapters) if adapters is not None else None
 

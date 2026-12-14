@@ -5,17 +5,23 @@ from __future__ import annotations
 from collections import Counter
 
 from django.core.exceptions import EmptyResultSet, SynchronousOnlyOperation
-from django.db import NotSupportedError
-from django.db.models import CASCADE, DO_NOTHING, ForeignKey, Model, OneToOneField, QuerySet
+from django.db import NotSupportedError, connections
+from django.db.models import CASCADE, DO_NOTHING, ForeignKey, Model, OneToOneField, Q, QuerySet
 from django.db.models.deletion import Collector, get_candidate_relations_to_delete
+from django.db.models.expressions import Col
+from django.db.models.fields.related_lookups import RelatedIn
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_delete, post_init, pre_delete, pre_init
-from django.db.models.sql import DeleteQuery
+from django.db.models.sql import DeleteQuery, Query
 from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
+from django.db.models.sql.where import WhereNode
 
-from . import _orm_transaction
-from ._orm_eligibility import safe_filters
-from ._orm_queryset import standard_manager
+from . import _orm_native, _orm_native_writes, _orm_transaction
+from ._orm_eligibility import can_compile_query, safe_filters
+from ._orm_hooks import original
+from ._orm_queryset import standard_manager, standard_queryset
+
+_Q_INIT = original(Q, "__init__")
 
 
 def supported(qs: QuerySet, collector: Collector) -> bool:
@@ -68,41 +74,118 @@ def supported(qs: QuerySet, collector: Collector) -> bool:
     return True
 
 
-def _statement(query: DeleteQuery, using: str) -> tuple | None:
+def _related_filter(child: QuerySet, parent: type[Model]) -> Q | dict | None:
+    """Keep Django's normalized keys and grouping. Decline any extra conditions."""
+    query = child.query
+    opts = child.model._meta
+    where = query.where
+    if (
+        type(query) is not Query
+        or query.model is not child.model
+        or query.combinator
+        or query.is_sliced
+        or query.annotations
+        or query.extra
+        or query.extra_tables
+        or query.base_table != opts.db_table
+        or any(count and name != opts.db_table for name, count in query.alias_refcount.items())
+        or type(where) is not WhereNode
+        or where.negated
+        or where.connector != Q.AND
+        or len(where.children) != 1
+        or not can_compile_query(query)
+    ):
+        return None
+    condition = where.children[0]
+    if type(condition) is WhereNode:
+        if condition.negated or condition.connector != Q.OR or not condition.children:
+            return None
+        terms = condition.children
+    else:
+        terms = where.children
+
+    lookups = []
+    for term in terms:
+        if (
+            type(term) is not RelatedIn
+            or term.bilateral_transforms
+            or type(term.rhs) is not list
+            or not term.rhs
+            or type(column := term.lhs) is not Col
+            or column.alias != opts.db_table
+            or type(field := column.target) not in (ForeignKey, OneToOneField)
+            or column.output_field is not field
+            or field.model is not child.model
+            or opts._forward_fields_map.get(field.name) is not field
+            or field.target_field is not parent._meta.pk
+            or field.remote_field.on_delete is not CASCADE
+        ):
+            return None
+        lookups.append((f"{field.name}__in", term.rhs))
+    if len(lookups) == 1:
+        return dict(lookups)
+    if vars(Q).get("__init__") is not _Q_INIT:
+        return None
+    return Q(*lookups, _connector=Q.OR)
+
+
+def _child_delete(child, model, wrapper):
+    # Collector passes model instances to RelatedIn. Use the resulting key
+    # lists only after Django has resolved and validated every related field.
+    if _orm_native.enabled and standard_queryset(child) and child._db == wrapper.alias:
+        filters = _related_filter(child, model)
+        if filters is not None:
+            base = QuerySet(model=child.model, using=wrapper.alias)
+            statement = _orm_native_writes.compile_delete(base, wrapper, filters=filters)
+            if statement is not None:
+                return statement
+    return _statement(child.query.chain(DeleteQuery), wrapper.alias)
+
+
+def _statement(query: DeleteQuery, using: str) -> tuple:
     """Django's compiler sends no DELETE when its predicate cannot match."""
     compiler = query.get_compiler(using=using)
     try:
-        sql, params = compiler.as_sql()
+        return compiler.as_sql()
     except EmptyResultSet:
-        return None
-    return query.model._meta.label, sql, params
+        return "", ()
 
 
 def _statements(collector: Collector, objects: list[Model]) -> list[tuple] | None:
-    """Django groups multiple relations to the same table into one OR filter."""
+    """Compile in the collector's dependency order, before sending the first DELETE."""
     if not objects:
         return []
     model = type(objects[0])
     collector.collect(objects)
+    wrapper = connections[collector.using]
     statements = []
     for child in collector.fast_deletes:
-        query = child.query.chain(DeleteQuery)
+        sql, params = _child_delete(child, model, wrapper)
         # Collector ignores a missing count from a child's _raw_delete().
-        if (statement := _statement(query, collector.using)) is not None:
-            statements.append(statement)
+        if sql:
+            statements.append((child.model._meta.label, sql, params))
 
     # Collector.delete() sorts the collected set, reverses it, and calls
     # DeleteQuery.delete_batch(). Here there is exactly one non-fast model.
     opts = model._meta
     keys = sorted((obj.pk for obj in collector.data[model]), reverse=True)
+    base = QuerySet(model=model, using=collector.using) if _orm_native.enabled else None
+    lookup = f"{opts.pk.attname}__in"
     for start in range(0, len(keys), GET_ITERATOR_CHUNK_SIZE):
-        query = DeleteQuery(model)
-        query.add_filter(f"{opts.pk.attname}__in", keys[start : start + GET_ITERATOR_CHUNK_SIZE])
+        batch = keys[start : start + GET_ITERATOR_CHUNK_SIZE]
+        statement = None
+        if base is not None:
+            statement = _orm_native_writes.compile_delete(base, wrapper, filters={lookup: batch})
+        if statement is None:
+            query = DeleteQuery(model)
+            query.add_filter(lookup, batch)
+            statement = _statement(query, collector.using)
+        sql, params = statement
         # delete_batch() adds each count to its total. Let Django handle a
         # missing count before we send any of the child deletes.
-        if (statement := _statement(query, collector.using)) is None:
+        if not sql:
             return None
-        statements.append(statement)
+        statements.append((opts.label, sql, params))
     return statements
 
 
