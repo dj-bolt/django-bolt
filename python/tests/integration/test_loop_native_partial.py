@@ -41,7 +41,9 @@ class Mixed(models.Model):
     key = models.BigAutoField(primary_key=True)
 
     class Meta:
-        app_label = "django_bolt"
+        # Only the PostgreSQL fixture creates this table. Keep its JSONField
+        # out of system checks for the project's default SQLite database.
+        app_label = "native_partial"
         ordering = ("-score",)
 
 
