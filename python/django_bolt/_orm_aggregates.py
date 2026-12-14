@@ -1,20 +1,292 @@
-"""Cache Django's SELECT for resolved, parameter-free aggregate columns."""
+"""Validate local aggregate columns and cache Django's compiled SELECT statements."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import chain
 from typing import Any
 
+import django
 from django.core.exceptions import EmptyResultSet, FullResultSet
-from django.db.models import Avg, Count, F, ForeignKey, Max, Min, OneToOneField, Sum
-from django.db.models.expressions import Col, Star
-
-from ._orm_compiler import SelectCache, SQLCompiler, _shape, _standard, _with_predicate
-
-_AGGREGATES = (Avg, Count, Max, Min, Sum)
-_AGGREGATE_ATTRS = frozenset(
-    ("_constructor_args", "distinct", "filter", "default", "order_by", "source_expressions", "extra")
+from django.db import models
+from django.db.models import (
+    Aggregate,
+    Avg,
+    Count,
+    DecimalField,
+    F,
+    FloatField,
+    ForeignKey,
+    Func,
+    IntegerField,
+    Max,
+    Min,
+    OneToOneField,
+    Sum,
 )
+from django.db.models.expressions import BaseExpression, Col, Star
+from django.db.models.sql.query import Query
+from django.utils.functional import cached_property
+
+from . import _core
+from ._orm_compiler import SelectCache, SQLCompiler, _shape, _standard, _with_predicate
+from ._orm_eligibility import _FIELD_HOOKS
+from ._orm_hooks import constants, django_hooks, original, stock
+from ._orm_schema import _FILTER_CHECKS, _KINDS, _native_fields, _options, _ordinary
+
+_FUNCTIONS = {Avg: "AVG", Count: "COUNT", Max: "MAX", Min: "MIN", Sum: "SUM"}
+_AGGREGATES = tuple(_FUNCTIONS)
+_AGGREGATE_ATTRS = frozenset(("_constructor_args", "distinct", "filter", "default", "source_expressions", "extra"))
+if django.VERSION >= (6, 0):
+    _AGGREGATE_ATTRS |= {"order_by"}
+
+_MISSING = object()
+_POSITIONAL = object()
+_COUNT_OUTPUT = vars(Count).get("output_field")
+_STATIC = _AGGREGATE_ATTRS | frozenset(
+    (
+        "function",
+        "name",
+        "template",
+        "output_field",
+        "_output_field_or_none",
+        "contains_aggregate",
+        "convert_value",
+        "_convert_value_noop",
+        "default_alias",
+        "empty_result_set_value",
+    )
+)
+
+
+def _text(owner, name, expected):
+    value = vars(owner).get(name)
+    return value if type(value) is str and value == expected else _MISSING
+
+
+def _static_method(owner, name):
+    value = vars(owner).get(name)
+    if type(value) is staticmethod and stock(name, value.__func__):
+        return value
+    return _MISSING
+
+
+def _summary_guard():
+    """Inspect live class dictionaries, including inherited SQL and conversion hooks."""
+    methods = django_hooks(
+        (*_AGGREGATES, F, Star, Col),
+        (
+            "__getattribute__",
+            "__getattr__",
+            "__setattr__",
+            "__copy__",
+            "__getstate__",
+            "__setstate__",
+            "as_sql",
+            "as_postgresql",
+            "resolve_expression",
+            "_resolve_output_field",
+            "get_source_fields",
+            "get_source_expressions",
+            "set_source_expressions",
+            "get_group_by_cols",
+            "get_db_converters",
+            "select_format",
+            "copy",
+            "get_refs",
+            "replace_expressions",
+        ),
+    )
+    checks = list(methods.values())
+    checks.extend(django_hooks((Query,), ("get_aggregation", "check_alias", "resolve_ref")).values())
+    checks.append(
+        constants(
+            vars(models.QuerySet),
+            _validate_values_are_expressions=_static_method(models.QuerySet, "_validate_values_are_expressions"),
+        )
+    )
+    checks.extend(
+        django_hooks(
+            (IntegerField, FloatField, DecimalField),
+            (
+                "__getattribute__",
+                "__init__",
+                "__new__",
+                "get_internal_type",
+                "get_db_converters",
+                "from_db_value",
+                "select_format",
+            ),
+        ).values()
+    )
+    for owner in methods:
+        attrs = vars(owner)
+        expected = {}
+        if owner in _FUNCTIONS:
+            expected["function"] = _text(owner, "function", _FUNCTIONS[owner])
+            expected["name"] = _text(owner, "name", owner.__name__)
+            if owner is Count:
+                expected.update(output_field=_COUNT_OUTPUT, empty_result_set_value=0)
+        elif owner is Aggregate:
+            template = "%(function)s(%(distinct)s%(expressions)s)"
+            if django.VERSION >= (6, 0):
+                template = "%(function)s(%(distinct)s%(expressions)s%(order_by)s)%(filter)s"
+            expected.update(
+                template=_text(owner, "template", template),
+                name=None,
+                default_alias=original(owner, "default_alias", property),
+                empty_result_set_value=None,
+                contains_aggregate=True,
+            )
+        elif owner is Func:
+            expected.update(function=None, template=_text(owner, "template", "%(function)s(%(expressions)s)"))
+        elif owner is BaseExpression:
+            expected["empty_result_set_value"] = NotImplemented
+            expected["_output_field_or_none"] = original(owner, "_output_field_or_none", property)
+            expected["_convert_value_noop"] = _static_method(owner, "_convert_value_noop")
+            for name in ("output_field", "convert_value", "contains_aggregate"):
+                value = attrs.get(name)
+                if type(value) is cached_property and stock(name, value.func):
+                    expected[name] = value
+                    checks.append(constants(vars(value), func=value.func))
+                else:
+                    expected[name] = _MISSING
+        checks.append(constants(attrs, _STATIC.difference(expected), **expected))
+    return _core._OrmGuard(checks)
+
+
+_SUMMARY_HOOKS = _summary_guard()
+
+
+def _attributes(expr):
+    """Snapshot the dictionary. A custom key can run application code during a lookup."""
+    data = vars(expr)
+    if type(data) is not dict:
+        return None
+    data = data.copy()
+    for key in data:
+        if type(key) is not str:
+            return None
+    return data
+
+
+def _summary_source(expr) -> tuple[str, bool] | None:
+    """Accept only one bare field name or Count('*'). Never resolve an expression here."""
+    data = _attributes(expr)
+    if data is None or data.keys() != _AGGREGATE_ATTRS:
+        return None
+    constructor = data["_constructor_args"]
+    distinct = data["distinct"]
+    sources = data["source_expressions"]
+    if (
+        type(constructor) is not tuple
+        or len(constructor) != 2
+        or type(args := constructor[0]) is not tuple
+        or len(args) != 1
+        or type(name := args[0]) is not str
+        or type(options := constructor[1]) is not dict
+        or type(distinct) is not bool
+        or (distinct and type(expr) not in (Count, Avg, Sum))
+        or type(data["extra"]) is not dict
+        or data["extra"]
+        or data["filter"] is not None
+        or data["default"] is not None
+        or data.get("order_by") is not None
+        or type(sources) is not list
+    ):
+        return None
+    options = options.copy()
+    if options and (len(options) != 1 or type(key := next(iter(options))) is not str or key != "distinct"):
+        return None
+    if options.get("distinct", False) is not distinct:
+        return None
+    sources = tuple(sources)
+    if len(sources) != 1:
+        return None
+    source = sources[0]
+    if name == "*":
+        if type(expr) is not Count or distinct or type(source) is not Star:
+            return None
+    elif type(source) is not F or not name.isidentifier() or "__" in name:
+        return None
+    data = _attributes(source)
+    if data is None:
+        return None
+    nested = data.get("_constructor_args")
+    if (
+        type(nested) is not tuple
+        or len(nested) != 2
+        or type(nested[0]) is not tuple
+        or type(nested[1]) is not dict
+        or nested[1]
+    ):
+        return None
+    if name == "*":
+        if len(data) != 1 or nested[0]:
+            return None
+    elif len(data) != 2 or data.get("name") is not name or len(nested[0]) != 1 or nested[0][0] is not name:
+        return None
+    return name, distinct
+
+
+def _summary_field(model, opts, name):
+    if name == "pk":
+        field = opts["pk"]
+    elif (fields := opts.get("_forward_fields_map", _MISSING)) is not _MISSING:
+        if type(fields) is not dict:
+            return False
+        field = fields.get(name)
+    else:
+        # Django can build the field map lazily. Don't trigger that property.
+        for field in _native_fields(opts["local_fields"]):
+            cls = type(field)
+            if cls is not models.AutoField and (type(cls) is not type or cls not in _FILTER_CHECKS):
+                return False
+            candidate = object.__getattribute__(field, "__dict__").get("name")
+            if type(candidate) is str and candidate == name:
+                break
+        else:
+            return False
+    cls = type(field)
+    return (
+        (cls is models.AutoField or type(cls) is type)
+        and cls in _KINDS
+        and _FILTER_CHECKS[cls].unchanged()
+        and _ordinary(field, cls, opts["db_table"], model)
+        and vars(field).get("is_relation") is False
+    )
+
+
+def native_summary(model, args: tuple, kwargs: dict) -> tuple[tuple[str, str, str, bool], ...] | None:
+    """Use Django's alias order without evaluating default_alias or resolving F objects."""
+    if (
+        type(args) is not tuple
+        or type(kwargs) is not dict
+        or not (args or kwargs)
+        or not _SUMMARY_HOOKS.unchanged()
+        or type(_COUNT_OUTPUT) is not IntegerField
+        or not _FIELD_HOOKS.isdisjoint(vars(_COUNT_OUTPUT))
+        or (opts := _options(model)) is None
+    ):
+        return None
+    columns = {}
+    for alias, expr in chain(kwargs.copy().items(), ((_POSITIONAL, arg) for arg in args)):
+        cls = type(expr)
+        if type(cls) is not type or cls not in _FUNCTIONS or (source := _summary_source(expr)) is None:
+            return None
+        name, distinct = source
+        function = _FUNCTIONS[cls]
+        if alias is _POSITIONAL:
+            if name == "*":
+                return None
+            alias = f"{name}__{function.lower()}"
+        elif type(alias) is not str or not alias.isidentifier():
+            return None
+        # Django resolves a reference to an earlier alias before a model field.
+        if name in columns or (name != "*" and not _summary_field(model, opts, name)):
+            return None
+        columns[alias] = alias, function, name, distinct
+    return tuple(columns.values())
 
 
 def _column(col: Col) -> tuple | None:
@@ -44,12 +316,15 @@ def _annotations(query: Any) -> tuple | None:
             or expression.default is not None
             or getattr(expression, "order_by", None) is not None
             or expression.extra
-            or len(expression.source_expressions) != 1
+            or type(sources := expression.source_expressions) is not list
             or type(expression.distinct) is not bool
             or any(name in vars(expression) for name in ("function", "template", "as_sql", "as_postgresql"))
         ):
             return None
-        source = expression.source_expressions[0]
+        sources = tuple(sources)
+        if len(sources) != 1:
+            return None
+        source = sources[0]
         if type(source) is Star:
             column = "*"
         elif (column := _column(source)) is None:
@@ -137,43 +412,15 @@ def compile_summary(
         or (shape := _shape(query)) is None
     ):
         return None
-    fields = query.model._meta._forward_fields_map
-    columns = []
-    for alias, expr in (*((None, arg) for arg in args), *kwargs.items()):
-        if type(expr) not in _AGGREGATES or (alias is not None and type(alias) is not str):
-            return None
-        positional, options = expr._constructor_args
-        if (
-            len(positional) != 1
-            or type(positional[0]) is not str
-            or options.keys() - {"distinct"}
-            or type(expr.distinct) is not bool
-            or expr.extra
-            or expr.filter is not None
-            or expr.default is not None
-            or getattr(expr, "order_by", None) is not None
-            or not vars(expr).keys() <= _AGGREGATE_ATTRS
-            or len(expr.source_expressions) != 1
-        ):
-            return None
-        name = positional[0]
-        source = expr.source_expressions[0]
-        if name == "*":
-            if type(source) is not Star or vars(source).keys() - {"_constructor_args"}:
-                return None
-        else:
-            if type(source) is not F or source.name != name or vars(source).keys() - {"_constructor_args", "name"}:
-                return None
-            field = query.model._meta.pk if name == "pk" else fields.get(name)
-            if field is None or field.is_relation or not field.concrete:
-                return None
-        columns.append((alias, type(expr), name, expr.distinct))
+    columns = native_summary(query.model, args, kwargs)
+    if columns is None:
+        return None
 
     try:
         predicate = compiler.compile(query.where) if query.where else ("", ())
     except (EmptyResultSet, FullResultSet):
         return None
-    key = "summary", shape, tuple(columns), predicate[0]
+    key = "summary", shape, columns, predicate[0]
     entry = cache.entries.get(key)
     if entry is not None:
         cache.entries.move_to_end(key)

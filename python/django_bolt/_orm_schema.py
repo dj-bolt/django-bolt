@@ -1,0 +1,483 @@
+"""Describe one PostgreSQL table. Recheck Django's mutable hooks before each native read."""
+
+from __future__ import annotations
+
+import decimal
+from functools import lru_cache
+
+import django
+from django.conf import settings
+from django.db import models
+from django.db.backends.postgresql.compiler import SQLAggregateCompiler, SQLCompiler
+from django.db.models import expressions, lookups
+from django.db.models.base import ModelBase
+from django.db.models.fields import related_lookups
+from django.db.models.fields.reverse_related import ManyToOneRel, OneToOneRel
+from django.db.models.options import Options
+from django.db.models.sql.compiler import PositionRef
+from django.db.models.sql.datastructures import BaseTable
+from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
+
+from . import _core
+from ._orm_eligibility import _COLUMN_HOOKS, _FIELD_HOOKS
+from ._orm_hooks import class_hooks, django_hooks
+
+# Django adapts signed integers to psycopg's typed integers. Auto fields
+# keep the original integer. Positive fields have a different lower bound.
+_KINDS = {
+    models.SmallIntegerField: "int2",
+    models.IntegerField: "int4",
+    models.BigIntegerField: "int8",
+    models.SmallAutoField: "smallauto",
+    models.AutoField: "auto",
+    models.BigAutoField: "bigauto",
+    models.PositiveSmallIntegerField: "positive2",
+    models.PositiveIntegerField: "positive4",
+    models.PositiveBigIntegerField: "positive8",
+    models.UUIDField: "uuid",
+    models.DateField: "date",
+    models.DateTimeField: "datetime",
+    models.TimeField: "time",
+    models.DurationField: "duration",
+    models.DecimalField: "decimal",
+    models.BooleanField: "bool",
+    models.FloatField: "float",
+    models.CharField: "text",
+    models.TextField: "text",
+    models.SlugField: "text",
+    models.EmailField: "text",
+    models.URLField: "text",
+    models.FilePathField: "text",
+    # PostgreSQL supplies the final Python value. Leave non-null
+    # comparisons on these columns to Django.
+    models.BinaryField: "other",
+    models.GenericIPAddressField: "other",
+}
+_RELATIONS = {models.ForeignKey: ManyToOneRel, models.OneToOneField: OneToOneRel}
+_PLAIN = {
+    "exact": lookups.Exact,
+    "gt": lookups.GreaterThan,
+    "gte": lookups.GreaterThanOrEqual,
+    "lt": lookups.LessThan,
+    "lte": lookups.LessThanOrEqual,
+    "in": lookups.In,
+    "range": lookups.Range,
+    "isnull": lookups.IsNull,
+    "contains": lookups.Contains,
+    "startswith": lookups.StartsWith,
+    "endswith": lookups.EndsWith,
+    "iexact": lookups.IExact,
+    "icontains": lookups.IContains,
+    "istartswith": lookups.IStartsWith,
+    "iendswith": lookups.IEndsWith,
+}
+_INTEGER = _PLAIN | {
+    "exact": lookups.IntegerFieldExact,
+    "gt": lookups.IntegerGreaterThan,
+    "gte": lookups.IntegerGreaterThanOrEqual,
+    "lt": lookups.IntegerLessThan,
+    "lte": lookups.IntegerLessThanOrEqual,
+}
+_RELATED = {
+    "exact": related_lookups.RelatedExact,
+    "gt": related_lookups.RelatedGreaterThan,
+    "gte": related_lookups.RelatedGreaterThanOrEqual,
+    "lt": related_lookups.RelatedLessThan,
+    "lte": related_lookups.RelatedLessThanOrEqual,
+    "in": related_lookups.RelatedIn,
+    "isnull": related_lookups.RelatedIsNull,
+}
+_SQL_CLASSES = (
+    SQLCompiler,
+    SQLAggregateCompiler,
+    Query,
+    BaseTable,
+    WhereNode,
+    expressions.Col,
+    PositionRef,
+    expressions.OrderBy,
+    expressions.Value,
+    expressions.Star,
+    models.Count,
+)
+_FIELD_OVERRIDES = _FIELD_HOOKS | {"target_field", "as_sql", "as_postgresql"}
+_MISSING = object()
+_DECIMAL = vars(decimal).get("Decimal")
+
+
+_COMMON = (
+    *django_hooks(_SQL_CLASSES, ("as_sql", "as_postgresql")).values(),
+    *django_hooks(
+        (SQLCompiler,),
+        (
+            "compile",
+            "get_select",
+            "get_converters",
+            "get_order_by",
+            "get_from_clause",
+            "get_default_columns",
+            "quote_name_unless_alias",
+        ),
+    ).values(),
+    *django_hooks((Query,), ("get_compiler", "build_lookup", "_get_col", "get_count", "exists")).values(),
+    *django_hooks((expressions.Col,), ("get_db_converters", "select_format", "get_lookup")).values(),
+)
+_FIELD_METHODS = (
+    "__getattribute__",
+    "get_db_converters",
+    "from_db_value",
+    "as_sql",
+    "as_postgresql",
+    "get_path_info",
+    "get_extra_restriction",
+    "get_col",
+    "cached_col",
+    "select_format",
+    "get_internal_type",
+    "get_prep_value",
+    "get_db_prep_value",
+    "to_python",
+    "get_lookup",
+    "get_transform",
+    "get_lookups",
+    "get_class_lookups",
+    "merge_dicts",
+    "get_instance_lookups",
+    "_get_lookup",
+    "target_field",
+)
+_FIELD_CLASSES = django_hooks((*_KINDS, *_RELATIONS), _FIELD_METHODS)
+_FILTER_CHECKS = {
+    cls: _core._OrmGuard(tuple(_FIELD_CLASSES[base] for base in cls.__mro__[:-1])) for cls in (*_KINDS, *_RELATIONS)
+}
+_LOOKUP_METHODS = (
+    "as_sql",
+    "as_postgresql",
+    "get_prep_lhs",
+    "get_prep_lookup",
+    "get_db_prep_lookup",
+    "process_lhs",
+    "process_rhs",
+    "get_rhs_op",
+    "rhs_is_direct_value",
+)
+
+
+def _lookup_guard(name, cls):
+    methods = _LOOKUP_METHODS
+    pattern = issubclass(cls, lookups.PatternLookup)
+    defaults = {
+        "lookup_name": name,
+        "can_use_none_as_rhs": False,
+        "prepare_rhs": not pattern and name not in ("iexact", "isnull"),
+    }
+    if issubclass(cls, lookups.FieldGetDbPrepValueMixin):
+        defaults["get_db_prep_lookup_value_is_iterable"] = name in ("in", "range")
+    if name in ("in", "range"):
+        methods += ("batch_process_rhs", "resolve_expression_parameter")
+    if pattern:
+        defaults["param_pattern"] = {"startswith": "%s%%", "endswith": "%%%s"}.get(name.removeprefix("i"), "%%%s%%")
+        if django.VERSION >= (6, 1):
+            methods += ("is_simple_lookup",)
+    checks = class_hooks(cls, methods, **defaults)
+    return None if checks is None else _core._OrmGuard(checks)
+
+
+_LOOKUP_CLASSES = {
+    cls: _lookup_guard(name, cls) for name, cls in {*_PLAIN.items(), *_INTEGER.items(), *_RELATED.items()}
+}
+
+
+def _registries(cls):
+    # The class guards already check Django's registry methods. Keep the
+    # dictionaries live so register_lookup() takes effect on a cache hit.
+    for base in cls.__mro__[:-1]:
+        yield vars(base).get
+        if base is models.ForeignObject:
+            break
+
+
+_REGISTRIES = {cls: tuple(_registries(cls)) for cls in (*_KINDS, *_RELATIONS)}
+
+
+def _registered(field, name):
+    if (instance := vars(field).get("instance_lookups", _MISSING)) is not _MISSING:
+        if type(instance) is not dict:
+            return None
+        if (lookup := instance.get(name, _MISSING)) is not _MISSING:
+            return lookup
+    # Use the same cached, merged dictionary as Django. Check the source
+    # tables first so a cache miss cannot invoke a custom mapping.
+    cls = type(field)
+    for get in _REGISTRIES[cls]:
+        if (table := get("class_lookups", _MISSING)) is not _MISSING and type(table) is not dict:
+            return None
+    merged = cls.get_class_lookups()
+    return merged.get(name) if type(merged) is dict else None
+
+
+def _options(model):
+    if type(model) is not ModelBase or type(opts := vars(model).get("_meta")) is not Options:
+        return None
+    data = object.__getattribute__(opts, "__dict__")
+    if (
+        data.get("model") is not model
+        or data["abstract"] is not False
+        or type(data["parents"]) is not dict
+        or data["parents"]
+        or data["proxy"] is not False
+        or type(data["private_fields"]) is not list
+        or data["private_fields"]
+        or data["order_with_respect_to"] is not None
+        or type(data["db_table"]) is not str
+        or type(data["local_fields"]) is not list
+        or (type(data["ordering"]) is not tuple and type(data["ordering"]) is not list)
+    ):
+        return None
+    return data
+
+
+def _target(field):
+    """Read a scalar foreign key without resolving descriptors or following joins."""
+    data = object.__getattribute__(field, "__dict__")
+    rel = data.get("remote_field")
+    names = data.get("to_fields")
+    if type(rel) is not _RELATIONS[type(field)] or (type(names) is not list and type(names) is not tuple):
+        return None
+    names = tuple(names)
+    if len(names) != 1:
+        return None
+    opts = _options(object.__getattribute__(rel, "__dict__").get("model"))
+    if opts is None:
+        return None
+    if names[0] is None:
+        return opts["pk"], opts
+    if type(names[0]) is str:
+        for candidate in opts["local_fields"]:
+            if type(candidate) is not models.AutoField and type(type(candidate)) is not type:
+                return None
+            if type(candidate) not in _KINDS and type(candidate) not in _RELATIONS:
+                return None
+            name = object.__getattribute__(candidate, "__dict__").get("name")
+            if type(name) is str and name == names[0]:
+                return candidate, opts
+    return None
+
+
+def _ordinary(field, cls, table, model, column=None) -> bool:
+    if type(field) is not cls:
+        return False
+    data = vars(field)
+    if data.get("model") is not model or data.get("concrete") is not True or not _FIELD_OVERRIDES.isdisjoint(data):
+        return False
+    if column is not None and (
+        data.get("name") is not column[0]
+        or data.get("attname") is not column[1]
+        or data.get("column") is not column[2]
+        or data.get("null") is not column[4]
+    ):
+        return False
+    col = data.get("cached_col", _MISSING)
+    if col is _MISSING:
+        return True
+    return (
+        type(col) is expressions.Col
+        and (attrs := object.__getattribute__(col, "__dict__")).get("target") is field
+        and attrs.get("output_field") is field
+        and attrs.get("alias") is table
+        and _COLUMN_HOOKS.isdisjoint(attrs)
+    )
+
+
+def _same_target(field, target, cls) -> bool:
+    resolved = _target(field)
+    if resolved is None or resolved[0] is not target:
+        return False
+    opts = resolved[1]
+    return _ordinary(target, cls, opts["db_table"], opts["model"])
+
+
+def _native_fields(fields):
+    """Leave JSON conversion, file descriptors, and all lookups on these fields to Django."""
+    return tuple(
+        field
+        for field in fields
+        if type(field) is not models.JSONField
+        and type(field) is not models.FileField
+        and type(field) is not models.ImageField
+    )
+
+
+class Schema:
+    """Share only the empty plan and column metadata across requests."""
+
+    __slots__ = ("_checks", "_fields", "_model", "_ordering", "_pk", "_table", "_targets", "names", "plan")
+
+    def __init__(self, model, opts, fields, targets, ordering, plan):
+        self._model = model
+        self._table = opts["db_table"]
+        self._pk = opts["pk"]
+        self._ordering = ordering
+        self._fields = tuple(fields)
+        self._targets = targets
+        # An empty tuple disallows implicit all-column projections on a partial schema.
+        self.names = tuple(column[1] for _, _, column, _ in fields) if len(fields) == len(opts["local_fields"]) else ()
+        self.plan = plan
+        classes = {cls for _, cls, _, _ in fields}
+        classes.update(cls for _, _, cls in targets.values())
+        # A field class can share several base classes with another column.
+        bases = {base for cls in classes for base in cls.__mro__[:-1]}
+        self._checks = _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases)))
+
+    def can_filter(self, lookups: tuple[tuple[int, str], ...]) -> bool:
+        """Check only the fields touched by this filter before deferring it."""
+        # Ranges and null checks can use the same field more than once.
+        last = None
+        for index, _ in lookups:
+            if index == last:
+                continue
+            last = index
+            field, cls, column, allowed = self._fields[index]
+            if not _FILTER_CHECKS[cls].unchanged() or not _ordinary(field, cls, self._table, self._model, column):
+                return False
+            if allowed is _RELATED:
+                _, target, target_cls = self._targets[index]
+                if not _FILTER_CHECKS[target_cls].unchanged() or not _same_target(field, target, target_cls):
+                    return False
+        return self._lookups(lookups)
+
+    def changed_lookups(self, lookups):
+        """Return the lookup classes that a newer registration would replace."""
+        changed = {}
+        for index, name in lookups:
+            field, cls, _, allowed = self._fields[index]
+            if (
+                type(field) is not cls
+                or not _FILTER_CHECKS[cls].unchanged()
+                or _registered(field, name) is not allowed[name]
+            ):
+                changed[field] = allowed
+        return changed
+
+    def _lookups(self, lookups) -> bool:
+        last = None
+        for key in lookups:
+            if key == last:
+                continue
+            last = key
+            index, name = key
+            field, _, column, allowed = self._fields[index]
+            if column[3] == "decimal" and (
+                vars(models.fields).get("decimal") is not decimal or vars(decimal).get("Decimal") is not _DECIMAL
+            ):
+                return False
+            if column[3] == "naive_datetime" and settings.USE_TZ:
+                # A queryset can outlive override_settings(). Django must warn
+                # and interpret naive values in the current default time zone.
+                return False
+            if allowed is _RELATED:
+                # Django resolves a path through related fields before looking for
+                # a lookup. Even link_id__exact can require a join.
+                opts = self._targets[index][1].model._meta
+                if name in opts._forward_fields_map or name in opts.fields_map:
+                    return False
+            cls = allowed.get(name)
+            checks = _LOOKUP_CLASSES.get(cls)
+            if checks is None or _registered(field, name) is not cls or not checks.unchanged():
+                return False
+        return True
+
+    def accepts(self, lookups: tuple[tuple[int, str], ...]) -> bool:
+        opts = _options(self._model)
+        if (
+            opts is None
+            or opts["db_table"] is not self._table
+            or opts["pk"] is not self._pk
+            # Another thread can resize a list between len() and indexing.
+            or len(order := tuple(opts["ordering"])) != len(self._ordering)
+            or not self._checks.unchanged()
+        ):
+            return False
+        fields = tuple(opts["local_fields"])
+        if not self.names:
+            fields = _native_fields(fields)
+        if len(fields) != len(self._fields):
+            return False
+        for i, key in enumerate(self._ordering):
+            if order[i] is not key:
+                return False
+        for i, (field, cls, column, _) in enumerate(self._fields):
+            if field is not fields[i] or not _ordinary(field, cls, self._table, self._model, column):
+                return False
+        for field, target, cls in self._targets.values():
+            if not _same_target(field, target, cls):
+                return False
+        return self._lookups(lookups)
+
+
+@lru_cache(maxsize=128)
+def _schema(model, use_tz: bool) -> Schema | None:
+    opts = _options(model)
+    if opts is None or any(type(key) is not str for key in opts["ordering"]):
+        return None
+    columns = []
+    targets = {}
+    pk = None
+    for i, field in enumerate(_native_fields(opts["local_fields"])):
+        cls = type(field)
+        if cls is not models.AutoField and type(cls) is not type:
+            return None
+        if cls in _RELATIONS:
+            resolved = _target(field)
+            if resolved is None:
+                return None
+            target = resolved[0]
+            if type(target) is not models.AutoField and type(type(target)) is not type:
+                return None
+            targets[i] = (field, target, type(target))
+            kind = _KINDS.get(type(target))
+            allowed = _RELATED
+        else:
+            kind = _KINDS.get(cls)
+            allowed = _INTEGER if kind is not None and issubclass(cls, models.IntegerField) else _PLAIN
+        if kind == "datetime" and not use_tz:
+            kind = "naive_datetime"
+        if kind is None:
+            return None
+        # The first request can arrive after an application has replaced
+        # __getattribute__. Check the class before using normal access.
+        data = object.__getattribute__(field, "__dict__")
+        if (
+            type(name := data.get("name")) is not str
+            or type(attname := data.get("attname")) is not str
+            or type(column := data.get("column")) is not str
+            or type(nullable := data.get("null")) is not bool
+            or data.get("concrete") is not True
+            or data.get("model") is not model
+        ):
+            return None
+        if field is opts["pk"]:
+            pk = i
+        columns.append((field, cls, (name, attname, column, kind, nullable), allowed))
+    if pk is None:
+        return None
+    ordering = tuple(opts["ordering"])
+    try:
+        plan = _core._orm_query(
+            opts["db_table"], tuple(column for _, _, column, _ in columns), pk, ordering, django.VERSION[:2]
+        )
+    except UnicodeEncodeError:
+        # A lone surrogate cannot cross the Rust boundary. Let Django report
+        # the driver's error at execution time.
+        return None
+    return None if plan is None else Schema(model, opts, columns, targets, ordering, plan)
+
+
+def schema_for(model: type) -> Schema | None:
+    # Never hash an application metaclass.
+    return _schema(model, bool(settings.USE_TZ)) if type(model) is ModelBase else None
+
+
+def clear() -> None:
+    _schema.cache_clear()

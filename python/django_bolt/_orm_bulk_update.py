@@ -23,7 +23,7 @@ from django.db.models.functions import Cast
 from django.db.models.lookups import In, IntegerFieldExact
 from django.db.models.sql import UpdateQuery
 
-from . import _orm_transaction, _orm_writes
+from . import _orm_native, _orm_transaction, _orm_writes
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 
@@ -189,7 +189,7 @@ def _statement(qs: QuerySet, wrapper: Any, items: tuple, fields: list) -> tuple 
         source = qs.query
         if (
             keys is not None
-            and QuerySet._filter_or_exclude is _filter_or_exclude
+            and QuerySet._filter_or_exclude in (_filter_or_exclude, _orm_native.filter_rows)
             and not source.where
             and not source.alias_map
             and not source.extra

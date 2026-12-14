@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from django.db.models import Manager, QuerySet
+from typing import Any
+
+from django.db.models import Field, Manager, QuerySet
+from django.db.models.sql.query import Query
 
 # Python adds class metadata even when a subclass defines no methods.
 # Copying a manager can cache __slotnames__ before or after Bolt loads.
@@ -44,3 +47,13 @@ def standard_manager(manager: Manager) -> bool:
         return False
     query_cls = manager._queryset_class
     return query_cls is QuerySet or _adds_helpers_only(query_cls, QuerySet, _QUERYSET_API)
+
+
+def add_local_lookup(query: Query, field: Field, value: Any, lookup: str = "") -> None:
+    """Add one validated local condition to a private query with no joins."""
+    alias = query.get_initial_alias()
+    query._lookup_joins = [alias]
+    query.used_aliases.add(alias)
+    # Django resolves the lookup, prepares the value and handles NULL.
+    condition = query.build_lookup([lookup] if lookup else [], query._get_col(field, field, alias), value)
+    query.where.add(condition, "AND")

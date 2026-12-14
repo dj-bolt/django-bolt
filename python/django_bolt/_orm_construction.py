@@ -7,9 +7,12 @@ from typing import Any
 from django.db.models import QuerySet
 from django.db.models.sql.query import Query
 
-from ._orm_queryset import standard_queryset
+from . import _orm_native
+from ._orm_queryset import add_local_lookup, standard_queryset
 
 _FILTER = QuerySet.filter
+_FILTER_OR_EXCLUDE = QuerySet._filter_or_exclude
+_FILTER_INPLACE = QuerySet._filter_or_exclude_inplace
 _ORDER_BY = QuerySet.order_by
 
 
@@ -18,6 +21,8 @@ def filter_for_read(queryset: QuerySet, /, *args: Any, **kwargs: Any) -> QuerySe
     if (
         standard_queryset(queryset)
         and QuerySet.filter is _FILTER
+        and QuerySet._filter_or_exclude in (_FILTER_OR_EXCLUDE, _orm_native.filter_rows)
+        and QuerySet._filter_or_exclude_inplace is _FILTER_INPLACE
         and not args
         and len(kwargs) == 1
         and not queryset._defer_next_filter
@@ -44,14 +49,7 @@ def filter_for_read(queryset: QuerySet, /, *args: Any, **kwargs: Any) -> QuerySe
             and type(value) in (str, int, float, bool, bytes, type(None))
         ):
             clone = queryset._chain()
-            query = clone.query
-            alias = query.get_initial_alias()
-            query._lookup_joins = [alias]
-            query.used_aliases.add(alias)
-            # Django still resolves the registered lookup, prepares the value,
-            # and implements its usual NULL comparison and validation.
-            lookup = query.build_lookup([], query._get_col(field, field, alias), value)
-            query.where.add(lookup, "AND")
+            add_local_lookup(clone.query, field, value)
             return clone
     return queryset.filter(*args, **kwargs)
 
@@ -71,7 +69,7 @@ def one_row(queryset: QuerySet, method: str, fields: tuple[Any, ...] | None) -> 
         return built
     if queryset.ordered:
         built = queryset._chain() if method == "first" else queryset.reverse()
-    elif queryset.query.default_ordering and QuerySet.order_by is _ORDER_BY:
+    elif queryset.query.default_ordering and QuerySet.order_by in (_ORDER_BY, _orm_native.order_rows):
         queryset._check_ordering_first_last_queryset_aggregation(method=method)
         built = queryset.order_by("pk" if method == "first" else "-pk")
     else:

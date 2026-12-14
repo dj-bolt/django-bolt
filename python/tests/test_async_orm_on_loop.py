@@ -206,3 +206,19 @@ def test_pool_shutdown_and_cursor_completion_close_each_connection_once():
     assert sorted(closed) == ["first", "second"]
     assert pool.opened == 0
     assert not pool.links
+
+
+def test_sqlite_only_keeps_django_query_construction(on_loop):
+    original = (QuerySet.__init__, QuerySet._clone, QuerySet._filter_or_exclude, QuerySet.order_by)
+    with TestClient(_api()):
+        assert (QuerySet.__init__, QuerySet._clone, QuerySet._filter_or_exclude, QuerySet.order_by) == original
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_native_setting_requires_a_bool(value):
+    with (
+        override_settings(BOLT_ASYNC_ORM_NATIVE=value),
+        pytest.raises(ImproperlyConfigured, match="BOLT_ASYNC_ORM_NATIVE must be a bool"),
+    ):
+        TestClient(_api())
+    concurrency.check_pool_environment()

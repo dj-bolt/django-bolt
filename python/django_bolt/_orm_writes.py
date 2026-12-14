@@ -10,7 +10,7 @@ from django.db import connections
 from django.db.models import AutoField, BigAutoField, ForeignKey, Model, OneToOneField, QuerySet, SmallAutoField
 from django.db.models.sql import Query, UpdateQuery
 
-from . import _orm_bulk_update, _orm_delete, _orm_save, _orm_transaction, _orm_upsert, async_orm
+from . import _orm_bulk_update, _orm_delete, _orm_native, _orm_save, _orm_transaction, _orm_upsert, async_orm
 from ._orm_bulk_create import abulk_create as abulk_create
 from ._orm_queryset import standard_queryset
 
@@ -59,7 +59,10 @@ async def _writer(queryset: QuerySet) -> Any:
 def _update_sql(queryset: QuerySet, alias: str, kwargs: dict[str, Any]) -> tuple[str, Any] | None:
     """Compile one UPDATE. None means it would take multiple statements."""
     try:
-        query = queryset.query.chain(UpdateQuery)
+        # A pending plan has no Django Query to clone. Replay it directly
+        # into a private UpdateQuery and let Django resolve all assignments.
+        state = _orm_native.pending(queryset, for_write=True)
+        query = state.resolve(UpdateQuery) if state is not None else queryset.query.chain(UpdateQuery)
         query.add_update_values(kwargs)
         if query.related_updates:
             return None
@@ -71,15 +74,18 @@ def _update_sql(queryset: QuerySet, alias: str, kwargs: dict[str, Any]) -> tuple
 
 def _can_update(queryset: QuerySet) -> bool:
     """Check the guards shared by autocommit and explicit transactional updates."""
+    if not standard_queryset(queryset) or QuerySet.update is not _update or queryset.model._meta.parents:
+        return False
+    if (state := _orm_native.pending(queryset, for_write=True)) is not None:
+        # Combined queries, distinct fields and annotations already require Django.
+        return not state.plan.is_sliced
+    query = queryset.query
     return (
-        standard_queryset(queryset)
-        and QuerySet.update is _update
-        and type(queryset.query) is Query
-        and not queryset.query.combinator
-        and not queryset.query.is_sliced
-        and not queryset.query.distinct_fields
-        and not queryset.model._meta.parents
-        and not (queryset.query.annotations and queryset.query.order_by)
+        type(query) is Query
+        and not query.combinator
+        and not query.is_sliced
+        and not query.distinct_fields
+        and not (query.annotations and query.order_by)
     )
 
 

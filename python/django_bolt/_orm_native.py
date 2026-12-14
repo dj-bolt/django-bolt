@@ -1,0 +1,410 @@
+"""Build immutable single-table reads before Django allocates a SQL Query.
+
+The public object is still a QuerySet. Its first request for a Django Query
+replays the validated operations. All subsequent changes use that Query.
+"""
+
+from __future__ import annotations
+
+import sys
+from asyncio.events import _get_running_loop
+from functools import wraps
+from types import FunctionType
+
+import django
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from django.db import connections
+from django.db.models import Q, QuerySet
+from django.db.models.query import ModelIterable
+from django.db.models.sql.query import Query
+
+from . import _core, _orm_aggregates, _orm_postgres, _orm_runtime, _orm_schema
+from ._orm_hooks import constants, django_hooks, stock
+from ._orm_queryset import add_local_lookup, standard_queryset
+from ._orm_rows import native_shape, native_supported
+from ._worker_loop import WorkerLoop
+
+SETTING = "BOLT_ASYNC_ORM_NATIVE"
+enabled = False
+
+_init = QuerySet.__init__
+_clone = QuerySet._clone
+_query = vars(QuerySet).get("query")
+_combined = QuerySet._not_support_combined_queries
+_filter = QuerySet._filter_or_exclude
+_order_by = QuerySet.order_by
+_reverse = QuerySet.reverse
+_values = QuerySet._values
+_getitem = QuerySet.__getitem__
+# Keep these references live. A manager or instrumentation library can
+# replace a method after the server starts.
+_BASE = (
+    *django_hooks((QuerySet,), ("_chain", "filter", "exclude", "_filter_or_exclude_inplace")).values(),
+    *django_hooks(
+        (Query,),
+        (
+            "__init__",
+            "chain",
+            "clone",
+            "add_q",
+            "_add_q",
+            "build_filter",
+            "_get_col",
+            "build_lookup",
+            "set_values",
+            "add_ordering",
+            "set_limits",
+        ),
+    ).values(),
+)
+_originals = _core._OrmGuard(_BASE)
+
+
+def _unpickle(query):
+    return query
+
+
+def _restore_lookups(query, condition, changed, negated=False):
+    """Django binds lookup classes when filter() runs. Keep that choice on replay."""
+    opts = query.get_meta()
+    negated ^= condition.negated
+    for i, child in enumerate(condition.children):
+        if type(child) is Q:
+            _restore_lookups(query, child, changed, negated)
+            continue
+        key, value = child
+        name, _, lookup = key.partition("__")
+        field = opts.pk if name == "pk" else opts.get_field(name)
+        if field not in changed:
+            continue
+        # An explicit Lookup in a Q bypasses the current registry. Include
+        # Django's extra null test when negating a nullable column.
+        classes = changed[field]
+        column = field.get_col(query.get_initial_alias())
+        if value is None:
+            expression = classes["isnull"](column, True)
+        else:
+            expression = classes[lookup or "exact"](column, value)
+            if negated and field.null and lookup != "isnull":
+                if django.VERSION >= (6, 1) and lookup == "in" and None in value:
+                    expression = Q(expression) | Q(classes["isnull"](column, True))
+                else:
+                    expression = Q(expression) & Q(classes["isnull"](column, False))
+        condition.children[i] = expression
+
+
+def _apply_ordering(query, fields):
+    query.clear_ordering(force=True, clear_default=False)
+    query.add_ordering(*fields)
+
+
+class _Pending:
+    """Keep a snapshot per clone. A pending QuerySet can outlive configure()."""
+
+    __slots__ = ("chained", "model", "plan", "schema")
+
+    def __init__(self, model, schema, plan, chained=False):
+        self.chained = chained
+        self.model = model
+        self.schema = schema
+        self.plan = plan
+
+    def resolve(self, query_class=Query):
+        # Replay into one fresh Django query. Each operation starts with its
+        # own aliases, as it would after Query.chain().
+        query = query_class(self.model)
+        if self.plan is self.schema.plan:
+            return query
+        changed = self.schema.changed_lookups(self.plan.lookups())
+        for operation, args, kwargs in self.plan.steps(Q):
+            query.used_aliases.clear()
+            if operation == "slice":
+                query.set_limits(*args)
+            elif operation == "reverse":
+                query.standard_ordering = not query.standard_ordering
+            elif operation == "order_by":
+                _apply_ordering(query, args)
+            elif operation == "values":
+                query.set_values(args)
+            else:
+                if operation == "filter" and not args and len(kwargs) == 1 and not changed:
+                    # Use the same local lookup as get(). A relation or Q can
+                    # require Django's regular join and negation rules.
+                    key, value = next(iter(kwargs.items()))
+                    name, _, lookup = key.partition("__")
+                    opts = self.model._meta
+                    field = opts.pk if name == "pk" else opts.get_field(name)
+                    if not field.is_relation and _originals.unchanged():
+                        add_local_lookup(query, field, value, lookup)
+                        continue
+                condition = Q(*args, **kwargs)
+                if operation == "exclude":
+                    condition = ~condition
+                if changed:
+                    _restore_lookups(query, condition, changed)
+                query.add_q(condition)
+        if self.chained or query_class is not Query:
+            query.used_aliases.clear()
+        return query
+
+    def __deepcopy__(self, memo):
+        return self.resolve()
+
+    def __reduce__(self):
+        return _unpickle, (self.resolve(),)
+
+
+def _get_query(self):
+    if type(pending := self._query) is _Pending:
+        self._query = pending.resolve()
+    return _query.fget(self)
+
+
+_resolve = _query.getter(_get_query) if type(_query) is property else None
+
+
+@wraps(_init)
+def _start(self, model=None, query=None, using=None, hints=None):
+    if (
+        query is None
+        and (loop := _get_running_loop()) is not None
+        and (type(loop) is WorkerLoop or _orm_runtime.installed)
+        and QuerySet.query is _resolve
+        and (type(self) is QuerySet or standard_queryset(self))
+        and (schema := _orm_schema.schema_for(model)) is not None
+    ):
+        query = _Pending(model, schema, schema.plan)
+    _init(self, model, query, using, hints)
+
+
+def is_plan(qs):
+    return enabled and (type(qs) is QuerySet or standard_queryset(qs)) and type(qs._query) is _Pending
+
+
+def direct(qs, rows):
+    """Check a sync_to_async call before it leaves the Django executor path."""
+    state = pending(qs)
+    return (
+        state is not None
+        and state.schema.accepts(state.plan.lookups())
+        and (not rows or native_supported(qs, qs._fields or state.schema.names))
+    )
+
+
+def pending(qs, *, for_write=False):
+    """An explicit Query or any access to qs.query ends native construction."""
+    if (
+        (type(qs) is QuerySet or standard_queryset(qs))
+        and type(current := qs._query) is _Pending
+        and current.model is qs.model
+        and not qs._sticky_filter
+        and not qs._defer_next_filter
+        and qs._deferred_filter is None
+        and (for_write or not qs._for_write)
+        and not qs._known_related_objects
+        and type(qs._prefetch_related_lookups) is tuple
+        and getattr(qs, "_cloning_enabled", True)
+        and (type(qs) is not QuerySet or standard_queryset(qs))
+        and _active.unchanged()
+    ):
+        return current
+    return None
+
+
+def _copy(qs, state, plan):
+    # Match QuerySet._clone for a read with no joins or sticky filters.
+    if plan is None:
+        # Materialize just the child. Its private query is already a fresh
+        # copy, so no Query.chain() or change to the parent is necessary.
+        query = state.resolve()
+        query.used_aliases.clear()
+    else:
+        query = _Pending(qs.model, state.schema, plan, plan is state.plan)
+    clone = type(qs)(model=qs.model, query=query, using=qs._db, hints=qs._hints)
+    clone._fields = qs._fields
+    clone._iterable_class = qs._iterable_class
+    clone._known_related_objects = qs._known_related_objects
+    clone._prefetch_related_lookups = qs._prefetch_related_lookups[:]
+    if hasattr(qs, "_fetch_mode"):
+        clone._fetch_mode = qs._fetch_mode
+    return clone
+
+
+@wraps(_clone)
+def _clone_plan(self):
+    state = pending(self)
+    if state is not None:
+        return _copy(self, state, state.plan)
+    return _clone(self)
+
+
+@wraps(_combined)
+def _check_combined(self, operation_name):
+    # A combined query always has a Django Query.
+    if not is_plan(self):
+        _combined(self, operation_name)
+
+
+@wraps(_filter)
+def filter_rows(self, negate, args, kwargs):
+    state = pending(self)
+    if state is not None and type(args) is tuple and type(kwargs) is dict:
+        plan = state.plan.filter(Q, args, kwargs, negate) if args or kwargs else state.plan
+        if plan is not None and state.schema.can_filter(plan.lookups(True)):
+            return _copy(self, state, plan)
+        if not state.plan.is_sliced:
+            clone = _copy(self, state, None)
+            clone._filter_or_exclude_inplace(negate, args, kwargs)
+            return clone
+    if type(current := self._query) is _Pending:
+        # Django's complex_filter({}) writes directly to _query.
+        self._query = current.resolve()
+    return _filter(self, negate, args, kwargs)
+
+
+@wraps(_order_by)
+def order_rows(self, *field_names):
+    state = pending(self)
+    if state is None or state.plan.is_sliced:
+        return _order_by(self, *field_names)
+    plan = state.plan.order_by(field_names)
+    clone = _copy(self, state, plan)
+    if plan is None:
+        _apply_ordering(clone.query, field_names)
+    return clone
+
+
+@wraps(_reverse)
+def _reverse_rows(self):
+    state = pending(self)
+    if state is not None and (plan := state.plan.reverse()) is not None:
+        return _copy(self, state, plan)
+    return _reverse(self)
+
+
+@wraps(_values)
+def _project(self, *fields, **expressions):
+    # Django validates flat, named, duplicate aliases and expressions before _values().
+    state = pending(self)
+    if (
+        state is not None
+        and not expressions
+        and (fields or state.schema.names)
+        and (plan := state.plan.project(fields)) is not None
+    ):
+        clone = _copy(self, state, plan)
+        clone._fields = fields
+        return clone
+    return _values(self, *fields, **expressions)
+
+
+@wraps(_getitem)
+def _slice(self, k):
+    if (
+        type(k) is slice
+        and k.step is None
+        and (k.start is None or type(k.start) is int and 0 <= k.start <= sys.maxsize)
+        and (k.stop is None or type(k.stop) is int and 0 <= k.stop <= sys.maxsize)
+        and self._result_cache is None
+        and (state := pending(self)) is not None
+        and (plan := state.plan.slice(k.start or 0, k.stop)) is not None
+    ):
+        return _copy(self, state, plan)
+    return _getitem(self, k)
+
+
+def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
+    """Return SQL, fresh parameters and result metadata. A miss leaves the query untouched."""
+    state = pending(qs)
+    if state is None or not enabled:
+        return None
+    plan = state.plan
+    if terminal in ("earliest", "latest"):
+        fields = args or qs.model._meta.get_latest_by
+        if type(fields) is str:
+            fields = (fields,)
+        elif type(fields) is list:
+            fields = tuple(fields)
+        if type(fields) is not tuple or not fields or (plan := plan.order_by(fields)) is None:
+            return None
+        terminal = "first" if terminal == "earliest" else "last"
+    elif terminal == "get" and (args or kwargs):
+        plan = plan.filter(Q, args, kwargs, False)
+        if plan is None:
+            return None
+    schema = state.schema
+    lookups = plan.lookups()
+    adapters = _orm_postgres.integer_adapters(wrapper, lookups)
+    if adapters is None or not schema.accepts(lookups):
+        return None
+    if terminal == "aggregate":
+        if qs._fields is not None or plan.is_sliced:
+            return None
+        columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
+        return plan.compile_summary(columns, adapters) if columns is not None else None
+    names = None
+    if terminal not in ("count", "exists"):
+        names = qs._fields or schema.names
+        if (qs._fields is None) != (qs._iterable_class is ModelIterable) or not native_supported(qs, names):
+            return None
+    statement = plan.compile(terminal, adapters)
+    if statement is None:
+        return None
+    shape = native_shape(qs, names) if names is not None else None
+    return *statement, shape
+
+
+_HOOKS = (
+    ("__init__", _init, _start),
+    ("_clone", _clone, _clone_plan),
+    ("_not_support_combined_queries", _combined, _check_combined),
+    ("_filter_or_exclude", _filter, filter_rows),
+    ("order_by", _order_by, order_rows),
+    ("reverse", _reverse, _reverse_rows),
+    ("_values", _values, _project),
+    ("__getitem__", _getitem, _slice),
+)
+
+
+_active = _core._OrmGuard(
+    (
+        *_BASE,
+        constants(vars(QuerySet), query=_resolve, **{name: native for name, _, native in _HOOKS}),
+    )
+)
+
+
+def configure(reads: bool) -> None:
+    """Keep third-party QuerySet methods in control."""
+    global enabled
+    setting = getattr(settings, SETTING, True)
+    if type(setting) is not bool:
+        raise ImproperlyConfigured(f"{SETTING} must be a bool, got {type(setting).__name__} {setting!r}.")
+    _orm_schema.clear()
+    _orm_postgres.clear()
+    enabled = (
+        reads
+        and setting
+        and any(db.get("ENGINE") == "django.db.backends.postgresql" for db in connections.settings.values())
+        and _originals.unchanged()
+        and _resolve is not None
+        and stock("query", _query.fget)
+        and stock("query", _query.fset)
+        and (vars(QuerySet).get("query") is _query or vars(QuerySet).get("query") is _resolve)
+        and all(
+            type(original) is FunctionType
+            and stock(name, original)
+            and original.__qualname__ == f"QuerySet.{name}"
+            and (vars(QuerySet).get(name) is original or vars(QuerySet).get(name) is native)
+            for name, original, native in _HOOKS
+        )
+    )
+    if enabled:
+        # Leave the passive getter in place for queries built before a setting change.
+        QuerySet.query = _resolve
+    for name, original, native in _HOOKS:
+        if enabled:
+            setattr(QuerySet, name, native)
+        elif vars(QuerySet).get(name) is native:
+            setattr(QuerySet, name, original)

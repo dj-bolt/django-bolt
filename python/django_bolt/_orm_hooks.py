@@ -1,0 +1,77 @@
+"""Check Django hooks without binding application descriptors."""
+
+from __future__ import annotations
+
+from functools import _lru_cache_wrapper
+from types import FunctionType, MappingProxyType
+
+from django.db.models.query_utils import class_or_instance_method
+from django.utils.functional import cached_property
+
+from ._orm_eligibility import _native
+
+
+def stock(name, value):
+    """An application can install a hook before Bolt loads."""
+    if name == "get_class_lookups" and type(value) is classmethod:
+        cached = value.__func__
+        value = vars(cached).get("__wrapped__") if type(cached) is _lru_cache_wrapper else None
+    elif name == "merge_dicts" and type(value) is staticmethod:
+        value = value.__func__
+    elif name == "get_lookups" and type(value) is class_or_instance_method:
+        value = value.instance_method
+    elif name == "cached_col" and type(value) is cached_property:
+        value = value.func
+    elif name in ("target_field", "is_simple_lookup") and type(value) is property:
+        value = value.fget
+    return _native(value) is not None and value.__globals__.get("__name__") is value.__module__
+
+
+def django_hooks(classes, names):
+    """Keep live class dictionaries. Attribute access could bind a descriptor."""
+    checks = {}
+    for base in {base for cls in classes for base in cls.__mro__[:-1]}:
+        attrs = vars(base)
+        present = tuple((name, attrs[name]) for name in names if name in attrs and stock(name, attrs[name]))
+        absent = frozenset(names).difference(name for name, _ in present)
+        checks[base] = (attrs, absent, present)
+    return checks
+
+
+def class_hooks(cls, names, **defaults):
+    """Check methods and inherited constants. Stop checking a constant at its first definition."""
+    checks = django_hooks((cls,), names)
+    for base in cls.__mro__[:-1]:
+        if not defaults:
+            break
+        attrs, absent, present = checks[base]
+        for name in tuple(defaults):
+            if (value := attrs.get(name, _UNSUPPORTED)) is _UNSUPPORTED:
+                continue
+            expected = defaults.pop(name)
+            if type(value) is not type(expected) or value != expected:
+                return None
+            present += ((name, value),)
+        checks[base] = attrs, absent.union(defaults), present
+    return None if defaults else tuple(checks.values())
+
+
+_UNSUPPORTED = object()
+
+
+def original(owner, name, kind=FunctionType):
+    """Keep only Django's own methods. A wrapper can copy the original function's metadata."""
+    value = vars(owner).get(name)
+    if type(value) is not kind:
+        return _UNSUPPORTED
+    method = value.__func__ if kind is classmethod else value.fget if kind is property else value
+    if stock(name, method) and method.__qualname__ == f"{owner.__qualname__}.{name}":
+        return value
+    return _UNSUPPORTED
+
+
+def constants(mapping, missing=(), **values):
+    # The same native identity test also detects in-place edits to dictionaries.
+    if type(mapping) is dict:
+        mapping = MappingProxyType(mapping)
+    return mapping, frozenset(missing), tuple(values.items())

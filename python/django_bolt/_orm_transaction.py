@@ -18,7 +18,7 @@ from django.db.models.query import MAX_GET_RESULTS
 from django.db.models.sql import Query
 from django.db.transaction import TransactionManagementError
 
-from . import _orm_writes, async_orm
+from . import _orm_native, _orm_writes, async_orm
 from ._orm_construction import filter_for_read
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
@@ -201,8 +201,7 @@ class Transaction:
         self._check()
         if (
             not standard_queryset(queryset)
-            or type(queryset.query) is not Query
-            or queryset.query.combinator
+            or (not _orm_native.is_plan(queryset) and (type(queryset.query) is not Query or queryset.query.combinator))
             or queryset._prefetch_related_lookups
             or queryset._iterable_class.__module__ != async_orm._ITERABLES_MODULE
             or not getattr(queryset, "_cloning_enabled", True)
@@ -218,10 +217,20 @@ class Transaction:
             raise NotSupportedError("Cannot run transactional queries with a Django wrapper or atomic block.")
         wrapper.__dict__.setdefault("pg_version", self.orm_pool.pg_version)
 
-    async def _read(self, clone: QuerySet) -> list:
+    async def _read(self, clone: QuerySet, *, single: bool = False) -> list:
         self._check_database(clone)
         alias = self.orm_pool.alias
-        compiler = clone.query.get_compiler(using=alias)
+        if _orm_native.is_plan(clone):
+            rows = await async_orm._native_select(clone, self.orm_pool, "get" if single else "all")
+            if rows is not async_orm._MISSING:
+                return rows
+        query = clone.query
+        if single:
+            if query.can_filter() and not query.distinct_fields:
+                query.clear_ordering(force=True)
+            # PostgreSQL supports LIMIT with SELECT FOR UPDATE.
+            query.set_limits(high=MAX_GET_RESULTS)
+        compiler = query.get_compiler(using=alias)
         rows = await async_orm._rows(self.orm_pool, compiler)
         if rows is None:
             raise NotSupportedError("The query cannot be compiled on the transaction's connection.")
@@ -235,21 +244,11 @@ class Transaction:
     async def get(self, queryset: QuerySet, /, *args: Any, **kwargs: Any) -> Any:
         """Fetch exactly one row with Django's get() filters and exceptions."""
         self._check_queryset(queryset)
-        clone = filter_for_read(queryset, *args, **kwargs)
-        if queryset.query.can_filter() and not queryset.query.distinct_fields:
-            clone.query.clear_ordering(force=True)
-        # PostgreSQL supports LIMIT with SELECT FOR UPDATE.
-        clone.query.set_limits(high=MAX_GET_RESULTS)
-        rows = await self._read(clone)
-        if len(rows) == 1:
-            return rows[0]
-        model = queryset.model
-        if not rows:
-            raise model.DoesNotExist(f"{model._meta.object_name} matching query does not exist.")
-        count = len(rows) if len(rows) < MAX_GET_RESULTS else f"more than {MAX_GET_RESULTS - 1}"
-        raise model.MultipleObjectsReturned(
-            f"get() returned more than one {model._meta.object_name} -- it returned {count}!"
-        )
+        if _orm_native.is_plan(queryset):
+            clone = queryset.filter(*args, **kwargs)
+        else:
+            clone = filter_for_read(queryset, *args, **kwargs)
+        return async_orm._one(queryset.model, await self._read(clone, single=True))
 
     async def update(self, queryset: QuerySet, /, **fields: Any) -> int:
         """Apply one Django UPDATE on the lease. Never fall back to another connection."""

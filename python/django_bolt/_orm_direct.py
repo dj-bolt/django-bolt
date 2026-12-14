@@ -16,7 +16,7 @@ from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
 from django.db.models.sql import Query
 
-from . import async_orm
+from . import _orm_native, async_orm
 from ._orm_eligibility import can_compile_query, safe_filters, safe_value
 from ._orm_queryset import standard_manager, standard_queryset
 
@@ -180,8 +180,13 @@ def _eligible(qs: QuerySet, *, rows: bool = True) -> bool:
         or qs._deferred_filter is not None
         or not _postgres(qs._db)
         or (qs._result_cache is not None and type(qs._result_cache) is not list)
-        or not can_compile_query(qs._query)
     ):
+        return False
+    if _orm_native.is_plan(qs):
+        if rows and qs._iterable_class is ModelIterable and not _can_prefetch(qs.model, qs._prefetch_related_lookups):
+            return False
+        return _orm_native.direct(qs, rows)
+    if not can_compile_query(qs._query):
         return False
     if rows and qs._iterable_class is ModelIterable:
         return _can_build(qs.model, qs._query.select_related, qs._query.max_depth) and _can_prefetch(
