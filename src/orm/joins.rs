@@ -45,6 +45,7 @@ pub(super) struct Joins {
     many: u64,
     related: u64,
     pub related_columns: String,
+    pub related_groups: String,
 }
 
 impl Schema {
@@ -73,6 +74,7 @@ impl Schema {
             many: 0,
             related: 0,
             related_columns: String::new(),
+            related_groups: String::new(),
         };
         let mut aliases = vec![root.table.clone()];
         let mut paths = vec![0u64];
@@ -187,7 +189,12 @@ impl Schema {
         for index in selected {
             let table = joins.tables.get(index.checked_sub(1)?)?;
             joins.related |= paths[index];
-            for field in &table.link.child.fields {
+            let child = &table.link.child;
+            // Django groups selected related objects by their own primary
+            // keys. This must use the joined key even for a forward link.
+            let pk = &child.fields[child.pk_order.field].column;
+            write!(joins.related_groups, r#", {}."{pk}""#, aliases[index]).unwrap();
+            for field in &child.fields {
                 write!(
                     joins.related_columns,
                     r#", {}."{}""#,
@@ -409,34 +416,43 @@ impl Joins {
             used |= paths;
             required |= needs;
         }
-        for item in order {
-            used |= self.path(item.field);
-        }
-        match terminal {
-            Terminal::Summary(items) => {
-                for index in items.iter().filter_map(|item| item.field) {
-                    used |= self.paths.get(index)?;
-                }
+        if let Terminal::Summary(items) = terminal {
+            for index in items.iter().filter_map(|item| item.field) {
+                used |= self.paths.get(index)?;
             }
-            Terminal::Count | Terminal::Exists => (),
-            _ if select.projection.is_none() => used |= self.related,
-            _ => (),
         }
+        // Django resolves filters and annotations while constructing the query.
+        // Only the SQL compiler adds select_related() and ordering-only joins.
+        // Each mask contains the whole path, so parents precede their children.
+        let related = if select.projection.is_none()
+            && !matches!(
+                terminal,
+                Terminal::Count | Terminal::Exists | Terminal::Summary(_)
+            ) {
+            self.related & !used
+        } else {
+            0
+        };
+        let ordered = order
+            .iter()
+            .fold(0, |mask, item| mask | self.path(item.field));
         let mut outer = 0u64;
-        for (i, table) in self.tables.iter().enumerate() {
-            let bit = 1u64 << i;
-            if used & bit == 0 {
-                continue;
+        for mut mask in [used, related, ordered & !(used | related)] {
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                let bit = 1u64 << i;
+                mask ^= bit;
+                let table = &self.tables[i];
+                let parent = table.link.parent;
+                let parent_outer = parent != 0 && outer & (1u64 << (parent - 1)) != 0;
+                if parent_outer || table.nullable && required & bit == 0 {
+                    sql.push_str(" LEFT OUTER JOIN ");
+                    outer |= bit;
+                } else {
+                    sql.push_str(" INNER JOIN ");
+                }
+                sql.push_str(&table.sql);
             }
-            let parent = table.link.parent;
-            let parent_outer = parent != 0 && outer & (1u64 << (parent - 1)) != 0;
-            if parent_outer || table.nullable && required & bit == 0 {
-                sql.push_str(" LEFT OUTER JOIN ");
-                outer |= bit;
-            } else {
-                sql.push_str(" INNER JOIN ");
-            }
-            sql.push_str(&table.sql);
         }
         Some(())
     }
