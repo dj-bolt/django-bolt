@@ -6,7 +6,7 @@ from typing import Any, NamedTuple
 
 import django
 from django.core.exceptions import SynchronousOnlyOperation
-from django.db import NotSupportedError, connections
+from django.db import NotSupportedError
 from django.db.models import QuerySet
 from django.db.models.constants import OnConflict
 from django.db.models.sql import InsertQuery
@@ -115,7 +115,7 @@ def _returned(group: _Group, batches: list) -> list:
 async def _insert_batches(alias: str, groups: list[_Group]) -> bool:
     # A later batch can need a synchronous encoder. Check all parameters
     # before taking the lease or sending any of the statements.
-    database = connections[alias].Database
+    database = groups[0].wrapper.Database
     if any(not can_bind(params, database) for group in groups for _, params in group.statements):
         return False
     entered = False
@@ -189,10 +189,10 @@ async def abulk_create(
         return await fallback()
     if not fields:
         return await fallback()
-    pool = await _orm_writes._writer(self)
-    if pool is None:
+    db = await _orm_writes._writer(self)
+    if db is None:
         return await fallback()
-    wrapper = connections[pool.alias]
+    pool, wrapper = db
     if not wrapper.features.can_return_rows_from_bulk_insert:
         return await fallback()
     try:

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist, SynchronousOnlyOperation
-from django.db import NotSupportedError, connections
+from django.db import NotSupportedError
 from django.db.models import (
     AutoField,
     BigAutoField,
@@ -225,7 +225,7 @@ def _statement(qs: QuerySet, wrapper: Any, items: tuple, fields: list) -> tuple 
             query.clear_select_clause()
             return query.get_compiler(using=wrapper.alias).as_sql()
         filtered = qs.using(wrapper.alias).filter(pk__in=pks)
-        return _orm_writes._update_sql(filtered, wrapper.alias, updates)
+        return _orm_writes._update_sql(filtered, wrapper, updates)
     except EmptyResultSet:
         return "", ()
     except SynchronousOnlyOperation:
@@ -245,10 +245,10 @@ async def abulk_update(self: QuerySet, objs: Any, fields: Any, batch_size: int |
     if batch is None:
         return await fallback()
     items, resolved = batch
-    pool = await _orm_writes._writer(self)
-    if pool is None:
+    db = await _orm_writes._writer(self)
+    if db is None:
         return await fallback()
-    wrapper = connections[pool.alias]
+    pool, wrapper = db
     pk = self.model._meta.pk
     limit = wrapper.ops.bulk_batch_size([pk, pk, *resolved], items)
     size = min(limit, batch_size) if batch_size else limit

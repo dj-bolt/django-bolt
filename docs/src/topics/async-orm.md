@@ -470,7 +470,10 @@ python python/benchmark/async_orm.py --standalone --trace-dispatch
 python python/benchmark/async_orm.py --standalone --trace-dispatch --full-compiler
 ```
 
-The trace counts calls to asgiref in each direction. It also shows where Django compiles expressions and executes statements. A hit in the compilation cache can skip `as_sql()` and still compile a new filter. For the interception benchmark and trace, `--full-compiler` disables the native builder and sets the SELECT cache capacity to zero. This leaves the PostgreSQL binding and preparation settings unchanged.
+The trace counts calls to asgiref in each direction. It also shows where Django compiles expressions and executes statements.
+The `connection_loop` and `connection_thread` counters record Django's wrapper lookups. A lookup can reuse an open connection.
+
+A hit in the compilation cache can skip `as_sql()` and still compile a new filter. For the interception benchmark and trace, `--full-compiler` disables the native builder and sets the SELECT cache capacity to zero. This leaves the PostgreSQL binding and preparation settings unchanged.
 
 Run the upstream tests from the Django source distribution that the lockfile specifies. The harness compares the selected tests against Django on PostgreSQL and records which cases exercised the loop driver. It needs a test role with permission to create databases.
 

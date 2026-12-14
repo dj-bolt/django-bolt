@@ -30,6 +30,11 @@ The native compiler needs neither cache. None of these caches store query result
 
 ## Preserve result and transaction semantics
 
+Resolve the Django connection wrapper for each operation, after routing.
+Keep it with the pool for that operation only.
+Never store a request's wrapper in the shared pool or the query plan.
+A worker that runs a custom decoder needs its own wrapper.
+
 Resolve adapter and field rules before you send SQL. Apply converters in the final column order.
 Django selects the root columns first, then the annotations, then the related columns.
 Build the selected objects and set the relation caches before you expose the result.

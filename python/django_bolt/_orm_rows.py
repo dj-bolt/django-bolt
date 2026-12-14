@@ -222,12 +222,12 @@ class ConvertedRows:
         self.columns = columns
 
     def build(self, queryset, rows, alias, *, defer_hooks):
-        decoded = self.decode(rows, alias, defer_hooks)
+        decoded = self.decode(rows, connections[alias], defer_hooks)
         if decoded is None:
             return None
         return native_rows(queryset, self.shape, decoded, alias, defer_hooks=defer_hooks)
 
-    def decode(self, rows, alias, defer_hooks):
+    def decode(self, rows, wrapper, defer_hooks):
         if defer_hooks and (
             not _json_guard.unchanged()
             or any(
@@ -240,7 +240,7 @@ class ConvertedRows:
         ):
             return None
         converters = [(index, field.from_db_value, col) for index, field, col in self.columns]
-        return _core._orm_convert_rows(rows, converters, connections[alias])
+        return _core._orm_convert_rows(rows, converters, wrapper)
 
 
 def native_shape(queryset: QuerySet, names: tuple[str, ...]):

@@ -149,9 +149,11 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None) -> bool:
     )
 
 
-async def _insert(obj: Model, fields: list, pool: Any) -> bool:
+async def _insert(obj: Model, fields: list, pool: Any, wrapper: Any = None) -> bool:
     """Insert once. False means the pool never sent a statement."""
-    wrapper = connections[pool.alias]
+    if wrapper is None:
+        # An upsert or a zero-row UPDATE can run hooks before the INSERT.
+        wrapper = connections[pool.alias]
     compiler = None
     try:
         statement = _orm_native_writes.compile_insert(type(obj), fields, [obj], wrapper, {})
@@ -190,11 +192,12 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
     if (force_update or update_fields) and (force_insert or obj.pk is None):
         return False
     obj._prepare_related_fields_for_save(operation_name="save")
-    pool = await _orm_writes._writer(qs)
-    if pool is None:
+    db = await _orm_writes._writer(qs)
+    if db is None:
         return False
+    pool, wrapper = db
     if force_insert or obj.pk is None:
-        if not await _insert(obj, fields, pool):
+        if not await _insert(obj, fields, pool, wrapper):
             return False
     else:
         values = [
@@ -207,7 +210,7 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
         base = type(obj)._base_manager.using(pool.alias)
         try:
             statement = _orm_native_writes.compile_update(
-                base, connections[pool.alias], {f.attname: value for f, _, value in values}, filters={"pk": obj.pk}
+                base, wrapper, {f.attname: value for f, _, value in values}, filters={"pk": obj.pk}
             )
             if statement is None:
                 query = filter_for_read(base, pk=obj.pk).query.chain(UpdateQuery)
@@ -219,7 +222,7 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
         except SynchronousOnlyOperation:
             return False
         else:
-            count = await pool.command(connections[pool.alias], sql, params) if sql else 0
+            count = await pool.command(wrapper, sql, params) if sql else 0
             if count is None:
                 return False
         if count == 0:

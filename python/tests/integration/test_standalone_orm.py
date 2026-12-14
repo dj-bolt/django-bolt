@@ -1,5 +1,7 @@
 """Verify app registration in fresh Django processes without a Bolt server."""
 
+from __future__ import annotations
+
 import asyncio
 import contextvars
 import json
@@ -22,6 +24,7 @@ from django.db import NotSupportedError, connection, models, transaction
 from django.db.models.sql.compiler import SQLCompiler
 from django.http import JsonResponse
 from django.urls import path
+from django.utils.connection import BaseConnectionHandler
 
 
 def run_django(database, **flags):
@@ -88,11 +91,15 @@ if __name__ == "__main__":
         **options,
     )
     # Observe Django and asgiref without replacing either entry point.
-    compiled, handoffs = [], []
+    compiled, handoffs, lookups = [], [], []
     monitor = sys.monitoring
     tool = next(slot for slot in range(6) if monitor.get_tool(slot) is None)
     monitor.use_tool_id(tool, "standalone ORM test")
-    traces = {SQLCompiler.as_sql.__code__: compiled, SyncToAsync.thread_handler.__code__: handoffs}
+    traces = {
+        SQLCompiler.as_sql.__code__: compiled,
+        SyncToAsync.thread_handler.__code__: handoffs,
+        BaseConnectionHandler.__getitem__.__code__: lookups,
+    }
 
     def observe(code, offset):
         traces[code].append(threading.get_ident())
@@ -216,7 +223,14 @@ if __name__ == "__main__":
         assert len(handoffs) == (0 if reads else 4), handoffs
         assert [verb for _, _, verb in calls[start:]] == (["SELECT"] * 4 if reads else [])
         start = len(calls)
+        # Resolve the backend on the first async QuerySet call.
+        assert await qs.acount() == 1
+        assert [verb for _, _, verb in calls[start:]] == (["SELECT"] if reads else [])
+        start = len(calls)
+        lookups.clear()
         assert (await qs.aget(pk=product.pk)).quantity == 1
+        # A warm PostgreSQL read resolves the request wrapper once. SQLite stays entirely on the worker.
+        assert lookups.count(threading.get_ident()) == int(reads), lookups
         assert [verb for _, _, verb in calls[start:]] == (["SELECT"] if reads else [])
         if writes:
             async with async_orm.atomic():

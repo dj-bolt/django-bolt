@@ -28,7 +28,8 @@ Use --interception to compare native async calls, bound methods, list()
 and a synchronous helper that issues two queries. Use --trace-dispatch
 instead to trace one warm call per workload without timing it.
 The trace counts asgiref handoffs (to_thread and to_loop). It reports
-where Django builds statements (as_sql), compiles nodes and executes SQL.
+where Django finds a wrapper (connection), builds statements (as_sql),
+compiles nodes and executes SQL.
 Add --full-compiler to --churn, --interception or --trace-dispatch to
 measure the same loop queries with Django compiling each SELECT.
 Add --django to compare with Django's normal async ORM on the same worker.
@@ -57,6 +58,7 @@ from django.db.backends.utils import CursorWrapper
 from django.db.models import Avg, Count, F, Q, Sum
 from django.db.models.sql.compiler import SQLCompiler, SQLDeleteCompiler, SQLInsertCompiler, SQLUpdateCompiler
 from django.db.models.sql.query import Query
+from django.utils.connection import BaseConnectionHandler
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 urlpatterns = []
@@ -362,6 +364,7 @@ async def trace_dispatch(checks, *, builder=False, writes=False):
     caller = asyncio.get_running_loop()
     dispatch = {SyncToAsync.thread_handler.__code__: "to_thread", AsyncToSync.__call__.__code__: "to_loop"}
     locations = {
+        BaseConnectionHandler.__getitem__.__code__: "connection",
         SQLCompiler.as_sql.__code__: "as_sql",
         SQLUpdateCompiler.as_sql.__code__: "as_sql",
         SQLInsertCompiler.as_sql.__code__: "as_sql",

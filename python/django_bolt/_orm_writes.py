@@ -6,7 +6,6 @@ from typing import Any
 
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, ImproperlyConfigured, SynchronousOnlyOperation
-from django.db import connections
 from django.db.models import AutoField, BigAutoField, ForeignKey, Model, OneToOneField, QuerySet, SmallAutoField
 from django.db.models.sql import Query, UpdateQuery
 
@@ -51,24 +50,19 @@ def configure(reads: bool, *, supported: bool) -> None:
             setattr(QuerySet, name, original)
 
 
-async def _writer(queryset: QuerySet) -> Any:
+async def _writer(queryset: QuerySet) -> async_orm._Database | None:
     # Set before routing, just as QuerySet.update() and bulk_create() do.
     queryset._for_write = True
-    pool = async_orm._pool_of_queryset(queryset)
-    if pool is None:
+    db = async_orm._query_database(queryset)
+    if db is None or not await async_orm._prepare(db.pool, db.wrapper):
         return None
-    wrapper = connections[pool.alias]
-    if wrapper.connection is not None and not wrapper.autocommit:
-        return None
-    if not await async_orm._prepare(pool, wrapper):
-        return None
-    return pool
+    return db
 
 
-def _update_sql(queryset: QuerySet, alias: str, kwargs: dict[str, Any]) -> tuple[str, Any] | None:
+def _update_sql(queryset: QuerySet, wrapper: Any, kwargs: dict[str, Any]) -> tuple[str, Any] | None:
     """Compile one UPDATE. None means it would take multiple statements."""
     try:
-        statement = _orm_native_writes.compile_update(queryset, connections[alias], kwargs)
+        statement = _orm_native_writes.compile_update(queryset, wrapper, kwargs)
         if statement is not None:
             return statement
         # A pending plan has no Django Query to clone. Replay it directly
@@ -79,7 +73,7 @@ def _update_sql(queryset: QuerySet, alias: str, kwargs: dict[str, Any]) -> tuple
         if query.related_updates:
             return None
         query.clear_select_clause()
-        return query.get_compiler(using=alias).as_sql()
+        return query.get_compiler(using=wrapper.alias).as_sql()
     except EmptyResultSet:
         return "", ()
 
@@ -104,18 +98,18 @@ async def aupdate(self: QuerySet, **kwargs: Any) -> int:
     """Django resolves expressions and joins. Multi-table updates stay on a thread."""
     if not _can_update(self):
         return await _orm_transaction.fallback(_aupdate, self, **kwargs)
-    pool = await _writer(self)
-    if pool is None:
+    db = await _writer(self)
+    if db is None:
         return await _orm_transaction.fallback(_aupdate, self, **kwargs)
     try:
-        statement = _update_sql(self, pool.alias, kwargs)
+        statement = _update_sql(self, db.wrapper, kwargs)
     except SynchronousOnlyOperation:
         statement = None
     if statement is None:
         return await _orm_transaction.fallback(_aupdate, self, **kwargs)
     sql, params = statement
     # Outside the fallback block: a cancelled or failed write must never be replayed.
-    count = await pool.command(connections[pool.alias], sql, params) if sql else 0
+    count = await db.pool.command(db.wrapper, sql, params) if sql else 0
     if count is None:
         # Acquisition refused the slot before the command was sent.
         return await _orm_transaction.fallback(_aupdate, self, **kwargs)

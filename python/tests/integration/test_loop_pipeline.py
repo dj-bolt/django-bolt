@@ -23,7 +23,7 @@ def test_opening_a_connection_gives_free_pipeline_slots_to_existing_waiters(on_l
 
     @api.get("/pipeline")
     async def pipeline():
-        pool = async_orm._pool_of(asyncio.get_running_loop(), pg.ALIAS)
+        pool = async_orm._database_on(asyncio.get_running_loop(), pg.ALIAS).pool
         # All four readers start before the first socket finishes opening.
         # Hold their reservations so no query completion can wake a waiter.
         reservations = [asyncio.create_task(pool.acquire()) for _ in range(4)]
@@ -60,7 +60,7 @@ def test_waiters_are_fifo_while_a_pipeline_is_stalled(on_loop, monkeypatch):
 
     @api.get("/fifo")
     async def fifo():
-        pool = async_orm._pool_of(asyncio.get_running_loop(), pg.ALIAS)
+        pool = async_orm._database_on(asyncio.get_running_loop(), pg.ALIAS).pool
         async with asyncio.timeout(20), asyncio.TaskGroup() as group:
             async with async_orm.transaction(pg.ALIAS) as tx:
                 sql = "SELECT pg_advisory_xact_lock(1)"

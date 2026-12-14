@@ -235,16 +235,16 @@ async def _native_read(qs: QuerySet, method: str, kwargs: dict | None = None) ->
     ):
         return MISS
     if method in ("count", "exists"):
-        pool = async_orm._pool_of_queryset(qs)
+        database = async_orm._query_database(qs)
     elif standard_iterator(qs._iterable_class):
-        pool = async_orm._pool_for(qs)
+        database = async_orm._row_database(qs)
     else:
         return MISS
     # Preparing a new connection can await user code. Use the full preflight
     # on that first read and check the schema again after preparation.
-    if pool is None or pool.pg_version is None:
+    if database is None or database.pool.pg_version is None:
         return MISS
-    result = await async_orm._native_select(qs, pool, method, kwargs=kwargs)
+    result = await async_orm._native_select(qs, database, method, kwargs=kwargs)
     if result is async_orm._MISSING:
         return MISS
     if method == "get":
@@ -382,10 +382,11 @@ async def _prefetch(objects, lookups):
 
 async def _explain(qs: QuerySet, /, **options: Any) -> Any:
     """Use Django to validate EXPLAIN options and format the returned plan."""
-    pool = async_orm._pool_of_queryset(qs)
-    if pool is None:
+    database = async_orm._query_database(qs)
+    if database is None:
         return MISS
-    ops = connections[pool.alias].ops
+    pool = database.pool
+    ops = database.wrapper.ops
     if "compiler" in vars(ops):
         return MISS
     try:

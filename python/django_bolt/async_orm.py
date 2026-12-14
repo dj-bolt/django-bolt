@@ -24,7 +24,7 @@ the parameters, the session state and the type adapters of each Django
 connection to the same database, and the same query gives the same rows. No
 thread has a loop connection, so it does not see the open transaction of a
 thread. Each read that the loop cannot run as the sync ORM runs it uses
-Django's own method, which runs on a thread: see ``_pool_for``.
+Django's own method, which runs on a thread: see ``_row_database``.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ import sys
 import threading
 import time
 from copy import copy
-from typing import Any
+from typing import Any, NamedTuple
 
 import django
 from asgiref.sync import AsyncToSync, SyncToAsync
@@ -856,7 +856,7 @@ class _Pool:
         self.short_links: dict[_Connection, float] = {}
         # The server version, or None until the first connection opens.
         self.pg_version: int | None = None
-        # True when a ``connection_created`` receiver installs an execute wrapper: see ``_pool_of``.
+        # True when a ``connection_created`` receiver installs an execute wrapper: see ``_database_on``.
         self.wrapped = False
         # Cached (attribute, value) pairs for Sentry DB spans, computed once per pool.
         self.sentry_db_attrs: tuple[tuple[str, Any], ...] | None = None
@@ -1060,7 +1060,7 @@ class _Pool:
             raise
         self.pg_version = own.pg_version
         if own.execute_wrappers:
-            # The loop cannot call the wrapper around a query: see ``_pool_of``. The read
+            # The loop cannot call the wrapper around a query: see ``_database_on``. The read
             # that opened this connection uses a thread, and so does each later read.
             if not self.wrapped:
                 self.wrapped = True
@@ -1595,9 +1595,15 @@ def _django_error(database: Any, error: Exception) -> Exception:
     return error
 
 
-def _new_pool(loop: asyncio.AbstractEventLoop, alias: str) -> _Pool | None:
+class _Database(NamedTuple):
+    """Pair a shared pool with the Django wrapper of one operation. Never cache this pair."""
+
+    pool: _Pool | _orm_transaction._TransactionPool
+    wrapper: Any
+
+
+def _new_pool(loop: asyncio.AbstractEventLoop, alias: str, wrapper: Any) -> _Pool | None:
     """Make the pool of ``loop`` for ``alias``, or return None for a database whose reads stay on threads."""
-    wrapper = connections[alias]
     database = wrapper.Database
     # psycopg 2 has no async connection.
     if type(wrapper).__module__ != _BACKEND_MODULE or getattr(database, "AsyncClientCursor", None) is None:
@@ -1669,8 +1675,8 @@ def _loop_for_reads(*, check_affinity: bool = True) -> asyncio.AbstractEventLoop
     return loop
 
 
-def _pool_of(loop: asyncio.AbstractEventLoop, alias: str) -> _Pool | None:
-    """Return the pool of ``loop`` for the database ``alias``, or None when its reads use a thread.
+def _database_on(loop: asyncio.AbstractEventLoop, alias: str) -> _Database | None:
+    """Check the current wrapper once. Keep it with the pool for compilation and execution.
 
     A read uses a thread in these conditions:
 
@@ -1690,11 +1696,16 @@ def _pool_of(loop: asyncio.AbstractEventLoop, alias: str) -> _Pool | None:
     else:
         pools = loop._query_pools if type(loop) is WorkerLoop else _orm_runtime.pools_for(loop)
         pool = pools.get(alias, _MISSING)
-        if pool is _MISSING:
-            pool = pools[alias] = _new_pool(loop, alias)
-    if pool is None or pool.wrapped:
-        return None
-    wrapper = connections[alias]
+    if pool is _MISSING:
+        wrapper = connections[alias]
+        pool = pools[alias] = _new_pool(loop, alias, wrapper)
+        if pool is None:
+            return None
+    else:
+        # A known fallback needs no request wrapper on the loop.
+        if pool is None or pool.wrapped:
+            return None
+        wrapper = connections[alias]
     if (
         wrapper.in_atomic_block
         or wrapper.needs_rollback
@@ -1708,13 +1719,13 @@ def _pool_of(loop: asyncio.AbstractEventLoop, alias: str) -> _Pool | None:
         # Django's last_executed_query() uses a synchronous cursor to render
         # bound parameters for the debug log.
         return None
-    return pool
+    return _Database(pool, wrapper)
 
 
-def _pool_of_queryset(queryset: QuerySet) -> _Pool | None:
-    """Return the pool for a read of ``queryset`` that builds no row of a model, or None.
+def _query_database(queryset: QuerySet) -> _Database | None:
+    """Resolve the database for a query that builds no model instances.
 
-    None is for each condition of ``_loop_for_reads`` and of ``_pool_of``, and
+    None is for each condition of ``_loop_for_reads`` and of ``_database_on``, and
     for a database router that queries. Django's method runs the router on a thread.
     """
     loop = _loop_for_reads()
@@ -1725,11 +1736,11 @@ def _pool_of_queryset(queryset: QuerySet) -> _Pool | None:
         alias = queryset.db
     except SynchronousOnlyOperation:
         return None
-    return _pool_of(loop, alias)
+    return _database_on(loop, alias)
 
 
-def _pool_for(queryset: QuerySet) -> _Pool | None:
-    """Return the pool for a read that builds rows, or None when the read must use Django's own method.
+def _row_database(queryset: QuerySet) -> _Database | None:
+    """Resolve the database for a read that builds rows, or return None for Django's own method.
 
     Django's method runs the sync ORM on a thread, with the connection of
     Django. A read needs it in these conditions:
@@ -1738,7 +1749,7 @@ def _pool_for(queryset: QuerySet) -> _Pool | None:
     - The class of the QuerySet has its own ``_fetch_all``, or the QuerySet
       has an iterable class that is not of Django. Such code can query.
     - The code that builds a row of this model queried before: see ``_fetch_all``.
-    - Each condition of ``_pool_of_queryset``.
+    - Each condition of ``_query_database``.
     """
     if queryset._prefetch_related_lookups and type(queryset)._prefetch_related_objects is not _django_prefetch:
         return None
@@ -1746,7 +1757,7 @@ def _pool_for(queryset: QuerySet) -> _Pool | None:
         return None
     if queryset.model in _models_on_threads:
         return None
-    return _pool_of_queryset(queryset)
+    return _query_database(queryset)
 
 
 async def _prepare(pool: _Pool, wrapper: Any) -> bool:
@@ -1772,13 +1783,13 @@ async def fetch(alias: str, sql: str, params: Any) -> list[tuple[Any, ...]] | No
     """Run one read statement of the framework on the event loop, and return its rows.
 
     Returns None for a read that must use the ORM thread pool (see
-    ``_pool_of``). Call this function only when ``enabled`` is true.
+    ``_database_on``). Call this function only when ``enabled`` is true.
     """
     loop = _loop_for_reads()
-    pool = _pool_of(loop, alias) if loop is not None else None
-    if pool is None:
+    database = _database_on(loop, alias) if loop is not None else None
+    if database is None:
         return None
-    wrapper = connections[alias]
+    pool, wrapper = database
     if not await _prepare(pool, wrapper):
         return None
     try:
@@ -1795,20 +1806,20 @@ async def _transaction_session(using: str) -> Any:
     entering the transaction. The lease holds its slot across awaits.
     """
     loop = _loop_for_reads() if enabled else None
-    if loop is None or _pool_of(loop, using) is None:
+    if loop is None or (database := _database_on(loop, using)) is None:
         raise NotSupportedError(
             "A loop transaction requires an eligible PostgreSQL connection on a Bolt worker or django_bolt.orm."
         )
+    wrapper = database.wrapper
     key = ("transaction", using)
     pools = loop._query_pools if type(loop) is WorkerLoop else _orm_runtime.pools_for(loop)
     if key not in pools:
-        pool = _new_pool(loop, using)
+        pool = _new_pool(loop, using, wrapper)
         if pool is None:
             raise NotSupportedError("This database does not support loop transactions.")
         pool.pipeline_depth = 1
         pools[key] = pool
     pool = pools[key]
-    wrapper = connections[using]
     if pool.wrapped or pool.closed:
         raise NotSupportedError("This database cannot run loop transactions.")
     try:
@@ -1971,12 +1982,12 @@ def _build(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: 
 async def _load_related(queryset: QuerySet) -> None:
     if queryset._result_cache is not None:
         return
-    pool = _pool_for(queryset)
-    if pool is None:
+    database = _row_database(queryset)
+    if database is None:
         _orm_transaction.allow_fallback()
         await SyncToAsync(queryset._fetch_all)()
     else:
-        await _fetch_all(queryset, pool)
+        await _fetch_all(queryset, database)
 
 
 async def _prefetch(objects: list, lookups: tuple, *, cursor_open: bool = False) -> None:
@@ -1999,12 +2010,13 @@ async def _build_native(
     queryset: QuerySet,
     shape: tuple[str, ...] | type[tuple] | RowShape,
     rows: list,
-    pool: _Pool | _orm_transaction._TransactionPool,
+    database: _Database,
 ) -> list:
+    pool, wrapper = database
     # Keep the converted rows for a late signal receiver. A user decoder
     # that appeared during I/O must run on the worker with the raw rows.
     if type(shape) is ConvertedRows:
-        decoded = shape.decode(rows, pool.alias, True)
+        decoded = shape.decode(rows, wrapper, True)
         if decoded is None:
             return await _build_with_hooks(queryset, shape, rows, pool)
         shape, rows = shape.shape, decoded
@@ -2023,11 +2035,9 @@ async def _build_with_hooks(queryset, shape, rows, pool):
     return await SyncToAsync(native_rows)(queryset, shape, rows, pool.alias)
 
 
-async def _native_select(
-    queryset: QuerySet, pool: _Pool | _orm_transaction._TransactionPool, terminal: str, args=(), kwargs=None
-) -> Any:
+async def _native_select(queryset: QuerySet, database: _Database, terminal: str, args=(), kwargs=None) -> Any:
     """Execute a native plan on the same lease, with the same logging and cancellation."""
-    wrapper = connections[pool.alias]
+    pool, wrapper = database
     if not await _prepare(pool, wrapper):
         return _MISSING
     compiled = _orm_native.compile_select(queryset, wrapper, terminal, args, kwargs)
@@ -2045,22 +2055,23 @@ async def _native_select(
         return bool(rows)
     if terminal == "aggregate":
         return shape.result(rows[0] if rows else None)
-    items = await _build_native(queryset, shape, rows, pool)
+    items = await _build_native(queryset, shape, rows, database)
     if queryset._prefetch_related_lookups:
         await _prefetch(items, queryset._prefetch_related_lookups)
     return items
 
 
-async def _fetch_all(queryset: QuerySet, pool: _Pool) -> None:
+async def _fetch_all(queryset: QuerySet, database: _Database) -> None:
     """Fill the result cache of ``queryset``: ``QuerySet._fetch_all`` with the query on the event loop."""
     if _orm_native.is_plan(queryset):
-        items = await _native_select(queryset, pool, "all")
+        items = await _native_select(queryset, database, "all")
         if items is not _MISSING:
             if queryset._prefetch_related_lookups:
                 queryset._prefetch_done = True
             queryset._result_cache = items
             return
     # A router can give another database for each call of ``queryset.db``. The read uses the database of its pool.
+    pool = database.pool
     alias = pool.alias
     compiler = queryset.query.get_compiler(using=alias)
     rows = await _rows(pool, compiler)
@@ -2091,7 +2102,7 @@ async def load(queryset: QuerySet) -> bool:
     """Read the rows of ``queryset`` from the event loop, for a QuerySet that a handler returns.
 
     Returns False for a read that must use the ORM thread pool (see
-    ``_pool_for``). The caller then loads the QuerySet there. Call this
+    ``_row_database``). The caller then loads the QuerySet there. Call this
     function only when ``enabled`` is true.
     """
     # A QuerySet that has its rows has no query to send. The handler can have changed the rows.
@@ -2101,10 +2112,10 @@ async def load(queryset: QuerySet) -> bool:
             and type(queryset)._fetch_all is _django_fetch_all
             and (not queryset._prefetch_related_lookups or queryset._prefetch_done)
         )
-    pool = _pool_for(queryset)
-    if pool is None:
+    database = _row_database(queryset)
+    if database is None:
         return False
-    await _fetch_all(queryset, pool)
+    await _fetch_all(queryset, database)
     return True
 
 
@@ -2115,13 +2126,13 @@ def _aiter(self: QuerySet) -> Any:
         # Another iterator of this QuerySet can have read the rows after this one was made.
         if self._result_cache is None:
             # The code that reads the iterator can be in a transaction that started after this call.
-            pool = _pool_for(self)
-            if pool is None:
+            database = _row_database(self)
+            if database is None:
                 _orm_transaction.allow_fallback()
                 async for item in _django_aiter(self):
                     yield item
                 return
-            await _fetch_all(self, pool)
+            await _fetch_all(self, database)
         elif type(self)._fetch_all is not _django_fetch_all or (
             self._prefetch_related_lookups and not self._prefetch_done
         ):
@@ -2192,12 +2203,12 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
     """
     if chunk_size <= 0:
         raise ValueError("Chunk size must be strictly positive.")
-    pool = _pool_for(self)
+    database = _row_database(self)
     compiler = cursor = rows = tx_cursor = native = None
-    transactional = isinstance(pool, _orm_transaction._TransactionPool)
-    if pool is not None:
+    if database is not None:
+        pool, wrapper = database
+        transactional = isinstance(pool, _orm_transaction._TransactionPool)
         alias = pool.alias
-        wrapper = connections[alias]
         if _orm_native.is_plan(self) and await _prepare(pool, wrapper):
             native = _orm_native.compile_select(self, wrapper, "all")
         if native is None:
@@ -2257,7 +2268,7 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
             if columns is not None:
                 chunk = [row[:columns] for row in chunk]
             if native is not None:
-                items = await _build_native(self, native[2], chunk, pool)
+                items = await _build_native(self, native[2], chunk, database)
             elif not on_thread:
                 try:
                     items = _build(self, compiler, chunk, alias, **options)
@@ -2297,11 +2308,11 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     planned = _orm_native.is_plan(self)
     if type(self).get is not _django_get or (not planned and (args or kwargs) and self.query.combinator):
         return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
-    pool = _pool_for(self)
-    if pool is None:
+    database = _row_database(self)
+    if database is None:
         return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
     if planned:
-        items = await _native_select(self, pool, "get", args, kwargs)
+        items = await _native_select(self, database, "get", args, kwargs)
         if items is not _MISSING:
             return _one(self.model, items)
     try:
@@ -2323,7 +2334,7 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     # PostgreSQL takes a limit with ``select_for_update``, so ``get`` always sets the limit here.
     limit = MAX_GET_RESULTS
     clone.query.set_limits(high=limit)
-    await _fetch_all(clone, pool)
+    await _fetch_all(clone, database)
     return _one(self.model, clone._result_cache)
 
 
@@ -2370,7 +2381,7 @@ def _stopping_class(queryset_class: type) -> type:
 
 
 async def _first_row(
-    queryset: QuerySet, method: str, pool: _Pool, django_method: Any, fields: tuple[Any, ...] | None = None
+    queryset: QuerySet, method: str, database: _Database, django_method: Any, fields: tuple[Any, ...] | None = None
 ) -> Any:
     """Run first/last or earliest/latest with Django's ordering and limits.
 
@@ -2380,7 +2391,7 @@ async def _first_row(
     database, run the full operation on a thread.
     """
     if _orm_native.is_plan(queryset):
-        items = await _native_select(queryset, pool, method, fields or ())
+        items = await _native_select(queryset, database, method, fields or ())
         if items is not _MISSING:
             if fields is not None:
                 return _one(queryset.model, items)
@@ -2396,7 +2407,7 @@ async def _first_row(
         built.__class__ = type(queryset)
     except SynchronousOnlyOperation:
         return await _orm_transaction.fallback(django_method, queryset, *(fields or ()))
-    await _fetch_all(built, pool)
+    await _fetch_all(built, database)
     # ``for obj in queryset[:1]: return obj``
     for row in built._result_cache:
         return row
@@ -2407,29 +2418,29 @@ async def _first_row(
 
 
 async def _aearliest(self: QuerySet, *fields: Any) -> Any:
-    pool = (
-        _pool_for(self)
+    database = (
+        _row_database(self)
         if type(self).earliest is _django_earliest
         and type(self).get is _django_get
         and type(self)._earliest is _django_get_earliest
         else None
     )
-    if pool is None:
+    if database is None:
         return await _orm_transaction.fallback(_django_aearliest, self, *fields)
-    return await _first_row(self, "earliest", pool, _django_aearliest, fields)
+    return await _first_row(self, "earliest", database, _django_aearliest, fields)
 
 
 async def _alatest(self: QuerySet, *fields: Any) -> Any:
-    pool = (
-        _pool_for(self)
+    database = (
+        _row_database(self)
         if type(self).latest is _django_latest
         and type(self).get is _django_get
         and type(self)._earliest is _django_get_earliest
         else None
     )
-    if pool is None:
+    if database is None:
         return await _orm_transaction.fallback(_django_alatest, self, *fields)
-    return await _first_row(self, "latest", pool, _django_alatest, fields)
+    return await _first_row(self, "latest", database, _django_alatest, fields)
 
 
 async def _afirst(self: QuerySet) -> Any:
@@ -2445,18 +2456,18 @@ async def _afirst(self: QuerySet) -> Any:
             ordered = self.ordered or (django.VERSION >= (6, 1) and not self.query.default_ordering)
         if ordered:
             return self._result_cache[0] if self._result_cache else None
-    pool = _pool_for(self) if type(self).first is _django_first else None
-    if pool is None:
+    database = _row_database(self) if type(self).first is _django_first else None
+    if database is None:
         return await _orm_transaction.fallback(_django_afirst, self)
-    return await _first_row(self, "first", pool, _django_afirst)
+    return await _first_row(self, "first", database, _django_afirst)
 
 
 async def _alast(self: QuerySet) -> Any:
     """``QuerySet.alast``."""
-    pool = _pool_for(self) if type(self).last is _django_last else None
-    if pool is None:
+    database = _row_database(self) if type(self).last is _django_last else None
+    if database is None:
         return await _orm_transaction.fallback(_django_alast, self)
-    return await _first_row(self, "last", pool, _django_alast)
+    return await _first_row(self, "last", database, _django_alast)
 
 
 async def _aexists(self: QuerySet) -> bool:
@@ -2466,12 +2477,12 @@ async def _aexists(self: QuerySet) -> bool:
     if self._result_cache is not None:
         return bool(self._result_cache)
     # exists() doesn't instantiate models or perform prefetches.
-    pool = _pool_of_queryset(self)
-    if pool is None:
+    database = _query_database(self)
+    if database is None:
         return await _orm_transaction.fallback(_django_aexists, self)
-    result = await _scalar(self, pool, exists=True)
+    result = await _scalar(self, database, exists=True)
     if result is _MISSING:
-        rows = await _rows(pool, self.query.exists().get_compiler(using=pool.alias))
+        rows = await _rows(database.pool, self.query.exists().get_compiler(using=database.pool.alias))
         result = bool(rows) if rows is not None else None
     if result is None:
         return await _orm_transaction.fallback(_django_aexists, self)
@@ -2565,8 +2576,8 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
         if type(field_name) is str and standard_queryset(self):
             return _django_in_bulk(self, id_list, field_name=field_name)
         return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
-    pool = _pool_for(self)
-    if pool is None or not _bulk_key_loaded(self, field_name):
+    database = _row_database(self)
+    if database is None or not _bulk_key_loaded(self, field_name):
         return await _orm_transaction.fallback(_django_ain_bulk, self, id_list, field_name=field_name)
     projected = self._iterable_class is not ModelIterable
     if projected and (
@@ -2587,7 +2598,7 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
         else:
             ids = tuple(id_list)
             opts = self.model._meta
-            db = connections[pool.alias]
+            db = database.wrapper
             if django.VERSION < (6, 0):
                 width = len(opts.pk_fields) if field_name == "pk" else 1
                 size = (db.features.max_query_params or 0) // width
@@ -2607,7 +2618,7 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
             # Don't replay any reads already completed.
             _orm_transaction.allow_fallback()
             qs = await SyncToAsync(base.filter)(**{f"{field_name}__in": batch})
-        await _fetch_all(qs, pool)
+        await _fetch_all(qs, database)
         try:
             items = collect(qs._result_cache)
         except SynchronousOnlyOperation:
@@ -2666,14 +2677,14 @@ def _to_the_statement(queryset: QuerySet, alias: str, ops: Any, method: Any, arg
         queryset._db = database_of_the_queryset
 
 
-async def _scalar(queryset: QuerySet, pool: _Pool, *, exists: bool) -> Any:
+async def _scalar(queryset: QuerySet, database: _Database, *, exists: bool) -> Any:
     """Return a simple count or existence result, _MISSING for full compilation, or None for a thread."""
     if _orm_native.is_plan(queryset):
-        result = await _native_select(queryset, pool, "exists" if exists else "count")
+        result = await _native_select(queryset, database, "exists" if exists else "count")
         if result is not _MISSING:
             return result
+    pool, wrapper = database
     alias = pool.alias
-    wrapper = connections[alias]
     if not await _prepare(pool, wrapper):
         return None
 
@@ -2707,7 +2718,9 @@ async def _scalar(queryset: QuerySet, pool: _Pool, *, exists: bool) -> Any:
     return next(compiler.apply_converters(rows, converters))[0]
 
 
-async def _aggregation(queryset: QuerySet, pool: _Pool, method: Any, args: Any, kwargs: Any, key: str | None) -> Any:
+async def _aggregation(
+    queryset: QuerySet, database: _Database, method: Any, args: Any, kwargs: Any, key: str | None
+) -> Any:
     """Run ``count`` or ``aggregate`` of Django, with the statement on the event loop.
 
     ``key`` is the entry of the aggregation that the method returns, or None
@@ -2721,8 +2734,8 @@ async def _aggregation(queryset: QuerySet, pool: _Pool, method: Any, args: Any, 
     are those of ``Query.get_aggregation`` after the statement, which are the
     same in each supported version of Django.
     """
+    pool, wrapper = database
     alias = pool.alias
-    wrapper = connections[alias]
     if not await _prepare(pool, wrapper):
         return _MISSING
 
@@ -2780,7 +2793,7 @@ async def count(queryset: QuerySet) -> int | None:
     """Count the rows of ``queryset`` from the event loop: ``QuerySet.count``.
 
     Returns None for a read that must use the ORM thread pool (see
-    ``_pool_of``), and for a QuerySet class with its own ``count``. Call this
+    ``_database_on``), and for a QuerySet class with its own ``count``. Call this
     function only when ``enabled`` is true.
     """
     if type(queryset).count is not _django_count:
@@ -2788,14 +2801,14 @@ async def count(queryset: QuerySet) -> int | None:
     if queryset._result_cache is not None:
         # Django counts the rows that the QuerySet has, and uses no connection.
         return len(queryset._result_cache)
-    pool = _pool_of_queryset(queryset)
-    if pool is None:
+    database = _query_database(queryset)
+    if database is None:
         return None
-    result = await _scalar(queryset, pool, exists=False)
+    result = await _scalar(queryset, database, exists=False)
     if result is not _MISSING:
         return result
     # ``Query.get_count`` gives this entry of its aggregation.
-    result = await _aggregation(queryset, pool, _django_count, (), {}, "__count")
+    result = await _aggregation(queryset, database, _django_count, (), {}, "__count")
     return None if result is _MISSING else result
 
 
@@ -2809,14 +2822,14 @@ async def _acount(self: QuerySet) -> int:
 
 async def _aaggregate(self: QuerySet, *args: Any, **kwargs: Any) -> dict[str, Any]:
     """``QuerySet.aaggregate``."""
-    pool = _pool_of_queryset(self) if type(self).aggregate is _django_aggregate else None
-    if pool is None:
+    database = _query_database(self) if type(self).aggregate is _django_aggregate else None
+    if database is None:
         return await _orm_transaction.fallback(_django_aaggregate, self, *args, **kwargs)
     if _orm_native.is_plan(self):
-        result = await _native_select(self, pool, "aggregate", args, kwargs)
+        result = await _native_select(self, database, "aggregate", args, kwargs)
         if result is not _MISSING:
             return result
-    result = await _aggregation(self, pool, _django_aggregate, args, kwargs, None)
+    result = await _aggregation(self, database, _django_aggregate, args, kwargs, None)
     if result is _MISSING:
         return await _orm_transaction.fallback(_django_aaggregate, self, *args, **kwargs)
     return result

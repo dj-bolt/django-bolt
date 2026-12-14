@@ -166,10 +166,10 @@ async def _get_or_create(
 
 async def aget_or_create(self: QuerySet, defaults: dict | None = None, **kwargs: Any) -> tuple[Model, bool]:
     if _eligible(self, kwargs, defaults, None):
-        pool = await _orm_writes._writer(self)
-        if pool is not None:
+        db = await _orm_writes._writer(self)
+        if db is not None:
             try:
-                return await _get_or_create(self.using(pool.alias), kwargs, defaults)
+                return await _get_or_create(self.using(db.pool.alias), kwargs, defaults)
             except _Unavailable:
                 pass
     return await _orm_transaction.fallback(_aget_or_create, self, defaults=defaults, **kwargs)
@@ -202,13 +202,13 @@ async def aupdate_or_create(
 ) -> tuple[Model, bool]:
     initial = defaults if create_defaults is None else create_defaults
     if _eligible(self, kwargs, initial, defaults):
-        pool = await _orm_writes._writer(self)
-        if pool is not None:
+        db = await _orm_writes._writer(self)
+        if db is not None:
             entered = False
             try:
-                async with _orm_transaction.write_transaction(pool.alias) as tx:
+                async with _orm_transaction.write_transaction(db.pool.alias) as tx:
                     entered = True
-                    qs = self.using(pool.alias).select_for_update()
+                    qs = self.using(db.pool.alias).select_for_update()
                     obj, created = await _get_or_create(qs, kwargs, initial, tx, defaults)
                     if not created:
                         await _update(tx, qs, obj, defaults)

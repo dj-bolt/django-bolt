@@ -187,11 +187,11 @@ async def _dispatch(compiler, write, statement, record=None):
     if not async_orm.enabled or call is None or call.loop is not loop:
         return None, None
     alias = compiler.connection.alias
-    pool = async_orm._pool_of(loop, alias)
-    if pool is None or (pool.pg_version is None and pool.preparing.locked()):
+    database = async_orm._database_on(loop, alias)
+    if database is None:
         return None, None
-    wrapper = connections[alias]
-    if wrapper.connection is not None and not wrapper.autocommit:
+    pool, wrapper = database
+    if pool.pg_version is None and pool.preparing.locked():
         return None, None
     # A sync worker can hold the last executor slot that an opener needs.
     scope = _call.set(None)

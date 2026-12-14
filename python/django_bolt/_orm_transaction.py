@@ -208,7 +208,7 @@ class Transaction:
         ):
             raise NotSupportedError("A loop transaction requires a standard, uncombined QuerySet without prefetches.")
 
-    def _check_database(self, queryset: QuerySet) -> None:
+    def _check_database(self, queryset: QuerySet) -> async_orm._Database:
         alias = self.orm_pool.alias
         if queryset.db != alias:
             raise TransactionManagementError(f"The QuerySet must use the transaction database {alias!r}.")
@@ -216,12 +216,13 @@ class Transaction:
         if wrapper.execute_wrappers or wrapper.in_atomic_block:
             raise NotSupportedError("Cannot run transactional queries with a Django wrapper or atomic block.")
         wrapper.__dict__.setdefault("pg_version", self.orm_pool.pg_version)
+        return async_orm._Database(self.orm_pool, wrapper)
 
     async def _read(self, clone: QuerySet, *, single: bool = False) -> list:
-        self._check_database(clone)
+        database = self._check_database(clone)
         alias = self.orm_pool.alias
         if _orm_native.is_plan(clone):
-            rows = await async_orm._native_select(clone, self.orm_pool, "get" if single else "all")
+            rows = await async_orm._native_select(clone, database, "get" if single else "all")
             if rows is not async_orm._MISSING:
                 return rows
         query = clone.query
@@ -257,11 +258,11 @@ class Transaction:
             raise NotSupportedError("A transaction requires a single-table, unsliced update.")
         clone = queryset._chain()
         clone._for_write = True
-        self._check_database(clone)
-        statement = _orm_writes._update_sql(clone, self.orm_pool.alias, fields)
+        database = self._check_database(clone)
+        statement = _orm_writes._update_sql(clone, database.wrapper, fields)
         if statement is None:
             raise NotSupportedError("A transaction cannot update multiple tables in one statement.")
-        count = await self.orm_pool.command(connections[self.orm_pool.alias], *statement) if statement[0] else 0
+        count = await self.orm_pool.command(database.wrapper, *statement) if statement[0] else 0
         queryset._result_cache = None
         return count
 
