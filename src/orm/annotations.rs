@@ -15,7 +15,19 @@ use std::sync::Arc;
 // independently of the number of fields on the current join graph.
 pub(super) const ALIAS: usize = 1 << (usize::BITS - 1);
 
+fn comparison_operator(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "exact" => Some(("exact", " = ")),
+        "gt" => Some(("gt", " > ")),
+        "gte" => Some(("gte", " >= ")),
+        "lt" => Some(("lt", " < ")),
+        "lte" => Some(("lte", " <= ")),
+        _ => None,
+    }
+}
+
 pub(super) struct Annotation {
+    pub lookup: Option<&'static str>,
     pub alias: String,
     pub function: Option<Function>,
     pub source: Option<Arc<Expression>>,
@@ -59,6 +71,7 @@ impl Annotation {
             Some(Function::parse(string(&function)?, distinct)?)
         };
         let raw = input.get_item(2).ok()?;
+        let mut lookup = None;
         let (source, snapshot, kind) = if raw.is_none() {
             if function != Some(Function::Count) || distinct || filter.is_some() {
                 return None;
@@ -66,7 +79,21 @@ impl Annotation {
             (None, None, Kind::Int4)
         } else {
             let tree = raw.cast_into_exact::<PyTuple>().ok()?;
-            let expr = existing.expression(schema, &tree)?;
+            let expr = if let Some((name, op)) =
+                comparison_operator(string(&tree.get_item(0).ok()?)?)
+            {
+                if function.is_some() || tree.len() != 3 {
+                    return None;
+                }
+                lookup = Some(name);
+                let operand = |i| {
+                    existing
+                        .expression(schema, tree.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?)
+                };
+                Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
+            } else {
+                existing.expression(schema, &tree)?
+            };
             let input_kind = expr.kind?;
             let output = match function {
                 Some(f) if !input_kind.supports(f) => return None,
@@ -88,6 +115,7 @@ impl Annotation {
             None
         };
         Some(Self {
+            lookup,
             alias,
             function,
             source,
@@ -338,6 +366,10 @@ impl Annotations {
         } else if projection.is_none() && self.groups.is_some() {
             self.model_groups(schema);
         }
+        // Lookup groups by its inputs. Other scalar annotations group by the result.
+        if self.groups.is_some() && self.items.iter().any(|item| item.lookup.is_some()) {
+            return Ok(None);
+        }
         Ok(Some(start..self.items.len()))
     }
 
@@ -370,7 +402,7 @@ impl Annotations {
                 return Expression::column(schema, field);
             }
             let reference = self.get(self.find(name)?)?;
-            if reference.function.is_some() {
+            if reference.function.is_some() || reference.lookup.is_some() {
                 return None;
             }
             reference.source.clone()
@@ -404,14 +436,7 @@ impl Annotations {
             let (name, lookup) = key.rsplit_once("__")?;
             (resolve(name)?, lookup)
         };
-        let (lookup, operator) = match lookup {
-            "exact" => ("exact", " = "),
-            "gt" => ("gt", " > "),
-            "gte" => ("gte", " >= "),
-            "lt" => ("lt", " < "),
-            "lte" => ("lte", " <= "),
-            _ => return None,
-        };
+        let (lookup, operator) = comparison_operator(lookup)?;
         let (kind, target, having) = if let Some(item) = self.get(field) {
             // Use the output field's registry unless Django synthesizes one.
             let target = item.source.as_ref().and_then(|source| {

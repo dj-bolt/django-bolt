@@ -87,6 +87,32 @@ impl Expression {
         }))
     }
 
+    pub fn comparison(lhs: &Self, operator: &'static str, rhs: &Self) -> Option<Arc<Self>> {
+        // A lookup with an unresolved F() wraps numeric literals in Value().
+        // Preserve those parameters even outside the other column's range.
+        for input in [lhs, rhs] {
+            if input.nodes != 1
+                || !(input.kind?.is_integer()
+                    || (input.field.is_none() && input.kind == Some(Kind::Float)))
+            {
+                return None;
+            }
+        }
+        let sql = if rhs.field.is_some() {
+            format!("{}{operator}({})", lhs.sql, rhs.sql)
+        } else {
+            format!("{}{operator}{}", lhs.sql, rhs.sql)
+        };
+        Some(Arc::new(Self {
+            sql,
+            params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
+            kind: Some(Kind::Bool),
+            field: None,
+            paths: lhs.paths | rhs.paths,
+            nodes: 3,
+        }))
+    }
+
     pub fn literal_only(&self) -> bool {
         self.nodes == 1 && self.field.is_none()
     }

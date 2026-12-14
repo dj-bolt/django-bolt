@@ -308,11 +308,20 @@ impl Query {
     }
 
     fn expression_lookups<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let lookups: Vec<_> = self
+        let mut lookups: Vec<_> = self
             .comparisons()
             .filter(|t| t.target.is_none())
-            .map(|t| (t.kind == Kind::Float, t.lookup))
+            .map(|t| (Some(t.kind == Kind::Float), t.lookup))
             .collect();
+        // Explicit Lookups bypass field lookup registries.
+        if let Some(annotations) = &self.select.annotations {
+            lookups.extend(
+                annotations
+                    .items
+                    .iter()
+                    .filter_map(|a| Some((None, a.lookup?))),
+            );
+        }
         PyTuple::new(py, lookups)
     }
 

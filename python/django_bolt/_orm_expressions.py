@@ -7,13 +7,15 @@ from functools import lru_cache
 from itertools import chain
 
 import django
-from django.db.models import Avg, Count, F, FloatField, IntegerField, Q, Sum, Value
+from django.db.models import Avg, BooleanField, Count, F, FloatField, IntegerField, Q, Sum, Value
 from django.db.models.aggregates import Aggregate
-from django.db.models.expressions import CombinedExpression, Star
+from django.db.models.expressions import BaseExpression, CombinedExpression, Star
+from django.db.models.lookups import Lookup
 from django.db.models.options import Options
 from django.db.models.query import ModelIterable, NamedValuesListIterable
 from django.db.models.sql.compiler import SQLCompiler
 from django.db.models.sql.query import Query
+from django.utils.functional import cached_property
 
 from . import _core, _orm_relations, _orm_rows, _orm_schema
 from ._orm_aggregates import (
@@ -25,7 +27,7 @@ from ._orm_aggregates import (
     _attributes,
     _expression_checks,
 )
-from ._orm_hooks import constants, django_hooks, original
+from ._orm_hooks import constants, django_hooks, original, stock
 
 if django.VERSION >= (6, 0):
     from django.db.models.aggregates import AggregateFilter
@@ -46,40 +48,74 @@ _ATTRIBUTES = frozenset(
         "contains_aggregate",
     )
 )
+_EXPRESSION_METHODS = (
+    "__getattribute__",
+    "__getattr__",
+    "__setattr__",
+    "__copy__",
+    "__getstate__",
+    "__setstate__",
+    "as_sql",
+    "as_postgresql",
+    "resolve_expression",
+    "_resolve_output_field",
+    "get_source_fields",
+    "get_source_expressions",
+    "set_source_expressions",
+    "get_group_by_cols",
+    "get_db_converters",
+    "get_lookup",
+    "get_transform",
+    "select_format",
+    "copy",
+    "get_refs",
+    "replace_expressions",
+)
 _SCALAR_HOOKS = _core._OrmGuard(
     (
         *_expression_checks(),
-        *django_hooks(
-            (F, Value, CombinedExpression),
-            (
-                "__getattribute__",
-                "__getattr__",
-                "__setattr__",
-                "__copy__",
-                "__getstate__",
-                "__setstate__",
-                "as_sql",
-                "as_postgresql",
-                "resolve_expression",
-                "_resolve_output_field",
-                "get_source_fields",
-                "get_source_expressions",
-                "set_source_expressions",
-                "get_group_by_cols",
-                "get_db_converters",
-                "get_lookup",
-                "get_transform",
-                "select_format",
-                "copy",
-                "get_refs",
-                "replace_expressions",
-            ),
-        ).values(),
+        *django_hooks((F, Value, CombinedExpression), _EXPRESSION_METHODS).values(),
         constants(vars(Value), _ATTRIBUTES),
         constants(vars(CombinedExpression), _ATTRIBUTES),
         constants(vars(F), ("name",)),
     )
 )
+
+
+_COMPARISONS = {_orm_schema._PLAIN[name]: name for name in ("exact", "gt", "gte", "lt", "lte")}
+_LOOKUP_KEYS = frozenset(("_constructor_args", "lhs", "rhs", "bilateral_transforms"))
+
+
+def _lookup_guard():
+    hooks = django_hooks(_COMPARISONS, _EXPRESSION_METHODS + ("__init__", "get_prep_lhs"))
+    attributes = _ATTRIBUTES | {"bilateral_transforms"}
+    fields = {base for field in (BooleanField, IntegerField, FloatField) for base in field.__mro__[:-1]}
+    output = vars(Lookup).get("output_field")
+    if type(output) is not cached_property or not stock("output_field", output.func):
+        return None
+    checks = [
+        *hooks.values(),
+        *(_orm_schema._FIELD_CLASSES[base] for base in fields),
+        *django_hooks((BooleanField,), ("__new__", "__init__")).values(),
+        constants(vars(output), func=output.func),
+        constants(vars(Lookup), attributes - {"output_field"}, output_field=output),
+    ]
+    for cls in hooks:
+        if cls is not BaseExpression and cls is not Lookup:
+            checks.append(constants(vars(cls), attributes))
+    return _core._OrmGuard(tuple(checks))
+
+
+_LOOKUP_HOOKS = _lookup_guard()
+
+
+def _standard_lookup(cls):
+    return (
+        _LOOKUP_HOOKS is not None
+        and _LOOKUP_HOOKS.unchanged()
+        and (guard := _orm_schema._LOOKUP_CLASSES[cls]) is not None
+        and guard.unchanged()
+    )
 
 
 @lru_cache(maxsize=1)
@@ -97,10 +133,7 @@ def standard(wrapper) -> bool:
     return _standard_ops(wrapper) and _SCALAR_HOOKS.unchanged()
 
 
-def _scalar(expr, depth):
-    cls = type(expr)
-    if depth > 12 or (cls is not F and cls is not CombinedExpression and cls is not Value):
-        return None
+def _inputs(expr):
     data = _attributes(expr)
     if (
         data is None
@@ -111,6 +144,40 @@ def _scalar(expr, depth):
         or constructor[1]
     ):
         return None
+    return data, args
+
+
+def _lookup(expr):
+    """A Lookup wraps an unresolved numeric literal in Value before annotation."""
+    if not _standard_lookup(type(expr)) or (inputs := _inputs(expr)) is None:
+        return None
+    data, args = inputs
+    if (
+        len(args) != 2
+        or data.keys() != _LOOKUP_KEYS
+        or type(data["bilateral_transforms"]) is not list
+        or data["bilateral_transforms"]
+    ):
+        return None
+    operands = []
+    for name, arg in zip(("lhs", "rhs"), args, strict=True):
+        value = data[name]
+        if type(value) is not F and type(value) is not Value:
+            return None
+        tree = _scalar(value, 0)
+        if tree is None or (value is not arg and (tree[0] != "V" or tree[1] is not arg)):
+            return None
+        operands.append(tree)
+    return _COMPARISONS[type(expr)], *operands
+
+
+def _scalar(expr, depth):
+    cls = type(expr)
+    if depth > 12 or (cls is not F and cls is not CombinedExpression and cls is not Value):
+        return None
+    if (inputs := _inputs(expr)) is None:
+        return None
+    data, args = inputs
     if cls is CombinedExpression:
         if (
             len(args) != 3
@@ -292,6 +359,10 @@ def unchanged(plan) -> bool:
     ):
         return False
     for floating, lookup in plan.expression_lookups():
+        if floating is None:
+            if not _standard_lookup(_orm_schema._PLAIN[lookup]):
+                return False
+            continue
         field, allowed = (_FLOAT_OUTPUT, _orm_schema._PLAIN) if floating else (_COUNT_OUTPUT, _orm_schema._INTEGER)
         cls = allowed[lookup]
         if (
@@ -335,7 +406,8 @@ def bindings(state, args, kwargs, select):
                     return None
                 alias = f"{tree[1]}__{function.lower()}"
         else:
-            if alias is None or (tree := _scalar(expr, 0)) is None:
+            tree = _lookup(expr) if type(cls) is type and cls in _COMPARISONS else _scalar(expr, 0)
+            if alias is None or tree is None:
                 return None
             function, distinct, condition = None, False, None
         if type(alias) is not str or not alias.isidentifier() or alias in inputs:
@@ -415,6 +487,8 @@ def restore(tree):
         return F(tree[1])
     if tree[0] == "V":
         return Value(tree[1])
+    if tree[0] in _orm_schema._PLAIN:
+        return _orm_schema._PLAIN[tree[0]](restore(tree[1]), restore(tree[2]))
     return CombinedExpression(restore(tree[1]), tree[0], restore(tree[2]))
 
 
