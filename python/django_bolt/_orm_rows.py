@@ -221,8 +221,9 @@ class ConvertedRows:
             not _json_guard.unchanged()
             or any(
                 type(field) is not models.JSONField
-                or "from_db_value" in vars(field)
-                or vars(field).get("decoder") is not None
+                or type(data := vars(field)) is not dict
+                or "from_db_value" in data
+                or data.get("decoder") is not None
                 for _, field, _ in self.columns
             )
         ):
@@ -251,6 +252,11 @@ class RowShape(Protocol):
     """Metadata for SELECTs with additional columns or conversions."""
 
     def build(self, queryset: QuerySet, rows: list, alias: str, *, defer_hooks: bool) -> list | None: ...
+
+
+def row_constructor(model, mode):
+    """Django 6.1 still accepts from_db() overrides without a fetch_mode parameter."""
+    return model.from_db if mode is None else query._get_from_db(model, mode)
 
 
 # RelatedPopulator visits each selected model and sets both caches for a
@@ -323,11 +329,10 @@ class _RelatedShape:
             infos[parent].setdefault("related_klass_infos", []).append(info)
             infos.append(info)
             select.extend((column.cached_col,) for column in model._meta.concrete_fields)
+        from_db = row_constructor(root, mode)
         if mode is None:
-            from_db = root.from_db
             populators = query.get_related_populators(infos[0], select, alias)
         else:
-            from_db = query._get_from_db(root, mode)
             populators = query.get_related_populators(infos[0], select, alias, mode)
         fields = list(names)
         objects = []
@@ -416,7 +421,9 @@ def native_rows(
     if not _plain(model, names):
         if defer_hooks:
             return None
-        return _django_rows(model.from_db, alias, list(names), rows, mode)
+        from_db = row_constructor(model, mode)
+        fields = list(names)
+        return [from_db(alias, fields, row) for row in rows]
     return _core._orm_model_rows(model, names, rows, alias, ModelState, mode, DEFERRED)
 
 

@@ -19,7 +19,7 @@ from django.db.models.sql.where import WhereNode
 from django.test.utils import isolate_apps, register_lookup
 from psycopg.types.numeric import Int2, Int4, Int8
 
-from django_bolt import _orm_postgres, _orm_schema
+from django_bolt import _orm_postgres, _orm_rows, _orm_schema
 from django_bolt._orm_schema import clear, schema_for
 from tests.test_models import Author, BlogPost, Country, Release, Tag, UserProfile
 
@@ -559,6 +559,29 @@ def test_live_schema_guard_never_calls_custom_mapping_hooks(monkeypatch, owner):
         assert not schema.accepts(((1, "exact"),))
         assert not schema.can_filter(((1, "exact"),))
     assert schema.accepts(((1, "exact"),))
+
+
+@pytest.mark.parametrize("stage", ["schema", "cached", "rows"])
+def test_json_guards_do_not_call_custom_mapping_hooks(monkeypatch, stage):
+    class Hooks(dict):
+        def get(self, *args):
+            raise AssertionError("Read through a custom mapping")
+
+    field = Payload._meta.get_field("data")
+    schema = schema_for(Payload)
+    shape = _orm_rows.with_converters(("data",), ("data",), schema.conversions)
+    assert schema.accepts(())
+    monkeypatch.setattr(field, "__dict__", Hooks(vars(field)))
+    if stage == "schema":
+        clear()
+        try:
+            assert not schema_for(Payload).names
+        finally:
+            clear()
+    elif stage == "cached":
+        assert not schema.accepts(())
+    else:
+        assert shape.decode([("{}",)], "default", True) is None
 
 
 def test_live_schema_guard_tracks_replaced_field_and_column_dicts(monkeypatch):

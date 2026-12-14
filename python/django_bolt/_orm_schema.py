@@ -298,7 +298,7 @@ def _same_target(field, target, cls) -> bool:
 
 def _standard_json(field):
     data = object.__getattribute__(field, "__dict__")
-    return data.get("decoder") is None and data.get("encoder") is None
+    return type(data) is dict and data.get("decoder") is None and data.get("encoder") is None
 
 
 def _native_fields(fields):

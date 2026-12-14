@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pickle
+from contextlib import nullcontext
 from functools import wraps
 from importlib.util import module_from_spec, spec_from_file_location
 
@@ -21,7 +22,7 @@ from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import post_init, pre_init
 from django.test.utils import isolate_apps
 
-from django_bolt import _orm_rows
+from django_bolt import _orm_expressions, _orm_rows
 
 
 class Reading(models.Model):
@@ -303,6 +304,34 @@ def test_model_hook_installed_while_query_is_in_flight(monkeypatch, name):
     objects = _orm_rows.native_rows(queryset, FIELDS, ROWS, "replica")
     assert seen == [7, 8]
     assert all(obj._state.db == "replica" for obj in objects)
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+def test_late_from_db_without_fetch_mode(monkeypatch, annotated):
+    queryset = Reading.objects.all()
+    assert _orm_rows.native_supported(queryset, FIELDS)
+    shape, rows = FIELDS, ROWS
+    if annotated:
+        shape = _orm_expressions.AnnotationRows((*FIELDS, "next_id"), (), FIELDS, ("next_id",), None)
+        rows = [(*row, row[0] + 1) for row in ROWS]
+    original = Reading.from_db
+
+    def legacy(cls, db, field_names, values):
+        assert field_names == list(FIELDS)
+        obj = original(db, field_names, values)
+        obj.loaded = obj.pk
+        return obj
+
+    monkeypatch.setattr(Reading, "from_db", classmethod(legacy))
+    assert _orm_rows.native_rows(queryset, shape, rows, "replica", defer_hooks=True) is None
+    warning = (
+        pytest.warns(PendingDeprecationWarning, match="fetch_mode") if hasattr(models, "FETCH_ONE") else nullcontext()
+    )
+    with warning:
+        objects = _orm_rows.native_rows(queryset, shape, rows, "replica")
+    assert [obj.loaded for obj in objects] == [7, 8]
+    if annotated:
+        assert [obj.next_id for obj in objects] == [8, 9]
 
 
 @pytest.mark.parametrize(

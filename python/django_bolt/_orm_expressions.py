@@ -506,15 +506,15 @@ class AnnotationRows:
         size = len(self.base)
         names = list(self.base)
         end = size + len(self.extras)
+        if self.related is None:
+            from_db = _orm_rows.row_constructor(model, mode)
         for row in rows:
             if self.related is not None:
                 # Django populates relation caches before assigning annotations.
                 plain = row[:size] + row[end:]
                 instance = self.related.django_rows((plain,), alias, mode)[0]
-            elif mode is None:
-                instance = model.from_db(alias, names, row[:size])
             else:
-                instance = model.from_db(alias, names, row[:size], fetch_mode=mode)
+                instance = from_db(alias, names, row[:size])
             for name, value in zip(self.extras, row[size:end], strict=True):
                 setattr(instance, name, value)
             result.append(instance)
