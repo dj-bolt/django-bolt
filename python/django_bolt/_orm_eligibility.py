@@ -32,7 +32,7 @@ from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
 from django.utils.functional import cached_property
 
 from . import _core
-from ._orm_hooks import _native, constants, django_hooks, standard_q
+from ._orm_hooks import _native, constants, custom_scalar, django_hooks, standard_q
 
 _COMPILERS = {
     Query: pg.SQLCompiler,
@@ -349,11 +349,11 @@ def safe_filters(model, args: tuple, kwargs: dict) -> bool:
     return True
 
 
-def _model(model, related, seen) -> bool:
+def _model(model, related, seen, projected=False) -> bool:
     """Check columns that Django can add during compilation, including implicit joins."""
     if type(model) is not ModelBase or type(opts := vars(model).get("_meta")) is not Options:
         return False
-    key = (id(model), id(related))
+    key = (id(model), id(related), projected)
     if key in seen:
         return True
     seen.add(key)
@@ -363,9 +363,19 @@ def _model(model, related, seen) -> bool:
     found = 0
     attrs = vars(model)
     for field in opts.local_fields:
-        if not _field(field):
-            return False
         cls = type(field)
+        if not _field(field):
+            # Resolved expressions carry their actual Col targets. The walk
+            # below rejects any reference to this application field.
+            if (
+                projected
+                and field is not opts.pk
+                and type(cls) is type
+                and cls not in _FIELDS
+                and custom_scalar(field, cls, _FIELDS)
+            ):
+                continue
+            return False
         descriptor = cls.forward_related_accessor_class if cls is models.ForeignObject else cls.descriptor_class
         if type(attrs.get(field.attname)) is not descriptor:
             return False
@@ -428,15 +438,30 @@ def _query(query, pending, seen) -> bool:
         or type(query.order_by) not in (tuple, list)
     ):
         return False
+    ordering = query.extra_order_by or query.order_by
     if query.model is None:
         # Django uses a SELECT without a model for expression checks.
         if cls is not Query or query.select_related is not False:
             return False
-    elif not _model(query.model, query.select_related, seen):
-        return False
-    ordering = query.extra_order_by or query.order_by
-    if not ordering and query.default_ordering is not False and query.model is not None:
-        ordering = query.model._meta.ordering
+    else:
+        if type(query.model) is not ModelBase or type(opts := vars(query.model).get("_meta")) is not Options:
+            return False
+        if not ordering and query.default_ordering is not False:
+            ordering = opts.ordering
+        # Explicit SELECT columns are already resolved. String ordering and
+        # DISTINCT paths receive their own field checks below.
+        projected = (
+            cls is Query
+            and query.default_cols is False
+            and query.select_related is False
+            and query.combinator is None
+            and type(query.alias_map) is dict
+            and len(query.alias_map) == 1
+            and type(ordering) in (tuple, list)
+            and all(type(term) is str for term in ordering)
+        )
+        if not _model(query.model, query.select_related, seen, projected):
+            return False
     for keys in (ordering, query.distinct_fields):
         if not _ordering(query.model, keys, pending, seen, query.annotations):
             return False
@@ -473,7 +498,7 @@ def safe_value(value: Any, *, database=None) -> bool:
         value = pending.pop()
         cls = type(value)
         if type(cls) is not type and cls is not models.AutoField:
-            if cls is OnConflict:
+            if database is None and (cls is OnConflict or cls is expressions.WindowFrameExclusion):
                 continue
             return False
         # Most containers on a new Query are empty. Skip them before

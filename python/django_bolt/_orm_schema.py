@@ -21,7 +21,7 @@ from django.db.models.sql.where import WhereNode
 
 from . import _core
 from ._orm_eligibility import _COLUMN_HOOKS, _FIELD_HOOKS
-from ._orm_hooks import class_hooks, django_hooks
+from ._orm_hooks import class_hooks, custom_scalar, django_hooks
 
 # Django adapts signed integers to psycopg's typed integers. Auto fields
 # keep the original integer. Positive fields have a different lower bound.
@@ -301,30 +301,6 @@ def _standard_json(field):
     return type(data) is dict and data.get("decoder") is None and data.get("encoder") is None
 
 
-# A field subclass can customize its value conversion without changing how
-# Django finds other fields. Never use that column, even as a predicate.
-_FIELD_METADATA = frozenset(
-    ("__getattribute__", "__getattr__", "__dict__", "__bool__", "name", "attname", "is_relation", "remote_field")
-)
-
-
-def _custom_scalar(field, cls):
-    for base in cls.__mro__:
-        if base in _KINDS:
-            data = object.__getattribute__(field, "__dict__")
-            return (
-                type(data) is dict
-                and data.get("is_relation") is False
-                and data.get("remote_field") is None
-                and data.get("concrete") is True
-                and type(data.get("name")) is str
-                and type(data.get("attname")) is str
-            )
-        if not _FIELD_METADATA.isdisjoint(vars(base)):
-            return False
-    return False
-
-
 def _native_fields(fields):
     """Exclude scalar columns that require application code. Reject unknown layouts in _schema()."""
     included = []
@@ -333,7 +309,7 @@ def _native_fields(fields):
         if cls is models.JSONField:
             if not _standard_json(field):
                 continue
-        elif type(cls) is type and cls not in _KINDS and cls not in _RELATIONS and _custom_scalar(field, cls):
+        elif type(cls) is type and cls not in _KINDS and cls not in _RELATIONS and custom_scalar(field, cls, _KINDS):
             continue
         included.append(field)
     return tuple(included)

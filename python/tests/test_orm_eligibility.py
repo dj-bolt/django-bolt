@@ -14,6 +14,7 @@ from django.db.backends.postgresql.compiler import (
     SQLInsertCompiler,
     SQLUpdateCompiler,
 )
+from django.db.models.constants import OnConflict
 from django.db.models.functions import Coalesce, Concat, Lower
 from django.db.models.sql.query import Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
@@ -238,6 +239,29 @@ def test_reject_custom_field_and_related_field():
     query = WithForeignKey.objects.all().query
     query.select_related = True
     assert not can_compile_query(query)
+
+
+def test_resolved_projection_avoids_unused_custom_columns():
+    projected = CustomModel.objects.values_list("pk", "pk").annotate(n=models.Count("pk"))
+    assert can_compile_query(projected.query)
+    assert can_compile_query(projected.order_by("pk").query)
+    assert not can_compile_query(projected.order_by("value").query)
+    assert not can_compile_query(projected.order_by(Lower("value")).query)
+    assert not can_compile_query(projected.distinct("value").query)
+    projected.query.select = (models.expressions.Col("t", CustomModel._meta.get_field("value")),)
+    assert not can_compile_query(projected.query)
+
+
+@pytest.mark.parametrize("exclusion", list(models.WindowFrameExclusion))
+def test_window_exclusion_is_a_compiler_option_only(exclusion):
+    window = models.Window(
+        models.Count("pk"),
+        order_by=models.F("name").asc(),
+        frame=models.RowRange(start=-1, end=1, exclusion=exclusion),
+    )
+    assert can_compile_query(Tag.objects.annotate(total=window).query)
+    assert not can_bind((exclusion,), psycopg)
+    assert not can_bind((OnConflict.IGNORE,), psycopg)
 
 
 def test_reject_instance_hooks_and_subclasses(monkeypatch):

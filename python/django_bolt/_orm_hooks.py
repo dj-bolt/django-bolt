@@ -87,6 +87,30 @@ def constants(mapping, missing=(), **values):
     return mapping, frozenset(missing), tuple(values.items())
 
 
+# A field subclass can customize its value conversion without changing how
+# Django finds other fields. Never use that column, even as a predicate.
+_FIELD_METADATA = frozenset(
+    ("__getattribute__", "__getattr__", "__dict__", "__bool__", "name", "attname", "is_relation", "remote_field")
+)
+
+
+def custom_scalar(field, cls, standard):
+    for base in cls.__mro__:
+        if base in standard:
+            data = object.__getattribute__(field, "__dict__")
+            return (
+                type(data) is dict
+                and data.get("is_relation") is False
+                and data.get("remote_field") is None
+                and data.get("concrete") is True
+                and type(data.get("name")) is str
+                and type(data.get("attname")) is str
+            )
+        if not _FIELD_METADATA.isdisjoint(vars(base)):
+            return False
+    return False
+
+
 # QuerySet builds Q objects even for simple keyword filters. A replacement
 # can change the predicate before Django resolves its first lookup.
 Q_HOOKS = (

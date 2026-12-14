@@ -305,6 +305,34 @@ def test_related_field_ordering_compiles_on_the_caller_loop(on_loop, statements,
         assert response.status_code == 200, response.text
 
 
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_django_compiles_windows_over_projected_columns_on_the_loop(on_loop, statements):
+    api = BoltAPI()
+
+    @sync_to_async
+    def read():
+        window = models.Window(
+            models.Count("pk"),
+            order_by=models.F("pk").asc(),
+            frame=models.RowRange(start=-1, end=0, exclusion=models.WindowFrameExclusion.CURRENT_ROW),
+        )
+        rows = pg._probes().annotate(n=window).order_by("pk")
+        return list(rows.values_list("label", "n"))
+
+    @api.get("/project")
+    async def project():
+        owner = threading.get_ident()
+        with trace_compilation() as calls:
+            assert await read() == [("a", 0), ("b", 1)]
+        assert len(statements) == 1
+        assert [thread for name, thread in calls if name == "SQLCompiler"] == [owner]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/project")
+        assert response.status_code == 200, response.text
+
+
 def test_write_compilation_preserves_returning_and_row_counts(on_loop, statements):
     api = BoltAPI()
 
