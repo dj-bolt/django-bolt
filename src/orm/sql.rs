@@ -1,0 +1,662 @@
+//! Render a validated plan as PostgreSQL SQL and positional bind references.
+
+use std::fmt::Write;
+use std::ops::Range;
+
+use super::plan::{Aggregate, Function, Op, Order, Predicate, Schema, Select, Terminal};
+
+#[derive(Debug, Default)]
+pub(super) struct Statement {
+    pub sql: String,
+    /// Filter number and parameter number within that filter.
+    pub binds: Vec<(usize, usize)>,
+}
+
+enum Clause {
+    // Q() has no operands. Even ~Q() contributes no condition.
+    Omitted,
+    Constant(bool),
+    Terms(usize),
+}
+
+struct Conditions<'a> {
+    schema: &'a Schema,
+    statement: &'a mut Statement,
+}
+
+impl Conditions<'_> {
+    fn test(
+        &mut self,
+        filter: usize,
+        field: usize,
+        op: Op,
+        values: &Range<usize>,
+        or: bool,
+        negated: bool,
+    ) -> Option<Clause> {
+        let column = self.schema.columns.get(field)?;
+        let n = values.end.checked_sub(values.start)?;
+        let expected = match op {
+            Op::IsNull | Op::IsNotNull | Op::True | Op::False => 0,
+            Op::Range => 2,
+            Op::In if n == 0 => return Some(Clause::Constant(false)),
+            Op::InOrNull if n == 0 => {
+                write!(self.statement.sql, "{column} IS NULL").unwrap();
+                return Some(Clause::Terms(1));
+            }
+            Op::In | Op::InOrNull => n,
+            _ => 1,
+        };
+        if n != expected {
+            return None;
+        }
+
+        // Negated comparisons must include NULL rows. In an OR, scope this
+        // check to the comparison that caused it.
+        let include_null = op == Op::InOrNull;
+        let guard = !include_null
+            && negated
+            && self.schema.fields[field].nullable
+            && !matches!(op, Op::IsNull | Op::IsNotNull);
+        let sql = &mut self.statement.sql;
+        if (guard && or) || (include_null && !or) {
+            sql.push('(');
+        }
+        if op == Op::False {
+            sql.push_str("NOT ");
+        }
+        if matches!(
+            op,
+            Op::IExact | Op::IContains | Op::IStartsWith | Op::IEndsWith
+        ) {
+            sql.push_str("UPPER(");
+        }
+        sql.push_str(column);
+        let suffix = match op {
+            Op::Eq => " = %s",
+            Op::Gt => " > %s",
+            Op::Gte => " >= %s",
+            Op::Lt => " < %s",
+            Op::Lte => " <= %s",
+            Op::Range => " BETWEEN %s AND %s",
+            Op::True | Op::False => "",
+            Op::IsNull => " IS NULL",
+            Op::IsNotNull => " IS NOT NULL",
+            Op::StartsWith | Op::EndsWith | Op::Contains => "::text LIKE %s",
+            Op::IExact => "::text) = UPPER(%s)",
+            Op::IStartsWith | Op::IEndsWith | Op::IContains => "::text) LIKE UPPER(%s)",
+            Op::In | Op::InOrNull => {
+                sql.push_str(" IN (%s");
+                for _ in 1..n {
+                    sql.push_str(", %s");
+                }
+                ")"
+            }
+        };
+        sql.push_str(suffix);
+        self.statement
+            .binds
+            .extend(values.clone().map(|i| (filter, i)));
+        if guard || include_null {
+            if include_null {
+                write!(sql, " OR {column} IS NULL").unwrap();
+            } else {
+                write!(sql, " AND {column} IS NOT NULL").unwrap();
+            }
+            if include_null == or {
+                return Some(Clause::Terms(2));
+            }
+            sql.push(')');
+        }
+        Some(Clause::Terms(1))
+    }
+
+    fn indexed(filter: usize, children: &[Predicate]) -> impl Iterator<Item = (usize, &Predicate)> {
+        children.iter().map(move |child| (filter, child))
+    }
+
+    fn group<'p>(
+        &mut self,
+        children: impl Iterator<Item = (usize, &'p Predicate)>,
+        or: bool,
+        negate: bool,
+        parent_or: Option<bool>,
+        negated: bool,
+    ) -> Option<Clause> {
+        let start = self.statement.sql.len();
+        let bind_start = self.statement.binds.len();
+        if negate {
+            self.statement.sql.push_str("NOT (");
+        }
+        let mut terms = 0;
+        let mut constant = None;
+        let negated = negated ^ negate;
+        for (filter, child) in children {
+            let before = self.statement.sql.len();
+            if terms != 0 {
+                self.statement
+                    .sql
+                    .push_str(if or { " OR " } else { " AND " });
+            }
+            let result = match child {
+                Predicate::Test { field, op, values } => {
+                    self.test(filter, *field, *op, values, or, negated)?
+                }
+                Predicate::Group {
+                    negated: invert,
+                    or: connector,
+                    children,
+                } => self.group(
+                    Self::indexed(filter, children),
+                    *connector,
+                    *invert,
+                    Some(or),
+                    negated,
+                )?,
+            };
+            match result {
+                Clause::Terms(count) => terms += count,
+                Clause::Constant(value) if value == or => {
+                    // A false AND or a true OR discards every previous term.
+                    self.statement.sql.truncate(start);
+                    self.statement.binds.truncate(bind_start);
+                    return Some(Clause::Constant(value ^ negate));
+                }
+                other => {
+                    self.statement.sql.truncate(before);
+                    if let Clause::Constant(value) = other {
+                        constant = Some(value);
+                    }
+                }
+            }
+        }
+        if terms == 0 {
+            self.statement.sql.truncate(start);
+            return Some(match constant {
+                Some(value) => Clause::Constant(value ^ negate),
+                None => Clause::Omitted,
+            });
+        }
+        // Django flattens unnegated groups with the same connector.
+        if negate {
+            self.statement.sql.push(')');
+        } else if terms > 1 && parent_or != Some(or) {
+            self.statement.sql.insert(start, '(');
+            self.statement.sql.push(')');
+        } else {
+            return Some(Clause::Terms(terms));
+        }
+        Some(Clause::Terms(1))
+    }
+}
+
+impl Select {
+    fn columns(&self, schema: &Schema, sql: &mut String, subquery: bool) {
+        match &self.projection {
+            Some(p) if !p.names.is_empty() => {
+                for (i, (name, &field)) in p.names.iter().zip(&p.fields).enumerate() {
+                    if i != 0 {
+                        sql.push_str(", ");
+                    }
+                    write!(sql, r#"{} AS "{name}""#, schema.columns[field]).unwrap();
+                }
+            }
+            _ if !subquery => sql.push_str(&schema.all),
+            None => write!(
+                sql,
+                r#"{} AS "col1""#,
+                schema.columns[schema.pk_order.field]
+            )
+            .unwrap(),
+            Some(_) => {
+                // values() selects all fields, including inside a sliced count.
+                for (i, column) in schema.columns.iter().enumerate() {
+                    if i != 0 {
+                        sql.push_str(", ");
+                    }
+                    write!(sql, r#"{column} AS "col{}""#, i + 1).unwrap();
+                }
+            }
+        }
+    }
+
+    fn ordering(&self, schema: &Schema, sql: &mut String, order: &[Order], terminal: Terminal) {
+        let reverse = self.reversed ^ (terminal == Terminal::Last);
+        let position = |key: &Order| {
+            if let Some(p) = &self.projection
+                && !p.names.is_empty()
+            {
+                return p.names.iter().position(|name| name == &key.name);
+            }
+            if terminal != Terminal::Count {
+                return None;
+            }
+            // A sliced count adds col1, col2, ... to an unaliased SELECT.
+            // Django gives these aliases priority over model field names.
+            let suffix = key.name.strip_prefix("col")?;
+            let index = suffix.parse::<usize>().ok()?.checked_sub(1)?;
+            let width = if self.projection.is_some() {
+                schema.fields.len()
+            } else {
+                1
+            };
+            (!suffix.starts_with('0') && index < width).then_some(index)
+        };
+        for (i, key) in order.iter().enumerate() {
+            let ordinal = position(key);
+            // Django drops repeated SQL expressions regardless of direction.
+            if order[..i]
+                .iter()
+                .any(|previous| previous.field == key.field && position(previous) == ordinal)
+            {
+                continue;
+            }
+            sql.push_str(if i == 0 { " ORDER BY " } else { ", " });
+            match ordinal {
+                Some(index) => write!(sql, "{}", index + 1).unwrap(),
+                None => sql.push_str(&schema.columns[key.field]),
+            }
+            sql.push_str(if key.descending ^ reverse {
+                " DESC"
+            } else {
+                " ASC"
+            });
+        }
+    }
+}
+
+fn summary(schema: &Schema, sql: &mut String, items: &[Aggregate]) {
+    for (i, item) in items.iter().enumerate() {
+        if i != 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(match item.function {
+            Function::Count => "COUNT(",
+            Function::Sum => "SUM(",
+            Function::Average => "AVG(",
+            Function::Minimum => "MIN(",
+            Function::Maximum => "MAX(",
+        });
+        if item.distinct {
+            sql.push_str("DISTINCT ");
+        }
+        sql.push_str(item.field.map_or("*", |field| &schema.columns[field]));
+        write!(sql, r#") AS "{}""#, item.alias).unwrap();
+    }
+}
+
+pub(super) fn compile(
+    schema: &Schema,
+    select: &Select,
+    filters: &[&Predicate],
+    terminal: Terminal,
+) -> Option<Statement> {
+    let sliced = select.is_sliced();
+    let order = select.orders(schema, terminal)?;
+    if select.high == Some(select.low) {
+        return Some(Statement::default());
+    }
+    let subquery = terminal == Terminal::Count && sliced;
+    let mut result = Statement {
+        sql: String::with_capacity(128 + schema.all.len()),
+        binds: Vec::new(),
+    };
+    let sql = &mut result.sql;
+    if subquery {
+        sql.push_str("SELECT COUNT(*) FROM (");
+    }
+    sql.push_str("SELECT ");
+    match terminal {
+        Terminal::Count if !sliced => sql.push_str(r#"COUNT(*) AS "__count""#),
+        Terminal::Exists => sql.push_str(r#"%s AS "a""#),
+        Terminal::Summary(items) => summary(schema, sql, items),
+        _ => select.columns(schema, sql, subquery),
+    }
+    write!(sql, " FROM {}", schema.table).unwrap();
+
+    if !filters.is_empty() {
+        let before = sql.len();
+        sql.push_str(" WHERE ");
+        let mut conditions = Conditions {
+            schema,
+            statement: &mut result,
+        };
+        match conditions.group(
+            filters.iter().copied().enumerate(),
+            false,
+            false,
+            None,
+            false,
+        )? {
+            Clause::Constant(false) => return Some(Statement::default()),
+            Clause::Omitted | Clause::Constant(true) => result.sql.truncate(before),
+            Clause::Terms(_) => {}
+        }
+    }
+    let sql = &mut result.sql;
+    select.ordering(schema, sql, order, terminal);
+    let remaining = select.high.map(|high| high - select.low);
+    let limit = match terminal {
+        Terminal::First | Terminal::Last | Terminal::Exists => Some(1),
+        // Django uses MAX_GET_RESULTS to detect MultipleObjectsReturned.
+        Terminal::Get => Some(remaining.unwrap_or(21).min(21)),
+        _ => remaining,
+    };
+    if let Some(limit) = limit {
+        write!(sql, " LIMIT {limit}").unwrap();
+    }
+    if select.low != 0 {
+        write!(sql, " OFFSET {}", select.low).unwrap();
+    }
+    if subquery {
+        sql.push_str(") subquery");
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::plan::{Field, Kind};
+    use super::*;
+
+    fn field(name: &str, column: &str, kind: Kind, nullable: bool) -> Field {
+        Field {
+            name: name.into(),
+            attname: name.into(),
+            column: column.into(),
+            kind,
+            nullable,
+        }
+    }
+
+    fn schema(ordering: &[&str]) -> Schema {
+        let mut owner = field("owner", "owner_id", Kind::Int4, true);
+        owner.attname = "owner_id".into();
+        Schema::new(
+            "item".into(),
+            vec![
+                field("id", "code", Kind::Auto, false),
+                field("title", "name", Kind::Text, true),
+                field("active", "active", Kind::Bool, true),
+                owner,
+            ],
+            0,
+            ordering.iter().map(|s| s.to_string()).collect(),
+            (6, 1),
+        )
+        .unwrap()
+    }
+
+    fn test(field: usize, op: Op, values: Range<usize>) -> Predicate {
+        Predicate::Test { field, op, values }
+    }
+
+    fn group(negated: bool, or: bool, children: Vec<Predicate>) -> Predicate {
+        Predicate::Group {
+            negated,
+            or,
+            children,
+        }
+    }
+
+    #[test]
+    fn projection_and_ordering_use_resolved_names() {
+        let schema = schema(&["-title"]);
+        let all = Select::default();
+        assert_eq!(
+            compile(&schema, &all, &[], Terminal::All).unwrap().sql,
+            r#"SELECT "item"."code", "item"."name", "item"."active", "item"."owner_id" FROM "item" ORDER BY "item"."name" DESC"#
+        );
+        let mut selected = all.clone();
+        selected
+            .project(&schema, vec!["id".into(), "title".into(), "owner".into()])
+            .unwrap();
+        assert_eq!(
+            compile(&schema, &selected, &[], Terminal::First)
+                .unwrap()
+                .sql,
+            r#"SELECT "item"."code" AS "id", "item"."name" AS "title", "item"."owner_id" AS "owner" FROM "item" ORDER BY 2 DESC LIMIT 1"#
+        );
+        selected
+            .order_by(
+                &schema,
+                vec![
+                    "pk".into(),
+                    "-title".into(),
+                    "title".into(),
+                    "owner_id".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            compile(&schema, &selected, &[], Terminal::Last)
+                .unwrap()
+                .sql,
+            r#"SELECT "item"."code" AS "id", "item"."name" AS "title", "item"."owner_id" AS "owner" FROM "item" ORDER BY "item"."code" DESC, 2 ASC, "item"."owner_id" DESC LIMIT 1"#
+        );
+    }
+
+    #[test]
+    fn reject_unknown_names_unsafe_identifiers_and_related_ordering() {
+        let schema = schema(&[]);
+        assert_eq!(schema.find("pk"), Some(0));
+        assert_eq!(schema.find("owner_id"), Some(3));
+        let mut select = Select::default();
+        for name in ["owner__id", "id DESC", "name", "id\"; SELECT 1", "?", ""] {
+            assert!(select.order_by(&schema, vec![name.into()]).is_none());
+            assert!(select.project(&schema, vec![name.into()]).is_none());
+        }
+        assert!(select.order_by(&schema, vec!["owner".into()]).is_none());
+        assert!(
+            select
+                .project(&schema, vec!["id".into(), "id".into()])
+                .is_none()
+        );
+        assert!(Schema::new("bad\"table".into(), schema.fields, 0, vec![], (6, 1)).is_none());
+    }
+
+    #[test]
+    fn terminals_respect_order_and_slice() {
+        let schema = schema(&[]);
+        let mut select = Select::default();
+        select.project(&schema, vec!["pk".into()]).unwrap();
+        for (terminal, suffix) in [
+            (Terminal::First, " ORDER BY 1 ASC LIMIT 1"),
+            (Terminal::Last, " ORDER BY 1 DESC LIMIT 1"),
+            (Terminal::Get, " LIMIT 21"),
+        ] {
+            assert_eq!(
+                compile(&schema, &select, &[], terminal).unwrap().sql,
+                format!(r#"SELECT "item"."code" AS "pk" FROM "item"{suffix}"#)
+            );
+        }
+        select.order_by(&schema, vec![]).unwrap();
+        for terminal in [Terminal::First, Terminal::Last] {
+            assert_eq!(
+                compile(&schema, &select, &[], terminal).unwrap().sql,
+                r#"SELECT "item"."code" AS "pk" FROM "item" LIMIT 1"#
+            );
+        }
+        select.order_by(&schema, vec!["id".into()]).unwrap();
+        select.slice(4, Some(12)).unwrap();
+        select.slice(3, Some(18)).unwrap();
+        assert!(select.is_sliced());
+        assert!(select.order_by(&schema, vec![]).is_none());
+        assert!(compile(&schema, &select, &[], Terminal::Last).is_none());
+        assert_eq!(
+            compile(&schema, &select, &[], Terminal::All).unwrap().sql,
+            r#"SELECT "item"."code" AS "pk" FROM "item" ORDER BY "item"."code" ASC LIMIT 5 OFFSET 7"#
+        );
+        assert_eq!(
+            compile(&schema, &select, &[], Terminal::First).unwrap().sql,
+            r#"SELECT "item"."code" AS "pk" FROM "item" ORDER BY "item"."code" ASC LIMIT 1 OFFSET 7"#
+        );
+        select.slice(7, None).unwrap();
+        assert!(
+            compile(&schema, &select, &[], Terminal::Exists)
+                .unwrap()
+                .sql
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn first_defers_slice_errors_before_simplifying_empty_filters() {
+        let schema = schema(&[]);
+        let mut select = Select::default();
+        select.slice(1, None).unwrap();
+        let empty = test(0, Op::In, 0..0);
+        assert!(compile(&schema, &select, &[&empty], Terminal::First).is_none());
+    }
+
+    #[test]
+    fn count_and_exists_keep_the_correct_columns() {
+        let schema = schema(&["-title"]);
+        let mut select = Select::default();
+        let filters = [&test(0, Op::Gt, 0..1)];
+        assert_eq!(
+            compile(&schema, &select, &filters, Terminal::Count)
+                .unwrap()
+                .sql,
+            r#"SELECT COUNT(*) AS "__count" FROM "item" WHERE "item"."code" > %s"#
+        );
+        select.slice(2, None).unwrap();
+        let exists = compile(&schema, &select, &filters, Terminal::Exists).unwrap();
+        assert_eq!(
+            exists.sql,
+            r#"SELECT %s AS "a" FROM "item" WHERE "item"."code" > %s LIMIT 1 OFFSET 2"#
+        );
+        assert_eq!(exists.binds, [(0, 0)]);
+        assert_eq!(
+            compile(&schema, &select, &filters, Terminal::Count)
+                .unwrap()
+                .sql,
+            r#"SELECT COUNT(*) FROM (SELECT "item"."code" AS "col1" FROM "item" WHERE "item"."code" > %s ORDER BY "item"."name" DESC OFFSET 2) subquery"#
+        );
+        select.project(&schema, vec!["title".into()]).unwrap();
+        assert_eq!(
+            compile(&schema, &select, &filters, Terminal::Count)
+                .unwrap()
+                .sql,
+            r#"SELECT COUNT(*) FROM (SELECT "item"."name" AS "title" FROM "item" WHERE "item"."code" > %s ORDER BY 1 DESC OFFSET 2) subquery"#
+        );
+    }
+
+    #[test]
+    fn sliced_count_orders_by_generated_aliases() {
+        let schema = Schema::new(
+            "row".into(),
+            vec![
+                field("id", "id", Kind::Auto, false),
+                field("col1", "col1", Kind::Text, false),
+            ],
+            0,
+            vec!["col1".into()],
+            (6, 1),
+        )
+        .unwrap();
+        let mut select = Select::default();
+        select.slice(0, Some(1)).unwrap();
+        select.project(&schema, vec![]).unwrap();
+        assert_eq!(
+            compile(&schema, &select, &[], Terminal::Count).unwrap().sql,
+            r#"SELECT COUNT(*) FROM (SELECT "row"."id" AS "col1", "row"."col1" AS "col2" FROM "row" ORDER BY 1 ASC LIMIT 1) subquery"#
+        );
+    }
+
+    #[test]
+    fn nested_negation_guards_only_nullable_comparisons() {
+        let schema = schema(&[]);
+        let filters = [
+            &group(
+                false,
+                false,
+                vec![test(2, Op::False, 0..0), test(0, Op::Range, 0..2)],
+            ),
+            &group(
+                true,
+                true,
+                vec![
+                    test(1, Op::Eq, 0..1),
+                    test(0, Op::In, 1..3),
+                    test(3, Op::IsNull, 3..3),
+                    group(true, false, vec![test(1, Op::Gt, 3..4)]),
+                ],
+            ),
+        ];
+        let statement = compile(&schema, &Select::default(), &filters, Terminal::Count).unwrap();
+        assert_eq!(
+            statement.sql,
+            r#"SELECT COUNT(*) AS "__count" FROM "item" WHERE (NOT "item"."active" AND "item"."code" BETWEEN %s AND %s AND NOT (("item"."name" = %s AND "item"."name" IS NOT NULL) OR "item"."code" IN (%s, %s) OR "item"."owner_id" IS NULL OR NOT ("item"."name" > %s)))"#
+        );
+        assert_eq!(
+            statement.binds,
+            [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (1, 3)]
+        );
+        let exclude = group(
+            true,
+            false,
+            vec![test(2, Op::True, 0..0), test(1, Op::IsNotNull, 0..0)],
+        );
+        assert_eq!(
+            compile(&schema, &Select::default(), &[&exclude], Terminal::Count)
+                .unwrap()
+                .sql,
+            r#"SELECT COUNT(*) AS "__count" FROM "item" WHERE NOT ("item"."active" AND "item"."active" IS NOT NULL AND "item"."name" IS NOT NULL)"#
+        );
+    }
+
+    #[test]
+    fn empty_in_folds_branches_and_removes_unused_binds() {
+        let schema = schema(&[]);
+        let select = Select::default();
+        let never = || {
+            group(
+                false,
+                false,
+                vec![test(1, Op::Eq, 0..1), test(0, Op::In, 1..1)],
+            )
+        };
+        let empty = compile(&schema, &select, &[&never()], Terminal::Count).unwrap();
+        assert!(empty.sql.is_empty() && empty.binds.is_empty());
+        let either = group(false, true, vec![never(), test(1, Op::Eq, 1..2)]);
+        let all = group(true, false, vec![never()]);
+        let empty_q = group(true, false, vec![]);
+        let statement = compile(
+            &schema,
+            &select,
+            &[&either, &all, &empty_q],
+            Terminal::Count,
+        )
+        .unwrap();
+        assert_eq!(
+            statement.sql,
+            r#"SELECT COUNT(*) AS "__count" FROM "item" WHERE "item"."name" = %s"#
+        );
+        assert_eq!(statement.binds, [(0, 1)]);
+        let always = group(false, true, vec![test(1, Op::Eq, 0..1), all]);
+        let statement = compile(&schema, &select, &[&always], Terminal::Count).unwrap();
+        assert_eq!(statement.sql, r#"SELECT COUNT(*) AS "__count" FROM "item""#);
+        assert!(statement.binds.is_empty());
+    }
+
+    #[test]
+    fn string_lookups_cast_columns_and_bind_patterns() {
+        let schema = schema(&[]);
+        let filter = group(
+            false,
+            true,
+            vec![
+                test(1, Op::StartsWith, 0..1),
+                test(1, Op::IContains, 1..2),
+                test(1, Op::IExact, 2..3),
+            ],
+        );
+        let statement = compile(&schema, &Select::default(), &[&filter], Terminal::Count).unwrap();
+        assert_eq!(
+            statement.sql,
+            r#"SELECT COUNT(*) AS "__count" FROM "item" WHERE ("item"."name"::text LIKE %s OR UPPER("item"."name"::text) LIKE UPPER(%s) OR UPPER("item"."name"::text) = UPPER(%s))"#
+        );
+        assert_eq!(statement.binds, [(0, 0), (0, 1), (0, 2)]);
+    }
+}

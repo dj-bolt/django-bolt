@@ -1,0 +1,403 @@
+//! Resolve Django field names and build the logical plan for a single table.
+//! Builders validate operations as they arrive. Terminals use a read-only view
+//! of the same plan, so a count or first never changes a shared QuerySet.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Int2,
+    Int4,
+    Int8,
+    Auto,
+    SmallAuto,
+    BigAuto,
+    Positive2,
+    Positive4,
+    Positive8,
+    Text,
+    Bool,
+    Float,
+    Decimal,
+    Time,
+    Duration,
+    Date,
+    DateTime,
+    NaiveDateTime,
+    Uuid,
+    Other,
+}
+
+impl Kind {
+    pub(super) fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::Int2
+                | Self::Int4
+                | Self::Int8
+                | Self::Auto
+                | Self::SmallAuto
+                | Self::BigAuto
+                | Self::Positive2
+                | Self::Positive4
+                | Self::Positive8
+        )
+    }
+
+    fn supports(self, function: Function) -> bool {
+        match self {
+            Self::Text | Self::Date | Self::DateTime | Self::NaiveDateTime => {
+                matches!(
+                    function,
+                    Function::Count | Function::Minimum | Function::Maximum
+                )
+            }
+            Self::Bool | Self::Uuid | Self::Other => function == Function::Count,
+            Self::Float | Self::Decimal | Self::Time | Self::Duration => true,
+            integer => integer.is_integer(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Field {
+    pub name: String,
+    pub attname: String,
+    pub column: String,
+    pub kind: Kind,
+    pub nullable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Op {
+    Eq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    In,
+    InOrNull,
+    Range,
+    IsNull,
+    IsNotNull,
+    True,
+    False,
+    StartsWith,
+    Contains,
+    EndsWith,
+    IExact,
+    IStartsWith,
+    IContains,
+    IEndsWith,
+}
+
+#[derive(Debug)]
+pub(super) enum Predicate {
+    Test {
+        field: usize,
+        op: Op,
+        values: Range<usize>,
+    },
+    Group {
+        negated: bool,
+        or: bool,
+        children: Vec<Predicate>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Terminal<'a> {
+    All,
+    First,
+    Last,
+    Get,
+    Count,
+    Exists,
+    Summary(&'a [Aggregate]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Function {
+    Count,
+    Sum,
+    Average,
+    Minimum,
+    Maximum,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Aggregate {
+    pub alias: String,
+    pub function: Function,
+    pub field: Option<usize>,
+    pub distinct: bool,
+}
+
+pub(super) type AggregateInput = (String, String, String, bool);
+
+impl Schema {
+    /// Resolve only plain columns. References to other aliases need Django's
+    /// expression resolver. No SQL fragment crosses the Python boundary.
+    pub fn aggregates(&self, items: Vec<AggregateInput>) -> Option<Vec<Aggregate>> {
+        if items.is_empty() {
+            return None;
+        }
+        let mut results: Vec<Aggregate> = Vec::with_capacity(items.len());
+        for (alias, function, name, distinct) in items {
+            if alias.is_empty()
+                || !alias.chars().all(|c| c == '_' || c.is_alphanumeric())
+                || results.iter().any(|a| a.alias == alias || a.alias == name)
+            {
+                return None;
+            }
+            let function = match function.as_str() {
+                "COUNT" => Function::Count,
+                "SUM" => Function::Sum,
+                "AVG" => Function::Average,
+                "MIN" if !distinct => Function::Minimum,
+                "MAX" if !distinct => Function::Maximum,
+                _ => return None,
+            };
+            let field = if name == "*" {
+                if distinct || function != Function::Count {
+                    return None;
+                }
+                None
+            } else {
+                let index = self.find(&name)?;
+                let field = &self.fields[index];
+                if field.name != field.attname {
+                    return None;
+                }
+                if !field.kind.supports(function) {
+                    return None;
+                }
+                Some(index)
+            };
+            results.push(Aggregate {
+                alias,
+                function,
+                field,
+                distinct,
+            });
+        }
+        Some(results)
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Order {
+    pub(super) name: String,
+    pub(super) field: usize,
+    pub(super) descending: bool,
+}
+
+/// Select the release behavior once, when Django supplies model metadata.
+/// A new series must pass the upstream parity suite before it can use this compiler.
+#[derive(Debug)]
+pub(super) struct Features {
+    pub exclude_null_in: bool,
+    respect_cleared_ordering: bool,
+}
+
+impl Features {
+    fn for_django(version: (u8, u8)) -> Option<Self> {
+        match version {
+            (5, 2) | (6, 0) => Some(Self {
+                exclude_null_in: false,
+                respect_cleared_ordering: false,
+            }),
+            (6, 1) => Some(Self {
+                exclude_null_in: true,
+                respect_cleared_ordering: true,
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Schema {
+    pub features: Features,
+    pub fields: Vec<Field>,
+    names: HashMap<String, usize>,
+    pub(super) table: String,
+    pub(super) columns: Vec<String>,
+    pub(super) all: String,
+    pub(super) pk_order: Order,
+    ordering: Vec<Order>,
+}
+
+impl Schema {
+    pub fn new(
+        table: String,
+        fields: Vec<Field>,
+        pk: usize,
+        ordering: Vec<String>,
+        version: (u8, u8),
+    ) -> Option<Self> {
+        let features = Features::for_django(version)?;
+        // A quoted identifier can contain spaces. Exclude quotes and driver placeholders.
+        let safe = |name: &str| !name.is_empty() && !name.contains(['"', '%', '\0']);
+        if !safe(&table) || pk >= fields.len() {
+            return None;
+        }
+        let table = format!(r#""{table}""#);
+        let mut names = HashMap::with_capacity(fields.len() + 1);
+        names.insert("pk".into(), pk);
+        let mut columns = Vec::with_capacity(fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            if !safe(&field.column) {
+                return None;
+            }
+            columns.push(format!(r#"{table}."{}""#, field.column));
+            for name in [&field.name, &field.attname] {
+                if name.is_empty()
+                    || name.contains("__")
+                    || !name.chars().all(|c| c == '_' || c.is_alphanumeric())
+                    || names
+                        .insert(name.clone(), i)
+                        .is_some_and(|previous| previous != i)
+                {
+                    return None;
+                }
+            }
+        }
+        let mut schema = Self {
+            features,
+            fields,
+            names,
+            table,
+            all: columns.join(", "),
+            columns,
+            pk_order: Order {
+                name: "pk".into(),
+                field: pk,
+                descending: false,
+            },
+            ordering: vec![],
+        };
+        schema.ordering = schema.orders(ordering)?;
+        Some(schema)
+    }
+
+    pub fn find(&self, name: &str) -> Option<usize> {
+        self.names.get(name).copied()
+    }
+
+    fn orders(&self, keys: Vec<String>) -> Option<Vec<Order>> {
+        keys.into_iter()
+            .map(|key| {
+                let descending = key.starts_with('-');
+                let name = key.strip_prefix('-').unwrap_or(&key);
+                let field = self.find(name)?;
+                let attr = &self.fields[field];
+                // Ordering by the relation can import the related model's ordering.
+                if attr.name != attr.attname && name == attr.name {
+                    return None;
+                }
+                Some(Order {
+                    name: name.into(),
+                    field,
+                    descending,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Projection {
+    pub(super) names: Vec<String>,
+    pub(super) fields: Vec<usize>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct Select {
+    pub(super) projection: Option<Arc<Projection>>,
+    ordering: Option<Arc<[Order]>>,
+    pub(super) reversed: bool,
+    pub(super) low: usize,
+    pub(super) high: Option<usize>,
+}
+
+impl Select {
+    pub fn project(&mut self, schema: &Schema, names: Vec<String>) -> Option<()> {
+        let mut fields = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            let field = schema.find(name)?;
+            // Django creates new aliases for duplicate values_list() columns.
+            if names[..i].contains(name) {
+                return None;
+            }
+            fields.push(field);
+        }
+        self.projection = Some(Arc::new(Projection { names, fields }));
+        Some(())
+    }
+
+    pub fn reverse(&mut self) -> Option<()> {
+        if self.is_sliced() {
+            return None;
+        }
+        self.reversed = !self.reversed;
+        Some(())
+    }
+
+    pub fn order_by(&mut self, schema: &Schema, keys: Vec<String>) -> Option<()> {
+        if self.is_sliced() {
+            return None;
+        }
+        self.ordering = Some(schema.orders(keys)?.into());
+        Some(())
+    }
+
+    pub fn slice(&mut self, low: usize, high: Option<usize>) -> Option<()> {
+        let mut stop = self.high;
+        if let Some(high) = high {
+            let end = self.low.checked_add(high)?;
+            stop = Some(end.min(stop.unwrap_or(end)));
+        }
+        self.low = self.low.checked_add(low)?.min(stop.unwrap_or(usize::MAX));
+        self.high = stop;
+        Some(())
+    }
+
+    /// Django can serve first() from a populated cache if it needn't reorder.
+    pub fn first_from_cache(&self, schema: &Schema) -> bool {
+        self.high == Some(self.low)
+            || self
+                .ordering
+                .as_ref()
+                .map_or(!schema.ordering.is_empty(), |order| {
+                    !order.is_empty() || schema.features.respect_cleared_ordering
+                })
+    }
+
+    pub fn is_sliced(&self) -> bool {
+        self.low != 0 || self.high.is_some()
+    }
+
+    pub fn orders<'a>(&'a self, schema: &'a Schema, terminal: Terminal) -> Option<&'a [Order]> {
+        let order = self.ordering.as_deref().unwrap_or(&schema.ordering);
+        match terminal {
+            Terminal::Summary(_) if self.is_sliced() || self.projection.is_some() => None,
+            Terminal::Exists | Terminal::Summary(_) => Some(&[]),
+            Terminal::Count | Terminal::Get if !self.is_sliced() => Some(&[]),
+            Terminal::Last if self.is_sliced() => None,
+            Terminal::First | Terminal::Last if order.is_empty() => {
+                if self.first_from_cache(schema) {
+                    Some(&[])
+                } else if self.is_sliced() {
+                    // Django rejects a new ORDER BY after slicing.
+                    None
+                } else {
+                    Some(std::slice::from_ref(&schema.pk_order))
+                }
+            }
+            _ => Some(order),
+        }
+    }
+}

@@ -1,0 +1,329 @@
+//! Immutable query plans at the Django boundary.
+//!
+//! Each clone shares the model schema and previous operations. Keep validated
+//! inputs for Django only until a caller inspects or extends the query.
+
+use std::sync::Arc;
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
+
+use super::plan::{Aggregate, AggregateInput, Field, Function, Kind, Schema, Select, Terminal};
+use super::predicate::Filter;
+use super::sql;
+
+enum Step {
+    Filter(Filter, bool),
+    Order(Py<PyTuple>),
+    Reverse,
+    Project(Py<PyTuple>),
+    Slice(usize, Option<usize>),
+}
+
+#[derive(Clone)]
+#[pyclass(frozen, name = "_OrmQuery", module = "django_bolt._core")]
+struct Query {
+    schema: Arc<Schema>,
+    select: Select,
+    steps: Vec<Arc<Step>>,
+}
+
+impl Query {
+    fn filters(&self) -> impl Iterator<Item = &Filter> {
+        self.steps.iter().filter_map(|step| match &**step {
+            Step::Filter(filter, _) => Some(filter),
+            _ => None,
+        })
+    }
+
+    fn push(&self, select: Select, step: Step) -> Option<Self> {
+        // Limit work for long programmatic chains. Django can replay the prefix.
+        if self.steps.len() >= 64 {
+            return None;
+        }
+        let mut steps = Vec::with_capacity(self.steps.len() + 1);
+        steps.extend_from_slice(&self.steps);
+        steps.push(Arc::new(step));
+        Some(Self {
+            schema: self.schema.clone(),
+            select,
+            steps,
+        })
+    }
+}
+
+fn names(items: &Bound<'_, PyTuple>) -> Option<Vec<String>> {
+    if !items.is_exact_instance_of::<PyTuple>() {
+        return None;
+    }
+    items
+        .iter()
+        .map(|item| {
+            item.cast_exact::<PyString>()
+                .ok()?
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+type FieldInfo = (String, String, String, String, bool);
+
+#[pyfunction]
+fn _orm_query(
+    table: String,
+    fields: Vec<FieldInfo>,
+    pk: usize,
+    ordering: Vec<String>,
+    version: (u8, u8),
+) -> Option<Query> {
+    let fields = fields
+        .into_iter()
+        .map(|(name, attname, column, kind, nullable)| {
+            let kind = match kind.as_str() {
+                "int2" => Kind::Int2,
+                "int4" => Kind::Int4,
+                "int8" => Kind::Int8,
+                "positive2" => Kind::Positive2,
+                "positive4" => Kind::Positive4,
+                "positive8" => Kind::Positive8,
+                "smallauto" => Kind::SmallAuto,
+                "auto" => Kind::Auto,
+                "bigauto" => Kind::BigAuto,
+                "text" => Kind::Text,
+                "bool" => Kind::Bool,
+                "float" => Kind::Float,
+                "uuid" => Kind::Uuid,
+                "decimal" => Kind::Decimal,
+                "time" => Kind::Time,
+                "duration" => Kind::Duration,
+                "date" => Kind::Date,
+                "datetime" => Kind::DateTime,
+                "naive_datetime" => Kind::NaiveDateTime,
+                "other" => Kind::Other,
+                _ => return None,
+            };
+            Some(Field {
+                name,
+                attname,
+                column,
+                kind,
+                nullable,
+            })
+        })
+        .collect::<Option<_>>()?;
+    Some(Query {
+        schema: Arc::new(Schema::new(table, fields, pk, ordering, version)?),
+        select: Select::default(),
+        steps: Vec::new(),
+    })
+}
+
+#[pymethods]
+impl Query {
+    fn filter(
+        &self,
+        q_cls: &Bound<'_, PyType>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: &Bound<'_, PyDict>,
+        negate: bool,
+    ) -> PyResult<Option<Self>> {
+        if self.select.is_sliced() {
+            return Ok(None);
+        }
+        let filter = Filter::parse(&self.schema, q_cls, args, kwargs, negate)?;
+        Ok(filter.and_then(|f| self.push(self.select.clone(), Step::Filter(f, negate))))
+    }
+
+    fn reverse(&self) -> Option<Self> {
+        let mut select = self.select.clone();
+        select.reverse()?;
+        self.push(select, Step::Reverse)
+    }
+
+    #[getter]
+    fn is_sliced(&self) -> bool {
+        self.select.is_sliced()
+    }
+
+    #[getter]
+    fn first_from_cache(&self) -> bool {
+        self.select.first_from_cache(&self.schema)
+    }
+
+    fn order_by(&self, keys: &Bound<'_, PyTuple>) -> Option<Self> {
+        let mut select = self.select.clone();
+        select.order_by(&self.schema, names(keys)?)?;
+        self.push(select, Step::Order(keys.clone().unbind()))
+    }
+
+    fn project(&self, columns: &Bound<'_, PyTuple>) -> Option<Self> {
+        let mut select = self.select.clone();
+        select.project(&self.schema, names(columns)?)?;
+        self.push(select, Step::Project(columns.clone().unbind()))
+    }
+
+    #[pyo3(signature = (start, stop))]
+    fn slice(&self, start: usize, stop: Option<usize>) -> Option<Self> {
+        let mut select = self.select.clone();
+        select.slice(start, stop)?;
+        self.push(select, Step::Slice(start, stop))
+    }
+
+    #[pyo3(signature = (latest=false))]
+    fn lookups<'py>(&self, py: Python<'py>, latest: bool) -> PyResult<Bound<'py, PyTuple>> {
+        if latest {
+            return match self.steps.last().map(Arc::as_ref) {
+                Some(Step::Filter(filter, _)) => PyTuple::new(py, filter.lookups().iter().copied()),
+                _ => Ok(PyTuple::empty(py)),
+            };
+        }
+        let keys: Vec<_> = self
+            .filters()
+            .flat_map(|f| f.lookups().iter().copied())
+            .collect();
+        PyTuple::new(py, keys)
+    }
+
+    /// Materialize the operation log only when Django takes over.
+    fn steps<'py>(&self, q_cls: &Bound<'py, PyType>) -> PyResult<Bound<'py, PyList>> {
+        let py = q_cls.py();
+        let ops = PyList::empty(py);
+        for step in &self.steps {
+            match &**step {
+                Step::Filter(filter, negate) => {
+                    let (args, kwargs) = filter.replay(q_cls)?;
+                    ops.append((if *negate { "exclude" } else { "filter" }, args, kwargs))?;
+                }
+                Step::Reverse => ops.append(("reverse", PyTuple::empty(py), PyDict::new(py)))?,
+                Step::Order(keys) => ops.append(("order_by", keys.bind(py), PyDict::new(py)))?,
+                Step::Project(names) => ops.append(("values", names.bind(py), PyDict::new(py)))?,
+                Step::Slice(start, stop) => {
+                    ops.append(("slice", (start, stop), PyDict::new(py)))?
+                }
+            }
+        }
+        Ok(ops)
+    }
+
+    fn compile<'py>(
+        &self,
+        operation: &str,
+        integers: &Bound<'py, PyTuple>,
+    ) -> PyResult<Option<(String, Bound<'py, PyTuple>)>> {
+        let terminal = match operation {
+            "all" => Terminal::All,
+            "first" => Terminal::First,
+            "last" => Terminal::Last,
+            "get" => Terminal::Get,
+            "count" => Terminal::Count,
+            "exists" => Terminal::Exists,
+            _ => return Ok(None),
+        };
+        self.statement(terminal, integers)
+    }
+
+    fn compile_summary<'py>(
+        &self,
+        columns: Vec<AggregateInput>,
+        integers: &Bound<'py, PyTuple>,
+    ) -> PyResult<Option<CompiledSummary<'py>>> {
+        let Some(items) = self.schema.aggregates(columns) else {
+            return Ok(None);
+        };
+        let Some((sql, params)) = self.statement(Terminal::Summary(&items), integers)? else {
+            return Ok(None);
+        };
+        let summary = Summary {
+            schema: self.schema.clone(),
+            items,
+        };
+        Ok(Some((sql, params, summary)))
+    }
+}
+
+impl Query {
+    fn statement<'py>(
+        &self,
+        terminal: Terminal<'_>,
+        integers: &Bound<'py, PyTuple>,
+    ) -> PyResult<Option<(String, Bound<'py, PyTuple>)>> {
+        let filters: Vec<_> = self.filters().collect();
+        let predicates: Vec<_> = filters.iter().map(|f| &f.predicate).collect();
+        let Some(statement) = sql::compile(&self.schema, &self.select, &predicates, terminal)
+        else {
+            return Ok(None);
+        };
+        let mut params = Vec::with_capacity(statement.binds.len() + 1);
+        if terminal == Terminal::Exists && !statement.sql.is_empty() {
+            params.push(integers.get_item(1)?.call1((1,))?);
+        }
+        for (filter, value) in statement.binds {
+            params.push(filters[filter].bind(value, integers)?);
+        }
+        Ok(Some((statement.sql, PyTuple::new(integers.py(), params)?)))
+    }
+}
+
+type CompiledSummary<'py> = (String, Bound<'py, PyTuple>, Summary);
+
+#[pyclass(frozen, name = "_OrmSummary", module = "django_bolt._core")]
+struct Summary {
+    schema: Arc<Schema>,
+    items: Vec<Aggregate>,
+}
+
+#[pymethods]
+impl Summary {
+    /// PostgreSQL returns numeric for AVG(integer) and SUM(bigint).
+    /// Django converts sums of BigIntegerField to int but leaves BigAutoField as Decimal.
+    fn result<'py>(
+        &self,
+        py: Python<'py>,
+        row: Option<&Bound<'py, PyTuple>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if row.is_some_and(|r| r.len() != self.items.len()) {
+            return Err(PyValueError::new_err(
+                "Unexpected number of aggregate columns",
+            ));
+        }
+        let result = PyDict::new(py);
+        for (i, item) in self.items.iter().enumerate() {
+            let Some(row) = row else {
+                // Django short-circuits a predicate which cannot match.
+                if item.function == Function::Count {
+                    result.set_item(&item.alias, 0)?;
+                } else {
+                    result.set_item(&item.alias, py.None())?;
+                }
+                continue;
+            };
+            let value = row.get_borrowed_item(i)?;
+            if !value.is_none()
+                && let Some(field) = item.field
+            {
+                let kind = self.schema.fields[field].kind;
+                let cast = match (item.function, kind) {
+                    (Function::Average, _) if kind.is_integer() => Some(py.get_type::<PyFloat>()),
+                    (Function::Sum, Kind::Int8 | Kind::Positive8) => Some(py.get_type::<PyInt>()),
+                    _ => None,
+                };
+                if let Some(cast) = cast {
+                    result.set_item(&item.alias, cast.call1((value,))?)?;
+                    continue;
+                }
+            }
+            result.set_item(&item.alias, value)?;
+        }
+        Ok(result)
+    }
+}
+
+pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<Query>()?;
+    m.add_class::<Summary>()?;
+    m.add_function(wrap_pyfunction!(_orm_query, m)?)?;
+    Ok(())
+}
