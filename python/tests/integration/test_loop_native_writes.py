@@ -68,7 +68,8 @@ def observe():
             counts[compilers[code]] += 1
         elif code is Query.__init__.__code__:
             counts["Query"] += 1
-        elif code is CursorWrapper.execute.__code__:
+        # Sentry can wrap execute() with a variadic function. Django binds sql and params here.
+        elif code is CursorWrapper._execute.__code__:
             sql = frame.f_locals["sql"]
             if isinstance(sql, str) and sql.startswith(("INSERT", "UPDATE", "DELETE")):
                 statements.append((sql, frame.f_locals["params"]))
@@ -354,7 +355,7 @@ def test_converter_installed_while_awaiting_insert(record, monkeypatch, bulk):
         with monkeypatch.context() as patch:
 
             def watch(frame, event, arg):
-                if event == "call" and frame.f_code is CursorWrapper.execute.__code__:
+                if event == "call" and frame.f_code is CursorWrapper._execute.__code__:
                     sql = frame.f_locals["sql"]
                     if isinstance(sql, str) and sql.startswith("INSERT"):
                         inserted.append(sql)
