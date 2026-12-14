@@ -602,6 +602,19 @@ if NATIVE:
             "chain_date_time_lookups": 0,
             "exact_sliced_queryset_limit_one": 0,
         },
+        # Season has a custom text field. Only the integer columns participate
+        # in these comparisons. Each assertion evaluates one projection.
+        "lookup.tests.LookupQueryingTests": {
+            "annotate": 1,
+            "annotate_value_greater_than_value": 1,
+            "annotate_field_greater_than_field": 1,
+            "annotate_field_greater_than_value": 1,
+            "annotate_field_greater_than_literal": 1,
+            "annotate_literal_greater_than_field": 1,
+            "annotate_less_than_float": 1,
+            "annotate_greater_than_or_equal": 1,
+            "annotate_greater_than_or_equal_float": 1,
+        },
         "lookup.test_timefield.TimeFieldLookupTests": {"hour_lookups": 0},
     }
     projections = native_cases["lookup.tests.LookupTests"]
@@ -790,6 +803,7 @@ if NATIVE:
         if name.startswith(("annotations.", "aggregation.", "aggregation_regress."))
         and not name.endswith(".test_count_star")
     }
+    NATIVE_ANNOTATIONS.update(name for name in NATIVE_READS if name.startswith("lookup.tests.LookupQueryingTests."))
     # Bulk tests mix scalar count() with projected and model rows.
     NATIVE_ROW_BATCHES = {
         "bulk_create.tests.BulkCreateTests.test_" + name: rows
@@ -1236,6 +1250,11 @@ class CompilerCoverage:
             insert = "custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name"
             if EXTENDED:
                 self.require("ordering.tests.OrderingTests.test_default_ordering", compiler.SQLCompiler)
+                self.require("lookup.tests.LookupQueryingTests.test_annotate", compiler.SQLCompiler)
+                self.require(
+                    "expressions_window.tests.WindowFunctionTests.test_row_range_rank_exclude_current_row",
+                    compiler.SQLCompiler,
+                )
             self.require("bulk_create.tests.BulkCreateTests.test_simple", compiler.SQLCompiler)
             self.require(update, compiler.SQLCompiler)
             self.require(update, compiler.SQLUpdateCompiler, on_loop=WRITES)
