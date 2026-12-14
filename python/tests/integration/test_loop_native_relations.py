@@ -638,3 +638,39 @@ def test_filtered_aggregate_replay_reuses_prior_joins(on_loop):
         return {"ok": True}
 
     check(api)
+
+
+@isolate_apps("tests")
+def test_later_join_cannot_shadow_a_positional_aggregate(on_loop):
+    class Item(models.Model):
+        name = models.TextField()
+        count = models.IntegerField()
+        parent = models.ForeignKey("self", null=True, on_delete=models.CASCADE)
+
+        class Meta:
+            app_label = "tests"
+
+    with connections[pg.ALIAS].schema_editor() as editor:
+        editor.create_model(Item)
+    items = Item.objects.using(pg.ALIAS)
+    parent = items.create(name="root", count=7)
+    child = items.create(name="leaf", count=3, parent=parent)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            rows = Item.objects.using(pg.ALIAS).filter(pk=child.pk)
+            annotated = rows.annotate(Count("parent"))
+            ordinary = rows.annotate(Count("id")).values_list("parent__name", "id__count")
+            assert await ordinary.aget() == ("root", 1)
+        assert not calls, calls
+        # Django resolves the annotation before the count field on the parent.
+        assert await annotated.values_list("parent__name", "parent__count").aget() == ("root", 1)
+        filtered = annotated.filter(parent__name="root").filter(parent__count=1)
+        assert await filtered.aexists()
+        assert await filtered.acount() == 1
+        assert await annotated.select_related("parent").values_list("parent__count", flat=True).aget() == 1
+        return {"ok": True}
+
+    check(api)

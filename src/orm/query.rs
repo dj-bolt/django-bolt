@@ -187,6 +187,16 @@ impl Query {
         if !joins.extends(&self.schema) {
             return None;
         }
+        // A new path can expose a column named like an earlier aggregate,
+        // e.g. parent__count. Django gives the annotation precedence.
+        if self.select.annotations.as_ref().is_some_and(|annotations| {
+            annotations
+                .items
+                .iter()
+                .any(|item| expanded.schema.find(&item.alias).is_some())
+        }) {
+            return None;
+        }
         Some(Self {
             schema: expanded.schema.clone(),
             ..self.clone()
