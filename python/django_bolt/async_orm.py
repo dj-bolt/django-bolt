@@ -949,14 +949,7 @@ class _Pool:
             not short or self.opening_slots <= len(self.waiters) or _no_slot_wait.get()
         ):
             self.opened += 1
-            if not short:
-                return await self._open(loop)
-            spare = self.pipeline_depth - 1
-            self.opening_slots += spare
-            try:
-                return await self._open(loop)
-            finally:
-                self.opening_slots -= spare
+            return await self._open(loop, short)
         fewest = self.pipeline_depth
         # Older waiters have first claim on newly available slots. The
         # opening/completion callbacks will hand them out in FIFO order.
@@ -1005,7 +998,7 @@ class _Pool:
                     self.finished(taken)
             raise
         if link is None:
-            return await self._open(loop)
+            return await self._open(loop, short)
         return link
 
     def _next_waiter(self) -> asyncio.Future[_Connection | None] | None:
@@ -1040,13 +1033,15 @@ class _Pool:
                 )
         self.expirer = loop.call_later(waiting_since[0] - expired, self._expire_waiters, loop) if waiters else None
 
-    async def _open(self, loop: asyncio.AbstractEventLoop) -> _Connection:
+    async def _open(self, loop: asyncio.AbstractEventLoop, short: bool) -> _Connection:
         """Open one connection, with a place for the statement of the caller. ``opened`` counts it already."""
         # The connect runs to its end on its thread, also when this read stops.
         # A regular asyncio loop owns its own executor. A prefork server
         # must never submit to a Bolt worker pool inherited from its parent.
         connect = run_in_orm_executor if type(loop) is WorkerLoop else asyncio.to_thread
         opening = asyncio.ensure_future(connect(_connect, self.wrapper_class, self.settings_dict, self.alias))
+        spare = self.pipeline_depth - 1 if short else 0
+        self.opening_slots += spare
         try:
             own, django_cursor = await asyncio.shield(opening)
         except asyncio.CancelledError:
@@ -1055,6 +1050,8 @@ class _Pool:
         except BaseException:
             self._closed_one()
             raise
+        finally:
+            self.opening_slots -= spare
         try:
             link = _Connection(self, django_cursor, loop)
         except BaseException:
@@ -1080,9 +1077,10 @@ class _Pool:
             raise _OnThread
         link.in_flight = 1
         self.links.append(link)
-        # Readers may have queued while the socket was opening. Give them
-        # the spare slots now, without waiting for the first round trip.
-        if self.waiters:
+        # A connection for unknown work can open before one for short
+        # reads. Leave those waiters their reserved places. Otherwise
+        # give waiters the spare slots before the first round trip.
+        if self.waiters and (short or not self.opening_slots):
             self._serve_waiters(link)
         return link
 

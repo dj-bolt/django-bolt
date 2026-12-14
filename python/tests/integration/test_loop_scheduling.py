@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 
 import pytest
 from django.db import DataError, OperationalError
+from django.db.backends.signals import connection_created
 
 from django_bolt import BoltAPI, async_orm
 from django_bolt.testing import TestClient
@@ -261,3 +263,48 @@ def test_timeout_waiting_for_a_shared_connection_to_open(on_loop_through_a_slow_
         "reason": f"No loop connection to the database {pg.ALIAS!r} came free in 0.02 seconds. "
         "A loop connection was still opening."
     }
+
+
+def test_a_later_opening_cannot_put_short_waiters_behind_a_lock(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_ORM_THREADS", "2")
+    monkeypatch.setenv(async_orm.CONNECTIONS_VARIABLE, "3")
+    monkeypatch.setenv(async_orm.PIPELINE_VARIABLE, "8")
+    monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 1.0)
+    started = threading.Event()
+    release = threading.Event()
+    later = []
+
+    def hold_first(connection, **kwargs):
+        if connection.alias == pg.ALIAS:
+            if started.is_set():
+                later.append(connection.connection.info.backend_pid)
+            else:
+                started.set()
+                assert release.wait(15)
+
+    async def reads():
+        for n in range(6):
+            await _quick(n)
+        async with asyncio.timeout(15), asyncio.TaskGroup() as tasks, async_orm.transaction(pg.ALIAS) as tx:
+            await tx.fetch("SELECT pg_advisory_xact_lock(42), pg_advisory_xact_lock(43)")
+            # Occupy one socket, then delay the opening of the one
+            # that the short reads expect to share.
+            tasks.create_task(_lock(42))
+            await asyncio.sleep(0)
+            connection_created.connect(hold_first)
+            try:
+                hot = [tasks.create_task(_quick(1))]
+                while not started.is_set():
+                    await asyncio.sleep(0)
+                hot.extend(tasks.create_task(_quick(n)) for n in range(2, 6))
+                tasks.create_task(_lock(43))
+                probe = "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))"
+                while not later or await tx.fetch(probe, (later[0],)) != [(True,)]:
+                    await asyncio.sleep(0)
+            finally:
+                release.set()
+                connection_created.disconnect(hold_first)
+            await hot[0]
+        return {"sessions": len({task.result() for task in hot})}
+
+    assert _exercise(reads) == {"sessions": 1}
