@@ -560,3 +560,50 @@ def test_nested_negation_observes_join_type_at_each_lookup(bylines):
         return {"ok": True}
 
     check(api)
+
+
+@isolate_apps("tests")
+def test_explicit_and_implicit_paths_share_the_through_alias(on_loop):
+    class Person(models.Model):
+        name = models.TextField()
+        follows = models.ManyToManyField("self", through="Follow", symmetrical=False, related_name="followers")
+
+        class Meta:
+            app_label = "tests"
+
+    class Follow(models.Model):
+        source = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="outgoing")
+        target = models.ForeignKey(Person, on_delete=models.CASCADE, related_name="incoming")
+        rank = models.IntegerField()
+
+        class Meta:
+            app_label = "tests"
+
+    with connections[pg.ALIAS].schema_editor() as editor:
+        editor.create_model(Person)
+        editor.create_model(Follow)
+    people = Person.objects.using(pg.ALIAS)
+    ada, bob, cy = [people.create(name=name) for name in ("Ada", "Bob", "Cy")]
+    follows = Follow.objects.using(pg.ALIAS)
+    follows.create(source=ada, target=bob, rank=1)
+    follows.create(source=ada, target=cy, rank=2)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        people = Person.objects.using(pg.ALIAS)
+        # One filter requires both conditions on the same row. Two filters can match different rows.
+        same = people.filter(follows=cy, outgoing__rank=1)
+        assert not await same.aexists()
+        assert await same.acount() == 0
+        assert await people.filter(follows=cy).filter(outgoing__rank=1).aget() == ada
+        assert await people.filter(outgoing__rank=1).values_list("follows__name", flat=True).aget() == "Bob"
+        source = people.filter(pk=ada.pk)
+        pairs = source.values_list("follows__name", "outgoing__rank").order_by("outgoing__rank")
+        assert await pairs.acount() == 2
+        assert [row async for row in pairs] == [("Bob", 1), ("Cy", 2)]
+        counted = source.annotate(first=Count("follows", filter=Q(outgoing__rank=1)))
+        assert (await counted.aget()).first == 1
+        return {"ok": True}
+
+    check(api)

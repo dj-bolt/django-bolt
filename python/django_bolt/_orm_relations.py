@@ -207,6 +207,7 @@ class _Graph:
         self.paths = {}
         self.targets = {}
         self.links = []
+        self.reverse_links = set()
         self.children = []
         self.selected = []
         self.checks = []
@@ -224,6 +225,12 @@ class _Graph:
         if path:
             self.targets[path] = child._pk if reverse else child._fields[right][0]
         if reverse:
+            # A many-to-many path and an explicit path can use the same through field.
+            # Let Django decide whether the two paths share an alias in this filter scope.
+            edge = (parent, id(field))
+            if edge in self.reverse_links:
+                return None
+            self.reverse_links.add(edge)
             left, right = right, left
         self.checks.append(constants(vars(field), _METHODS, remote_field=field.remote_field))
         self.links.append(
