@@ -20,7 +20,10 @@ def stock(name, value):
         value = value.__func__
     elif name == "get_lookups" and type(value) is class_or_instance_method:
         value = value.instance_method
-    elif name == "cached_col" and type(value) is cached_property:
+    elif (
+        name in ("cached_col", "cache_name", "accessor_name", "unique", "path_infos", "reverse_path_infos", "name")
+        and type(value) is cached_property
+    ):
         value = value.func
     elif name in ("target_field", "is_simple_lookup") and type(value) is property:
         value = value.fget

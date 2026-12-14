@@ -10,17 +10,21 @@ from django.db import models
 from django.db.models import DEFERRED, Model, QuerySet, query, utils
 from django.db.models.base import ModelBase, ModelState
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
+from django.db.models.fields.reverse_related import ManyToOneRel, OneToOneRel
 from django.db.models.options import Options
 from django.db.models.query import (
     BaseIterable,
     FlatValuesListIterable,
     ModelIterable,
     NamedValuesListIterable,
+    RelatedPopulator,
     ValuesIterable,
     ValuesListIterable,
+    get_related_populators,
 )
 from django.db.models.query_utils import DeferredAttribute
 from django.db.models.signals import post_init, pre_init
+from django.db.models.sql.compiler import SQLCompiler
 
 from . import _core
 from ._orm_hooks import constants, django_hooks, original, stock
@@ -44,6 +48,7 @@ _row_factory = vars(query).get("create_namedtuple_class")
 _fetch_one = getattr(models, "FETCH_ONE", None)
 _fetch_raise = getattr(models, "FETCH_RAISE", None)
 _db_property = original(QuerySet, "db", property)
+_get_related_selections = original(SQLCompiler, "get_related_selections")
 _from_db = original(Model, "from_db", classmethod)
 _model_hooks = frozenset({"__init__", "__new__", "__setattr__", "__getattribute__", "__dict__", "_state", "from_db"})
 _model_guard = _core._OrmGuard(
@@ -198,15 +203,148 @@ class RowShape(Protocol):
     def build(self, queryset: QuerySet, rows: list, alias: str, *, defer_hooks: bool) -> list | None: ...
 
 
+# RelatedPopulator visits each selected model and sets both caches for a
+# one-to-one relation. Preserve those hooks if an application changes them.
+_related_guard = _core._OrmGuard(
+    (
+        *django_hooks(
+            (models.ForeignKey, models.OneToOneField, ManyToOneRel, OneToOneRel),
+            ("__getattribute__", "set_cached_value", "get_accessor_name", "cache_name", "accessor_name", "unique"),
+        ).values(),
+        constants(
+            vars(query),
+            RelatedPopulator=RelatedPopulator,
+            get_related_populators=get_related_populators
+            if stock("get_related_populators", get_related_populators)
+            else None,
+        ),
+        constants(
+            vars(RelatedPopulator),
+            __init__=original(RelatedPopulator, "__init__"),
+            populate=original(RelatedPopulator, "populate"),
+        ),
+    )
+)
+
+
+class _RelatedShape:
+    """Keep the selected columns and both ends of each relationship for one statement."""
+
+    __slots__ = ("fields", "links", "root")
+
+    def __init__(self, root, links, fields):
+        self.root = root
+        self.links = links
+        self.fields = fields
+
+    def unchanged(self):
+        if not _related_guard.unchanged() or not _plain(*self.root):
+            return False
+        for (_, model, names, _, local, remote), (field, back) in zip(self.links, self.fields, strict=True):
+            if (
+                not _plain(model, names)
+                or not _same_cache(field, local)
+                or (back is not None and not _same_cache(back, remote))
+            ):
+                return False
+        return True
+
+    def django_rows(self, rows, alias, mode):
+        """Reuse Django's population order on the fetched columns if a hook appeared during I/O."""
+        root, names = self.root
+        infos = [{}]
+        select = [(field.cached_col,) for field in root._meta.concrete_fields]
+        for (parent, model, labels, *_), (field, back) in zip(self.links, self.fields, strict=True):
+            info = {
+                "model": model,
+                "select_fields": range(len(select), len(select) + len(labels)),
+                "from_parent": False,
+                "local_setter": field.set_cached_value,
+                "remote_setter": back.set_cached_value if back is not None else lambda _obj, _parent: None,
+            }
+            infos[parent].setdefault("related_klass_infos", []).append(info)
+            infos.append(info)
+            select.extend((column.cached_col,) for column in model._meta.concrete_fields)
+        if mode is None:
+            from_db = root.from_db
+            populators = query.get_related_populators(infos[0], select, alias)
+        else:
+            from_db = query._get_from_db(root, mode)
+            populators = query.get_related_populators(infos[0], select, alias, mode)
+        fields = list(names)
+        objects = []
+        for row in rows:
+            obj = from_db(alias, fields, row[: len(names)])
+            for populator in populators:
+                populator.populate(row, obj)
+            objects.append(obj)
+        return objects
+
+
+def _same_cache(field, name):
+    return "set_cached_value" not in vars(field) and field.cache_name is name
+
+
+def related_shape(queryset, names, children):
+    """Resolve a depth-first list of (parent index, relation, child attnames)."""
+    if (
+        queryset._iterable_class is not ModelIterable
+        or not native_supported(queryset, names)
+        or not _related_guard.unchanged()
+    ):
+        return None
+    links = []
+    fields = []
+    root = queryset.model
+    for parent, relation, labels in children:
+        if not 0 <= parent <= len(links):
+            return None
+        source = root if not parent else links[parent - 1][1]
+        if type(relation) is models.ForeignKey or type(relation) is models.OneToOneField:
+            reverse = relation.remote_field
+            if type(reverse) is not ManyToOneRel and type(reverse) is not OneToOneRel:
+                return None
+            target = reverse.model
+            back = reverse if relation.unique else None
+        elif type(relation) is ManyToOneRel or type(relation) is OneToOneRel:
+            back = relation.field
+            if (type(back) is not models.ForeignKey and type(back) is not models.OneToOneField) or not back.unique:
+                return None
+            target = back.model
+        else:
+            return None
+        if relation.model is not source or not _plain(target, labels):
+            return None
+        if "set_cached_value" in vars(relation) or (back is not None and "set_cached_value" in vars(back)):
+            return None
+        local = relation.cache_name
+        remote = back.cache_name if back is not None else None
+        if type(local) is not str or (back is not None and type(remote) is not str):
+            return None
+        pk = target._meta.pk.attname
+        if pk not in labels:
+            return None
+        links.append((parent, target, labels, labels.index(pk), local, remote))
+        fields.append((relation, back))
+    return _RelatedShape((root, names), tuple(links), tuple(fields))
+
+
 def native_rows(
     queryset: QuerySet,
-    shape: tuple[str, ...] | type[tuple] | RowShape,
+    shape: tuple[str, ...] | type[tuple] | _RelatedShape | RowShape,
     rows: list,
     alias: str,
     *,
     defer_hooks: bool = False,
 ) -> list | None:
     """Build decoded rows. With defer_hooks, return None before running new hooks that can query on a thread."""
+    if type(shape) is _RelatedShape:
+        if not rows:
+            return []
+        mode = getattr(queryset, "_fetch_mode", None)
+        if not shape.unchanged():
+            return None if defer_hooks else shape.django_rows(rows, alias, mode)
+        return _core._orm_related_rows(shape.root, shape.links, rows, alias, ModelState, mode, DEFERRED)
     if type(shape) is type:
         new = tuple.__new__
         return [new(shape, row) for row in rows]
@@ -237,13 +375,49 @@ def _django_rows(from_db: Any, alias: str, names: tuple[str, ...] | list[str], r
     return [from_db(alias, names, row, fetch_mode=mode) for row in rows]
 
 
+def _compiled_related(queryset, compiler, rows, alias, mode):
+    """A Django compiler can supply the same contiguous columns as a native plan."""
+    if (
+        len(rows) < 4
+        or compiler.klass_info["model"] is not queryset.model
+        or compiler.query._filtered_relations
+        or compiler.query.extra_select
+        or compiler.query.deferred_loading[0]
+        or not _uses(type(compiler), "get_related_selections", _get_related_selections)
+    ):
+        return None
+    # Parent links in multi-table inheritance can reuse noncontiguous columns.
+    # Keep them with Django. Check the actual order from get_select().
+    children = []
+    start = 0
+    pending = [(0, compiler.klass_info)]
+    while pending:
+        parent, info = pending.pop()
+        positions = info["select_fields"]
+        if info.get("from_parent") or not positions or any(pos != start + n for n, pos in enumerate(positions)):
+            return None
+        labels = tuple(compiler.select[pos][0].target.attname for pos in positions)
+        if start:
+            field = info["field"]
+            if type(field) is not models.ForeignKey and type(field) is not models.OneToOneField:
+                return None
+            children.append((parent, field.remote_field if info["reverse"] else field, labels))
+        else:
+            names = labels
+        start += len(positions)
+        pending.extend((len(children), child) for child in reversed(info.get("related_klass_infos", ())))
+    if start != compiler.col_count or (shape := related_shape(queryset, names, children)) is None:
+        return None
+    converted = compiler.results_iter((rows,), tuple_expected=True)
+    return _core._orm_related_rows(shape.root, shape.links, converted, alias, ModelState, mode, DEFERRED)
+
+
 def model_rows(queryset: QuerySet, compiler: Any, rows: list, alias: str) -> list | None:
     """Return None when ModelIterable must populate relationships, peers, or custom hooks."""
     info = compiler.klass_info
     if (
         not info
         or compiler.annotation_col_map
-        or info.get("related_klass_infos")
         or queryset._known_related_objects
         or not standard_iterator(ModelIterable)
         or not _uses(type(queryset), "db", _db_property)
@@ -251,6 +425,8 @@ def model_rows(queryset: QuerySet, compiler: Any, rows: list, alias: str) -> lis
         return None
     model = info["model"]
     mode = getattr(queryset, "_fetch_mode", None)
+    if info.get("related_klass_infos"):
+        return _compiled_related(queryset, compiler, rows, alias, mode)
     positions = info["select_fields"]
     if (
         not _uses(model, "from_db", _from_db)
