@@ -16,6 +16,7 @@ Use --trace-builder for a separate pass that counts Django query construction,
 compiler calls, successful native SELECTs and batches of native rows.
 Add --no-native to keep loop execution and disable the native builder.
 Use --writes to compare single-statement updates and bulk inserts.
+Use --trace-writes to count native insert, update, bulk update and delete statements.
 Use --mutations to compare asave(), acreate() and eight-row abulk_update().
 Use --lifecycle to measure get-or-create, updates, deletes, split batches
 and transactional row locking with the same committed state checks.
@@ -54,7 +55,7 @@ from django.db import connection, connections
 from django.db.backends.signals import connection_created
 from django.db.backends.utils import CursorWrapper
 from django.db.models import Avg, Count, F, Q, Sum
-from django.db.models.sql.compiler import SQLCompiler, SQLUpdateCompiler
+from django.db.models.sql.compiler import SQLCompiler, SQLDeleteCompiler, SQLInsertCompiler, SQLUpdateCompiler
 from django.db.models.sql.query import Query
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
@@ -196,6 +197,7 @@ def interception_checks(qs):
 
 def builder_checks(Group, collect, construction):
     """Start each query at the manager. Use the same builders for timed reads."""
+    from django.contrib.auth.models import Permission  # noqa: PLC0415
 
     def filtered(i):
         return Group.objects.filter(pk__gte=i + 1)
@@ -224,6 +226,20 @@ def builder_checks(Group, collect, construction):
     def joined(i):
         return Group.objects.filter(pk=i % 4 + 1, permissions__codename=f"view_{i % 3}")
 
+    def related(i):
+        return Permission.objects.select_related("content_type").filter(
+            content_type__model=f"model_{i % 4}", codename=f"view_{i % 3}"
+        )
+
+    def grouped(i):
+        return (
+            Group.objects.filter(pk__gte=i % 4 + 1)
+            .values("id")
+            .annotate(size=Count("permissions"))
+            .filter(size__gt=1)
+            .order_by("id")
+        )
+
     if construction:
         return {
             "filter": filtered,
@@ -233,6 +249,8 @@ def builder_checks(Group, collect, construction):
             "flat_32": flat,
             "annotation": annotation,
             "joined": joined,
+            "select_related": related,
+            "group_by": grouped,
         }
 
     names = [f"group {i}" for i in range(ROWS)]
@@ -245,6 +263,10 @@ def builder_checks(Group, collect, construction):
 
     async def page(i):
         return [(row.pk, row.name) async for row in models(i)]
+
+    async def permission(i):
+        row = await related(i).aget()
+        return row.content_type.model, row.codename
 
     def checked(run, expected):
         async def check(i):
@@ -275,6 +297,10 @@ def builder_checks(Group, collect, construction):
         "flat_32": checked(lambda i: collect(flat(i)), lambda i: names[i : i + 32]),
         "annotation": checked(lambda i: collect(annotation(i)), lambda i: list(range(i + 2, i + 10))),
         "joined": checked(lambda i: one(joined(i).aget()), lambda i: pairs[i % 4]),
+        "select_related": checked(permission, lambda i: (f"model_{i % 4}", f"view_{i % 3}")),
+        "group_by": checked(
+            lambda i: collect(grouped(i)), lambda i: [{"id": j, "size": 3} for j in range(i % 4 + 1, 5)]
+        ),
     }
 
     async def mixed(i):
@@ -285,7 +311,48 @@ def builder_checks(Group, collect, construction):
     return checks
 
 
-async def trace_dispatch(checks, *, builder=False):
+def traced_writes():
+    """Use a table without incoming relations to exercise fast deletes."""
+    from django.db import models  # noqa: PLC0415
+
+    class Counter(models.Model):
+        value = models.IntegerField()
+
+        class Meta:
+            app_label = "benchmark"
+
+    with connection.schema_editor() as editor:
+        editor.create_model(Counter)
+    rows = Counter.objects.bulk_create([Counter(value=i) for i in range(12)])
+
+    async def create(i):
+        if not (await Counter.objects.acreate(value=i)).pk:
+            raise RuntimeError("Missing primary key")
+
+    async def update(i):
+        if await Counter.objects.filter(pk=rows[i].pk).aupdate(value=F("value") + 1) != 1:
+            raise RuntimeError("Wrong update count")
+
+    async def bulk_update(i):
+        batch = rows[2:10]
+        for row in batch:
+            row.value += i + 1
+        if await Counter.objects.abulk_update(batch, ["value"]) != 8:
+            raise RuntimeError("Wrong bulk update count")
+
+    async def bulk_create(i):
+        result = await Counter.objects.abulk_create([Counter(value=n + i) for n in range(8)])
+        if len(result) != 8 or any(row.pk is None for row in result):
+            raise RuntimeError("Wrong bulk insert result")
+
+    async def delete(i):
+        if (await Counter.objects.filter(pk=rows[10 + i].pk).adelete())[0] != 1:
+            raise RuntimeError("Wrong delete count")
+
+    return {"create": create, "insert_8": bulk_create, "update": update, "update_8": bulk_update, "delete": delete}
+
+
+async def trace_dispatch(checks, *, builder=False, writes=False):
     """Count asgiref dispatches, SQL generation, expression nodes and cursor calls.
 
     Template hits can skip as_sql(). The compile() count includes each
@@ -297,6 +364,8 @@ async def trace_dispatch(checks, *, builder=False):
     locations = {
         SQLCompiler.as_sql.__code__: "as_sql",
         SQLUpdateCompiler.as_sql.__code__: "as_sql",
+        SQLInsertCompiler.as_sql.__code__: "as_sql",
+        SQLDeleteCompiler.as_sql.__code__: "as_sql",
         SQLCompiler.compile.__code__: "nodes",
         CursorWrapper.execute.__code__: "execute",
     }
@@ -310,8 +379,8 @@ async def trace_dispatch(checks, *, builder=False):
 
     for run in checks.values():
         await run(0)
-    native = None
-    if builder:
+    native = {}
+    if builder or writes:
         dispatch.update(
             {
                 Query.__init__.__code__: "query",
@@ -322,14 +391,21 @@ async def trace_dispatch(checks, *, builder=False):
             }
         )
         # Inspect loaded modules after warmup to support wheels without the native builder.
-        native = getattr(sys.modules.get("django_bolt._orm_native"), "compile_select", None)
+        select = getattr(sys.modules.get("django_bolt._orm_native"), "compile_select", None)
+        if select is not None:
+            native[select.__code__] = "native_sql"
+        if writes:
+            module = sys.modules.get("django_bolt._orm_native_writes")
+            for name in ("insert", "update", "bulk_update", "delete"):
+                if (compile_write := getattr(module, f"compile_{name}", None)) is not None:
+                    native[compile_write.__code__] = f"native_{name}"
         rows = getattr(sys.modules.get("django_bolt._orm_rows"), "native_rows", None)
         if rows is not None:
             dispatch[rows.__code__] = "native_rows"
 
-    def compiled(_code, _offset, result):
-        if isinstance(result, tuple):
-            counts["native_sql"] += 1
+    def compiled(code, _offset, result):
+        if isinstance(result, tuple) and result[0]:
+            counts[native[code]] += 1
 
     results = {}
     monitoring = sys.monitoring
@@ -340,21 +416,25 @@ async def trace_dispatch(checks, *, builder=False):
         monitoring.register_callback(tool, event, record)
         for code in (*dispatch, *locations):
             monitoring.set_local_events(tool, code, event)
-        if native is not None:
+        if native:
             monitoring.register_callback(tool, monitoring.events.PY_RETURN, compiled)
-            monitoring.set_local_events(tool, native.__code__, monitoring.events.PY_RETURN)
+            for code in native:
+                monitoring.set_local_events(tool, code, monitoring.events.PY_RETURN)
         for name, run in checks.items():
             counts = dict.fromkeys(dispatch.values(), 0)
-            if builder:
+            if builder or writes:
                 counts.update(native_sql=0, native_rows=0)
+            if writes:
+                counts.update(native_insert=0, native_update=0, native_bulk_update=0, native_delete=0)
             counts.update({f"{kind}_{where}": 0 for kind in locations.values() for where in ("loop", "thread")})
             await run(1)
             results[name] = counts
     finally:
         for code in (*dispatch, *locations):
             monitoring.set_local_events(tool, code, 0)
-        if native is not None:
-            monitoring.set_local_events(tool, native.__code__, 0)
+        if native:
+            for code in native:
+                monitoring.set_local_events(tool, code, 0)
             monitoring.register_callback(tool, monitoring.events.PY_RETURN, None)
         monitoring.register_callback(tool, event, None)
         monitoring.free_tool_id(tool)
@@ -695,6 +775,8 @@ def measure(args):
         Group.objects.bulk_create([Group(name=f"group {n}") for n in range(seed_count)])
     if args.prefetch or args.scalars or args.combined or args.builder or args.trace_builder:
         seed_relations()
+    if args.trace_writes:
+        write_trace = traced_writes()
     if args.lifecycle:
         lifecycle = lifecycle_checks(iterations, concurrency, not args.django)
     if args.extended:
@@ -707,6 +789,8 @@ def measure(args):
         async def collect(queryset):
             return [row async for row in queryset]
 
+        if args.trace_writes:
+            return await sample(write_trace)
         if args.construction or args.builder or args.trace_builder:
             return await sample(builder_checks(Group, collect, args.construction))
 
@@ -771,8 +855,8 @@ def measure(args):
 
         samples = {name: [] for name in checks}
         try:
-            if args.trace_dispatch or args.trace_builder:
-                return await trace_dispatch(checks, builder=args.trace_builder)
+            if args.trace_dispatch or args.trace_builder or args.trace_writes:
+                return await trace_dispatch(checks, builder=args.trace_builder, writes=args.trace_writes)
             for batch in range(6):
                 inputs = range(iterations)
                 if args.construction or args.builder:
@@ -818,7 +902,7 @@ def measure(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--django", action="store_true", help="Disable Bolt's on-loop ORM for comparison")
-    parser.add_argument("--no-native", action="store_true", help="Disable the native SELECT builder")
+    parser.add_argument("--no-native", action="store_true", help="Disable native query construction")
     parser.add_argument("--standalone", action="store_true", help="Use django_bolt.orm on a standard asyncio loop")
     workloads = parser.add_mutually_exclusive_group()
     workloads.add_argument("--prefetch", action="store_true", help="Measure relation prefetches")
@@ -827,6 +911,7 @@ def main():
     workloads.add_argument("--construction", action="store_true", help="Build fresh QuerySets without database access")
     workloads.add_argument("--builder", action="store_true", help="Build and execute fresh SELECTs with changing binds")
     workloads.add_argument("--trace-builder", action="store_true", help="Trace one warm call per builder workload")
+    workloads.add_argument("--trace-writes", action="store_true", help="Trace the compiler and dispatch for writes")
     workloads.add_argument("--writes", action="store_true", help="Measure updates and eight-row inserts")
     workloads.add_argument("--mutations", action="store_true", help="Measure model saves, creates and bulk updates")
     workloads.add_argument(
@@ -891,7 +976,13 @@ def run(args, params):
         BOLT_ASYNC_ORM_ON_LOOP=not args.django,
         BOLT_ASYNC_ORM_NATIVE=not (args.no_native or args.django or args.full_compiler),
         BOLT_ASYNC_ORM_WRITES_ON_LOOP=(
-            args.writes or args.mutations or args.lifecycle or args.extended or args.interception or args.trace_dispatch
+            args.writes
+            or args.trace_writes
+            or args.mutations
+            or args.lifecycle
+            or args.extended
+            or args.interception
+            or args.trace_dispatch
         )
         and not args.django,
         DATABASES={
