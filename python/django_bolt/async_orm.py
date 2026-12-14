@@ -108,6 +108,12 @@ _FASTEST_DRIFT = 1.05
 # statements, plus this margin in seconds.
 _SLOW_FACTOR = 2.0
 _SLOW_MARGIN = 0.001
+# Keep a bounded history of short, unqueued SELECTs. The hints affect
+# scheduling only. No SQL text, bound values or results stay in the history.
+_READ_HINTS = 128
+_SHORT_SAMPLES = 2
+# A long pause disqualifies the query for a full pair of ordinary pipelines.
+_SHORT_COOLDOWN = 2 * DEFAULT_PIPELINE_DEPTH
 # A cancel request that does not end in this time closes its connection: see
 # ``_Connection.abandon``. ``cancel_safe`` of psycopg waits for the same time.
 _CANCEL_SECONDS = 30.0
@@ -283,6 +289,11 @@ def _libpq_addresses(database: Any) -> dict[str, int] | None:
     addresses = {}
     for name in _Libpq.FUNCTIONS:
         function = getattr(library, name, None)
+        if name == "PQpipelineSync":
+            # libpq 17 added the same C signature without the implicit
+            # flush. Rust still sends a Sync per statement. It flushes
+            # once after all statements ready for this socket.
+            function = getattr(library, "PQsendPipelineSync", function)
         if function is None:
             return None
         addresses[name] = ctypes.cast(function, ctypes.c_void_p).value
@@ -313,6 +324,12 @@ def _deliver(statement: _Statement, result: tuple[int, Any, Any], service: float
         # Update even if the waiter was cancelled. The server can have
         # prepared the statement before the cancellation reached it.
         link.binding.completed(statement, kind)
+    if statement.fingerprint is not None and not statement.abandoned:
+        if kind == _Libpq.ROWS:
+            link.pool.record_read(link, statement.fingerprint, service)
+        else:
+            link.pool.read_samples.pop(statement.fingerprint, None)
+            link.pool.short_links.pop(link, None)
     if statement.abandoned:
         # The read stopped, and does not wait for the result.
         link.abandoned -= 1
@@ -576,6 +593,9 @@ class _Connection:
         """
         statement.abandoned = True
         self.abandoned += 1
+        if statement.fingerprint is not None:
+            self.pool.read_samples.pop(statement.fingerprint, None)
+            self.pool.short_links.pop(self, None)
         if self.in_flight == 1 and not self.cancelling and self.native.cancel(statement):
             self.cancelling = True
             self.cancel_timer = self.call_later(_CANCEL_SECONDS, self.pool.cancel_expired, self)
@@ -600,10 +620,11 @@ class _Statement:
     ``CursorWrapper`` of Django uses this object as a cursor: ``execute``.
     """
 
-    __slots__ = ("abandoned", "link", "pending", "plan", "query", "result", "rowcount", "waiter")
+    __slots__ = ("abandoned", "fingerprint", "link", "pending", "plan", "query", "result", "rowcount", "waiter")
 
-    def __init__(self, link: _Connection) -> None:
+    def __init__(self, link: _Connection, fingerprint: int | None = None) -> None:
         self.link = link
+        self.fingerprint = fingerprint
         # The future of the result, or None until the statement went out.
         self.waiter: Any = None
         # True from the send until Rust gives the result.
@@ -753,18 +774,14 @@ class _Pool:
     Only the thread of the loop uses a pool, with one exception:
     ``close_connections`` runs on another thread when no request runs.
 
-    The pool follows the pool of sqlx. A read takes an idle connection. With
-    no idle connection, the pool opens one, up to the limit. A connection
-    closes after the idle time, or when it is older than the lifetime.
+    Short reads can share a pipeline. Other reads take the connection
+    that became idle last. With no idle connection, the pool opens one,
+    up to the limit. At the limit, a read can still take a place in
+    a pipeline. See ``acquire`` for the order of these choices.
 
-    Three things differ from sqlx. At the limit, a read of sqlx waits for an
-    idle connection. A read of this pool goes out on a connection that is in
-    use, behind the statements in flight there: see ``acquire``. sqlx tests a
-    connection with a ping before each use, which adds a round trip to each
-    query. Rust looks at the socket of an idle connection before it sends
-    (see ``fetch``). sqlx takes the connection that was idle for the longest
-    time. This pool takes the one that became idle last, so the connections
-    that the load does not need stay idle and close.
+    Rust checks an idle socket before it sends a query. This check
+    saves the round trip of a ping. Unused connections stay idle and
+    close after the idle time. The lifetime also limits their age.
     """
 
     __slots__ = (
@@ -777,10 +794,13 @@ class _Pool:
         "idle",
         "links",
         "opened",
+        "opening_slots",
         "pg_version",
         "pipeline_depth",
         "preparing",
         "reaper",
+        "read_samples",
+        "short_links",
         "select_cache",
         "templates",
         "sentry_db_attrs",
@@ -812,7 +832,8 @@ class _Pool:
         # The timer that closes idle connections, or None when no connection is idle.
         self.reaper: asyncio.TimerHandle | None = None
         # A waiter gets a connection with a place for its statement, or None when it must open a connection.
-        # While a read waits, ``idle`` is empty and ``opened`` is the limit.
+        # While a read waits, ``idle`` is empty. A short read can also
+        # wait for a slot on a connection that is already opening.
         self.waiters: collections.deque[asyncio.Future[_Connection | None]] = collections.deque()
         # The loop time at which each waiter started to wait, in the order of ``waiters``.
         self.waiting_since: collections.deque[float] = collections.deque()
@@ -820,11 +841,19 @@ class _Pool:
         self.expirer: asyncio.TimerHandle | None = None
         # The connections that are open, plus those that a read opens now.
         self.opened = 0
+        # Spare slots on connections that short reads are opening.
+        self.opening_slots = 0
         self.closed = False
         # The service time of the fastest statements, in seconds: see ``finished``.
         self.fastest = math.inf
         # A statement that is first on its connection for longer than this time is slow.
         self.slow_after = math.inf
+        # Count short samples for each SQL fingerprint. A negative
+        # count keeps a slow query on separate connections for longer.
+        self.read_samples: collections.OrderedDict[int, int] = collections.OrderedDict()
+        # Pipelines with only known short reads, and the time of their
+        # last reply. Zero means that no reply has arrived yet.
+        self.short_links: dict[_Connection, float] = {}
         # The server version, or None until the first connection opens.
         self.pg_version: int | None = None
         # True when a ``connection_created`` receiver installs an execute wrapper: see ``_pool_of``.
@@ -846,23 +875,64 @@ class _Pool:
                 with contextlib.suppress(_OnThread):
                     self.finished(await self.acquire())
 
-    async def acquire(self) -> _Connection:
+    def record_read(self, link: _Connection, fingerprint: int, service: float | None) -> None:
+        """Learn from unqueued statements. A long gap between replies can also identify a slow query."""
+        if service is None or link.in_flight > 1:
+            previous = self.short_links.get(link)
+            if previous is not None:
+                self.short_links[link] = now = time.monotonic()
+                if service is None and previous and now - previous > 4 * _SLOW_MARGIN:
+                    # A follower waits for other statements. Its time
+                    # can disqualify it but cannot show that it is fast.
+                    service = now - previous
+        if service is None:
+            return
+        samples = self.read_samples
+        count = samples.get(fingerprint, 0)
+        if service > _SLOW_MARGIN:
+            self.short_links.pop(link, None)
+            if service > 4 * _SLOW_MARGIN:
+                samples[fingerprint] = -_SHORT_COOLDOWN
+            elif count > 0:
+                del samples[fingerprint]
+        elif count == _SHORT_SAMPLES:
+            samples.move_to_end(fingerprint)
+            return
+        else:
+            samples[fingerprint] = count + 1
+        if len(samples) > _READ_HINTS:
+            samples.popitem(last=False)
+
+    async def acquire(self, short: bool = False) -> _Connection:
         """Return a connection with a place for one statement. ``finished`` gives the place back.
 
         The order of the choices:
 
-        1. An idle connection.
-        2. A new connection, below the limit of ``DJANGO_BOLT_LOOP_CONNECTIONS``.
-        3. The connection with the fewest statements in flight, below the
+        1. For measured short reads, a pipeline of other short reads.
+        2. An idle connection.
+        3. A new connection, below the limit of ``DJANGO_BOLT_LOOP_CONNECTIONS``.
+        4. The connection with the fewest statements in flight, below the
            limit of ``DJANGO_BOLT_LOOP_PIPELINE_DEPTH``. The statement goes
            out behind those statements, and the server runs it after them.
            The read does not wait for a round trip of another read.
-        4. The read waits in a queue, and fails after the acquire time.
+        5. The read waits in a queue, and fails after the acquire time.
 
-        A statement behind a slow statement waits for it. Choice 3 thus
-        skips a connection whose first statement is slow: see ``finished``.
+        Choices 1 and 4 skip slow connections. Older waiters have
+        first claim on any place that becomes available.
         """
         loop = asyncio.get_running_loop()
+        if short and self.short_links and not self.waiters:
+            now = loop.time()
+            for link in self.short_links:
+                if (
+                    link.in_flight < self.pipeline_depth
+                    and not link.abandoned
+                    and not link.cancelling
+                    and now - link.born <= _lifetime_seconds
+                    and not link.native.stalled(self.slow_after)
+                ):
+                    link.in_flight += 1
+                    return link
         idle = self.idle
         if idle:
             now = loop.time()
@@ -872,14 +942,28 @@ class _Pool:
                     link.in_flight = 1
                     return link
                 self.discard(link)
-        if self.opened < _connection_limit:
+        # Let a short burst share the next connection. Earlier waiters
+        # have first claim on its spare slots. Open another connection
+        # when demand exceeds those slots or the caller cannot queue.
+        if self.opened < _connection_limit and (
+            not short or self.opening_slots <= len(self.waiters) or _no_slot_wait.get()
+        ):
             self.opened += 1
-            return await self._open(loop)
+            if not short:
+                return await self._open(loop)
+            spare = self.pipeline_depth - 1
+            self.opening_slots += spare
+            try:
+                return await self._open(loop)
+            finally:
+                self.opening_slots -= spare
         fewest = self.pipeline_depth
         # Older waiters have first claim on newly available slots. The
         # opening/completion callbacks will hand them out in FIFO order.
         # Avoid probing every busy socket again for each queued arrival.
-        if fewest > 1 and not self.waiters:
+        # An opening socket can take the next short burst. Avoid sending
+        # that burst behind unknown work while the new socket opens.
+        if fewest > 1 and not self.waiters and not (short and self.opened > len(self.links)):
             # Each connection has a statement in flight here.
             chosen = None
             slow_after = self.slow_after
@@ -896,6 +980,8 @@ class _Pool:
                     if fewest == 1:  # No idle connection was available.
                         break
             if chosen is not None:
+                if not short:
+                    self.short_links.pop(chosen, None)
                 chosen.in_flight += 1
                 return chosen
         # Fall back before sending when the caller could be holding a resource
@@ -1043,6 +1129,8 @@ class _Pool:
             if self.waiters and not retired:
                 self._serve_waiters(link)
             return
+        if self.short_links:
+            self.short_links.pop(link, None)
         if link.suspect:
             # A result with no rows, or an error. A statement such as BEGIN leaves a
             # transaction open, and the next statement would run in it.
@@ -1062,6 +1150,7 @@ class _Pool:
 
     def _serve_waiters(self, link: _Connection) -> None:
         """Give the free places of ``link`` to the reads that waited longest."""
+        self.short_links.pop(link, None)
         places = self.pipeline_depth - link.in_flight
         # Giving back an unsent or cancelled reservation doesn't mean the
         # head of this pipeline made progress. Wait for it if still stalled.
@@ -1109,6 +1198,7 @@ class _Pool:
             if not self.closed or link.pool is not self:
                 raise
             return
+        self.short_links.pop(link, None)
         link.close()
         self._closed_one()
 
@@ -1162,9 +1252,16 @@ class _Pool:
         if params and not can_bind(params, self.database):
             raise _OnThread
         database_error = self.database.Error
+        fingerprint = None
+        short = False
+        if self.pipeline_depth > 1 and _connection_limit > 1 and type(sql) is str and sql.startswith("SELECT "):
+            fingerprint = hash(sql)
+            short = self.read_samples.get(fingerprint) == _SHORT_SAMPLES
         while True:
-            link = await self.acquire()
-            statement = _Statement(link)
+            link = await self.acquire(short)
+            if short and link.in_flight == 1:
+                self.short_links[link] = 0.0
+            statement = _Statement(link, fingerprint)
             try:
                 if _query_span is None and not _djdt_enabled and not wrapper.queries_logged:
                     CursorWrapper(statement, wrapper).execute(sql, params)

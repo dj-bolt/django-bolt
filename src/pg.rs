@@ -127,7 +127,8 @@ macro_rules! libpq {
                     $($field: {
                         let address = address(addresses, $name)?;
                         // SAFETY: the caller gives the address of the libpq
-                        // function with this name, which has this C signature.
+                        // function with this C signature. PQsendPipelineSync
+                        // replaces PQpipelineSync on libpq 17 and later.
                         unsafe {
                             std::mem::transmute::<
                                 usize,

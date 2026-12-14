@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import os
+import threading
+import weakref
+from collections import deque
 from typing import Any
 
 from asgiref.sync import SyncToAsync
@@ -131,12 +134,37 @@ def install() -> None:
     connection_created.connect(_guard_connection, dispatch_uid="django_bolt.orm.guard")
 
 
-def scheduler(loop: asyncio.AbstractEventLoop):
+def _make_scheduler(loop: asyncio.AbstractEventLoop):
     """Deliver replies from the shared reactor, including cancellation races."""
 
-    def schedule(*args):
+    # The reactor and the cancel thread can both post replies. Detach
+    # the batch before processing it so new replies get the next turn.
+    lock = threading.Lock()
+    pending = None
+
+    def deliver(batch):
+        nonlocal pending
+        with lock:
+            pending = None
+        for callback, token, result, service in batch:
+            try:
+                callback(token, result, service)
+            except Exception as exc:
+                # A callback failure must not strand the following replies.
+                loop.call_exception_handler({"message": "Error delivering a PostgreSQL reply", "exception": exc})
+
+    def schedule(*reply):
+        nonlocal pending
+        with lock:
+            if pending is not None and (batch := pending()) is not None:
+                batch.append(reply)
+                return
+            batch = deque((reply,))
+            # Only the loop handle owns the replies. A closed loop can
+            # drop the handle without a cycle through the native connection.
+            pending = weakref.ref(batch)
         try:
-            loop.call_soon_threadsafe(*args)
+            loop.call_soon_threadsafe(deliver, batch)
         except RuntimeError:
             # Closing a link stops libpq, but an already decoded result
             # or a completed cancellation may still be en route to Python.
@@ -152,6 +180,7 @@ class LoopPools:
     def __init__(self, loop: asyncio.AbstractEventLoop):
         self.pid = os.getpid()
         self.pools: dict[Any, Any] = {}
+        self.schedule = _make_scheduler(loop)
         # asyncio.run() cancels pending tasks before shutting down the loop.
         # Don't retain the first request's context for the life of the server.
         self.task = loop.create_task(self._shutdown(), context=contextvars.Context(), name="django-bolt-orm")
@@ -175,11 +204,19 @@ class LoopPools:
         self.pools.clear()
 
 
-def pools_for(loop: Any) -> dict:
+def _state_for(loop: Any) -> LoopPools:
     state = getattr(loop, "_django_bolt_orm", None)
     if state is None or state.pid != os.getpid() or state.task.done():
         loop._django_bolt_orm = state = LoopPools(loop)
-    return state.pools
+    return state
+
+
+def pools_for(loop: Any) -> dict:
+    return _state_for(loop).pools
+
+
+def scheduler(loop: asyncio.AbstractEventLoop):
+    return _state_for(loop).schedule
 
 
 def close_loop_connections() -> None:

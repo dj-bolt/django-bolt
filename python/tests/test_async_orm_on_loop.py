@@ -8,10 +8,13 @@ must use the ORM thread pool, as with the setting off.
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
 
+import psycopg
 import pytest
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, models
@@ -222,3 +225,13 @@ def test_native_setting_requires_a_bool(value):
     ):
         TestClient(_api())
     concurrency.check_pool_environment()
+
+
+def test_batch_flush_uses_the_deferred_sync_function_when_available():
+    """The libpq entry point can add Sync without an implicit socket write on 17+."""
+    pq = psycopg.pq
+    implementation = sys.modules[pq.PGconn.__module__]
+    library = implementation.impl.pq if pq.__impl__ == "python" else ctypes.CDLL(implementation.__file__)
+    sync = getattr(library, "PQsendPipelineSync", library.PQpipelineSync)
+    addresses = async_orm._libpq_addresses(psycopg)
+    assert addresses["PQpipelineSync"] == ctypes.cast(sync, ctypes.c_void_p).value
