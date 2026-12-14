@@ -68,13 +68,13 @@ def _unpickle(query):
     return query
 
 
-def _restore_lookups(query, condition, changed, negated=False):
+def _restore_lookups(query, condition, changed, reuse, negated=False):
     """Django binds lookup classes when filter() runs. Keep that choice on replay."""
     opts = query.get_meta()
     negated ^= condition.negated
     for i, child in enumerate(condition.children):
         if type(child) is Q:
-            _restore_lookups(query, child, changed, negated)
+            _restore_lookups(query, child, changed, reuse, negated)
             continue
         key, value = child
         suffix, parts, _ = query.solve_lookup_type(key)
@@ -85,7 +85,8 @@ def _restore_lookups(query, condition, changed, negated=False):
         # An explicit Lookup in a Q bypasses the current registry. Include
         # Django's extra null test when negating a nullable column.
         classes = changed[field]
-        column = query.resolve_ref("__".join(parts), reuse=query.used_aliases)
+        # Annotations can reuse any existing join. A filter can only reuse multivalued joins in its own scope.
+        column = query.resolve_ref("__".join(parts), reuse=reuse)
         if field.is_relation:
             column = column.target.get_col(column.alias, field)
         if value is None:
@@ -142,7 +143,7 @@ class _Pending:
                     args,
                     operation == "annotate",
                     projected,
-                    lambda condition: _restore_lookups(query, condition, changed) if changed else None,
+                    lambda condition: _restore_lookups(query, condition, changed, None) if changed else None,
                 )
             elif operation == "compare":
                 _orm_expressions.replay_comparison(query, kwargs)
@@ -170,7 +171,7 @@ class _Pending:
                 # its children directly if an application replaced the constructor.
                 condition = Q.create(children=[*args, *sorted(kwargs.items())], negated=operation == "exclude")
                 if changed:
-                    _restore_lookups(query, condition, changed)
+                    _restore_lookups(query, condition, changed, query.used_aliases)
                 query.add_q(condition)
         if self.chained or query_class is not Query:
             query.used_aliases.clear()

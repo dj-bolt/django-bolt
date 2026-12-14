@@ -607,3 +607,34 @@ def test_explicit_and_implicit_paths_share_the_through_alias(on_loop):
         return {"ok": True}
 
     check(api)
+
+
+def test_filtered_aggregate_replay_reuses_prior_joins(on_loop):
+    class Rewrite(Exact):
+        def get_prep_lookup(self):
+            self.rhs = "Pools"
+            return super().get_prep_lookup()
+
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            authors = Author.objects.using(pg.ALIAS).order_by("name")
+            counts = authors.annotate(total=Count("posts")).annotate(
+                matches=Count("posts", filter=Q(posts__title="Loops"))
+            )
+            published = authors.filter(posts__published=True).annotate(
+                matches=Count("posts", filter=Q(posts__title="Lanes"))
+            )
+        assert not calls, calls
+        with register_lookup(BlogPost._meta.get_field("title"), Rewrite):
+            assert [(a.name, a.total, a.matches) async for a in counts] == [
+                ("Ada", 2, 1),
+                ("Bob", 1, 0),
+                ("Cy", 0, 0),
+            ]
+            assert [(a.name, a.matches) async for a in published] == [("Ada", 0), ("Bob", 0)]
+        return {"ok": True}
+
+    check(api)
