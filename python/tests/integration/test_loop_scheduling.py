@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 
 import pytest
-from django.db import DataError
+from django.db import DataError, OperationalError
 
 from django_bolt import BoltAPI, async_orm
 from django_bolt.testing import TestClient
@@ -14,6 +14,7 @@ from django_bolt.testing import TestClient
 from . import test_async_orm_on_loop_postgres as pg
 
 on_loop = pg.on_loop
+on_loop_through_a_slow_link = pg.on_loop_through_a_slow_link
 pytestmark = pytest.mark.postgres
 
 
@@ -232,3 +233,31 @@ def test_short_query_history_has_a_limit(on_loop, monkeypatch):
         return {"before": len(set(hot)), "after": len(set(cold))}
 
     assert _exercise(reads) == {"before": 1, "after": 4}
+
+
+@pytest.mark.parametrize("on_loop_through_a_slow_link", [0.25], indirect=True)
+def test_timeout_waiting_for_a_shared_connection_to_open(on_loop_through_a_slow_link, monkeypatch):
+    monkeypatch.setenv(async_orm.CONNECTIONS_VARIABLE, "8")
+    monkeypatch.setenv(async_orm.PIPELINE_VARIABLE, "8")
+    monkeypatch.setattr(async_orm, "_SLOW_MARGIN", 1.0)
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 0.02)
+
+    async def reads():
+        for n in range(6):
+            await _quick(n)
+        # Retire the idle socket. The next two reads share the opening
+        # socket even though the pool is below its connection limit.
+        monkeypatch.setattr(async_orm, "_lifetime_seconds", 0.0)
+        opening = asyncio.create_task(_quick(1))
+        try:
+            await asyncio.sleep(0)
+            with pytest.raises(OperationalError) as error:
+                await _quick(2)
+        finally:
+            await opening
+        return {"reason": str(error.value)}
+
+    assert _exercise(reads) == {
+        "reason": f"No loop connection to the database {pg.ALIAS!r} came free in 0.02 seconds. "
+        "A loop connection was still opening."
+    }

@@ -1028,10 +1028,14 @@ class _Pool:
             waiting_since.popleft()
             waiter = waiters.popleft()
             if not waiter.done():
+                if self.opened < _connection_limit:
+                    reason = "A loop connection was still opening."
+                else:
+                    reason = f"Each of the {_connection_limit} connections of {CONNECTIONS_VARIABLE} was in use."
                 waiter.set_exception(
                     OperationalError(
                         f"No loop connection to the database {self.alias!r} came free in {_acquire_seconds:g} "
-                        f"seconds. Each of the {_connection_limit} connections of {CONNECTIONS_VARIABLE} was in use."
+                        f"seconds. {reason}"
                     )
                 )
         self.expirer = loop.call_later(waiting_since[0] - expired, self._expire_waiters, loop) if waiters else None
