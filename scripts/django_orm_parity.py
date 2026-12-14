@@ -563,12 +563,12 @@ if NATIVE:
         },
         "custom_pk.tests.BasicCustomPKTests": {"querysets": 6, "querysets_relational": 5},
         "one_to_one.tests.OneToOneTests": {"manager_all": 2},
-        "many_to_many.tests.ManyToManyTests": {"reverse_selects": 6},
+        "many_to_many.tests.ManyToManyTests": {"reverse_selects": 7},
         "queries.tests.Queries1Tests": {
             "negate_field": 2,
             "tickets_4088_4306": 5,  # A local ForeignKey value, then four related lookups.
             "ticket6074": 0,  # Both IN conditions have no values.
-            "ticket6154": 0,  # Nested Q objects across joins.
+            "ticket6154": 2,  # Nested Q objects across joins.
             "ticket9985": 1,  # Repeated projections, then a subquery.
         },
         # Django rounds floats in IntegerField comparisons in ticket12239.
@@ -656,6 +656,23 @@ if NATIVE:
         ),
     }
     native_sync_cases = {
+        "many_to_many.tests.ManyToManyTests": {"selects": 6},
+        "many_to_one.tests.ManyToOneTests": {
+            "selects": 10 if django.VERSION >= (6, 1) else 11,
+            "reverse_selects": 10,
+        },
+        # These tests also fetch the related objects used by __str__().
+        # Django 6.1 changed how those implicit fetches are constructed.
+        "one_to_one.tests.OneToOneTests": {"manager_get": 18 if django.VERSION >= (6, 1) else 28},
+        "m2m_through.tests.M2mThroughTests": {
+            "get_on_intermediate_model": 1 if django.VERSION >= (6, 1) else 3,
+            "filter_on_intermediate_model": 1 if django.VERSION >= (6, 1) else 5,
+            "query_model_by_attribute_name_of_related_model": 1,
+            "query_first_model_by_intermediate_model_attribute": 1,
+            "query_second_model_by_intermediate_model_attribute": 1,
+            "query_model_by_related_model_name": 1,
+            "query_model_by_custom_related_name": 1,
+        },
         "select_related.tests.SelectRelatedTests": {
             "access_fks_with_select_related": 1,
             "list_with_select_related": 1,
@@ -680,6 +697,7 @@ if NATIVE:
             "filter_annotation": 1,
             "filter_annotation_with_f": 1,
             "annotation_reverse_m2m": 1,
+            "joined_annotation": 1,
             "values_with_pk_annotation": 1,
             "annotate_with_aggregation": 1,
             "combined_annotation_commutative": 4,
@@ -789,6 +807,13 @@ if NATIVE:
         }.items()
     }
     NATIVE_ROW_BATCHES.update(dict.fromkeys(NATIVE_SCALARS, 0))
+    # Each case also issues one native scalar count().
+    NATIVE_ROW_BATCHES.update(
+        {
+            "many_to_many.tests.ManyToManyTests.test_selects": 5,
+            "many_to_one.tests.ManyToOneTests.test_reverse_selects": 9,
+        }
+    )
     NATIVE_WRITE_ONLY = {
         "bulk_create.tests.BulkCreateTests.test_large_batch_mixed_efficiency",
         "delete.tests.FastDeleteTests.test_fast_delete_all",
@@ -1364,8 +1389,11 @@ def native_test(case, method, runner):
                 case.assertGreater(calls["django"], 0, calls)
         if case.id() in NATIVE_ANNOTATIONS:
             case.assertGreater(calls["annotation"], 0, calls)
-        if case.id().startswith(("select_related.", "select_related_onetoone.")) or method.__name__ in {
+        if case.id().startswith(
+            ("select_related.", "select_related_onetoone.", "m2m_through.tests.M2mThroughTests.test_query_")
+        ) or method.__name__ in {
             "test_annotation_reverse_m2m",
+            "test_joined_annotation",
             "test_values_with_pk_annotation",
             "test_alias_default_alias_expression",
             "test_annotate_m2m",
