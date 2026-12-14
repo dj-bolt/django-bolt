@@ -218,6 +218,7 @@ impl Inputs {
             field,
             op,
             values: start..self.binds.len(),
+            guard: true,
         })
     }
 
@@ -325,12 +326,16 @@ impl Filter {
             };
             children.push(child);
         }
+        let mut predicate = Predicate::Group {
+            negated: negate,
+            or: false,
+            children,
+        };
+        if let Some(joins) = &schema.joins {
+            joins.prepare_guards(&mut predicate);
+        }
         Ok(Some(Self {
-            predicate: Predicate::Group {
-                negated: negate,
-                or: false,
-                children,
-            },
+            predicate,
             positional: args.len(),
             inputs,
         }))

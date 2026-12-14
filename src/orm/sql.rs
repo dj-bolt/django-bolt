@@ -139,9 +139,12 @@ impl Conditions<'_> {
                     .push_str(if or { " OR " } else { " AND " });
             }
             let result = match child {
-                Predicate::Test { field, op, values } => {
-                    self.test(filter, *field, *op, values, or, negated)?
-                }
+                Predicate::Test {
+                    field,
+                    op,
+                    values,
+                    guard,
+                } => self.test(filter, *field, *op, values, or, negated && *guard)?,
                 Predicate::Group {
                     negated: invert,
                     or: connector,
@@ -403,7 +406,12 @@ mod tests {
     }
 
     fn test(field: usize, op: Op, values: Range<usize>) -> Predicate {
-        Predicate::Test { field, op, values }
+        Predicate::Test {
+            field,
+            op,
+            values,
+            guard: true,
+        }
     }
 
     fn group(negated: bool, or: bool, children: Vec<Predicate>) -> Predicate {

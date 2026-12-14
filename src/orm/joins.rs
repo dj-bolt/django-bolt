@@ -26,6 +26,13 @@ struct Table {
     link: Link,
     sql: String,
     nullable: bool,
+    children: u64,
+}
+
+#[derive(Default)]
+struct JoinState {
+    seen: u64,
+    outer: u64,
 }
 
 #[derive(Debug)]
@@ -35,6 +42,10 @@ pub(super) struct Joins {
     /// Bit i represents the i-th join. Each column depends on the entire
     /// path to its table except where a forward key can use its local column.
     paths: Vec<u64>,
+    /// Query.build_filter() votes before it trims forward joins.
+    votes: Vec<u64>,
+    /// Nullability of the actual column without its joins.
+    nullable: Vec<bool>,
     /// A bare reverse relation or M2M resolves to the target PK for SQL
     /// but obtains its RelatedLookup classes from the connecting FK.
     lookups: HashMap<String, usize>,
@@ -67,6 +78,8 @@ impl Schema {
             root: root.clone(),
             tables: Vec::with_capacity(links.len()),
             paths: vec![0; root.fields.len()],
+            votes: vec![0; root.fields.len()],
+            nullable: root.fields.iter().map(|field| field.nullable).collect(),
             lookups: HashMap::new(),
             orderings: HashMap::new(),
             many: 0,
@@ -100,6 +113,9 @@ impl Schema {
                 joins.many |= bit;
             }
             let path = paths[link.parent] | bit;
+            if !link.reverse {
+                joins.votes[offsets[link.parent] + link.left] = path;
+            }
             let optional = link.reverse || left.nullable;
             let path_nullable = optional || nullable[link.parent];
             let mut sql = child.table.clone();
@@ -159,13 +175,16 @@ impl Schema {
                 let mut field = field.clone();
                 field.name = format!("{}__{}", link.path, field.name);
                 field.attname = format!("{}__{}", link.path, field.attname);
+                joins.votes.push(path);
                 if !link.reverse && index == link.right {
+                    joins.nullable.push(left.nullable);
                     // Django trims the last forward join for author__pk,
                     // including when the source is a through table.
                     schema.columns.push(source.clone());
                     joins.paths.push(paths[link.parent]);
                     field.nullable = nullable[link.parent] || left.nullable;
                 } else {
+                    joins.nullable.push(field.nullable);
                     schema
                         .columns
                         .push(format!(r#"{alias}."{}""#, field.column));
@@ -177,10 +196,14 @@ impl Schema {
             paths.push(path);
             nullable.push(path_nullable);
             aliases.push(alias);
+            if link.parent != 0 {
+                joins.tables[link.parent - 1].children |= bit;
+            }
             joins.tables.push(Table {
                 link,
                 sql,
                 nullable: optional,
+                children: 0,
             });
         }
         for index in selected {
@@ -285,6 +308,74 @@ impl Joins {
             })
     }
 
+    /// Not every nullable path is still an outer join when a negated test
+    /// is built. A preceding nested Q can temporarily require the same alias.
+    pub fn prepare_guards(&self, expr: &mut Predicate) {
+        if let Predicate::Group { children, .. } = expr
+            && children
+                .iter()
+                .any(|p| matches!(p, Predicate::Group { .. }))
+        {
+            self.apply_votes(expr, false, &mut JoinState::default());
+        }
+    }
+
+    fn promote(&self, mut aliases: u64, state: &mut JoinState) {
+        while aliases != 0 {
+            let i = aliases.trailing_zeros() as usize;
+            let bit = 1u64 << i;
+            aliases &= !bit;
+            let table = &self.tables[i];
+            let parent = table.link.parent;
+            let parent_outer = parent != 0 && state.outer & (1u64 << (parent - 1)) != 0;
+            if state.outer & bit == 0 && (table.nullable || parent_outer) {
+                state.outer |= bit;
+                aliases |= table.children & state.seen;
+            }
+        }
+    }
+
+    fn apply_votes(&self, expr: &mut Predicate, negated: bool, state: &mut JoinState) -> u64 {
+        match expr {
+            Predicate::Test {
+                field, op, guard, ..
+            } => {
+                let path = self.votes[*field];
+                self.promote(path & !state.seen, state);
+                state.seen |= path;
+                if negated && !self.nullable[*field] && self.paths[*field] & state.outer == 0 {
+                    *guard = false;
+                    if *op == Op::InOrNull {
+                        *op = Op::In;
+                    }
+                }
+                if (*op == Op::IsNull) == negated {
+                    path
+                } else {
+                    0
+                }
+            }
+            Predicate::Group {
+                negated: invert,
+                or,
+                children,
+            } => {
+                let negated = negated ^ *invert;
+                let mut any = 0;
+                let mut all = u64::MAX;
+                for child in children {
+                    let vote = self.apply_votes(child, negated, state);
+                    any |= vote;
+                    all &= vote;
+                }
+                let required = if *or ^ negated { any & all } else { any };
+                self.promote(any & !required, state);
+                state.outer &= !required;
+                required
+            }
+        }
+    }
+
     /// Return joins used by this expression and joins required on every
     /// matching branch. OR intersects requirements, AND combines them.
     fn requirements(&self, expr: &Predicate, negated: bool) -> Option<(u64, u64)> {
@@ -296,7 +387,7 @@ impl Joins {
                 } else {
                     *op != Op::IsNull
                 };
-                Some((path, if required { path } else { 0 }))
+                Some((path, if required { self.votes[*field] } else { 0 }))
             }
             Predicate::Group {
                 negated: invert,
