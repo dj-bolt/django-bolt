@@ -57,6 +57,7 @@ class RelatedSchema:
     __slots__ = (
         "_checks",
         "_columns",
+        "_schemas",
         "_targets",
         "base",
         "children",
@@ -74,6 +75,8 @@ class RelatedSchema:
         self.names = graph.tables[0].names
         self.base = graph.tables[0]
         self.tables = tuple(graph.tables)
+        # Several SQL aliases may share one schema and the same live hooks.
+        self._schemas = tuple(dict.fromkeys(self.tables))
         self.children = tuple(graph.children)
         self.paths = tuple(graph.paths)
         self.selection = selection
@@ -99,34 +102,35 @@ class RelatedSchema:
             )
 
     def _lookups(self, lookups):
-        grouped = [[] for _ in self.tables]
+        grouped = {}
         for index, key in lookups:
             table, field = self._columns[index]
-            grouped[table].append((field, key))
-        return zip(self.tables, grouped, strict=True)
+            grouped.setdefault(self.tables[table], []).append((field, key))
+        return grouped
 
     def can_filter(self, lookups):
         return (
             _CHECKS.unchanged()
             and self._checks.unchanged()
-            and all(not keys or table.can_filter(keys) for table, keys in self._lookups(lookups))
+            and all(table.can_filter(keys) for table, keys in self._lookups(lookups).items())
         )
 
     def accepts(self, lookups):
-        return (
-            _CHECKS.unchanged()
-            and self._checks.unchanged()
-            and all(
-                table.accepts(keys) and all(_orm_schema._same_target(*target) for target in table._indirect)
-                for table, keys in self._lookups(lookups)
-            )
-        )
+        if not _CHECKS.unchanged() or not self._checks.unchanged():
+            return False
+        grouped = self._lookups(lookups)
+        for table in self._schemas:
+            if not table.accepts(grouped.get(table, ())):
+                return False
+            for target in table._indirect:
+                if not _orm_schema._same_target(*target):
+                    return False
+        return True
 
     def changed_lookups(self, lookups):
         changed = {}
-        for table, keys in self._lookups(lookups):
-            if keys:
-                changed.update(table.changed_lookups(keys))
+        for table, keys in self._lookups(lookups).items():
+            changed.update(table.changed_lookups(keys))
         # A reverse relation delegates lookup registration to the source FK.
         for field, classes in tuple(changed.items()):
             if type(field) in _FORWARD:
