@@ -1,7 +1,8 @@
-"""Eligibility checks for Django's standard query behavior, including public helpers."""
+"""Eligibility checks for Django's standard query behavior, including helper methods."""
 
 from __future__ import annotations
 
+from types import FunctionType
 from typing import Any
 
 from django.db.models import Field, Manager, QuerySet
@@ -27,15 +28,27 @@ def _adds_helpers_only(cls: type, parent: type, api: frozenset[str]) -> bool:
                 if type(value) is not type:
                     return False
                 continue
-            if name == "model" or name in api or (name.startswith("_") and not name.startswith("__")):
+            if name == "model" or name in api:
+                return False
+            # Managers such as Django's UserManager have private helpers.
+            # Keep private state, descriptors and Python protocol hooks out.
+            if (
+                name.startswith("_")
+                and name not in _METADATA
+                and (name.startswith("__") or type(value) is not FunctionType)
+            ):
                 return False
     return True
 
 
 def standard_queryset(qs: QuerySet) -> bool:
-    """Permit additional public helpers, never replacements for Django methods or state."""
+    """Permit helpers that leave Django methods and state unchanged."""
     cls = type(qs)
-    return (cls is QuerySet or _adds_helpers_only(cls, QuerySet, _QUERYSET_API)) and _QUERYSET_API.isdisjoint(vars(qs))
+    return (
+        (cls is QuerySet or _adds_helpers_only(cls, QuerySet, _QUERYSET_API))
+        and type(data := vars(qs)) is dict
+        and _QUERYSET_API.isdisjoint(data)
+    )
 
 
 def standard_manager(manager: Manager) -> bool:
@@ -43,7 +56,7 @@ def standard_manager(manager: Manager) -> bool:
     cls = type(manager)
     if cls is not Manager and not _adds_helpers_only(cls, Manager, _MANAGER_API):
         return False
-    if not _MANAGER_API.isdisjoint(vars(manager)):
+    if type(data := vars(manager)) is not dict or not _MANAGER_API.isdisjoint(data):
         return False
     query_cls = manager._queryset_class
     return query_cls is QuerySet or _adds_helpers_only(query_cls, QuerySet, _QUERYSET_API)

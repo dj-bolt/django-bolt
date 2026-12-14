@@ -424,18 +424,23 @@ def _project(self, *fields, **expressions):
     return _values(self, *fields, **expressions)
 
 
+def slice_plan(qs, start, stop):
+    """Clone the pending plan without resolving a Django query on a miss."""
+    if (
+        (start is None or type(start) is int and 0 <= start <= sys.maxsize)
+        and (stop is None or type(stop) is int and 0 <= stop <= sys.maxsize)
+        and qs._result_cache is None
+        and (state := pending(qs)) is not None
+        and (plan := state.plan.slice(start or 0, stop)) is not None
+    ):
+        return _copy(qs, state, plan)
+    return None
+
+
 @wraps(_getitem)
 def _slice(self, k):
-    if (
-        type(k) is slice
-        and k.step is None
-        and (k.start is None or type(k.start) is int and 0 <= k.start <= sys.maxsize)
-        and (k.stop is None or type(k.stop) is int and 0 <= k.stop <= sys.maxsize)
-        and self._result_cache is None
-        and (state := pending(self)) is not None
-        and (plan := state.plan.slice(k.start or 0, k.stop)) is not None
-    ):
-        return _copy(self, state, plan)
+    if type(k) is slice and k.step is None and (clone := slice_plan(self, k.start, k.stop)) is not None:
+        return clone
     return _getitem(self, k)
 
 

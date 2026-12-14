@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 from inspect import Signature, getattr_static, iscoroutinefunction, signature
+from operator import getitem
 from types import FunctionType, MethodType
 from typing import Any, NamedTuple
 
@@ -18,17 +19,22 @@ from django.db.models.sql import Query
 
 from . import _orm_native, async_orm
 from ._orm_eligibility import can_compile_query, safe_filters, safe_value
+from ._orm_hooks import original
 from ._orm_queryset import standard_manager, standard_queryset
+from ._orm_rows import standard_iterator
 
 MISS = object()
 _get_queryset = Manager.get_queryset
 _proxy = getattr(Manager.get, "__code__", None)
 _placeholder = getattr(functools, "Placeholder", None)
-_fetch = QuerySet._fetch_all
-_iter = QuerySet.__iter__
-_len = QuerySet.__len__
-_bool = QuerySet.__bool__
-_evaluation = {_iter: iter, _len: len, _bool: bool}
+_db = original(QuerySet, "db", property)
+_getitem = original(QuerySet, "__getitem__")
+_fetch = original(QuerySet, "_fetch_all")
+_iter = original(QuerySet, "__iter__")
+_len = original(QuerySet, "__len__")
+_bool = original(QuerySet, "__bool__")
+_evaluation = {_iter: iter, _len: len, _bool: bool, _fetch: _fetch, _getitem: getitem, _orm_native._slice: getitem}
+_reads = frozenset(original(QuerySet, name) for name in ("get", "count", "exists", "first", "last"))
 _hooks = frozenset(
     {
         "__init__",
@@ -173,15 +179,19 @@ def _can_prefetch(root: type, lookups: tuple) -> bool:
     return True
 
 
-def _eligible(qs: QuerySet, *, rows: bool = True) -> bool:
+def _source(qs: QuerySet) -> bool:
     # Inspect the stored query. Reading qs.query can run a deferred filter.
-    if (
-        not standard_queryset(qs)
-        or qs._deferred_filter is not None
-        or not _postgres(qs._db)
-        or (qs._result_cache is not None and type(qs._result_cache) is not list)
-    ):
-        return False
+    return (
+        standard_queryset(qs)
+        and qs._deferred_filter is None
+        and type(qs._prefetch_related_lookups) is tuple
+        and vars(QuerySet).get("db") is _db
+        and _postgres(qs._db)
+        and (qs._result_cache is None or type(qs._result_cache) is list)
+    )
+
+
+def _can_adapt(qs: QuerySet, *, rows: bool = True) -> bool:
     if _orm_native.is_plan(qs):
         if rows and qs._iterable_class is ModelIterable and not _can_prefetch(qs.model, qs._prefetch_related_lookups):
             return False
@@ -193,6 +203,98 @@ def _eligible(qs: QuerySet, *, rows: bool = True) -> bool:
             qs.model, qs._prefetch_related_lookups
         )
     return True
+
+
+async def _native_read(qs: QuerySet, method: str, kwargs: dict | None = None) -> Any:
+    """Let native compilation validate the complete read once, including get() filters."""
+    if (
+        not _orm_native.is_plan(qs)
+        or type(qs.model) is not ModelBase
+        or qs._result_cache is not None
+        or qs._prefetch_related_lookups
+    ):
+        return MISS
+    if method in ("count", "exists"):
+        pool = async_orm._pool_of_queryset(qs)
+    elif standard_iterator(qs._iterable_class):
+        pool = async_orm._pool_for(qs)
+    else:
+        return MISS
+    # Preparing a new connection can await user code. Use the full preflight
+    # on that first read and check the schema again after preparation.
+    if pool is None or pool.pg_version is None:
+        return MISS
+    result = await async_orm._native_select(qs, pool, method, kwargs=kwargs)
+    if result is async_orm._MISSING:
+        return MISS
+    if method == "get":
+        return async_orm._one(qs.model, result)
+    if method in ("first", "last"):
+        return result[0] if result else None
+    return result
+
+
+def _standard_evaluation() -> bool:
+    methods = vars(QuerySet)
+    return (
+        methods.get("_fetch_all") is _fetch
+        and methods.get("__iter__") is _iter
+        and methods.get("__len__") is _len
+        and methods.get("__bool__") is _bool
+    )
+
+
+async def _load(qs: QuerySet) -> bool:
+    items = await _native_read(qs, "all")
+    if items is MISS:
+        return _can_adapt(qs) and await async_orm.load(qs)
+    qs._result_cache = items
+    return True
+
+
+async def _subscript(qs: QuerySet, key: Any) -> Any:
+    """Apply Django's limits to a clone. Only stepped slices and integers evaluate it."""
+    if (
+        _orm_native._getitem is not _getitem
+        or vars(QuerySet).get("__getitem__") is not _orm_native._slice
+        or not _standard_evaluation()
+        or not _source(qs)
+    ):
+        return MISS
+    if type(key) is int:
+        start, stop, step = key, key + 1, None
+    elif type(key) is slice and (key.step is None or type(key.step) is int):
+        start, stop, step = key.start, key.stop, key.step
+    else:
+        return MISS
+    if any(value is not None and (type(value) is not int or value < 0) for value in (start, stop)):
+        return MISS
+    if (cached := qs._result_cache) is not None:
+        return cached[key]
+    if not standard_iterator(qs._iterable_class):
+        return MISS
+    if type(qs._query) is Query:
+        # A queryset created outside the loop already has a Django Query.
+        # Check the clone and limit hooks before asking Django for a lazy slice.
+        if (
+            not _orm_native._active.unchanged()
+            or getattr(qs, "_cloning_enabled", True) is not True
+            or not _can_adapt(qs)
+        ):
+            return MISS
+        clone = qs._chain()
+        clone.query.set_limits(start, stop)
+        load = async_orm.load
+    else:
+        clone = _orm_native.slice_plan(qs, start, stop)
+        if clone is None:
+            return MISS
+        load = _load
+    if type(key) is slice and not step:
+        return clone
+    if not await load(clone):
+        return MISS
+    return clone._result_cache[0] if type(key) is int else clone._result_cache[::step]
 
 
 class _LoadedRow:
@@ -233,7 +335,7 @@ async def _refresh(obj, using=None, fields=None, from_queryset=None):
         if not standard_queryset(from_queryset) or from_queryset.model is not model:
             return MISS
         qs = from_queryset if using is None else from_queryset.using(using)
-    if not _eligible(qs) or qs._iterable_class is not ModelIterable:
+    if not _source(qs) or not _can_adapt(qs) or qs._iterable_class is not ModelIterable:
         return MISS
     if fields is not None:
         if (
@@ -299,38 +401,31 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
         func = func.func
     if func is prefetch_related_objects and args and not kwargs:
         return await _prefetch(args[0], args[1:])
-    if type(func) is MethodType and not args and type(func.__func__) is FunctionType:
-        evaluate = _evaluation.get(func.__func__)
-        if evaluate is not None:
-            args, func = (func.__self__,), evaluate
+    if type(func) is MethodType and type(func.__func__) is FunctionType:
+        if (evaluate := _evaluation.get(func.__func__)) is not None:
+            args, func = (func.__self__, *args), evaluate
     elif type(func) is FunctionType:
         func = _evaluation.get(func, func)
-    if func is list or func is tuple or func is len or func is bool or func is iter:
-        if (
-            len(args) != 1
-            or kwargs
-            or QuerySet._fetch_all is not _fetch
-            or QuerySet.__iter__ is not _iter
-            or QuerySet.__len__ is not _len
-            or QuerySet.__bool__ is not _bool
-            or not standard_queryset(args[0])
-        ):
+    if func is getitem:
+        return await _subscript(*args) if len(args) == 2 and not kwargs else MISS
+    if func is list or func is tuple or func is len or func is bool or func is iter or func is _fetch:
+        if len(args) != 1 or kwargs or not _standard_evaluation() or not _source(args[0]):
             return MISS
         qs = args[0]
         cached = qs._result_cache
         if cached is not None:
             # Django uses these rows directly. A method such as get() can still clone the query.
-            if (
-                type(cached) is not list
-                or not _postgres(qs._db)
-                or type(qs._prefetch_related_lookups) is not tuple
-                or (qs._prefetch_related_lookups and qs._prefetch_done is not True)
-            ):
+            if qs._prefetch_related_lookups and qs._prefetch_done is not True:
                 return MISS
-            return func(cached)
-        if not _eligible(qs) or not await async_orm.load(qs):
-            return MISS
-        return func(qs._result_cache)
+        else:
+            # Bolt also calls _fetch_all on a thread when Django's compiler
+            # declines a query. Never intercept that fallback recursively.
+            if func is _fetch and not _orm_native.is_plan(qs):
+                return MISS
+            if not await _load(qs):
+                return MISS
+            cached = qs._result_cache
+        return None if func is _fetch else func(cached)
 
     if type(func) is MethodType and type(func.__func__) is FunctionType:
         adapter = _adapters.get(func.__func__)
@@ -343,12 +438,21 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
         return MISS
     name = adapter.sync.__name__
 
-    # Keep Django's argument errors and never consume a lazy input to test it.
-    try:
-        values = adapter.params.bind(receiver, *args, **kwargs).arguments
-    except TypeError:
-        return MISS
-    del values["self"]
+    # These stock reads take no arguments or get(**filters). Keep Django's
+    # argument errors for every other call, including a second self argument.
+    simple = (
+        adapter.sync in _reads
+        and not args
+        and (not kwargs or name == "get" and all(type(k) is str and k != "self" for k in kwargs))
+    )
+    if simple:
+        values = {"kwargs": kwargs} if kwargs else {}
+    else:
+        try:
+            values = adapter.params.bind(receiver, *args, **kwargs).arguments
+        except TypeError:
+            return MISS
+        del values["self"]
     if adapter.owner is Manager:
         if not standard_manager(receiver) or type(receiver).get_queryset is not _get_queryset:
             return MISS
@@ -367,10 +471,19 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
             return await _refresh(receiver, **values)
         if not _plain_row(receiver, model):
             return MISS
-    elif vars(QuerySet).get(name) is not adapter.sync or not _eligible(
-        receiver, rows=name not in ("aggregate", "count", "exists", "explain")
-    ):
-        return MISS
+    else:
+        if vars(QuerySet).get(name) is not adapter.sync or not _source(receiver):
+            return MISS
+        if name in ("get", "first", "last", "earliest", "latest") and not _standard_evaluation():
+            return MISS
+        # Native lookups accept only exact, supported inputs. On a miss
+        # inspect the full call before running any of Django's builders.
+        if simple:
+            result = await _native_read(receiver, name, kwargs)
+            if result is not MISS:
+                return result
+        if not _can_adapt(receiver, rows=name not in ("aggregate", "count", "exists", "explain")):
+            return MISS
 
     if name in ("get", "get_or_create", "update_or_create"):
         if not safe_filters(receiver.model, values.pop("args", ()), values.pop("kwargs", {})):
