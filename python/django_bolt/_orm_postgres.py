@@ -29,6 +29,7 @@ _OPERATORS = {
 _OPERATIONS = frozenset(
     {
         "compiler",
+        "check_expression_support",
         "quote_name",
         "lookup_cast",
         "field_cast_sql",

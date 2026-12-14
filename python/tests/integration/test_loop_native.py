@@ -12,7 +12,8 @@ import django
 import pytest
 from asgiref.sync import sync_to_async
 from django.core.exceptions import FieldError
-from django.db.models import F, Q, QuerySet, Subquery
+from django.db import NotSupportedError, connections
+from django.db.models import F, Q, QuerySet, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.db.models.lookups import Exact
 from django.db.models.signals import post_init
@@ -384,6 +385,74 @@ def test_replaced_queryset_methods_still_apply_to_get(on_loop, monkeypatch, meth
         return {"ok": True}
 
     check(api)
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_custom_q_constructor_changes_only_new_filters(on_loop, monkeypatch, native):
+    api = BoltAPI()
+    init = Q.__init__
+
+    def rewrite(self, *args, **kwargs):
+        if kwargs.get("name") == "Ada":
+            kwargs["name"] = "Cy"
+        init(self, *args, **kwargs)
+
+    @api.get("/read")
+    async def read():
+        authors = Author.objects.using(pg.ALIAS)
+        earlier = authors.filter(name="Ada", pk__gte=1)
+        excluded = authors.exclude(name="Ada")
+        with monkeypatch.context() as patch:
+            patch.setattr(Q, "__init__", rewrite)
+            assert (await authors.aget(name="Ada")).name == "Cy"
+            assert (await sync_to_async(authors.get)(name="Ada")).name == "Cy"
+            assert (await authors.filter(name="Ada").aget()).name == "Cy"
+            assert (await earlier.aget()).name == "Ada"
+            assert [a.name async for a in excluded.order_by("name")] == ["Bob", "Cy"]
+        assert (await authors.aget(name="Ada")).name == "Ada"
+        return {"ok": True}
+
+    with override_settings(BOLT_ASYNC_ORM_NATIVE=native):
+        check(api)
+
+
+def test_negation_hook_applies_when_building_a_filter(on_loop, monkeypatch):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        authors = Author.objects.using(pg.ALIAS)
+        earlier = authors.exclude(name="Ada")
+        with monkeypatch.context() as patch:
+            patch.setattr(Q, "__invert__", lambda self: self)
+            assert (await authors.exclude(name="Ada").aget()).name == "Ada"
+            assert [a.name async for a in earlier.order_by("name")] == ["Bob", "Cy"]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_expression_support_check_applies_to_reads_and_writes(on_loop, monkeypatch):
+    api = BoltAPI()
+
+    def restrict(expression):
+        if type(expression) is Value:
+            raise NotSupportedError("Value disabled")
+
+    @api.get("/read")
+    async def read():
+        authors = Author.objects.using(pg.ALIAS)
+        rows = authors.annotate(next_pk=F("pk") + 1)
+        with monkeypatch.context() as patch:
+            patch.setattr(connections[pg.ALIAS].ops, "check_expression_support", restrict)
+            with pytest.raises(NotSupportedError, match="Value disabled"):
+                await rows.aget(name="Ada")
+            with pytest.raises(NotSupportedError, match="Value disabled"):
+                await authors.filter(name="missing").aupdate(name=Value("test"))
+        return {"ok": True}
+
+    with override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True):
+        check(api)
 
 
 def test_extending_a_local_filter_reuses_its_resolved_field(on_loop):

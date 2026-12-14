@@ -5,10 +5,17 @@ from __future__ import annotations
 from functools import _lru_cache_wrapper
 from types import FunctionType, MappingProxyType
 
+from django.db.models import Q, query
 from django.db.models.query_utils import class_or_instance_method
 from django.utils.functional import cached_property
 
-from ._orm_eligibility import _native
+from . import _core
+
+
+def _native(method):
+    if type(method) is FunctionType and type(method.__module__) is str and method.__module__.startswith("django.db."):
+        return method
+    return None
 
 
 def stock(name, value):
@@ -78,3 +85,12 @@ def constants(mapping, missing=(), **values):
     if type(mapping) is dict:
         mapping = MappingProxyType(mapping)
     return mapping, frozenset(missing), tuple(values.items())
+
+
+# QuerySet builds Q objects even for simple keyword filters. A replacement
+# can change the predicate before Django resolves its first lookup.
+Q_HOOKS = (
+    constants(vars(query), Q=Q),
+    constants(vars(Q), ("__new__",), __init__=original(Q, "__init__"), __invert__=original(Q, "__invert__")),
+)
+standard_q = _core._OrmGuard(Q_HOOKS).unchanged

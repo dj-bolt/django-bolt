@@ -8,6 +8,7 @@ from django.db.models import QuerySet
 from django.db.models.sql.query import Query
 
 from . import _orm_native
+from ._orm_hooks import standard_q
 from ._orm_queryset import add_local_lookup, standard_queryset
 
 _FILTER = QuerySet.filter
@@ -21,6 +22,7 @@ def filter_for_read(queryset: QuerySet, /, *args: Any, **kwargs: Any) -> QuerySe
     if (
         standard_queryset(queryset)
         and QuerySet.filter is _FILTER
+        and standard_q()
         and QuerySet._filter_or_exclude in (_FILTER_OR_EXCLUDE, _orm_native.filter_rows)
         and QuerySet._filter_or_exclude_inplace is _FILTER_INPLACE
         and not args

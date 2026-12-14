@@ -21,7 +21,7 @@ from django.db.models.query import ModelIterable
 from django.db.models.sql.query import Query
 
 from . import _core, _orm_aggregates, _orm_expressions, _orm_postgres, _orm_relations, _orm_runtime, _orm_schema
-from ._orm_hooks import constants, django_hooks, stock
+from ._orm_hooks import Q_HOOKS, constants, django_hooks, stock
 from ._orm_queryset import add_local_lookup, standard_queryset
 from ._orm_rows import native_shape, native_supported, related_shape, with_converters
 from ._worker_loop import WorkerLoop
@@ -166,9 +166,9 @@ class _Pending:
                     if not field.is_relation and _originals.unchanged():
                         add_local_lookup(query, field, value, lookup)
                         continue
-                condition = Q(*args, **kwargs)
-                if operation == "exclude":
-                    condition = ~condition
+                # This step already used Django's standard Q semantics. Rebuild
+                # its children directly if an application replaced the constructor.
+                condition = Q.create(children=[*args, *sorted(kwargs.items())], negated=operation == "exclude")
                 if changed:
                     _restore_lookups(query, condition, changed)
                 query.add_q(condition)
@@ -540,6 +540,7 @@ _HOOKS = (
 _active = _core._OrmGuard(
     (
         *_BASE,
+        *Q_HOOKS,
         constants(vars(QuerySet), query=_resolve, **{name: native for name, _, native in _HOOKS}),
     )
 )

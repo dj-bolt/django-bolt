@@ -18,10 +18,8 @@ from django.db.models.sql.where import WhereNode
 
 from . import _orm_native, _orm_native_writes, _orm_transaction
 from ._orm_eligibility import can_compile_query, safe_filters
-from ._orm_hooks import original
+from ._orm_hooks import standard_q
 from ._orm_queryset import standard_manager, standard_queryset
-
-_Q_INIT = original(Q, "__init__")
 
 
 def supported(qs: QuerySet, collector: Collector) -> bool:
@@ -124,7 +122,7 @@ def _related_filter(child: QuerySet, parent: type[Model]) -> Q | dict | None:
         lookups.append((f"{field.name}__in", term.rhs))
     if len(lookups) == 1:
         return dict(lookups)
-    if vars(Q).get("__init__") is not _Q_INIT:
+    if not standard_q():
         return None
     return Q(*lookups, _connector=Q.OR)
 

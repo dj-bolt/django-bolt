@@ -31,6 +31,8 @@ from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQ
 from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
 from django.utils.functional import cached_property
 
+from ._orm_hooks import _native, standard_q
+
 _COMPILERS = {
     Query: pg.SQLCompiler,
     AggregateQuery: pg.SQLAggregateCompiler,
@@ -78,12 +80,6 @@ _PRE_SAVE = {cls: cls.pre_save for cls in _FIELDS}
 _LOOKUP_HOOKS = frozenset({"get_lookup", "_get_lookup", "get_lookups", "get_class_lookups", "get_instance_lookups"})
 _REFERENCES = {cls for cls in _NODES if issubclass(cls, models.F)}
 _LOOKUPS = {cls for cls in _NODES if issubclass(cls, lookups.Lookup)}
-
-
-def _native(method):
-    if type(method) is FunctionType and type(method.__module__) is str and method.__module__.startswith("django.db."):
-        return method
-    return None
 
 
 def _django_converter(value):
@@ -272,7 +268,7 @@ def _lookup(model, key, seen, *, null=False) -> bool:
 
 def safe_filters(model, args: tuple, kwargs: dict) -> bool:
     """Check get() arguments before Django resolves them against the model."""
-    if type(args) not in (tuple, list) or type(kwargs) is not dict:
+    if type(args) not in (tuple, list) or type(kwargs) is not dict or not standard_q():
         return False
     seen = set()
     for key, value in kwargs.items():
