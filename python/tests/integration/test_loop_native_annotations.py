@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 from django.core.exceptions import FieldError
-from django.db import connections
+from django.db import connections, models
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.functions import Lower
 from django.db.models.lookups import Exact
@@ -172,6 +172,42 @@ def test_decimal_expressions_with_integer_powers_keep_the_output_type(on_loop):
         with django_calls() as calls:
             assert [typed(row) async for row in amounts().values_list(*fields)] == expected
             assert [typed((obj.adjusted, obj.total, obj.n)) async for obj in amounts()] == expected
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+class Stock(models.Model):
+    quantity = models.PositiveIntegerField(null=True)
+
+    class Meta:
+        app_label = "native_annotations"
+
+
+def test_positive_integer_expressions_respect_django_lookup_bounds(on_loop):
+    with connections[pg.ALIAS].schema_editor() as editor:
+        editor.create_model(Stock)
+    stock = Stock.objects.db_manager(pg.ALIAS)
+    stock.bulk_create([Stock(quantity=2), Stock()])
+
+    def values():
+        quantity = F("quantity")
+        return stock.order_by("pk").annotate(doubled=quantity + quantity, delta=quantity - quantity)
+
+    expected = list(values().filter(doubled__gte=-1).values_list("doubled", flat=True))
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        qs = values().filter(doubled__gte=-1)
+        assert [v async for v in qs.values_list("doubled", flat=True)] == expected == [4, None]
+        assert await qs.acount() == 2
+        assert await qs.filter(quantity__isnull=True).aexists()
+        with django_calls() as calls:
+            assert await values().filter(delta__gte=-1).acount() == 1
+            power = stock.annotate(power=F("quantity") ** F("quantity"))
+            assert type((await power.aget(quantity=2)).power) is int
         assert not calls, calls
         return {"ok": True}
 

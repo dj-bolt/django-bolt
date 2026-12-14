@@ -27,6 +27,10 @@ fn numeric(kind: Kind) -> Option<Kind> {
 }
 
 fn combined(lhs: Option<Kind>, op: &str, rhs: Option<Kind>) -> Option<Kind> {
+    // Django keeps PositiveIntegerField bounds for these pairs except on subtraction.
+    if op != "-" && lhs == Some(Kind::Positive4) && rhs == lhs {
+        return lhs;
+    }
     let left = numeric(lhs.or(rhs)?)?;
     let right = numeric(rhs.or(lhs)?)?;
     if left == right {

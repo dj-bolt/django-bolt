@@ -112,7 +112,11 @@ impl Annotation {
             (_, Kind::Decimal) if source.field.is_none() => Some("decimal"),
             // A combined integer expression can produce double precision
             // (PostgreSQL exponentiation) or numeric (SUM of a bigint).
-            (_, Kind::Int4) if source.field.is_none() && !source.literal_only() => Some("int"),
+            (_, Kind::Int4 | Kind::Positive4)
+                if source.field.is_none() && !source.literal_only() =>
+            {
+                Some("int")
+            }
             _ => None,
         }
     }
