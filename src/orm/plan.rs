@@ -446,7 +446,10 @@ impl Select {
             }
         });
         match terminal {
-            Terminal::Summary(_) if self.is_sliced() || self.projection.is_some() => None,
+            Terminal::Summary(_) if self.is_sliced() => None,
+            // Django clears local projections in get_aggregation(). A related
+            // projection can change the number of rows through its joins.
+            Terminal::Summary(_) if self.projection.is_some() && schema.joins.is_some() => None,
             Terminal::Exists | Terminal::Summary(_) => Some(&[]),
             // For model rows Django clears ordering when group_by is True.
             // A values() projection fixes the group keys, so ordering can add more.

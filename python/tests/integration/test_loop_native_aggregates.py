@@ -11,6 +11,7 @@ from django.db import connections, models
 from django.db.models import Avg, Count, Max, Min, Q, Sum, Value
 
 from django_bolt import BoltAPI
+from tests.test_models import BlogPost
 
 from . import test_async_orm_on_loop_postgres as pg
 from .test_loop_native import check, django_calls
@@ -99,6 +100,36 @@ def test_native_aggregates_preserve_alias_order_types_and_sql(on_loop, samples, 
     check(api)
 
 
+@pytest.mark.parametrize("projection", ["values", "flat", "all_fields"])
+def test_native_aggregate_replaces_local_projection(on_loop, samples, loop_selects, projection):
+    def projected():
+        rows = selected()
+        if projection == "flat":
+            return rows.values_list("label", flat=True)
+        if projection == "all_fields":
+            return rows.values()
+        return rows.values("label")
+
+    expected_rows = list(projected())
+    expected = typed(projected().aggregate(total=Sum("score"), rows=Count("*")))
+    sql = pg._last_statement(on_loop, connections[pg.ALIAS].connection.info.backend_pid)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            qs = projected()
+            result = await qs.aaggregate(total=Sum("score"), rows=Count("*"))
+        assert typed(result) == expected
+        assert loop_selects == [(pg.ALIAS, sql.encode())]
+        assert not calls, calls
+        # A summary must not replace the projection on the original QuerySet.
+        assert [row async for row in qs] == expected_rows
+        return {"ok": True}
+
+    check(api)
+
+
 def test_native_aggregates_distinguish_empty_in_from_an_empty_result(on_loop, samples, loop_selects):
     args, kwargs = expressions()
     expected = typed(selected().filter(pk__in=[]).aggregate(*args, **kwargs))
@@ -127,7 +158,9 @@ def fallbacks():
     yield selected(), {"rounded": Avg("score", output_field=models.IntegerField())}
     yield selected().filter(label="missing"), {"fallback": Sum("score", default=Value(17))}
     yield selected().order_by("pk")[1:3], {"total": Sum("score")}
-    yield selected().values("label"), {"total": Sum("score")}
+    yield selected().values("label")[:2], {"total": Sum("score")}
+    # Two posts have two tags each. Dropping the join would lose two rows.
+    yield BlogPost.objects.using(pg.ALIAS).values("tags__name"), {"rows": Count("pk")}
     yield selected(), {"score": Sum("score"), "mean": Avg("score")}
     yield selected(), {"invalid alias": Count("*")}
     yield selected(), {"invalid": "score"}

@@ -499,7 +499,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
         statement = plan.compile(terminal, adapters)
         return (*statement, shape) if statement is not None else None
     if terminal == "aggregate":
-        if qs._fields is not None or plan.is_sliced:
+        if plan.is_sliced:
             return None
         columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
         return plan.compile_summary(columns, adapters) if columns is not None else None

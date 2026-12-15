@@ -481,6 +481,23 @@ mod tests {
     }
 
     #[test]
+    fn summary_replaces_local_projection_but_respects_slicing() {
+        let schema = schema(&["-title"]);
+        let mut select = Select::default();
+        select.project(&schema, vec!["id".into()]).unwrap();
+        let items = schema
+            .aggregates(vec![("last".into(), "MAX".into(), "title".into(), false)])
+            .unwrap();
+        let terminal = Terminal::Summary(&items);
+        assert_eq!(
+            compile(&schema, &select, &[], terminal).unwrap().sql,
+            r#"SELECT MAX("item"."name") AS "last" FROM "item""#
+        );
+        select.slice(0, Some(1)).unwrap();
+        assert!(compile(&schema, &select, &[], terminal).is_none());
+    }
+
+    #[test]
     fn reject_unknown_names_unsafe_identifiers_and_related_ordering() {
         let schema = schema(&[]);
         assert_eq!(schema.find("pk"), Some(0));
