@@ -8,17 +8,70 @@ import os
 import threading
 import weakref
 from collections import deque
+from types import FunctionType
 from typing import Any
 
-from asgiref.sync import SyncToAsync
+from asgiref import local
+from asgiref.sync import AsyncToSync, SyncToAsync
 from django.core.handlers.asgi import ASGIHandler
 from django.core.signals import request_finished, request_started
 from django.db import connections
 from django.db.backends.signals import connection_created
 
-from . import concurrency
+from . import _core, concurrency
+from ._orm_hooks import constants
 
 installed = False
+
+
+def _empty_executor_context():
+    """Recognize an untouched asgiref Local without taking its process-wide lock.
+
+    Never interpret a stored value. Only asgiref knows whether it belongs to
+    the calling thread. Other storage layouts always use its normal lookup.
+    """
+    executors = AsyncToSync.executors
+    if type(executors) is not getattr(local, "_DefaultLocal", None):
+        return None
+    attrs = vars(executors)
+    storage = attrs.get("_storage")
+    if type(storage) is not getattr(local, "_CVar", None):
+        return None
+    state = vars(storage)
+    data = state.get("_data")
+    if type(data) is not contextvars.ContextVar:
+        return None
+
+    checks = [
+        constants(vars(AsyncToSync), executors=executors),
+        constants(vars(local.Local), ("current", "_storage", "__getattribute__")),
+        constants(attrs, ("current",), _storage=storage),
+        constants(state, ("current", "_storage"), _data=data),
+    ]
+    for cls, slot, names in (
+        (type(executors), "_storage", ("__getattr__",)),
+        (type(storage), "_data", ("__getattr__", "_storage")),
+    ):
+        methods = {name: vars(cls).get(name) for name in names}
+        if any(type(fn) is not FunctionType or fn.__globals__ is not vars(local) for fn in methods.values()):
+            return None
+        checks.append(constants(vars(cls), ("current", slot, "__getattribute__"), **methods))
+    unchanged = _core._OrmGuard(tuple(checks)).unchanged
+    missing = object()
+
+    def empty():
+        return data.get(missing) is missing and unchanged() and vars(executors) is attrs and vars(storage) is state
+
+    return empty
+
+
+_empty_executor = _empty_executor_context()
+
+
+def has_executor() -> bool:
+    if _empty_executor is not None and _empty_executor():
+        return False
+    return getattr(AsyncToSync.executors, "current", None) is not None
 
 
 class _Affinity:

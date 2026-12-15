@@ -8,6 +8,7 @@ must use the ORM thread pool, as with the setting off.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import ctypes
 import sys
 import threading
@@ -16,6 +17,8 @@ from typing import Any
 
 import psycopg
 import pytest
+from asgiref import local
+from asgiref.sync import AsyncToSync
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, models
 from django.db.models import QuerySet
@@ -76,6 +79,46 @@ def _api() -> BoltAPI:
         }
 
     return api
+
+
+def test_empty_context_avoids_the_shared_executor_lock_but_keeps_live_executors(on_loop, monkeypatch):
+    api = BoltAPI()
+
+    @api.get("/affinity")
+    async def affinity():
+        executors = AsyncToSync.executors
+        context = contextvars.Context()
+        lookups = []
+
+        def trace(frame, event, arg):
+            if event == "call" and frame.f_code.co_name == "__getattr__" and frame.f_locals.get("self") is executors:
+                lookups.append(frame.f_locals.get("key"))
+
+        previous = sys.getprofile()
+        sys.setprofile(trace)
+        try:
+            assert context.run(async_orm.can_run_on_loop)
+        finally:
+            sys.setprofile(previous)
+        if type(executors) is getattr(local, "_DefaultLocal", None):
+            assert "current" not in lookups
+        context.run(setattr, executors, "current", object())
+        assert not context.run(async_orm.can_run_on_loop)
+        assert contextvars.Context().run(async_orm.can_run_on_loop)
+        context.run(delattr, executors, "current")
+        assert context.run(async_orm.can_run_on_loop)
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncToSync, "executors", SimpleNamespace(current=object()))
+            assert not contextvars.Context().run(async_orm.can_run_on_loop)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(executors), "current", property(lambda obj: obj), raising=False)
+            assert not contextvars.Context().run(async_orm.can_run_on_loop)
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/affinity")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"ok": True}
 
 
 @pytest.mark.django_db(transaction=True)

@@ -47,7 +47,7 @@ from functools import lru_cache, partial
 from typing import Any, NamedTuple
 
 import django
-from asgiref.sync import AsyncToSync, SyncToAsync
+from asgiref.sync import SyncToAsync
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist, ImproperlyConfigured, SynchronousOnlyOperation
 from django.db import connections
@@ -1731,7 +1731,7 @@ def _loop_for_reads(*, check_affinity: bool = True) -> asyncio.AbstractEventLoop
                 return None
         elif not getattr(context, "_bolt_django_request", False):
             return None
-    if getattr(AsyncToSync.executors, "current", None) is not None:
+    if _orm_runtime.has_executor():
         return None
     if (
         not worker
