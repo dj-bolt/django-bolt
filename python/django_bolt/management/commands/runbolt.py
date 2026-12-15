@@ -38,7 +38,7 @@ from django_bolt.api import (
 from django_bolt.concurrency import close_connections_and_pools
 from django_bolt.middleware.compression import compression_setting
 from django_bolt.middleware.middleware import refuse_unread_route_config
-from django_bolt.workers import MIB, WORKER_BOOT_ERROR, WorkerSupervisor
+from django_bolt.workers import MIB, WORKER_BOOT_ERROR, WorkerStartup, WorkerSupervisor
 
 try:
     from django_bolt.logging.config import (
@@ -867,6 +867,7 @@ class Command(BaseCommand):
         self._print_multiprocess_banner(options, apis, merged_api)
 
         def spawn_worker(slot: int) -> int:
+            nonlocal startup
             # A forked worker inherits the sockets of the parent's open database
             # connections, and a connection pool keeps its idle connections open
             # after close(). Two processes that use one socket read each other's
@@ -877,6 +878,9 @@ class Command(BaseCommand):
             close_connections_and_pools()
             pid = os.fork()
             if pid != 0:
+                if startup is not None and slot == processes - 1:
+                    startup.close_parent()
+                    startup = None  # Replacements can listen as soon as they bind.
                 return pid
             # Child: reset inherited handlers so only the supervising parent
             # reacts to terminal signals; the Rust server installs its own
@@ -893,7 +897,7 @@ class Command(BaseCommand):
                 # records. Without a new one, the records of this worker are lost.
                 if restart_queue_listener_after_fork is not None:
                     restart_queue_listener_after_fork()
-                self.start_single_process(options, process_id=slot)
+                self.start_single_process(options, process_id=slot, startup=startup)
             except BaseException:
                 traceback.print_exc()
                 # The exit status tells the supervisor if this worker listened
@@ -926,7 +930,12 @@ class Command(BaseCommand):
         for signum in stop_signals:
             signal.signal(signum, signal_handler)
 
-        exit_code = supervisor.run()
+        startup = WorkerStartup() if processes > 1 and sys.platform.startswith("linux") else None
+        try:
+            exit_code = supervisor.run()
+        finally:
+            if startup is not None:  # A fork failed before we reached the last slot.
+                startup.close_parent()
         if exit_code:
             sys.exit(exit_code)
 
@@ -1016,7 +1025,7 @@ class Command(BaseCommand):
             features=features,
         )
 
-    def start_single_process(self, options, process_id=None, dev_mode=False):
+    def start_single_process(self, options, process_id=None, dev_mode=False, startup: WorkerStartup | None = None):
         """Start a single process server"""
         is_dev_reload_restart = _is_dev_reload_restart()
 
@@ -1202,28 +1211,22 @@ class Command(BaseCommand):
         # The lifespans of the API, of the APIs that it merges, and of the APIs that they mount.
         source_lifespans = merged_api._source_lifespans
 
-        # Start the server (all handlers go through async dispatch with thread pool for sync)
-        if source_lifespans:
-
-            def server_fn():
-                _core.start_server(
-                    merged_api._dispatch,
-                    options["host"],
-                    options["port"],
-                    compression_config,
-                    merged_api._rust_error_renderer(script_prefix),
-                )
-
-            with contextlib.suppress(KeyboardInterrupt):
-                asyncio.run(serve_with_lifespan(source_lifespans, server_fn))
-        else:
+        def server_fn():
+            kwargs = {"before_listen": startup.wait} if startup is not None else {}
             _core.start_server(
                 merged_api._dispatch,
                 options["host"],
                 options["port"],
                 compression_config,
                 merged_api._rust_error_renderer(script_prefix),
+                **kwargs,
             )
+
+        if source_lifespans:
+            with contextlib.suppress(KeyboardInterrupt):
+                asyncio.run(serve_with_lifespan(source_lifespans, server_fn))
+        else:
+            server_fn()
 
     # ------------------------------------------------------------------
     # Startup banner

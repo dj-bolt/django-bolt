@@ -764,7 +764,7 @@ pub fn server_listening() -> bool {
 }
 
 #[pyfunction]
-#[pyo3(signature = (dispatch, host, port, compression_config=None, error_renderer=None))]
+#[pyo3(signature = (dispatch, host, port, compression_config=None, error_renderer=None, before_listen=None))]
 pub fn start_server(
     py: Python<'_>,
     dispatch: Py<PyAny>,
@@ -772,6 +772,7 @@ pub fn start_server(
     port: u16,
     compression_config: Option<Py<PyAny>>,
     error_renderer: Option<Py<PyAny>>,
+    before_listen: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     if GLOBAL_ROUTER.get().is_none() {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -832,7 +833,7 @@ pub fn start_server(
     // attach after finalization panics, and the release build aborts. The
     // `runbolt --dev` supervisor reads that abort as a signal, not as a
     // failed first start, so it waits for changes and does not exit.
-    let listener = bind_listener(&host, port, use_reuse_port, backlog)
+    let listener = bind_listener(&host, port, use_reuse_port, backlog, before_listen)
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Server error: {}", e)))?;
     SERVER_LISTENING.store(true, Ordering::Relaxed);
 
@@ -1110,6 +1111,7 @@ fn bind_listener(
     port: u16,
     use_reuse_port: bool,
     backlog: i32,
+    before_listen: Option<&Bound<'_, PyAny>>,
 ) -> std::io::Result<std::net::TcpListener> {
     let addr = resolve_bind_addr(host, port)?;
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
@@ -1122,6 +1124,10 @@ fn bind_listener(
     }
 
     socket.bind(&addr.into())?;
+    // Let other workers finish startup before the kernel assigns connections.
+    if let Some(wait) = before_listen {
+        wait.call0()?;
+    }
     socket.listen(backlog)?;
     let listener: std::net::TcpListener = socket.into();
     listener.set_nonblocking(true)?;
@@ -1442,7 +1448,7 @@ mod tests {
     }
 
     fn bound_ip(host: &str) -> std::io::Result<IpAddr> {
-        Ok(bind_listener(host, 0, false, 8)?.local_addr()?.ip())
+        Ok(bind_listener(host, 0, false, 8, None)?.local_addr()?.ip())
     }
 
     #[test]
