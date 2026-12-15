@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Add `"django_bolt.orm"` to `INSTALLED_APPS` to run eligible PostgreSQL reads on the event loop in an ordinary Django project. Bolt can build single-table SELECTs and create plain model instances in Rust. Set `BOLT_ASYNC_ORM_NATIVE = False` to keep Django's compiler with loop reads. See [Async ORM](docs/src/topics/async-orm.md#use-the-orm-in-a-standard-django-project). (#1025)
+- Add `"django_bolt.orm"` to `INSTALLED_APPS` to run eligible PostgreSQL reads on the event loop in an ordinary Django project. Bolt can compile joins, annotations and grouped aggregates in Rust. It can also build plain models and populate related objects. Enable supported writes separately with `BOLT_ASYNC_ORM_WRITES_ON_LOOP = True`. Set `BOLT_ASYNC_ORM_NATIVE = False` to keep Django's compiler with loop execution. See [Async ORM](docs/src/topics/async-orm.md#use-the-orm-in-a-standard-django-project). (#1025)
 
 ## [0.14.0]
 

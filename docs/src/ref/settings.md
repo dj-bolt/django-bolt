@@ -340,8 +340,11 @@ See [Async ORM](../topics/async-orm.md#run-async-reads-on-the-event-loop).
 ### BOLT_ASYNC_ORM_NATIVE
 
 This boolean defaults to `True`. It applies only when you enable loop reads on PostgreSQL.
-Bolt can build and compile supported single-table queries in Rust on Django 5.2, 6.0 and 6.1.
-Set it to `False` to use Django's query builder and compiler while keeping loop execution.
+On Django 5.2, 6.0 and 6.1, Bolt can build and compile supported queries in Rust.
+These include joins, annotations, grouped aggregates and projections.
+If you enable loop writes, Bolt can also compile supported INSERT, UPDATE and DELETE statements.
+Django handles operations outside the supported set.
+Set `BOLT_ASYNC_ORM_NATIVE = False` to keep loop execution with Django's query builder and compiler.
 A value of another type raises `ImproperlyConfigured` at startup.
 
 See [Build a query on the event loop](../topics/async-orm.md#build-a-query-on-the-event-loop).
@@ -350,7 +353,12 @@ See [Build a query on the event loop](../topics/async-orm.md#build-a-query-on-th
 
 Default: `False`. Type: `bool`.
 
-Requires `BOLT_ASYNC_ORM_ON_LOOP = True`. Enables compiler interception for autocommit ORM writes inside thread-sensitive `sync_to_async` calls. Allows eligible `acreate()`, `asave()`, `aupdate()`, `abulk_create()`, `abulk_update()`, `aget_or_create()`, `aupdate_or_create()` and `adelete()` calls on PostgreSQL. This setting also enables [atomic ORM blocks](../topics/async-orm.md#atomic-orm-blocks) with savepoints, chunked iterators and [commit callbacks](../topics/async-orm.md#after-a-successful-commit). Use `DJANGO_BOLT_LOOP_PIPELINE_DEPTH=1` to send multi-batch inserts and updates one statement at a time. Django’s synchronous transactions keep their existing execution path. A failed or cancelled write may already have reached the server. Bolt never automatically replays it.
+This setting requires loop reads.
+Register `"django_bolt.orm"` in a standard Django project or set `BOLT_ASYNC_ORM_ON_LOOP = True` in a Bolt project.
+An explicit `BOLT_ASYNC_ORM_ON_LOOP = False` with loop writes raises `ImproperlyConfigured`.
+
+Bolt intercepts autocommit ORM writes inside thread-sensitive `sync_to_async` calls.
+It supports eligible `acreate()`, `asave()`, `aupdate()`, `abulk_create()`, `abulk_update()`, `aget_or_create()`, `aupdate_or_create()` and `adelete()` calls on PostgreSQL. This setting also enables [atomic ORM blocks](../topics/async-orm.md#atomic-orm-blocks) with savepoints, chunked iterators and [commit callbacks](../topics/async-orm.md#after-a-successful-commit). Use `DJANGO_BOLT_LOOP_PIPELINE_DEPTH=1` to send multi-batch inserts and updates one statement at a time. Django’s synchronous transactions keep their existing execution path. A failed or cancelled write may already have reached the server. Bolt never automatically replays it.
 
 See [Writing on the event loop](../topics/async-orm.md#writing-on-the-event-loop) for the supported cases. The [explicit transaction API](../topics/async-orm.md#explicit-transactions) uses a separate connection pool and only requires the read setting.
 

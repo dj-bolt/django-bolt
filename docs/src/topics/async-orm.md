@@ -293,19 +293,24 @@ Keep your existing handlers. Bolt reads the setting when the server starts.
 
 1. Bolt builds and compiles supported queries in Rust. Django compiles other queries.
 2. Bolt sends the statement on a connection of the event loop. The loop serves other requests while PostgreSQL works.
-3. Bolt builds plain model instances and projections. Django handles custom conversions, model hooks and joined objects.
+3. Bolt builds plain model instances, projections and supported objects from `select_related()`.
+   Django handles custom conversions, model hooks and other related objects.
 
 The result follows Django’s sync ORM. The setting defaults to off unless you install the standalone ORM app.
 
-For direct reads the setting removes the thread hop, and the wait of the threads of one process for the GIL. Measure it on your deployment before you keep it.
-Measured on six routes with one process, a local PostgreSQL and 64 connections, against the same routes with the setting off:
+Eligible direct reads avoid the switch to a worker thread.
+Measure the effect on your deployment with the [HTTP benchmark](#postgresql-parameters-and-prepared-statements).
+
+An earlier benchmark used six routes, one process, a local PostgreSQL server and 64 connections.
+The table shows the change in throughput when the benchmark enabled loop reads.
 
 | The server process runs on | A returned QuerySet | The async ORM calls |
 | --- | --- | --- |
 | One core | 4 to 11% more requests in one second | 6 to 57% more |
 | Two cores | 82 to 119% more | 97 to 155% more |
 
-It needs PostgreSQL, psycopg 3 with libpq 14 or later, and the `django.db.backends.postgresql` engine. It has no effect on Windows.
+Loop reads require PostgreSQL, psycopg 3 with libpq 14 or later, and the `django.db.backends.postgresql` engine.
+The setting has no effect on Windows.
 
 For each worker thread and database, the `django_bolt.async_orm` logger tells where the reads run, at the `INFO` level.
 
@@ -521,6 +526,7 @@ python python/benchmark/async_orm_http.py --db-delay-ms 2
 
 For a standard Django ASGI application, install Uvicorn and `psycopg_pool` in the benchmark environment.
 Use one Uvicorn worker and Django's standard PostgreSQL backend for each run.
+Keep the client count, database settings and test data the same across runs.
 
 ```shell
 export DJANGO_BOLT_LOOP_CONNECTIONS=4
@@ -537,18 +543,25 @@ The last worker adds only `django_bolt.orm` to the apps of the first worker.
 The read workload cycles through four point reads, two joins, one annotation and one grouped count.
 For write workloads, the script also enables loop writes in both app runs.
 
-Add `--workload mixed` to each command to exercise changing keys across five operations.
+Replace `--workload reads` with `--workload mixed` to exercise changing keys across five operations.
 Each client cycles through three point reads, two joins, one annotation, one grouped count and one counter increment.
 The script checks every response and the committed counters, including warmup requests.
 To measure one operation, use `--workload joined`, `annotated`, `grouped` or `increment`.
 
-Add `--create` to measure one `acreate()` per HTTP POST. The benchmark validates the response and checks the final committed row count including warmup requests. Use `--locked-update` to lock a row, increment a counter and save it. The script verifies all 128 final counters after the run. With `--django`, the whole transaction runs in one synchronous function called via `sync_to_async()`. Check the process exit status before using the timings.
+Remove `--workload` and its value before you use a write option.
+Use `--create` to measure one `acreate()` per HTTP POST.
+The benchmark checks each response and counts committed rows, including warmup requests.
+Use `--locked-update` to lock a row, increment a counter and save it.
+The script verifies all 128 final counters after the run.
+With `--django`, one synchronous function runs the transaction through `sync_to_async()`.
+Check the process exit status before you use the timings.
 
 For a remote test server, set `DJANGO_BOLT_BENCH_REMOTE_DSN` to a dedicated PostgreSQL test connection with a single TCP host and permission to create databases. Use `--remote-db` in place of the local latency proxy. The script creates a random database on that server, migrates it and drops it after the run. The HTTP clients and worker still run locally.
 
 ### Writing on the event loop
 
 Enable ORM writes separately in Django settings.
+If you already registered `"django_bolt.orm"`, you only need to set `BOLT_ASYNC_ORM_WRITES_ON_LOOP` to `True`.
 
 ```python
 BOLT_ASYNC_ORM_ON_LOOP = True
