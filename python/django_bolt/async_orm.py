@@ -41,6 +41,7 @@ import operator
 import sys
 import threading
 import time
+from collections.abc import Coroutine
 from copy import copy
 from typing import Any, NamedTuple
 
@@ -920,9 +921,12 @@ class _Pool:
         Choices 1 and 4 skip slow connections. Older waiters have
         first claim on any place that becomes available.
         """
-        loop = asyncio.get_running_loop()
+        return self._available(short) or await self._acquire_busy(short)
+
+    def _available(self, short: bool) -> _Connection | None:
+        """Reserve an idle or short pipeline slot without creating a coroutine."""
         if short and self.short_links and not self.waiters:
-            now = loop.time()
+            now = asyncio.get_running_loop().time()
             for link in self.short_links:
                 if (
                     link.in_flight < self.pipeline_depth
@@ -935,13 +939,18 @@ class _Pool:
                     return link
         idle = self.idle
         if idle:
-            now = loop.time()
+            now = asyncio.get_running_loop().time()
             while idle:
                 link = idle.pop()
                 if now - link.born <= _lifetime_seconds:
                     link.in_flight = 1
                     return link
                 self.discard(link)
+        return None
+
+    async def _acquire_busy(self, short: bool) -> _Connection:
+        """Open a connection, pick the least busy link, or queue behind older waiters."""
+        loop = asyncio.get_running_loop()
         # Let a short burst share the next connection. Earlier waiters
         # have first claim on its spare slots. Open another connection
         # when demand exceeds those slots or the caller cannot queue.
@@ -1260,7 +1269,7 @@ class _Pool:
             fingerprint = hash(sql)
             short = self.read_samples.get(fingerprint) == _SHORT_SAMPLES
         while True:
-            link = await self.acquire(short)
+            link = self._available(short) or await self._acquire_busy(short)
             if short and link.in_flight == 1:
                 self.short_links[link] = 0.0
             statement = _Statement(link, fingerprint)
@@ -1285,7 +1294,7 @@ class _Pool:
         if params and not can_bind(params, self.database):
             return None
         try:
-            link = await self.acquire()
+            link = self._available(False) or await self._acquire_busy(False)
         except _OnThread:
             return None  # Nothing was sent. Django can still perform the write.
         return await self._execute_on(link, wrapper, sql, params, rows=False)
@@ -1295,7 +1304,7 @@ class _Pool:
         if params and not can_bind(params, self.database):
             return None
         try:
-            link = await self.acquire()
+            link = self._available(False) or await self._acquire_busy(False)
         except _OnThread:
             return None  # Nothing was sent. Django can still perform the write.
         return await self._execute_on(link, wrapper, sql, params, rows=True)
@@ -1760,7 +1769,7 @@ def _row_database(queryset: QuerySet) -> _Database | None:
     return _query_database(queryset)
 
 
-async def _prepare(pool: _Pool, wrapper: Any) -> bool:
+def _prepare_wrapper(pool: _Pool, wrapper: Any) -> bool:
     """Prepare the connection wrapper of this request for a read of ``pool``.
 
     On an event loop thread, Django keeps one connection wrapper for each
@@ -1769,14 +1778,18 @@ async def _prepare(pool: _Pool, wrapper: Any) -> bool:
     Returns False when the first connection of the pool shows that the reads
     must use threads: see ``_Pool.prepare``.
     """
-    if pool.pg_version is None:
-        await pool.prepare()
     if pool.wrapped:
         return False
     # The compile step reads the server version for some expressions. Without
     # this value, the wrapper would open a sync connection to read it.
     wrapper.__dict__.setdefault("pg_version", pool.pg_version)
     return True
+
+
+async def _prepare(pool: _Pool, wrapper: Any) -> bool:
+    if pool.pg_version is None:
+        await pool.prepare()
+    return _prepare_wrapper(pool, wrapper)
 
 
 async def fetch(alias: str, sql: str, params: Any) -> list[tuple[Any, ...]] | None:
@@ -2006,24 +2019,25 @@ async def _prefetch(objects: list, lookups: tuple, *, cursor_open: bool = False)
         _no_slot_wait.reset(token)
 
 
-async def _build_native(
+def _build_native(
     queryset: QuerySet,
     shape: tuple[str, ...] | type[tuple] | RowShape,
     rows: list,
     database: _Database,
-) -> list:
+) -> list | Coroutine[Any, Any, list]:
+    """Build rows inline. Only a new hook requires an asynchronous fallback."""
     pool, wrapper = database
     # Keep the converted rows for a late signal receiver. A user decoder
     # that appeared during I/O must run on the worker with the raw rows.
     if type(shape) is ConvertedRows:
         decoded = shape.decode(rows, wrapper, True)
         if decoded is None:
-            return await _build_with_hooks(queryset, shape, rows, pool)
+            return _build_with_hooks(queryset, shape, rows, pool)
         shape, rows = shape.shape, decoded
     items = native_rows(queryset, shape, rows, pool.alias, defer_hooks=True)
     if items is not None:
         return items
-    return await _build_with_hooks(queryset, shape, rows, pool)
+    return _build_with_hooks(queryset, shape, rows, pool)
 
 
 async def _build_with_hooks(queryset, shape, rows, pool):
@@ -2038,7 +2052,9 @@ async def _build_with_hooks(queryset, shape, rows, pool):
 async def _native_select(queryset: QuerySet, database: _Database, terminal: str, args=(), kwargs=None) -> Any:
     """Execute a native plan on the same lease, with the same logging and cancellation."""
     pool, wrapper = database
-    if not await _prepare(pool, wrapper):
+    if pool.pg_version is None:
+        await pool.prepare()
+    if not _prepare_wrapper(pool, wrapper):
         return _MISSING
     compiled = _orm_native.compile_select(queryset, wrapper, terminal, args, kwargs)
     if compiled is None:
@@ -2055,7 +2071,9 @@ async def _native_select(queryset: QuerySet, database: _Database, terminal: str,
         return bool(rows)
     if terminal == "aggregate":
         return shape.result(rows[0] if rows else None)
-    items = await _build_native(queryset, shape, rows, database)
+    items = _build_native(queryset, shape, rows, database)
+    if type(items) is not list:
+        items = await items
     if queryset._prefetch_related_lookups:
         await _prefetch(items, queryset._prefetch_related_lookups)
     return items
@@ -2268,7 +2286,9 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
             if columns is not None:
                 chunk = [row[:columns] for row in chunk]
             if native is not None:
-                items = await _build_native(self, native[2], chunk, database)
+                items = _build_native(self, native[2], chunk, database)
+                if type(items) is not list:
+                    items = await items
             elif not on_thread:
                 try:
                     items = _build(self, compiler, chunk, alias, **options)

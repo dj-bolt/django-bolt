@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from contextlib import contextmanager
+from inspect import CO_COROUTINE
 
 import django
 import pytest
@@ -23,6 +25,63 @@ on_loop = pg.on_loop
 entries = columns.entries
 record = writes.record
 pytestmark = pytest.mark.postgres
+
+
+@contextmanager
+def loop_coroutines():
+    """Count entries once, even if a coroutine resumes on a different OS thread."""
+    monitor = sys.monitoring
+    tool = monitor.PROFILER_ID
+    loop = asyncio.get_running_loop()
+    starts = []
+
+    def started(code, _offset):
+        if (
+            code.co_filename == async_orm.__file__
+            and code.co_flags & CO_COROUTINE
+            and asyncio._get_running_loop() is loop
+        ):
+            starts.append(code.co_qualname)
+
+    monitor.use_tool_id(tool, "loop ORM coroutines")
+    try:
+        monitor.register_callback(tool, monitor.events.PY_START, started)
+        monitor.set_events(tool, monitor.events.PY_START)
+        yield starts
+    finally:
+        monitor.set_events(tool, 0)
+        monitor.register_callback(tool, monitor.events.PY_START, None)
+        monitor.free_tool_id(tool)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_warm_read_only_awaits_the_driver_for_database_work(on_loop):
+    api = BoltAPI()
+
+    @api.get("/reads")
+    async def reads():
+        authors = Author.objects.using(pg.ALIAS)
+        ada = await authors.aget(name="Ada")
+
+        # New requests get their own Django wrapper, even when the pool is warm.
+        async def lookup():
+            wrapper = connections[pg.ALIAS]
+            wrapper.__dict__.pop("pg_version", None)
+            with loop_coroutines() as starts:
+                row = await authors.aget(pk=ada.pk)
+            assert row == ada and row is not ada
+            assert wrapper.__dict__["pg_version"] > 0
+            return starts
+
+        return {"coroutines": await asyncio.create_task(lookup())}
+
+    with TestClient(api) as client:
+        response = client.get("/reads")
+        assert response.status_code == 200, response.text
+        starts = response.json()["coroutines"]
+        assert starts.count("_aget") == 1
+        assert starts.count("_Pool.fetch") == 1
+        assert not {"_prepare", "_Pool.acquire", "_build_native"}.intersection(starts), starts
 
 
 @contextmanager
