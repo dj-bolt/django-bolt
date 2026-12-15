@@ -166,6 +166,160 @@ impl FieldGuard {
     }
 }
 
+/// Keep the registry dictionaries live. Django merges them on demand and
+/// invalidates the merged dictionary when an application registers a lookup.
+#[pyfunction]
+fn _orm_registered<'py>(
+    field: &Bound<'py, PyAny>,
+    name: &Bound<'py, PyString>,
+    registries: &Bound<'py, PyTuple>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = field.py();
+    let attrs = field.getattr(intern!(py, "__dict__"))?;
+    let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
+        return Ok(None);
+    };
+    if let Some(instance) = attrs.get_item(intern!(py, "instance_lookups"))? {
+        let Ok(instance) = instance.cast_exact::<PyDict>() else {
+            return Ok(None);
+        };
+        if let Some(lookup) = instance.get_item(name)? {
+            return Ok(Some(lookup));
+        }
+    }
+    // A cache miss in Django must not read from an application mapping.
+    let key = intern!(py, "class_lookups");
+    for base in registries.iter_borrowed() {
+        if base.contains(key)? {
+            match base.get_item(key) {
+                Ok(table) if table.is_exact_instance_of::<PyDict>() => {}
+                Ok(_) => return Ok(None),
+                Err(e) if e.is_instance_of::<PyKeyError>(py) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let merged = field
+        .get_type()
+        .call_method0(intern!(py, "get_class_lookups"))?;
+    let Ok(merged) = merged.cast_exact::<PyDict>() else {
+        return Ok(None);
+    };
+    merged.get_item(name)
+}
+
+type FilterRule = (Py<Guard>, Py<PyTuple>);
+
+/// Check fields and lookup classes in one pass per table. A filter needs
+/// only the columns it touches. A terminal must recheck the entire table.
+#[pyclass(frozen, name = "_OrmSchemaGuard", module = "django_bolt._core")]
+struct SchemaGuard {
+    model: Py<PyAny>,
+    table: Py<PyAny>,
+    columns: Py<PyTuple>,
+    hooks: Py<Guard>,
+    fields: Py<FieldGuard>,
+    filters: Vec<FilterRule>,
+    lookups: Py<PyDict>,
+}
+
+#[pymethods]
+impl SchemaGuard {
+    #[new]
+    fn new(
+        model: Py<PyAny>,
+        table: Py<PyAny>,
+        columns: Py<PyTuple>,
+        hooks: Py<Guard>,
+        fields: Py<FieldGuard>,
+        filters: Vec<FilterRule>,
+        lookups: Py<PyDict>,
+    ) -> Self {
+        Self {
+            model,
+            table,
+            columns,
+            hooks,
+            fields,
+            filters,
+            lookups,
+        }
+    }
+
+    fn accepts(&self, fields: &Bound<'_, PyTuple>, keys: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let py = fields.py();
+        Ok(self.hooks.get().unchanged(py)?
+            && self.fields.get().unchanged(
+                fields,
+                self.columns.bind(py),
+                self.table.bind(py),
+                self.model.bind(py),
+            )?
+            && self.check(keys, false)?)
+    }
+
+    fn can_filter(&self, keys: &Bound<'_, PyAny>) -> PyResult<bool> {
+        self.check(keys, true)
+    }
+}
+
+impl SchemaGuard {
+    fn check(&self, keys: &Bound<'_, PyAny>, filter: bool) -> PyResult<bool> {
+        let py = keys.py();
+        let columns = self.columns.bind(py);
+        let mut last: Option<(usize, Bound<'_, PyString>)> = None;
+        for key in keys.try_iter()? {
+            let key = key?;
+            let key = key.cast_exact::<PyTuple>()?;
+            let index = key.get_borrowed_item(0)?.extract::<usize>()?;
+            let name = key.get_borrowed_item(1)?.cast_exact::<PyString>()?;
+            let same = last.as_ref().is_some_and(|(i, _)| *i == index);
+            if let Some((_, previous)) = &last
+                && same
+                && name.as_any().eq(previous)?
+            {
+                continue;
+            }
+            let Some((hooks, registries)) = self.filters.get(index) else {
+                return Ok(false);
+            };
+            let row = columns.get_borrowed_item(index)?.cast::<PyTuple>()?;
+            let field = row.get_borrowed_item(0)?;
+            if filter && !same {
+                let cls = row.get_borrowed_item(1)?;
+                let column = row.get_borrowed_item(2)?.cast::<PyTuple>()?;
+                if !hooks.get().unchanged(py)?
+                    || !self.fields.get().ordinary(
+                        &field,
+                        &cls,
+                        self.table.bind(py),
+                        self.model.bind(py),
+                        Some(&column),
+                    )?
+                {
+                    return Ok(false);
+                }
+            }
+            let allowed = row.get_borrowed_item(3)?.cast_exact::<PyDict>()?;
+            let Some(expected) = allowed.get_item(name)? else {
+                return Ok(false);
+            };
+            let Some(guard) = self.lookups.bind(py).get_item(&expected)? else {
+                return Ok(false);
+            };
+            if guard.is_none()
+                || !_orm_registered(&field, &name, registries.bind(py))?
+                    .is_some_and(|actual| actual.is(&expected))
+                || !guard.cast::<Guard>()?.get().unchanged(py)?
+            {
+                return Ok(false);
+            }
+            last = Some((index, name.to_owned()));
+        }
+        Ok(true)
+    }
+}
+
 /// Match classes by identity. Looking up an unknown type as a dictionary
 /// key can invoke a custom metaclass's hash or comparison method.
 type FieldRule = (Py<PyType>, Py<PyType>, Option<Py<Guard>>, bool);
@@ -241,6 +395,8 @@ impl RowGuard {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(_orm_registered, m)?)?;
+    m.add_class::<SchemaGuard>()?;
     m.add_class::<Guard>()?;
     m.add_class::<RowGuard>()?;
     m.add_class::<FieldGuard>()

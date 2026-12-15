@@ -111,7 +111,7 @@ def _expression_checks():
     return checks
 
 
-def _summary_guard():
+def _summary_checks():
     """Inspect live class dictionaries, including inherited SQL and conversion hooks."""
     methods = django_hooks(
         (*_AGGREGATES, F, Star, Col),
@@ -138,7 +138,6 @@ def _summary_guard():
         ),
     )
     checks = list(methods.values())
-    checks.extend(_expression_checks())
     checks.extend(django_hooks((Query,), ("get_aggregation",)).values())
     for owner in methods:
         attrs = vars(owner)
@@ -164,10 +163,11 @@ def _summary_guard():
         elif owner is BaseExpression:
             continue
         checks.append(constants(attrs, _STATIC.difference(expected), **expected))
-    return _core._OrmGuard(checks)
+    return tuple(checks)
 
 
-_SUMMARY_HOOKS = _summary_guard()
+_AGGREGATE_CHECKS = _summary_checks()
+_SUMMARY_HOOKS = _core._OrmGuard((*_expression_checks(), *_AGGREGATE_CHECKS))
 
 
 def _attributes(expr):

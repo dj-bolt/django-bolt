@@ -20,10 +20,10 @@ from django.utils.functional import cached_property
 from . import _core, _orm_relations, _orm_rows, _orm_schema
 from ._orm_aggregates import (
     _AGGREGATE_ATTRS,
+    _AGGREGATE_CHECKS,
     _COUNT_OUTPUT,
     _FIELD_HOOKS,
     _FUNCTIONS,
-    _SUMMARY_HOOKS,
     _attributes,
     _expression_checks,
 )
@@ -71,15 +71,14 @@ _EXPRESSION_METHODS = (
     "get_refs",
     "replace_expressions",
 )
-_SCALAR_HOOKS = _core._OrmGuard(
-    (
-        *_expression_checks(),
-        *django_hooks((F, Value, CombinedExpression), _EXPRESSION_METHODS).values(),
-        constants(vars(Value), _ATTRIBUTES),
-        constants(vars(CombinedExpression), _ATTRIBUTES),
-        constants(vars(F), ("name",)),
-    )
+_SCALAR_CHECKS = (
+    *_expression_checks(),
+    *django_hooks((F, Value, CombinedExpression), _EXPRESSION_METHODS).values(),
+    constants(vars(Value), _ATTRIBUTES),
+    constants(vars(CombinedExpression), _ATTRIBUTES),
+    constants(vars(F), ("name",)),
 )
+_SCALAR_HOOKS = _core._OrmGuard(_SCALAR_CHECKS)
 
 
 _COMPARISONS = {_orm_schema._PLAIN[name]: name for name in ("exact", "gt", "gte", "lt", "lte")}
@@ -237,10 +236,12 @@ def _annotation_guard():
                 vars(AggregateFilter), template=template, condition=original(AggregateFilter, "condition", property)
             )
         )
-    return _core._OrmGuard(tuple(checks))
+    return _core._OrmGuard((*_SCALAR_CHECKS, *checks))
 
 
 _ANNOTATION_HOOKS = _annotation_guard()
+# _ANNOTATION_HOOKS already checks the shared expression methods.
+_AGGREGATE_HOOKS = _core._OrmGuard(_AGGREGATE_CHECKS)
 _AGGREGATES = {name: cls for cls, name in _FUNCTIONS.items()}
 # Only the class lookup registry is consulted for synthesized float fields.
 _FLOAT_OUTPUT = object.__new__(FloatField)
@@ -345,20 +346,20 @@ def _aggregate(expr):
 
 def _standard_aggregates():
     return (
-        _SUMMARY_HOOKS.unchanged()
+        _AGGREGATE_HOOKS.unchanged()
         and type(_COUNT_OUTPUT) is IntegerField
         and _FIELD_HOOKS.isdisjoint(vars(_COUNT_OUTPUT))
     )
 
 
-def unchanged(plan) -> bool:
-    if (
-        not _ANNOTATION_HOOKS.unchanged()
-        or not _SCALAR_HOOKS.unchanged()
-        or (plan.has_aggregates and not _standard_aggregates())
-    ):
+def unchanged(plan, lookups=None) -> bool:
+    if not _ANNOTATION_HOOKS.unchanged() or (plan.has_aggregates and not _standard_aggregates()):
         return False
-    for floating, lookup in plan.expression_lookups():
+    if lookups is None:
+        if not plan.has_annotations:
+            return True
+        lookups = plan.expression_lookups()
+    for floating, lookup in lookups:
         if floating is None:
             if not _standard_lookup(_orm_schema._PLAIN[lookup]):
                 return False
@@ -524,8 +525,8 @@ def replay_comparison(query, kwargs):
     query.add_q(Q(allowed[lookup](lhs, value)))
 
 
-def backend_ok(plan, wrapper):
-    if not _standard_ops(wrapper) or not unchanged(plan):
+def backend_ok(plan, wrapper, lookups):
+    if not _standard_ops(wrapper) or not unchanged(plan, lookups):
         return False
     if not plan.has_aggregates:
         return True

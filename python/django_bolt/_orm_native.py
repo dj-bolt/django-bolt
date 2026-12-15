@@ -219,15 +219,12 @@ def direct(qs, rows):
         return _orm_expressions.unchanged(state.plan) and (
             not rows or _orm_expressions.row_shape(qs, state.schema, state.plan) is not None
         )
-    return not rows or (
-        native_supported(qs, qs._fields or state.schema.names)
-        and (
-            qs._fields is not None
-            or type(state.schema) is not _orm_relations.RelatedSchema
-            or not state.schema.children
-            or related_shape(qs, state.schema.names, state.schema.children) is not None
-        )
-    )
+    if not rows:
+        return True
+    schema = state.schema
+    if qs._fields is None and type(schema) is _orm_relations.RelatedSchema and schema.children:
+        return related_shape(qs, schema.names, schema.children) is not None
+    return native_supported(qs, qs._fields or schema.names)
 
 
 def pending(qs):
@@ -487,14 +484,15 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
             return None
     schema = state.schema
     lookups = plan.lookups()
+    expressions = plan.expression_lookups() if plan.has_annotations else None
     checks = lookups
-    if plan.has_annotations:
-        checks += tuple((0, name) for _, name in plan.expression_lookups())
+    if expressions:
+        checks += tuple((0, name) for _, name in expressions)
     adapters = _orm_postgres.integer_adapters(wrapper, checks)
     if adapters is None or not schema.accepts(lookups):
         return None
-    if plan.has_annotations:
-        if terminal == "aggregate" or not _orm_expressions.backend_ok(plan, wrapper):
+    if expressions is not None:
+        if terminal == "aggregate" or not _orm_expressions.backend_ok(plan, wrapper, expressions):
             return None
         shape = None
         if terminal not in ("count", "exists"):
@@ -509,14 +507,19 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
         columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
         return plan.compile_summary(columns, adapters) if columns is not None else None
     names = None
+    related = False
     if terminal not in ("count", "exists"):
         names = qs._fields or schema.names
-        if (qs._fields is None) != (qs._iterable_class is ModelIterable) or not native_supported(qs, names):
+        if (qs._fields is None) != (qs._iterable_class is ModelIterable):
+            return None
+        # related_shape checks the root model and each child together.
+        related = qs._fields is None and type(schema) is _orm_relations.RelatedSchema and schema.children
+        if not related and not native_supported(qs, names):
             return None
     statement = plan.compile(terminal, adapters)
     if statement is None:
         return None
-    if names is not None and qs._fields is None and type(schema) is _orm_relations.RelatedSchema and schema.children:
+    if related:
         shape = related_shape(qs, names, schema.children)
         names = schema.related_names
         if shape is None:

@@ -141,7 +141,6 @@ _SQL_CLASSES = (
 _FIELD_OVERRIDES = _FIELD_HOOKS | {"target_field", "as_sql", "as_postgresql"}
 _FIELD_GUARD = _core._OrmFieldGuard(expressions.Col, _FIELD_OVERRIDES, _COLUMN_HOOKS)
 _ordinary = _FIELD_GUARD.ordinary
-_MISSING = object()
 _DECIMAL = vars(decimal).get("Decimal")
 
 
@@ -248,7 +247,7 @@ def _registries(cls):
     # The class guards already check Django's registry methods. Keep the
     # dictionaries live so register_lookup() takes effect on a cache hit.
     for base in cls.__mro__[:-1]:
-        yield vars(base).get
+        yield vars(base)
         if base is models.ForeignObject:
             break
 
@@ -257,22 +256,7 @@ _REGISTRIES = {cls: tuple(_registries(cls)) for cls in (*_KINDS, *_RELATIONS)}
 
 
 def _registered(field, name):
-    data = vars(field)
-    if type(data) is not dict:
-        return None
-    if (instance := data.get("instance_lookups", _MISSING)) is not _MISSING:
-        if type(instance) is not dict:
-            return None
-        if (lookup := instance.get(name, _MISSING)) is not _MISSING:
-            return lookup
-    # Use the same cached, merged dictionary as Django. Check the source
-    # tables first so a cache miss cannot invoke a custom mapping.
-    cls = type(field)
-    for get in _REGISTRIES[cls]:
-        if (table := get("class_lookups", _MISSING)) is not _MISSING and type(table) is not dict:
-            return None
-    merged = cls.get_class_lookups()
-    return merged.get(name) if type(merged) is dict else None
+    return _core._orm_registered(field, name, _REGISTRIES[type(field)])
 
 
 def _options(model):
@@ -364,6 +348,7 @@ class Schema:
 
     __slots__ = (
         "_checks",
+        "_extra",
         "_fields",
         "_indirect",
         "_model",
@@ -394,27 +379,23 @@ class Schema:
         classes.update(cls for _, _, cls in indirect)
         # A field class can share several base classes with another column.
         bases = {base for cls in classes for base in cls.__mro__[:-1]}
-        self._checks = _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases)))
+        self._checks = _core._OrmSchemaGuard(
+            model,
+            self._table,
+            self._fields,
+            _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases))),
+            _FIELD_GUARD,
+            tuple((_FILTER_CHECKS[cls], _REGISTRIES[cls]) for _, cls, _, _ in fields),
+            _LOOKUP_CLASSES,
+        )
+        self._extra = bool(targets) or any(column[3] in ("decimal", "naive_datetime") for _, _, column, _ in fields)
         self.write_checks = (
             _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in bases)) if classes <= WRITE_FIELDS else None
         )
 
     def can_filter(self, lookups: tuple[tuple[int, str], ...]) -> bool:
         """Check only the fields touched by this filter before deferring it."""
-        # Ranges and null checks can use the same field more than once.
-        last = None
-        for index, _ in lookups:
-            if index == last:
-                continue
-            last = index
-            field, cls, column, allowed = self._fields[index]
-            if not _FILTER_CHECKS[cls].unchanged() or not _ordinary(field, cls, self._table, self._model, column):
-                return False
-            if allowed is _RELATED:
-                _, target, target_cls = self._targets[index]
-                if not _FILTER_CHECKS[target_cls].unchanged() or not _same_target(field, target, target_cls):
-                    return False
-        return self._lookups(lookups)
+        return self._checks.can_filter(lookups) and (not self._extra or self._extra_lookups(lookups, True))
 
     def changed_lookups(self, lookups):
         """Return the lookup classes that a newer registration would replace."""
@@ -429,7 +410,8 @@ class Schema:
                 changed[field] = allowed
         return changed
 
-    def _lookups(self, lookups) -> bool:
+    def _extra_lookups(self, lookups, filtering) -> bool:
+        """Keep time zone, decimal and foreign key checks with Django."""
         last = None
         for key in lookups:
             if key == last:
@@ -448,13 +430,12 @@ class Schema:
             if allowed is _RELATED:
                 # Django resolves a path through related fields before looking for
                 # a lookup. Even link_id__exact can require a join.
-                opts = self._targets[index][1].model._meta
+                _, target, cls = self._targets[index]
+                if filtering and (not _FILTER_CHECKS[cls].unchanged() or not _same_target(field, target, cls)):
+                    return False
+                opts = target.model._meta
                 if name in opts._forward_fields_map or name in opts.fields_map:
                     return False
-            cls = allowed.get(name)
-            checks = _LOOKUP_CLASSES.get(cls)
-            if checks is None or _registered(field, name) is not cls or not checks.unchanged():
-                return False
         return True
 
     def accepts(self, lookups: tuple[tuple[int, str], ...]) -> bool:
@@ -465,10 +446,7 @@ class Schema:
             or opts["pk"] is not self._pk
             # Another thread can resize a list between len() and indexing.
             or len(order := tuple(opts["ordering"])) != len(self._ordering)
-            or not self._checks.unchanged()
         ):
-            return False
-        if self.conversions and not all(_standard_json(field) for field in self.conversions.values()):
             return False
         fields = tuple(opts["local_fields"])
         if not self.names:
@@ -476,12 +454,14 @@ class Schema:
         for i, key in enumerate(self._ordering):
             if order[i] is not key:
                 return False
-        if not _FIELD_GUARD.unchanged(fields, self._fields, self._table, self._model):
+        if not self._checks.accepts(fields, lookups):
+            return False
+        if self.conversions and not all(_standard_json(field) for field in self.conversions.values()):
             return False
         for field, target, cls in self._targets.values():
             if not _same_target(field, target, cls):
                 return False
-        return self._lookups(lookups)
+        return not self._extra or self._extra_lookups(lookups, False)
 
 
 @lru_cache(maxsize=128)
