@@ -571,7 +571,6 @@ class _Connection:
         "encoding",
         "idle_since",
         "in_flight",
-        "merge",
         "native",
         "oids",
         "pool",
@@ -591,8 +590,6 @@ class _Connection:
         self.binding = None
         if pool.settings_dict["OPTIONS"].get("server_side_binding") is True:
             self.binding = _Binding(cursor, pool)
-        else:
-            self.merge = cursor.mogrify
         self.transformer = database.adapt.Transformer(cursor)
         # The column types that the loaders of ``transformer`` are for.
         self.oids: tuple[int, ...] | None = None
@@ -617,7 +614,7 @@ class _Connection:
         self.closed = False
         worker = type(loop) is WorkerLoop
         schedule = loop.call_soon if worker else _orm_runtime.scheduler(loop)
-        # Keep Python scheduling for debug mode and instrumented loops.
+        # Choose Python scheduling for debug or instrumented loops when the connection opens.
         direct = worker and not loop.get_debug() and getattr(schedule, "__func__", None) is _WORKER_CALL_SOON
         loader_guard = _loader_guard(cursor, database)
         self.native = _Libpq(
@@ -636,6 +633,13 @@ class _Connection:
         self.bind_and_send = None
         if self.binding is None and self.encoding == "utf-8" and _positional_cursor(cursor, database, server=False):
             self.bind_and_send = partial(self.native.bind_and_send, cursor, database.adapt.Transformer)
+
+    def merge(self, sql: Any, params: Any) -> bytes:
+        # Read the active encoding under the same libpq lock as mogrify().
+        return self.cursor.mogrify(sql, params).encode(self.connection.info.encoding)
+
+    def current_encoding(self) -> str:
+        return self.connection.info.encoding
 
     def abandon(self, statement: _Statement) -> None:
         """The read of a statement in flight stopped. Ask the server to stop the statement, when that is safe.
@@ -720,7 +724,7 @@ class _Statement:
                 waiter = link.create_future()
                 sent = link.bind_and_send(sql, params, self)
             if sent is None:
-                self.query = native.exclusive(link.merge, sql, params).encode(link.encoding)
+                self.query = native.exclusive(link.merge, sql, params)
                 if waiter is None:
                     waiter = link.create_future()
                 sent = native.query(self.query, self)
@@ -799,6 +803,8 @@ class _Statement:
         link = self.link
         errors = link.database.errors
         encoding = link.encoding
+        if link.native.refresh_loaders and not link.closed:
+            encoding = link.native.exclusive(link.current_encoding)
         state = fields.get(_SQLSTATE, b"").decode(encoding, "replace")
         try:
             error_class = errors.lookup(state)

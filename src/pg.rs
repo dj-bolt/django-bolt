@@ -151,6 +151,7 @@ libpq! {
     consume_input = "PQconsumeInput": fn(Conn) -> c_int;
     is_busy = "PQisBusy": fn(Conn) -> c_int;
     get_result = "PQgetResult": fn(Conn) -> Res;
+    client_encoding = "PQclientEncoding": fn(Conn) -> c_int;
     socket = "PQsocket": fn(Conn) -> c_int;
     error_message = "PQerrorMessage": fn(Conn) -> *const c_char;
     result_status = "PQresultStatus": fn(Res) -> c_int;
@@ -494,6 +495,7 @@ async fn drive(
     shared: Arc<Shared>,
     watcher: Arc<AsyncFd<OwnedFd>>,
     mut queue: tokio::sync::mpsc::UnboundedReceiver<Statement>,
+    initial_encoding: c_int,
 ) {
     let fd = watcher.get_ref().as_raw_fd();
     // The statements that libpq did not get yet.
@@ -571,6 +573,11 @@ async fn drive(
                         ends = 0;
                         let status = (api.result_status)(result);
                         if status == PGRES_PIPELINE_SYNC {
+                            // A statement can change client_encoding, even inside a transaction.
+                            // Check the session before handing its next result to the decoder.
+                            if (api.client_encoding)(conn) != initial_encoding {
+                                shared.refresh_loaders.store(true, Ordering::Relaxed);
+                            }
                             // The sync point of the first statement: its results are complete.
                             (api.clear)(result);
                             done.push(end_first(&shared, &mut in_flight, current.take()));
@@ -1031,6 +1038,8 @@ impl LibpqConnection {
                 "the connection did not enter the pipeline mode",
             ));
         }
+        // SAFETY: the reactor has not started and the caller still owns the connection.
+        let initial_encoding = unsafe { (api.client_encoding)(connection as Conn) };
         let watcher = Arc::new(watcher);
         let shared = Arc::new(Shared {
             native_oids,
@@ -1050,9 +1059,12 @@ impl LibpqConnection {
             _owner: owner,
         });
         let (queue, statements) = tokio::sync::mpsc::unbounded_channel();
-        let task = shared
-            .runtime
-            .spawn(drive(Arc::clone(&shared), watcher, statements));
+        let task = shared.runtime.spawn(drive(
+            Arc::clone(&shared),
+            watcher,
+            statements,
+            initial_encoding,
+        ));
         shared.link.lock().unwrap().task = Some(task.abort_handle());
         Ok(Self { shared, queue })
     }

@@ -133,6 +133,42 @@ def test_text_loader_obeys_connection_encoding(on_loop):
         connection_created.disconnect(latin1)
 
 
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_a_change_of_client_encoding_applies_to_input_and_output(on_loop):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        # Use one session. These two Latin-1 bytes also form a valid UTF-8 character.
+        async with async_orm.transaction(pg.ALIAS) as tx:
+            assert await tx.fetch("SELECT 'abc'::name") == [("abc",)]
+            await tx.fetch("SELECT set_config('client_encoding', 'LATIN1', true)")
+            assert await tx.fetch("SELECT (chr(195) || chr(169))::name") == [("\xc3\xa9",)]
+            assert await tx.fetch("SELECT %s::text, 'élève'::name", ("café",)) == [("café", "élève")]
+            await tx.fetch("SELECT set_config('client_encoding', 'UTF8', true)")
+            assert await tx.fetch("SELECT %s::text, '猫'::name", ("café",)) == [("café", "猫")]
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_database_error_uses_the_current_client_encoding(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        # Commit the encoding change. A failed transaction rolls a local change back
+        # before psycopg decodes the server error.
+        await async_orm.fetch(pg.ALIAS, "SELECT set_config('client_encoding', 'LATIN1', false)", None)
+        with pytest.raises(DataError, match="élève"):
+            await async_orm.fetch(pg.ALIAS, "SELECT (chr(233) || 'l' || chr(232) || 've')::int", None)
+        return {"ok": True}
+
+    check(api)
+
+
 @pytest.mark.parametrize("on_loop", [{}, {"options": "-c bytea_output=escape"}], indirect=True)
 def test_binary_columns_decode_both_postgres_text_formats(on_loop):
     data = bytes(range(256)) + b"\\xF0"
