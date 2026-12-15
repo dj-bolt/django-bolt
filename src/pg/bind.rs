@@ -1,0 +1,117 @@
+//! Bind positional values with the adapters of the active psycopg cursor.
+
+use pyo3::exceptions::PyUnicodeDecodeError;
+use pyo3::intern;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyString, PyTuple};
+use std::io::Write;
+
+/// psycopg consumes a pair of bytes at each percent, including inside a quoted string.
+fn markers(sql: &[u8]) -> impl Iterator<Item = (usize, Option<u8>)> + '_ {
+    let mut bytes = sql.iter().copied().enumerate();
+    std::iter::from_fn(move || {
+        let (index, _) = bytes.find(|&(_, byte)| byte == b'%')?;
+        Some((index, bytes.next().map(|(_, byte)| byte)))
+    })
+}
+
+fn positional(sql: &[u8], count: usize) -> bool {
+    let mut seen = 0;
+    for (_, marker) in markers(sql) {
+        match marker {
+            Some(b's') => seen += 1,
+            Some(b'%') => (),
+            _ => return false,
+        }
+    }
+    seen == count
+}
+
+/// Return None before calling any dumper for a layout that psycopg must handle.
+/// A custom dumper may have side effects. Never run it twice after a failure.
+pub(super) fn client(
+    cursor: &Bound<'_, PyAny>,
+    transformer: &Bound<'_, PyAny>,
+    sql: &Bound<'_, PyString>,
+    params: &Bound<'_, PyTuple>,
+) -> PyResult<Option<Vec<u8>>> {
+    let py = sql.py();
+    let sql = sql.to_str()?.as_bytes();
+    if !positional(sql, params.len()) {
+        return Ok(None);
+    }
+    let tx = transformer.call1((cursor,))?;
+    if tx.getattr(intern!(py, "encoding"))?.extract::<&str>()? != "utf-8" {
+        return Ok(None);
+    }
+    let mut rendered = Vec::with_capacity(sql.len() + params.len() * 4 + 1);
+    let mut start = 0;
+    let mut index = 0;
+    for (offset, marker) in markers(sql) {
+        rendered.extend_from_slice(&sql[start..offset]);
+        start = offset + 2;
+        if marker == Some(b'%') {
+            rendered.push(b'%');
+            continue;
+        }
+        let value = params.get_borrowed_item(index)?;
+        if value.is_none() {
+            rendered.extend_from_slice(b"NULL");
+        } else {
+            // Only psycopg can quote a value. Keep its type casts and connection settings.
+            let literal = tx.call_method1(intern!(py, "as_literal"), (value,))?;
+            rendered.extend_from_slice(literal.cast::<PyBytes>()?.as_bytes());
+        }
+        index += 1;
+    }
+    rendered.extend_from_slice(&sql[start..]);
+    // ClientCursor.mogrify() decodes the merged query before sending it.
+    std::str::from_utf8(&rendered)
+        .map_err(|err| PyUnicodeDecodeError::new_err_from_utf8(py, &rendered, err))?;
+    Ok(Some(rendered))
+}
+
+/// A server layout depends only on SQL. The cursor adapts the values on every execution.
+pub(super) fn server(sql: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut rendered = Vec::with_capacity(sql.len());
+    let mut start = 0;
+    let mut index = 0;
+    for (offset, marker) in markers(sql) {
+        rendered.extend_from_slice(&sql[start..offset]);
+        match marker {
+            Some(b'%') => rendered.push(b'%'),
+            Some(b's') => {
+                index += 1;
+                write!(rendered, "${index}").unwrap();
+            }
+            _ => return None,
+        }
+        start = offset + 2;
+    }
+    rendered.extend_from_slice(&sql[start..]);
+    Some((rendered, index))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{positional, server};
+
+    #[test]
+    fn leave_parameter_values_to_the_server() {
+        let layout = server("世界 %s%%%s%%s".as_bytes()).unwrap();
+        assert_eq!(layout.0, "世界 $1%$2%s".as_bytes());
+        assert_eq!(layout.1, 2);
+        assert!(server(b"%s %t").is_none());
+        assert!(server(b"%s %").is_none());
+    }
+
+    #[test]
+    fn validate_before_binding_any_value() {
+        assert!(positional("SELECT '世界', %s, 17 %% %s".as_bytes(), 2));
+        assert!(positional(b"%%%s%%%s%%%%", 2));
+        assert!(positional(b"SELECT '%%%%'", 0));
+        for invalid in ["%", "%s%%%", "%(key)s", "%s %x", "%b", "%t", "%s%s", "%%s"] {
+            assert!(!positional(invalid.as_bytes(), 1), "{invalid}");
+        }
+    }
+}

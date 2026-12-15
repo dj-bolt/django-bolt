@@ -43,6 +43,7 @@ import threading
 import time
 from collections.abc import Coroutine
 from copy import copy
+from functools import lru_cache, partial
 from typing import Any, NamedTuple
 
 import django
@@ -389,6 +390,14 @@ def _native_oids(cursor: Any, encoding: str) -> list[int]:
 _UNNAMED = (0, False, 0)
 
 
+def _server_layout(auto: tuple, sql: str) -> tuple[bytes, tuple] | None:
+    """Keep only the SQL and requested formats. psycopg chooses the wire types on each call."""
+    layout = _Libpq.layout(sql)
+    if layout is None:
+        return None
+    return layout[0], auto * layout[1]
+
+
 class _Binding:
     """psycopg parameter adaptation and a bounded, session-local statement cache.
 
@@ -397,10 +406,21 @@ class _Binding:
     unrelated entries can still pipeline normally.
     """
 
-    __slots__ = ("counts", "cursor", "limit", "names", "pending", "serial", "threshold", "transformer")
+    __slots__ = (
+        "counts",
+        "cursor",
+        "layouts",
+        "limit",
+        "names",
+        "pending",
+        "serial",
+        "threshold",
+        "transformer",
+    )
 
-    def __init__(self, cursor: Any, transformer: Any) -> None:
-        self.transformer = transformer
+    def __init__(self, cursor: Any, pool: _Pool) -> None:
+        self.transformer = pool.database.adapt.Transformer
+        self.layouts = pool.layouts if _positional_cursor(cursor, pool.database, server=True) else None
         self.cursor = cursor
         self.threshold = cursor.connection.prepare_threshold
         limit = cursor.connection.prepared_max
@@ -413,24 +433,30 @@ class _Binding:
         self.pending: tuple | None = None
 
     def convert(self, sql: Any, params: Any) -> Any:
-        # The same placeholder conversion, adapters, OIDs and formats as
-        # psycopg.Cursor, including named parameters and binary dumps.
         cursor = self.cursor
-        query = cursor._query_cls(self.transformer(cursor))
-        query.convert(sql, params)
-        return query
+        tx = self.transformer(cursor)
+        if self.layouts is not None and type(params) is tuple and type(sql) is str and tx.encoding == "utf-8":
+            layout = self.layouts(sql) if len(sql) <= 4096 else self.layouts.__wrapped__(sql)
+            if layout is not None and len(layout[1]) == len(params):
+                values = tx.dump_sequence(params, layout[1])
+                return layout[0], tx.types or (), tx.formats or (), values
+        # Let psycopg validate other layouts, including named and explicitly typed markers.
+        cursor._tx = tx
+        query = cursor._convert_query(sql, params)
+        return query.query, query.types, query.formats or (), query.params or ()
 
-    def send(self, statement: _Statement, query: Any) -> bool:
+    def send(self, statement: _Statement, bound: tuple) -> bool:
         link = statement.link
-        sql = statement.query = query.query
-        if len(query.types) > 65535:
+        sql, types, formats, params = bound
+        statement.query = sql
+        if len(types) > 65535:
             raise link.database.OperationalError(
                 "sending query and params failed: number of parameters must be between 0 and 65535"
             )
         plan = _UNNAMED
         threshold = self.threshold
-        if threshold is not None and len(sql) <= 4096 and len(query.types) <= 128 and sql.startswith(b"SELECT "):
-            key = (sql, query.types)
+        if threshold is not None and len(sql) <= 4096 and len(types) <= 128 and sql.startswith(b"SELECT "):
+            key = (sql, types)
             if name := self.names.get(key):
                 self.names.move_to_end(key)
                 plan = (name, False, 0)
@@ -445,7 +471,7 @@ class _Binding:
                     self.counts.move_to_end(key)
                     if len(self.counts) > self.limit:
                         self.counts.popitem(last=False)
-        if not link.native.query_bound(sql, statement, query.types, query.formats or (), query.params or (), plan):
+        if not link.native.query_bound(sql, statement, types, formats, params, plan):
             return False
         if plan[0]:
             statement.plan = plan
@@ -468,6 +494,26 @@ class _Binding:
             self.pending = None
 
 
+def _positional_cursor(cursor: Any, database: Any, *, server: bool) -> bool:
+    """Use the positional binder only with Django's stock psycopg cursor."""
+    backend = sys.modules[_BACKEND_MODULE]
+    expected = getattr(backend, "ServerBindingCursor" if server else "Cursor", None)
+    if type(cursor) is not expected:
+        return False
+    query_name = "PostgresQuery" if server else "PostgresClientQuery"
+    query = getattr(sys.modules.get("psycopg._queries"), query_name, None)
+    if query is None or getattr(cursor, "_query_cls", None) is not query:
+        return False
+    if "_convert_query" in vars(cursor) or expected._convert_query is not database.Cursor._convert_query:
+        return False
+    if not server and ("mogrify" in vars(cursor) or expected.mogrify is not database.ClientCursor.mogrify):
+        return False
+    methods = (expected._convert_query, query.convert, query.dump)
+    if not server:
+        methods += (expected.mogrify,)
+    return all(getattr(method, "__globals__", {}).get("__name__", "").startswith("psycopg.") for method in methods)
+
+
 class _Connection:
     """A loop connection, with its statements sent from Rust: see ``src/pg.rs``.
 
@@ -483,6 +529,7 @@ class _Connection:
 
     __slots__ = (
         "abandoned",
+        "bind_and_send",
         "binding",
         "born",
         "call_later",
@@ -492,7 +539,6 @@ class _Connection:
         "connection",
         "create_future",
         "cursors",
-        "cursor",
         "database",
         "encoding",
         "idle_since",
@@ -513,10 +559,9 @@ class _Connection:
         self.connection = connection
         self.database = database
         self.encoding = connection.info.encoding
-        self.cursor = cursor
         self.binding = None
         if pool.settings_dict["OPTIONS"].get("server_side_binding") is True:
-            self.binding = _Binding(cursor, database.adapt.Transformer)
+            self.binding = _Binding(cursor, pool)
         else:
             self.merge = cursor.mogrify
         self.transformer = database.adapt.Transformer(cursor)
@@ -557,41 +602,9 @@ class _Connection:
             loop._scheduler if direct else None,
         )
 
-    def adapt_many(self, sql: str, params: tuple) -> Any:
-        """Reuse only psycopg's placeholder parse for medium sized ORM reads.
-
-        psycopg skips its own parse cache above 50 parameters. Use a bounded
-        per-pool cache for that gap. A new transformer and query always dump
-        the current values with the adapters of the active connection.
-        """
-        cursor = self.cursor
-        query = cursor._query_cls(self.database.adapt.Transformer(cursor))
-        templates = self.pool.templates
-        key = (type(query), self.encoding, sql)
-        parsed = templates.get(key)
-        if parsed is None:
-            query.convert(sql, params)
-            # The parse layout is internal to psycopg. Keep normal conversion
-            # on releases which don't expose these attributes.
-            if hasattr(query, "_parts") and hasattr(query, "_order") and hasattr(query, "_want_formats"):
-                if self.binding is None:
-                    if not hasattr(query, "template"):
-                        return query
-                    template = query.template
-                else:
-                    template = query.query
-                templates[key] = template, query._parts, query._order, query._want_formats
-                if len(templates) > 128:
-                    templates.popitem(last=False)
-        else:
-            templates.move_to_end(key)
-            template, query._parts, query._order, query._want_formats = parsed
-            if self.binding is None:
-                query.template = template
-            else:
-                query.query = template
-            query.dump(params)
-        return query
+        self.bind_and_send = None
+        if self.binding is None and self.encoding == "utf-8" and _positional_cursor(cursor, database, server=False):
+            self.bind_and_send = partial(self.native.bind_and_send, cursor, database.adapt.Transformer)
 
     def abandon(self, statement: _Statement) -> None:
         """The read of a statement in flight stopped. Ask the server to stop the statement, when that is safe.
@@ -670,26 +683,18 @@ class _Statement:
         """
         link = self.link
         native = link.native
-        # psycopg reads the connection to escape a parameter, so Rust keeps its task out of libpq for that time.
-        adapted = None
-        if (
-            type(params) is tuple
-            and 50 < len(params) <= 256
-            and type(sql) is str
-            and len(sql) <= 4096
-            and sql.startswith("SELECT ")
-        ):
-            adapted = native.exclusive(link.adapt_many, sql, params)
         if link.binding is None:
-            query = self.query = (
-                adapted.query
-                if adapted is not None
-                else native.exclusive(link.merge, sql, params).encode(link.encoding)
-            )
-            waiter = link.create_future()
-            sent = native.query(query, self)
+            waiter = sent = None
+            if type(params) is tuple and type(sql) is str and link.bind_and_send is not None:
+                waiter = link.create_future()
+                sent = link.bind_and_send(sql, params, self)
+            if sent is None:
+                self.query = native.exclusive(link.merge, sql, params).encode(link.encoding)
+                if waiter is None:
+                    waiter = link.create_future()
+                sent = native.query(self.query, self)
         else:
-            bound = adapted if adapted is not None else native.exclusive(link.binding.convert, sql, params)
+            bound = native.exclusive(link.binding.convert, sql, params)
             waiter = link.create_future()
             sent = link.binding.send(self, bound)
         if not sent:
@@ -809,6 +814,7 @@ class _Pool:
         "expirer",
         "fastest",
         "idle",
+        "layouts",
         "links",
         "opened",
         "opening_slots",
@@ -819,7 +825,6 @@ class _Pool:
         "read_samples",
         "short_links",
         "select_cache",
-        "templates",
         "sentry_db_attrs",
         "settings_dict",
         "slow_after",
@@ -835,7 +840,9 @@ class _Pool:
         self.alias = alias
         self.pipeline_depth = _pipeline_depth
         self.select_cache = SelectCache()
-        self.templates: collections.OrderedDict[tuple, tuple] = collections.OrderedDict()
+        self.layouts = None
+        if settings_dict.get("OPTIONS", {}).get("server_side_binding") is True and hasattr(database.adapt, "PyFormat"):
+            self.layouts = lru_cache(maxsize=128)(partial(_server_layout, (database.adapt.PyFormat.AUTO,)))
         self.database = database
         # The libpq functions that Rust calls.
         self.addresses = addresses

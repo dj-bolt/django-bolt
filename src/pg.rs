@@ -24,6 +24,8 @@
 //! takes the GIL. Thus a thread that holds the GIL must not wait for the
 //! lock: `cancel` and `close` release the GIL first.
 
+mod bind;
+
 use once_cell::race::OnceBox;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -807,6 +809,17 @@ pub struct LibpqConnection {
     queue: tokio::sync::mpsc::UnboundedSender<Statement>,
 }
 
+impl LibpqConnection {
+    fn enqueue(&self, sql: impl Into<Vec<u8>>, token: Py<PyAny>) -> PyResult<bool> {
+        let sql = CString::new(sql)
+            .map_err(|_| PyValueError::new_err("a query cannot have a NUL character"))?;
+        Ok(self
+            .queue
+            .send((Query { sql, binding: None }, token))
+            .is_ok())
+    }
+}
+
 #[pymethods]
 impl LibpqConnection {
     /// The names of the libpq functions that `addresses` must have.
@@ -939,12 +952,42 @@ impl LibpqConnection {
     /// the send gives `(STALE, None, message)`. A statement that `close`
     /// stops gives no call.
     fn query(&self, sql: &[u8], token: Py<PyAny>) -> PyResult<bool> {
-        let sql = CString::new(sql)
-            .map_err(|_| PyValueError::new_err("a query cannot have a NUL character"))?;
-        Ok(self
-            .queue
-            .send((Query { sql, binding: None }, token))
-            .is_ok())
+        self.enqueue(sql, token)
+    }
+
+    /// Bind and queue one client-side statement. None means no adapter ran
+    /// and no query was sent. False means the connection ended before send.
+    fn bind_and_send(
+        &self,
+        cursor: &Bound<'_, PyAny>,
+        transformer: &Bound<'_, PyAny>,
+        sql: &Bound<'_, PyString>,
+        params: &Bound<'_, PyTuple>,
+        token: Py<PyAny>,
+    ) -> PyResult<Option<bool>> {
+        let rendered = {
+            // A busy connection takes the ordinary path. It releases the GIL
+            // while waiting for exclusive access to libpq.
+            let Ok(_guard) = self.shared.link.try_lock() else {
+                return Ok(None);
+            };
+            let Some(rendered) = bind::client(cursor, transformer, sql, params)? else {
+                return Ok(None);
+            };
+            rendered
+        };
+        // Preserve the exact SQL for Django's query log before publishing the send.
+        let py = sql.py();
+        token
+            .bind(py)
+            .setattr(pyo3::intern!(py, "query"), PyBytes::new(py, &rendered))?;
+        self.enqueue(rendered, token).map(Some)
+    }
+
+    /// Convert positional markers to numbered placeholders without touching the parameters.
+    #[staticmethod]
+    fn layout(sql: &str) -> Option<(Vec<u8>, usize)> {
+        bind::server(sql.as_bytes())
     }
 
     /// Send psycopg-adapted parameters without rendering literals into the SQL.

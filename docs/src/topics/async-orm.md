@@ -437,7 +437,13 @@ DATABASES["default"].setdefault("OPTIONS", {}).update(
 
 With this example, the sixth execution of the same SQL and parameter types on one connection can prepare the statement. Each execution sends fresh values and reads fresh rows. This server cache is independent of the SQL compilation cache. Set `prepare_threshold=None` (Django's default) to use server-side binding without named statements. Leave preparation disabled with a pooler that switches PostgreSQL sessions between transactions.
 
-For SELECTs with 51 to 256 positional parameters and up to 4096 characters, Bolt also caches up to 128 psycopg placeholder layouts per worker and alias. This avoids repeatedly parsing long parameter lists. Each execution uses a fresh psycopg transformer and the connection's current adapters.
+For UTF-8 SQL with positional `%s` markers and a tuple of values, Rust handles the markers and escaped `%%` signs.
+Each execution uses a fresh psycopg transformer and the cursor's current adapters.
+With client-side binding, psycopg quotes each value.
+With server-side binding, Rust numbers the markers. The psycopg transformer supplies the values, types and wire formats for each execution.
+The loop pool can reuse up to 128 server layouts for SQL up to 4096 characters.
+A layout contains only the SQL and the requested marker formats.
+Named parameters, explicit formats and other unsupported layouts use psycopg's query parser.
 
 Each loop connection tracks up to 100 candidate statements and 100 prepared statements, or fewer if psycopg's `prepared_max` is lower. Bolt prepares only SQL starting with `SELECT ` up to 4096 bytes and 128 parameters. Other queries can still use bound parameters. Bolt evicts the least recently used entry when the cache fills and retires the connection after a prepared statement fails. It propagates the error without retrying the failed query.
 
