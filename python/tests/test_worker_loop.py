@@ -1,6 +1,6 @@
 """Unit coverage for WorkerLoop helpers that lean on private asyncio APIs.
 
-``_with_running_loop`` uses ``asyncio.events._get_running_loop`` /
+The dispatch helpers use ``asyncio.events._get_running_loop`` /
 ``_set_running_loop``. These are stable across CPython 3.12-3.14 but private;
 this test fails loudly if a future CPython moves them.
 """
@@ -16,29 +16,32 @@ import sys
 import pytest
 
 from django_bolt import BoltAPI
-from django_bolt._worker_loop import _with_running_loop, worker_sync_dispatch
+from django_bolt._worker_loop import start_worker_task, worker_sync_dispatch
 from django_bolt.testing import TestClient
 
 
-def test_with_running_loop_installs_and_restores():
+def test_sync_dispatch_installs_and_restores_the_loop():
     loop = asyncio.new_event_loop()
     try:
-        assert _with_running_loop(loop, asyncio.get_running_loop) is loop
+        assert worker_sync_dispatch(lambda _: asyncio.get_running_loop(), None, loop) is loop
         with pytest.raises(RuntimeError):
             asyncio.get_running_loop()
     finally:
         loop.close()
 
 
-def test_with_running_loop_restores_on_exception():
+def test_dispatch_restores_the_loop_if_the_handler_does_not_return_a_coroutine():
     loop = asyncio.new_event_loop()
 
-    def boom():
+    def boom(_request):
+        assert asyncio.get_running_loop() is loop
         raise ValueError("boom")
 
     try:
-        with pytest.raises(ValueError):
-            _with_running_loop(loop, boom)
+        failure = loop.create_future()
+        start_worker_task(boom, None, loop, failure)
+        with pytest.raises(ValueError, match="boom"):
+            failure.result()
         with pytest.raises(RuntimeError):
             asyncio.get_running_loop()
     finally:
@@ -218,3 +221,54 @@ def test_sync_dispatch_restores_the_outer_loop_on_an_error():
     finally:
         inner.close()
         outer.close()
+
+
+@pytest.mark.parametrize(("suspend", "factory"), [(False, False), (True, False), (False, True)])
+def test_dispatch_gives_the_resolver_the_original_task(suspend, factory):
+    """Pass the Task to the same callback for an immediate and a deferred result."""
+    api = BoltAPI()
+    value = contextvars.ContextVar("value")
+
+    @api.get("/dispatch")
+    async def endpoint():
+        loop = asyncio.get_running_loop()
+        completed = loop.create_future()
+
+        async def dispatch(request):
+            value.set(request)
+            if suspend:
+                await asyncio.sleep(0)
+            return id(asyncio.current_task()), value.get()
+
+        def deferred_task(loop, coro):
+            return asyncio.Task(coro, loop=loop, name="deferred")
+
+        value.set("parent")
+        previous = loop.get_task_factory()
+        try:
+            if factory:
+                loop.set_task_factory(deferred_task)
+            start_worker_task(dispatch, "child", loop, completed.set_result)
+        finally:
+            loop.set_task_factory(previous)
+        immediate = completed.done()
+        task = await asyncio.wait_for(completed, 2)
+        child, result = task.result()
+        return {
+            "same": id(task) == child,
+            "immediate": immediate,
+            "custom": task.get_name() == "deferred",
+            "result": result,
+            "parent": value.get(),
+        }
+
+    with TestClient(api) as client:
+        response = client.get("/dispatch")
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "same": True,
+        "immediate": not (suspend or factory),
+        "custom": factory,
+        "result": "child",
+        "parent": "parent",
+    }

@@ -29,7 +29,6 @@ pub static TASK_LOCALS: OnceCell<pyo3_async_runtimes::TaskLocals> = OnceCell::ne
 
 static WORKER_LOOP_FACTORY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static WORKER_DISPATCH_START: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static WORKER_DISPATCH_START_CANCELLABLE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static WORKER_SYNC_DISPATCH: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static WORKER_HANDLE_FAILED: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
@@ -632,18 +631,27 @@ struct WorkerDispatchResolver {
     tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<PyResult<Py<PyAny>>>>>,
 }
 
-#[pymethods]
 impl WorkerDispatchResolver {
-    fn set_result(&self, value: Py<PyAny>) {
-        if let Some(tx) = self.tx.lock().unwrap().take() {
-            let _ = tx.send(Ok(value));
+    fn finish(&self, result: PyResult<Py<PyAny>>) {
+        let tx = self.tx.lock().unwrap().take();
+        if let Some(tx) = tx {
+            // The request can end before its task. Drop the result outside the lock.
+            let _ = tx.send(result);
         }
     }
+}
 
+#[pymethods]
+impl WorkerDispatchResolver {
+    /// Use the resolver itself as the completion callback for a suspended task.
+    fn __call__(&self, task: &Bound<'_, PyAny>) {
+        let result = task.call_method0(intern!(task.py(), "result"));
+        self.finish(result.map(Bound::unbind));
+    }
+
+    /// Dispatch or task creation failed before a Task was available.
     fn set_exception(&self, exc: Bound<'_, PyAny>) {
-        if let Some(tx) = self.tx.lock().unwrap().take() {
-            let _ = tx.send(Err(PyErr::from_value(exc)));
-        }
+        self.finish(Err(PyErr::from_value(exc)));
     }
 }
 
@@ -682,7 +690,7 @@ pub fn start(py: Python<'_>, dispatch: Py<PyAny>, request: Py<PyAny>) -> PyResul
             tx: std::sync::Mutex::new(Some(tx)),
         },
     )?;
-    let start = get_worker_fn(py, &WORKER_DISPATCH_START, "worker_dispatch_start")?;
+    let start = get_worker_fn(py, &WORKER_DISPATCH_START, "start_worker_task")?;
     let worker_loop = current_loop(py)?;
     start.call1(py, (dispatch, request, worker_loop.loop_obj(), resolver))?;
     Ok(StartedTask(rx))
@@ -707,7 +715,7 @@ pub fn thread_worker_loop(py: Python<'_>) -> PyResult<Py<PyAny>> {
     Ok(current_loop(py)?.loop_obj().clone_ref(py))
 }
 
-/// Holds the asyncio Task created by `worker_dispatch_start_cancellable` so a
+/// Holds the asyncio Task created by `start_worker_task` so a
 /// later cancellation can reach it. Filled from the loop's pump thread.
 #[pyclass(frozen)]
 pub struct WorkerTaskHandle {
@@ -775,11 +783,7 @@ async fn run_cancellable(
                 cancelled: std::sync::atomic::AtomicBool::new(false),
             },
         )?;
-        let start = get_worker_fn(
-            py,
-            &WORKER_DISPATCH_START_CANCELLABLE,
-            "worker_dispatch_start_cancellable",
-        )?;
+        let start = get_worker_fn(py, &WORKER_DISPATCH_START, "start_worker_task")?;
         let worker_loop = current_loop(py)?;
         start.call1(
             py,
