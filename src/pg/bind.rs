@@ -1,6 +1,5 @@
 //! Bind positional values with the adapters of the active psycopg cursor.
 
-use pyo3::exceptions::PyUnicodeDecodeError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString, PyTuple};
@@ -65,9 +64,11 @@ pub(super) fn client(
         index += 1;
     }
     rendered.extend_from_slice(&sql[start..]);
-    // ClientCursor.mogrify() decodes the merged query before sending it.
-    std::str::from_utf8(&rendered)
-        .map_err(|err| PyUnicodeDecodeError::new_err_from_utf8(py, &rendered, err))?;
+    // On invalid custom output, let CPython report the same reason and
+    // byte range as ClientCursor.mogrify() without decoding valid SQL twice.
+    if std::str::from_utf8(&rendered).is_err() {
+        PyString::from_bytes(py, &rendered)?;
+    }
     Ok(Some(rendered))
 }
 

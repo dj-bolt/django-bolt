@@ -20,10 +20,10 @@ from tests.test_models import Author
 from . import test_async_orm_on_loop_postgres as pg
 
 on_loop = pg.on_loop
-pytestmark = [
-    pytest.mark.postgres,
-    pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True),
-]
+pytestmark = pytest.mark.postgres
+both_bindings = pytest.mark.parametrize(
+    "on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True
+)
 
 
 @contextmanager
@@ -44,6 +44,7 @@ def query_conversions():
         sys.setprofile(previous)
 
 
+@both_bindings
 def test_loop_uses_the_same_sql_and_values_as_psycopg_without_python_placeholder_conversion(on_loop):
     api = BoltAPI()
     sql = (
@@ -78,6 +79,7 @@ def test_loop_uses_the_same_sql_and_values_as_psycopg_without_python_placeholder
         assert response.json() == {"conversions": 0}
 
 
+@both_bindings
 def test_adapters_run_once_and_only_after_validating_the_entire_layout(on_loop):
     api = BoltAPI()
     dumps = []
@@ -123,6 +125,7 @@ def test_adapters_run_once_and_only_after_validating_the_entire_layout(on_loop):
         connection_created.disconnect(install)
 
 
+@both_bindings
 def test_cursor_selected_by_connection_receiver_keeps_its_parameter_hook(on_loop):
     api = BoltAPI()
     sql = "SELECT %s::int"
@@ -153,5 +156,46 @@ def test_cursor_selected_by_connection_receiver_keeps_its_parameter_hook(on_loop
             assert response.status_code == 200, response.text
             assert response.json() == {"rows": [[7]]}
             assert calls == [(4,)]
+    finally:
+        connection_created.disconnect(install)
+
+
+def test_client_binding_preserves_utf8_error_details_from_custom_quoting(on_loop):
+    api = BoltAPI()
+    sql = "SELECT %s::text"
+    invalid = {"start": b"'\x80'", "continuation": b"'\xc2'"}
+
+    class InvalidQuote(StrDumperUnknown):
+        def quote(self, obj):
+            return invalid[obj]
+
+    def install(connection, **kwargs):
+        if connection.alias == pg.ALIAS:
+            connection.connection.adapters.register_dumper(str, InvalidQuote)
+
+    expected = {}
+    with connections[pg.ALIAS].cursor() as cursor:
+        cursor.adapters.register_dumper(str, InvalidQuote)
+        for value in invalid:
+            with pytest.raises(UnicodeDecodeError) as error:
+                cursor.mogrify(sql, (value,))
+            expected[value] = error.value.args
+
+    @api.get("/malformed")
+    async def malformed():
+        matches = {}
+        for value in invalid:
+            with pytest.raises(UnicodeDecodeError) as error:
+                await async_orm.fetch(pg.ALIAS, sql, (value,))
+            matches[value] = error.value.args == expected[value]
+        assert await async_orm.fetch(pg.ALIAS, "SELECT 1", ()) == [(1,)]
+        return matches
+
+    connection_created.connect(install)
+    try:
+        with TestClient(api) as client:
+            response = client.get("/malformed")
+            assert response.status_code == 200, response.text
+            assert response.json() == dict.fromkeys(invalid, True)
     finally:
         connection_created.disconnect(install)
