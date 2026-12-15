@@ -158,12 +158,18 @@ def test_summary_compiles_typed_columns_and_reuses_the_filtered_plan():
     }
     assert type(summary.result((1, 0, Decimal("1"), 1, None, 1))["mean"]) is float
     assert plan.compile("all", ADAPTERS)[0].endswith('ORDER BY "inventory"."item key" ASC')
+    projected = plan.project(("pk",))
+    assert projected.compile_summary(columns, ADAPTERS)[:2] == (sql, params)
+    assert projected.compile("all", ADAPTERS) == (
+        'SELECT "inventory"."item key" AS "pk" FROM "inventory" WHERE "inventory"."size" >= %s ORDER BY 1 ASC',
+        params,
+    )
     empty = plan.filter(Q, (), {"pk__in": []}, False)
     sql, params, aggregate = empty.compile_summary(columns, ADAPTERS)
     assert (sql, params) == ("", ())
     assert list(aggregate.result(None).values()) == [0, 0, None, None, None, None]
     assert plan.slice(1, 4).compile_summary(columns, ADAPTERS) is None
-    assert plan.project(("pk",)).compile_summary(columns, ADAPTERS) is None
+    assert projected.slice(1, 4).compile_summary(columns, ADAPTERS) is None
 
 
 def test_sum_of_bigint_retains_unbounded_integer_precision():
