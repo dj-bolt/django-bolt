@@ -1371,7 +1371,7 @@ def native_coverage(calls, statements):
 
     loop = asyncio.get_running_loop()
     codes = {
-        _orm_native._Pending.__init__.__code__: "plan",
+        _orm_native._start.__code__: "plan",
         _orm_native.compile_select.__code__: "compiled",
         _orm_expressions.plan_for.__code__: "annotation",
         async_orm._Pool._execute_on.__code__: "execute",
@@ -1394,6 +1394,10 @@ def native_coverage(calls, statements):
     def record(code, offset, result):
         event = codes[code]
         if event != "django" and _get_running_loop() is not loop:
+            return
+        # Empty plans and unchanged branches can share an immutable snapshot.
+        # Count a constructed QuerySet only if it actually received that plan.
+        if event == "plan" and type(sys._getframe(1).f_locals["query"]) is not _orm_native._Pending:
             return
         if event == "annotation" and result is None:
             return
