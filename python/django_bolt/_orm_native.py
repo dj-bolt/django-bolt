@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sys
 from asyncio.events import _get_running_loop
-from functools import wraps
+from functools import lru_cache, wraps
 from types import FunctionType
 from typing import NamedTuple
 
@@ -191,6 +191,12 @@ def _get_query(self):
 _resolve = _query.getter(_get_query) if type(_query) is property else None
 
 
+@lru_cache(maxsize=128)
+def _empty(model, schema):
+    """Share the empty read only. No hints, database, filters or results belong to it."""
+    return _Pending(model, schema, schema.plan)
+
+
 @wraps(_init)
 def _start(self, model=None, query=None, using=None, hints=None):
     if (
@@ -201,7 +207,7 @@ def _start(self, model=None, query=None, using=None, hints=None):
         and (type(self) is QuerySet or standard_queryset(self))
         and (schema := _orm_schema.schema_for(model) or _orm_relations.ordered_schema_for(model)) is not None
     ):
-        query = _Pending(model, schema, schema.plan)
+        query = _empty(model, schema)
     _init(self, model, query, using, hints)
 
 
@@ -560,6 +566,7 @@ def configure(reads: bool) -> None:
     setting = getattr(settings, SETTING, True)
     if type(setting) is not bool:
         raise ImproperlyConfigured(f"{SETTING} must be a bool, got {type(setting).__name__} {setting!r}.")
+    _empty.cache_clear()
     _orm_schema.clear()
     _orm_relations.clear()
     _orm_postgres.clear()

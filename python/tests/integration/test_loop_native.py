@@ -106,6 +106,12 @@ def test_unchanged_branches_share_only_immutable_query_metadata(on_loop):
         assert state is not None and _orm_native.pending(authors) is state
         assert authors is not root and authors._db == pg.ALIAS and root._db is None
         assert authors._hints is not root._hints
+        independent = Author.objects.all()
+        assert independent is not root and independent._hints is not root._hints
+        assert _orm_native.pending(independent) is state
+        independent.query.add_q(Q(pk=-1))
+        assert not await independent.using(pg.ALIAS).aexists()
+        assert _orm_native.pending(root) is state
         with pytest.raises(AttributeError):
             state.chained = True
         # Only the first clone of a filtered plan has to clear used aliases on replay.
