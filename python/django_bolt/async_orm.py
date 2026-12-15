@@ -1297,11 +1297,7 @@ class _Pool:
                 self.short_links[link] = 0.0
             statement = _Statement(link, fingerprint)
             try:
-                if _query_span is None and not _djdt_enabled and not wrapper.queries_logged:
-                    CursorWrapper(statement, wrapper).execute(sql, params)
-                    await statement.wait()
-                else:
-                    await _send(statement, wrapper, sql, params)
+                await _send(statement, wrapper, sql, params)
                 return statement.fetchall()
             except _StaleConnection:
                 continue
@@ -1377,18 +1373,14 @@ class _Pool:
         """
         database_error = self.database.Error
         while True:
-            link = await self.acquire()
+            link = self._available(False) or await self._acquire_busy(False)
             link.cursors += 1
             name = f"_bolt_curs_{link.cursors}"
             statement = _Declare(link, name)
             # The place from ``acquire`` is the place of the cursor. Each statement takes one more place.
             link.in_flight += 1
             try:
-                if _query_span is None and not _djdt_enabled and not wrapper.queries_logged:
-                    CursorWrapper(statement, wrapper).execute(sql, params)
-                    await statement.wait()
-                else:
-                    await _send(statement, wrapper, sql, params)
+                await _send(statement, wrapper, sql, params)
                 return link, name
             except _StaleConnection:
                 self.finished(link)
@@ -1579,19 +1571,20 @@ def _record_djdt_query(
     )
 
 
-async def _send(statement: _Statement, wrapper: Any, sql: str, params: Any) -> None:
-    """Send one statement through the cursor wrapper of Django, and wait for its result.
-
-    ``wrapper`` is the connection wrapper of Django for this request. With
-    ``wrapper.queries_logged``, ``connection.queries`` and the
-    ``django.db.backends`` logger get the query, as with the cursor of Django.
-    """
+def _send(statement: _Statement, wrapper: Any, sql: str, params: Any) -> Coroutine[Any, Any, None]:
+    """Send through Django's cursor. Only instrumentation needs to wrap the wait."""
     cursor = CursorWrapper(statement, wrapper)
     djdt_panel = _djdt_sql_panel.get() if _djdt_enabled else None
     if _query_span is None and djdt_panel is None and not wrapper.queries_logged:
         cursor.execute(sql, params)
-        await statement.wait()
-        return
+        return statement.wait()
+    return _send_traced(statement, wrapper, sql, params, cursor, djdt_panel)
+
+
+async def _send_traced(
+    statement: _Statement, wrapper: Any, sql: str, params: Any, cursor: CursorWrapper, djdt_panel: Any
+) -> None:
+    """Keep Django query logging, Sentry and the Debug Toolbar active through completion."""
     with contextlib.ExitStack() as stack:
         execute = cursor.execute
         if wrapper.queries_logged:
@@ -1859,7 +1852,7 @@ async def _transaction_session(using: str) -> Any:
     if pool.wrapped or pool.closed:
         raise NotSupportedError("This database cannot run loop transactions.")
     try:
-        link = await pool.acquire()
+        link = pool._available(False) or await pool._acquire_busy(False)
     except _OnThread as error:
         raise NotSupportedError("A synchronous wrapper prevents loop transactions.") from error
 
@@ -2250,8 +2243,11 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
         pool, wrapper = database
         transactional = isinstance(pool, _orm_transaction._TransactionPool)
         alias = pool.alias
-        if _orm_native.is_plan(self) and await _prepare(pool, wrapper):
-            native = _orm_native.compile_select(self, wrapper, "all")
+        if _orm_native.is_plan(self):
+            if pool.pg_version is None:
+                await pool.prepare()
+            if _prepare_wrapper(pool, wrapper):
+                native = _orm_native.compile_select(self, wrapper, "all")
         if native is None:
             compiler = self.query.get_compiler(using=alias)
             statement = await _compiled(pool, compiler)

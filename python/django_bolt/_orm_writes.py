@@ -54,9 +54,11 @@ async def _writer(queryset: QuerySet) -> async_orm._Database | None:
     # Set before routing, just as QuerySet.update() and bulk_create() do.
     queryset._for_write = True
     db = async_orm._query_database(queryset)
-    if db is None or not await async_orm._prepare(db.pool, db.wrapper):
+    if db is None:
         return None
-    return db
+    if db.pool.pg_version is None:
+        await db.pool.prepare()
+    return db if async_orm._prepare_wrapper(db.pool, db.wrapper) else None
 
 
 def _update_sql(queryset: QuerySet, wrapper: Any, kwargs: dict[str, Any]) -> tuple[str, Any] | None:

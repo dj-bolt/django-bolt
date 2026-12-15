@@ -122,6 +122,27 @@ def test_result_delivery_runs_on_the_worker_in_its_own_context(on_loop, monkeypa
         assert response.json() == {"ok": True}
 
 
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_warm_writes_and_cursors_wait_only_for_database_work(record):
+    api = BoltAPI()
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        first = await rows.acreate(label="a")
+        with loop_coroutines() as (starts, _):
+            assert await rows.filter(pk=first.pk).aupdate(count=2) == 1
+            assert [item.count async for item in rows.aiterator(chunk_size=4)] == [2]
+        return {"starts": starts}
+
+    with TestClient(api) as client:
+        response = client.get("/write")
+        assert response.status_code == 200, response.text
+        starts = response.json()["starts"]
+        assert "_Pool._execute_on" in starts and "_Pool.declare" in starts
+        assert not {"_send", "_send_traced", "_Pool.acquire", "_prepare"}.intersection(starts), starts
+
+
 def test_instrumented_scheduler_still_receives_the_result_callback(on_loop, monkeypatch):
     api = BoltAPI()
     schedule = WorkerLoop.call_soon
