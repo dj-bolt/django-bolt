@@ -34,7 +34,7 @@ on standard asyncio loops without starting a Bolt API or worker.
 
 The database user needs CREATEDB. Django creates and drops a randomly named
 test database for each run. The tests come from the locked Django sdist.
-The native suite also accepts Django 5.2.20 and 6.0.11.
+The native, transaction and PostgreSQL suites also accept Django 5.2.20 and 6.0.11.
 """
 
 from __future__ import annotations
@@ -888,9 +888,8 @@ if TRANSACTIONS:
 APPS = sorted({suite.split(".")[0] for suite in SUITES})
 
 
-# The old releases combine single-table projections and joins in one test.
-# Pin the hashes of their sdists just as uv.lock pins the current release.
-NATIVE_SDISTS = {
+# Verify the full sdist of each older release before collecting its tests.
+PINNED_SDISTS = {
     "5.2.20": "37a2895b4039ad388ffc8fb62603aba497b0c2fe884eb40ead3e8ad7a3ccad57",
     "6.0.11": "54959d52de552eca94266c7d1ca5eff780245457432b0e8c4b26d43637bbc04e",
 }
@@ -900,13 +899,14 @@ def upstream_tests(directory):
     lock = tomllib.loads((Path(__file__).resolve().parents[1] / "uv.lock").read_text())
     package = next(p for p in lock["package"] if p["name"] == "django")
     version = django.get_version()
+    compare_releases = NATIVE or TRANSACTIONS or POSTGRES
     if version == package["version"]:
         url, digest = package["sdist"]["url"], package["sdist"]["hash"]
-    elif NATIVE and version in NATIVE_SDISTS:
+    elif compare_releases and version in PINNED_SDISTS:
         url = f"https://files.pythonhosted.org/packages/source/d/django/django-{version}.tar.gz"
-        digest = "sha256:" + NATIVE_SDISTS[version]
+        digest = "sha256:" + PINNED_SDISTS[version]
     else:
-        versions = [package["version"], *NATIVE_SDISTS] if NATIVE else [package["version"]]
+        versions = [package["version"], *PINNED_SDISTS] if compare_releases else [package["version"]]
         raise RuntimeError(f"Install Django {' or '.join(versions)} to match the upstream tests")
     with urllib.request.urlopen(url, timeout=60) as response:
         data = response.read()
@@ -1643,13 +1643,16 @@ class TransactionRunner(ParityRunner):
     def verify(self):
         # Only the autocommit reads and writes may use the loop pool. Django's
         # outer TestCase transactions and manual commit mode keep every query.
+        # Django 6.1 adds two robust on_commit() tests with functools.partial.
+        # Both check the saved row. Only the autocommit test inserts on the loop.
+        partial_callbacks = django.VERSION >= (6, 1)
         expected = Counter(
             {
                 ("AtomicTests", "fetch"): 21,
                 ("AtomicErrorsTests", "fetch"): 1,
                 ("AtomicMergeTests", "fetch"): 2,
                 ("DurableTransactionTests", "fetch"): 4,
-                ("TestConnectionOnCommit", "fetch"): 22,
+                ("TestConnectionOnCommit", "fetch"): 22 if partial_callbacks else 20,
             }
         )
         if WRITES:
@@ -1657,7 +1660,7 @@ class TransactionRunner(ParityRunner):
                 {
                     ("AtomicErrorsTests", "insert"): 1,
                     ("AtomicMiscTests", "insert"): 2,
-                    ("TestConnectionOnCommit", "insert"): 3,
+                    ("TestConnectionOnCommit", "insert"): 3 if partial_callbacks else 2,
                 }
             )
         if self.routes != expected:
