@@ -240,6 +240,8 @@ struct Shared {
     runtime: Handle,
     /// WorkerLoop.call_soon or asyncio's call_soon_threadsafe.
     call_soon: Py<PyAny>,
+    /// Native FIFO of a Bolt worker. Other loops keep their own scheduler.
+    worker: Option<Py<bolt_loop::WorkerLoopScheduler>>,
     /// `deliver(token, result)`, which runs on the event loop.
     deliver: Py<PyAny>,
     /// The psycopg connection. It frees the libpq connection when Python
@@ -396,36 +398,49 @@ enum Outcome {
 /// statement behind another one includes the wait for that one.
 type Ended = (Py<PyAny>, Outcome, Option<u64>);
 
+fn deliver_one(py: Python<'_>, shared: &Shared, (token, outcome, service): Ended) -> PyResult<()> {
+    let message =
+        |kind: i32, text: &str| triple(py, kind, none(py), text.into_pyobject(py)?.into_any());
+    let result = match &outcome {
+        Outcome::Results(results) => {
+            payload(py, &shared.api, results.as_ref(), &shared.native_oids)
+        }
+        Outcome::Stale(text) => message(STALE, text),
+        Outcome::Failed(text) => message(CONNECTION_ERROR, text),
+    }?;
+    drop(outcome);
+    let seconds = service.map(|nanoseconds| nanoseconds as f64 / 1e9);
+    if shared.worker.is_some() {
+        shared.deliver.call1(py, (token, result, seconds))?;
+    } else {
+        shared
+            .call_soon
+            .call1(py, (&shared.deliver, token, result, seconds))?;
+    }
+    Ok(())
+}
+
 /// Give each ended statement to the event loop as
 /// `deliver(token, result, seconds)`: see `payload`.
-fn deliver(shared: &Shared, done: &mut Vec<Ended>) {
+fn deliver(shared: &Arc<Shared>, done: &mut Vec<Ended>) {
     if done.is_empty() {
+        return;
+    }
+    if let Some(worker) = &shared.worker {
+        // The connection lock is released. Each PGresult has its own lifetime,
+        // even if cancellation or close wins the race with this callback.
+        for ended in done.drain(..) {
+            let shared = Arc::clone(shared);
+            worker
+                .get()
+                .complete(move |py| deliver_one(py, &shared, ended));
+        }
         return;
     }
     // A standalone reactor can finish a statement during Python shutdown.
     Python::try_attach(|py| {
-        for (token, outcome, service) in done.drain(..) {
-            let message = |kind: i32, message: &str| {
-                message
-                    .into_pyobject(py)
-                    .map_err(PyErr::from)
-                    .and_then(|message| triple(py, kind, none(py), message.into_any()))
-            };
-            let result = match &outcome {
-                Outcome::Results(results) => {
-                    payload(py, &shared.api, results.as_ref(), &shared.native_oids)
-                }
-                Outcome::Stale(text) => message(STALE, text),
-                Outcome::Failed(text) => message(CONNECTION_ERROR, text),
-            };
-            drop(outcome);
-            let seconds = service.map(|nanoseconds| nanoseconds as f64 / 1e9);
-            let delivered = result.and_then(|result| {
-                shared
-                    .call_soon
-                    .call1(py, (&shared.deliver, token, result, seconds))
-            });
-            if let Err(error) = delivered {
+        for ended in done.drain(..) {
+            if let Err(error) = deliver_one(py, shared, ended) {
                 error.print(py);
             }
         }
@@ -840,14 +855,14 @@ impl LibpqConnection {
     /// `addresses` maps the name of each libpq function to its address, in
     /// the libpq that holds the connection. `connection` is the address of
     /// the `PGconn`, and `socket` is its socket. `owner` keeps the connection
-    /// open. A result goes to the event loop as
-    /// `call_soon(deliver, token, result, seconds)`.
+    /// open. A worker receives native completions in its ready queue.
+    /// Other loops use `call_soon(deliver, token, result, seconds)`.
     ///
     /// A standalone Python event loop passes its thread-safe scheduler and
     /// requests the process reactor. Bolt workers use their current runtime.
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (addresses, connection, socket, owner, call_soon, deliver, native_oids, standalone=false))]
+    #[pyo3(signature = (addresses, connection, socket, owner, call_soon, deliver, native_oids, standalone=false, worker=None))]
     fn new(
         addresses: &Bound<'_, PyDict>,
         connection: usize,
@@ -857,6 +872,7 @@ impl LibpqConnection {
         deliver: Py<PyAny>,
         native_oids: Vec<u32>,
         standalone: bool,
+        worker: Option<Py<bolt_loop::WorkerLoopScheduler>>,
     ) -> PyResult<Self> {
         if connection == 0 {
             return Err(PyValueError::new_err("the connection has no address"));
@@ -902,6 +918,7 @@ impl LibpqConnection {
             head_since: AtomicU64::new(0),
             runtime,
             call_soon,
+            worker,
             deliver,
             _owner: owner,
         });

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import sys
 from contextlib import contextmanager
 from inspect import CO_COROUTINE
@@ -14,6 +15,7 @@ from django.db import connections, models
 from django.utils.connection import BaseConnectionHandler
 
 from django_bolt import BoltAPI, async_orm
+from django_bolt._worker_loop import WorkerLoop
 from django_bolt.testing import TestClient
 from tests.test_models import Author
 
@@ -34,8 +36,12 @@ def loop_coroutines():
     tool = monitor.PROFILER_ID
     loop = asyncio.get_running_loop()
     starts = []
+    deliveries = []
+    make_handle = asyncio.Handle.__init__.__code__
 
     def started(code, _offset):
+        if code is make_handle and sys._getframe(1).f_locals.get("callback") is async_orm._deliver:
+            deliveries.append("handle")
         if (
             code.co_filename == async_orm.__file__
             and code.co_flags & CO_COROUTINE
@@ -47,7 +53,7 @@ def loop_coroutines():
     try:
         monitor.register_callback(tool, monitor.events.PY_START, started)
         monitor.set_events(tool, monitor.events.PY_START)
-        yield starts
+        yield starts, deliveries
     finally:
         monitor.set_events(tool, 0)
         monitor.register_callback(tool, monitor.events.PY_START, None)
@@ -67,21 +73,80 @@ def test_warm_read_only_awaits_the_driver_for_database_work(on_loop):
         async def lookup():
             wrapper = connections[pg.ALIAS]
             wrapper.__dict__.pop("pg_version", None)
-            with loop_coroutines() as starts:
+            with loop_coroutines() as (starts, deliveries):
                 row = await authors.aget(pk=ada.pk)
             assert row == ada and row is not ada
             assert wrapper.__dict__["pg_version"] > 0
-            return starts
+            return starts, deliveries
 
-        return {"coroutines": await asyncio.create_task(lookup())}
+        starts, deliveries = await asyncio.create_task(lookup())
+        return {"coroutines": starts, "deliveries": deliveries, "debug": asyncio.get_running_loop().get_debug()}
 
     with TestClient(api) as client:
         response = client.get("/reads")
         assert response.status_code == 200, response.text
+        assert response.json()["deliveries"] == (["handle"] if response.json()["debug"] else [])
         starts = response.json()["coroutines"]
         assert starts.count("_aget") == 1
         assert starts.count("_Pool.fetch") == 1
         assert not {"_prepare", "_Pool.acquire", "_build_native"}.intersection(starts), starts
+
+
+def test_result_delivery_runs_on_the_worker_in_its_own_context(on_loop, monkeypatch):
+    api = BoltAPI()
+    marker = contextvars.ContextVar("delivery", default=None)
+    observations = []
+    deliver = async_orm._deliver
+
+    def observe(statement, result, service):
+        observations.append((asyncio.get_running_loop(), marker.get()))
+        marker.set("delivered")
+        deliver(statement, result, service)
+
+    monkeypatch.setattr(async_orm, "_deliver", observe)
+
+    @api.get("/reads")
+    async def reads():
+        marker.set("waiting")
+        authors = Author.objects.using(pg.ALIAS)
+        first = await authors.aget(name="Ada")
+        assert await authors.aget(pk=first.pk) == first
+        assert marker.get() == "waiting"
+        assert len(observations) >= 2
+        assert all(loop is asyncio.get_running_loop() and value is None for loop, value in observations)
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/reads")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"ok": True}
+
+
+def test_instrumented_scheduler_still_receives_the_result_callback(on_loop, monkeypatch):
+    api = BoltAPI()
+    schedule = WorkerLoop.call_soon
+    posted = []
+
+    def observe(loop, callback, *args, **kwargs):
+        if callback is async_orm._deliver:
+            posted.append(loop)
+        return schedule(loop, callback, *args, **kwargs)
+
+    monkeypatch.setattr(WorkerLoop, "call_soon", observe)
+
+    @api.get("/read")
+    async def read():
+        authors = Author.objects.using(pg.ALIAS)
+        first = await authors.aget(name="Ada")
+        posted.clear()
+        assert await authors.aget(pk=first.pk) == first
+        assert posted == [asyncio.get_running_loop()]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/read")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"ok": True}
 
 
 @contextmanager

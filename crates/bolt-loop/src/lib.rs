@@ -50,8 +50,15 @@ static SIGNAL_WATCHERS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<i32, tokio::sync::oneshot::Sender<()>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+#[cfg(unix)]
+type Completion = Box<dyn FnOnce(Python<'_>) -> PyResult<()> + Send>;
+
 pub enum WorkerLoopCommand {
     Soon(Py<PyAny>),
+    /// A native I/O result. The operation has already finished. There is
+    /// no cancellable asyncio Handle between the reactor and the pump.
+    #[cfg(unix)]
+    Complete(Completion),
     /// File-descriptor readiness (see `worker_fd`): run the handle, then
     /// either requeue while the descriptor stays ready, tell the watcher to
     /// re-arm, or drop it when the handle was cancelled.
@@ -224,6 +231,16 @@ fn run_command(
     match command {
         WorkerLoopCommand::Soon(handle) => {
             run_handle(py, loop_obj, &handle);
+        }
+        #[cfg(unix)]
+        WorkerLoopCommand::Complete(complete) => {
+            if let Err(error) = complete(py) {
+                let failed = get_worker_fn(py, &WORKER_HANDLE_FAILED, "worker_handle_failed");
+                if let Err(report) = failed.and_then(|f| f.call1(py, (loop_obj, py.None(), error)))
+                {
+                    report.print(py);
+                }
+            }
         }
         #[cfg(unix)]
         WorkerLoopCommand::Ready(ready) => {
@@ -457,6 +474,16 @@ pub struct WorkerLoopScheduler {
     runtime: tokio::runtime::Handle,
     #[cfg(unix)]
     fd_watchers: Arc<crate::worker_fd::FdWatchers>,
+}
+
+#[cfg(unix)]
+impl WorkerLoopScheduler {
+    /// Queue a result on the owning loop without attaching the reactor to
+    /// Python. Each result consumes one slot in the normal FIFO drain budget.
+    pub fn complete(&self, deliver: impl FnOnce(Python<'_>) -> PyResult<()> + Send + 'static) {
+        // A stopped pump drops its outstanding I/O results along with its tasks.
+        let _ = self.tx.send(WorkerLoopCommand::Complete(Box::new(deliver)));
+    }
 }
 
 #[pymethods]

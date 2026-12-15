@@ -370,10 +370,15 @@ async def trace_loop(checks):
         for label in ("call_soon", "create_future", "create_task")
         if hasattr(method := getattr(loop, label), "__code__")
     }
-    methods[asyncio.Handle.__init__.__code__] = "handles"
+    make_handle = asyncio.Handle.__init__.__code__
+    methods[make_handle] = "handles"
     methods[CursorWrapper.execute.__code__] = "execute"
 
     def start(code, _offset):
+        # The reactor posts results outside the running loop. Count those
+        # handles separately from the ones that resume the waiting task.
+        if code is make_handle and sys._getframe(1).f_locals.get("callback") is async_orm._deliver:
+            counts["delivery_handles"] += 1
         if asyncio._get_running_loop() is loop:
             if code.co_filename == async_orm.__file__ and code.co_flags & CO_COROUTINE:
                 starts[code.co_qualname] += 1
@@ -398,6 +403,7 @@ async def trace_loop(checks):
         for name, run in checks.items():
             starts, yields = Counter(), Counter()
             counts = dict.fromkeys(methods.values(), 0)
+            counts["delivery_handles"] = 0
             monitor.set_events(tool, monitor.events.PY_START | monitor.events.PY_YIELD)
             await run(1)
             monitor.set_events(tool, 0)

@@ -90,6 +90,7 @@ from ._worker_loop import WorkerLoop
 from .concurrency import _thread_count, in_lane_mode, run_in_orm_executor
 
 logger = logging.getLogger(__name__)
+_WORKER_CALL_SOON = WorkerLoop.call_soon
 
 SETTING = "BOLT_ASYNC_ORM_ON_LOOP"
 # The limits of a pool, with the defaults of the sqlx pool.
@@ -299,6 +300,12 @@ def _libpq_addresses(database: Any) -> dict[str, int] | None:
             return None
         addresses[name] = ctypes.cast(function, ctypes.c_void_p).value
     return addresses
+
+
+def _worker_result(statement: _Statement, result: tuple[int, Any, Any], service: float | None) -> None:
+    # The native pump has no asyncio.Handle to isolate callback context.
+    # The waiting Task already owns the context that it will resume in.
+    contextvars.Context().run(_deliver, statement, result, service)
 
 
 def _deliver(statement: _Statement, result: tuple[int, Any, Any], service: float | None) -> None:
@@ -534,15 +541,20 @@ class _Connection:
         # The cursors that the connection opened: see ``_Pool.declare``. Each cursor gets a name with its number.
         self.cursors = 0
         self.closed = False
+        worker = type(loop) is WorkerLoop
+        schedule = loop.call_soon if worker else _orm_runtime.scheduler(loop)
+        # Keep Python scheduling for debug mode and instrumented loops.
+        direct = worker and not loop.get_debug() and getattr(schedule, "__func__", None) is _WORKER_CALL_SOON
         self.native = _Libpq(
             pool.addresses,
             pgconn.pgconn_ptr,
             pgconn.socket,
             connection,
-            loop.call_soon if type(loop) is WorkerLoop else _orm_runtime.scheduler(loop),
-            _deliver,
+            schedule,
+            _worker_result if direct else _deliver,
             _native_oids(cursor, self.encoding),
-            type(loop) is not WorkerLoop,
+            not worker,
+            loop._scheduler if direct else None,
         )
 
     def adapt_many(self, sql: str, params: tuple) -> Any:
