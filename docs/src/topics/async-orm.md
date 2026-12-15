@@ -435,7 +435,10 @@ Django installs the text loader for the network types and `jsonb`.
 If every column uses a supported loader, Rust decodes the entire result.
 For mixed results, Bolt can split the work between Rust and psycopg in batches of eight or more rows.
 Rust must support at least four columns and more than half of all columns.
-Otherwise, psycopg decodes the full batch.
+If a loader constructor can change the loaders for later columns, psycopg decodes the full batch.
+It also decodes the full batch when the result does not meet these limits.
+If the client encoding or the text loaders change, Bolt uses fresh psycopg loaders on that connection.
+Each statement in a pipeline keeps the loaders that were active when Bolt sent it.
 Custom loaders and time zone conversions run in the task that requested the rows.
 Bolt applies Django's field converters before building model instances.
 
