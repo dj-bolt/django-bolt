@@ -10,7 +10,7 @@ from django.db import models
 from django.db.models import base
 from django.db.models.query_utils import DeferredAttribute
 
-from django_bolt import _orm_expressions, _orm_rows
+from django_bolt import _core, _orm_expressions, _orm_rows
 
 
 class Owner(models.Model):
@@ -113,3 +113,42 @@ def test_late_relation_cache_descriptor_runs_only_in_django(monkeypatch):
         (entry,) = _orm_rows.native_rows(queryset, shape, rows, "replica")
         assert entry.owner.pk == 1 and entry._state in seen
     assert _orm_rows.related_shape(queryset, ENTRY, JOIN) is not None
+
+
+def test_numeric_dictionary_projection_casts_during_construction(monkeypatch):
+    names = ("rank", "name", "mean")
+    values = Owner.objects.annotate(rank=models.F("id") + 1, mean=models.Avg("id")).values(*names)
+    shape = _orm_expressions.AnnotationRows(names, ((0, "int"), (2, "float")), OWNER, (), None)
+    rows = [(True, "a", Decimal("1.5")), (2, "b", 2.5), (None, "c", None)]
+
+    def unexpected(*args):
+        raise AssertionError("A dictionary projection built an intermediate batch of tuples.")
+
+    monkeypatch.setattr(_core, "_orm_cast_rows", unexpected)
+    result = _orm_rows.native_rows(values, shape, rows, "replica")
+    assert result == [
+        {"rank": 1, "name": "a", "mean": 1.5},
+        {"rank": 2, "name": "b", "mean": 2.5},
+        {"rank": None, "name": "c", "mean": None},
+    ]
+    assert all(tuple(row) == names for row in result)
+    assert type(result[0]["rank"]) is int and type(result[0]["mean"]) is float
+    assert rows[0][0] is True and type(rows[0][2]) is Decimal
+
+
+def test_numeric_dictionary_projection_checks_columns():
+    names = ("rank", "rank")
+    assert _core._orm_dict_rows(names, [(3.5, 4)], ((0, int),)) == [{"rank": 4}]
+    for casts in (((2, float),), ((1, float), (0, int))):
+        with pytest.raises(ValueError, match="column"):
+            _core._orm_dict_rows(names, [(3, 4)], casts)
+
+
+def test_annotation_keeps_the_planned_named_row_type():
+    names = ("rank", "name")
+    values = Owner.objects.annotate(rank=models.F("id") + 1).values_list(*names, named=True)
+    row_type = _orm_rows.native_shape(values, names)
+    shape = _orm_expressions.AnnotationRows(row_type, ((0, "int"),), OWNER, (), None)
+    values._iterable_class = models.query.ValuesListIterable
+    (row,) = _orm_rows.native_rows(values, shape, [(True, "a")], "replica")
+    assert type(row) is row_type and row.rank == 1 and type(row.rank) is int and row.name == "a"

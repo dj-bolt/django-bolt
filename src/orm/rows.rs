@@ -15,10 +15,25 @@ fn check_width(row: &Bound<'_, PyTuple>, count: usize) -> PyResult<()> {
     Ok(())
 }
 
+type Cast<'py> = (usize, Bound<'py, PyType>);
+
+fn numeric_cast<'py>(
+    value: Borrowed<'_, 'py, PyAny>,
+    convert: &Bound<'py, PyType>,
+) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if value.is_none() || value.is_exact_instance(convert) {
+        Ok(None)
+    } else {
+        convert.call1((value,)).map(Some)
+    }
+}
+
 #[pyfunction]
+#[pyo3(signature = (names, rows, casts=None))]
 fn _orm_dict_rows<'py>(
     names: &Bound<'py, PyTuple>,
     rows: &Bound<'py, PyList>,
+    casts: Option<Vec<Cast<'py>>>,
 ) -> PyResult<Bound<'py, PyList>> {
     let py = rows.py();
     let result = PyList::empty(py);
@@ -26,8 +41,22 @@ fn _orm_dict_rows<'py>(
         let row = row.cast::<PyTuple>()?;
         check_width(row, names.len())?;
         let values = PyDict::new(py);
-        for (name, value) in names.iter_borrowed().zip(row.iter_borrowed()) {
+        // Annotation shape emits numeric conversions in SELECT order.
+        let mut remaining = casts.as_deref().unwrap_or_default();
+        for (index, (name, value)) in names.iter_borrowed().zip(row.iter_borrowed()).enumerate() {
+            if let Some(((position, convert), rest)) = remaining.split_first()
+                && *position == index
+            {
+                remaining = rest;
+                if let Some(converted) = numeric_cast(value, convert)? {
+                    values.set_item(name, converted)?;
+                    continue;
+                }
+            }
             values.set_item(name, value)?;
+        }
+        if !remaining.is_empty() {
+            return Err(PyValueError::new_err("Invalid ORM cast column"));
         }
         result.append(values)?;
     }
@@ -39,7 +68,7 @@ fn _orm_dict_rows<'py>(
 #[pyfunction]
 fn _orm_cast_rows<'py>(
     rows: &Bound<'py, PyList>,
-    casts: Vec<(usize, Bound<'py, PyType>)>,
+    casts: Vec<Cast<'py>>,
 ) -> PyResult<Bound<'py, PyList>> {
     let mut result = None;
     for (i, row) in rows.iter().enumerate() {
@@ -47,9 +76,9 @@ fn _orm_cast_rows<'py>(
         let mut values: Option<Vec<_>> = None;
         for (index, convert) in &casts {
             let value = row.get_borrowed_item(*index)?;
-            if !value.is_none() && !value.is_exact_instance(convert) {
+            if let Some(converted) = numeric_cast(value, convert)? {
                 let values = values.get_or_insert_with(|| row.iter().collect());
-                values[*index] = convert.call1((value,))?;
+                values[*index] = converted;
             }
         }
         if let Some(values) = values {

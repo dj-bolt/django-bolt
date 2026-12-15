@@ -12,7 +12,7 @@ from django.db.models.aggregates import Aggregate
 from django.db.models.expressions import BaseExpression, CombinedExpression, Star
 from django.db.models.lookups import Lookup
 from django.db.models.options import Options
-from django.db.models.query import ModelIterable, NamedValuesListIterable
+from django.db.models.query import ModelIterable, NamedValuesListIterable, ValuesIterable, ValuesListIterable
 from django.db.models.sql.compiler import SQLCompiler
 from django.db.models.sql.query import Query
 from django.utils.functional import cached_property
@@ -553,21 +553,27 @@ class AnnotationRows:
     def build(self, qs, rows, alias, *, defer_hooks):
         if not rows:
             return rows
+        if not self.extras:
+            # A named row already has a class fixed before the query ran.
+            iterable = qs._iterable_class if type(self.shape) is tuple else None
+            if iterable is ValuesIterable:
+                return _core._orm_dict_rows(self.shape, rows, self.casts)
+            rows = _core._orm_cast_rows(rows, self.casts)
+            if iterable is ValuesListIterable:
+                return rows
+            return _orm_rows.native_rows(qs, self.shape, rows, alias, defer_hooks=defer_hooks)
+
         model = qs.model
-        native = True
-        if self.extras:
-            if self.related is None:
-                scalar = _orm_rows._scalar_model(model, self.base)
-                native = scalar is not None
-            else:
-                native = self.related.unchanged()
-            native = native and _safe_attributes(model, self.extras)
+        if self.related is None:
+            scalar = _orm_rows._scalar_model(model, self.base)
+            native = scalar is not None
+        else:
+            native = self.related.unchanged()
+        native = native and _safe_attributes(model, self.extras)
         if not native and defer_hooks:
             return None
         if self.casts:
             rows = _core._orm_cast_rows(rows, self.casts)
-        if not self.extras:
-            return _orm_rows.native_rows(qs, self.shape, rows, alias, defer_hooks=defer_hooks)
         mode = getattr(qs, "_fetch_mode", None)
         if native:
             if self.related is not None:
