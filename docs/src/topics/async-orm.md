@@ -259,6 +259,9 @@ The standard manager can have helper methods if they preserve the behavior of Dj
 A cloned QuerySet can reuse annotations after Django caches their built-in value converters.
 Bolt also recognizes ordinary database-generated columns and expression checks such as `Q.check()`.
 Django can compile window frame exclusions and related ordering such as `F("author__name").asc(nulls_last=True)` on the loop.
+For queries that use `django.contrib.postgres`, Django can compile standard array and hstore lookups on the loop.
+This also applies to trigram similarity, `JSONBAgg` and statistical aggregates such as `Corr`.
+Django still converts the rows on the helper's thread.
 Application converters and custom output fields can still require a worker.
 
 A sync transaction or execute wrapper can span several calls on one Django thread. In a standalone app, Bolt keeps subsequent reads on that thread until the block ends. Django records queries that a sync helper captures on the connection of that helper.
@@ -494,6 +497,16 @@ It checks the original Django assertions after it loads the rows.
 Add `--writes` to verify the SQL that the driver executes for each write.
 Add `--compiler` to test direct `sync_to_async(list)` calls.
 Use `--models` to compare additional Django model, form, authentication and database routing tests.
+
+Use `--transactions` to run Django's transaction and commit hook tests.
+Use `--postgres` to run Django's PostgreSQL suite, SHA functions and generated column tests.
+The PostgreSQL suite needs ICU collations and permission to install extensions.
+Both commands check where Django compiles SQL.
+
+```shell
+python scripts/django_orm_parity.py --transactions --standalone --server-binding --writes
+python scripts/django_orm_parity.py --postgres --standalone --server-binding --writes
+```
 
 For the other selections, `--compiler` runs selected synchronous test bodies through `sync_to_async` without translating individual QuerySet calls to async methods. It compares the results with Django and counts statements on the loop. It also counts `as_sql()` calls on and off the loop. A subquery can call `as_sql()` again within one statement.
 

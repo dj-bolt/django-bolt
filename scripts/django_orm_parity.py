@@ -5,6 +5,8 @@ Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
     uv run --no-sync python scripts/django_orm_parity.py --standalone --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --native
     uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding --writes
+    uv run --no-sync python scripts/django_orm_parity.py --transactions --standalone --server-binding --writes
+    uv run --no-sync python scripts/django_orm_parity.py --postgres --standalone --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --extended --server-binding
     uv run --no-sync python scripts/django_orm_parity.py --extra --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --models --standalone --compiler --server-binding --writes
@@ -12,6 +14,12 @@ Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
 The --extra selection is independent of the focused and --extended suites.
 Use --models for fields, forms, sessions, database routing, and time zones.
 It also runs some of the focused field and deletion cases in their modules.
+Use --postgres for the PostgreSQL suite, SHA functions and generated columns.
+It needs ICU collations and permission to install PostgreSQL extensions.
+Both --transactions and --postgres enable compiler checks.
+Use --transactions to dispatch the complete transaction and commit hook
+suites via one sync_to_async call. This preserves Django's transaction state
+across setup, each test body, and cleanup.
 Use --compiler to dispatch whole synchronous test bodies via sync_to_async.
 No QuerySet calls in those tests are rewritten to their async equivalents.
 Report compiler calls separately from statements sent to PostgreSQL.
@@ -53,7 +61,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial, wraps
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import TestSuite
+from unittest import TestSuite, TextTestResult
 from unittest.mock import patch
 
 import django
@@ -226,8 +234,11 @@ EXTRA = "--extra" in sys.argv
 MODELS = "--models" in sys.argv
 WRITES = "--writes" in sys.argv
 STANDALONE = "--standalone" in sys.argv
-COMPILER = "--compiler" in sys.argv
+POSTGRES = "--postgres" in sys.argv
+ADDITIONAL = EXTRA or MODELS or POSTGRES
+COMPILER = "--compiler" in sys.argv or POSTGRES
 NATIVE = "--native" in sys.argv
+TRANSACTIONS = "--transactions" in sys.argv
 if EXTENDED:
     modules = [
         "queries",
@@ -410,6 +421,25 @@ if MODELS:
         "timezones.tests.LegacyDatabaseTests.test_auto_now_and_auto_now_add",
     ]
 
+if POSTGRES:
+    SUITES = [
+        "postgres_tests",
+        *(f"db_functions.text.test_sha{bits}" for bits in (1, 224, 256, 384, 512)),
+        "model_fields.test_generatedfield.StoredGeneratedFieldTests",
+        "model_fields.test_generatedfield.VirtualGeneratedFieldTests",
+    ]
+    ATOMIC_TESTS = {}
+    SYNC_TESTS = [
+        "db_functions.text.test_sha256.SHA256Tests.test_transform",
+        "model_fields.test_generatedfield.StoredGeneratedFieldTests.test_bulk_update",
+        "postgres_tests.test_aggregates.TestAggregateDistinct.test_jsonb_agg_distinct_true",
+        "postgres_tests.test_array.TestQuerying.test_contains",
+        "postgres_tests.test_hstore.SimpleTests.test_array_field",
+        "postgres_tests.test_ranges.TestQuerying.test_bound_type",
+        "postgres_tests.test_search.MultipleFieldsTest.test_config_from_field_explicit",
+        "postgres_tests.test_trigram.TrigramTest.test_trigram_concat_precedence",
+    ]
+
 # Each of the methods Bolt replaces must complete a read. Check both
 # calls for cases that also query an empty set, and cache reuse for acount.
 READS = {
@@ -471,7 +501,7 @@ WRITE_SQL = {
     "update.tests.AdvancedTests.test_update_fk": "UPDATE",
     "update.tests.AdvancedTests.test_update_multiple_fields": "UPDATE",
 }
-if EXTRA or MODELS:
+if ADDITIONAL:
     READS = {}
     WRITE_SQL = {}
 if MODELS:
@@ -502,13 +532,17 @@ if COMPILER and not NATIVE:
             "bulk_create.tests.BulkCreateTests.test_simple",
             "update.tests.AdvancedTests.test_update_multiple_fields",
         }
-        if not (EXTRA or MODELS)
+        if not ADDITIONAL
         else set(SYNC_TESTS)
     )
     WRITE_SQL = {name: verbs for name, verbs in WRITE_SQL.items() if name.startswith("async.") or name in ATOMIC_TESTS}
-    if not (EXTRA or MODELS):
+    if not ADDITIONAL:
         WRITE_SQL["update.tests.AdvancedTests.test_update_multiple_fields"] = "UPDATE"
         WRITE_SQL["custom_managers.tests.CustomManagerTests.test_abstract_model_with_custom_manager_name"] = "INSERT"
+
+
+if POSTGRES:
+    WRITE_SQL["postgres_tests.test_functions.TestRandomUUID.test_random_uuid"] = "INSERT INSERT UPDATE"
 
 
 if NATIVE:
@@ -848,6 +882,9 @@ if NATIVE:
     )
     SUITES = list(NATIVE_READS)
 
+if TRANSACTIONS:
+    SUITES = ["transactions", "transaction_hooks"]
+
 APPS = sorted({suite.split(".")[0] for suite in SUITES})
 
 
@@ -877,6 +914,9 @@ def upstream_tests(directory):
         raise RuntimeError("Django source distribution failed verification")
     root = f"django-{version}/tests"
     prefixes = tuple(f"{root}/{app}/" for app in APPS)
+    if POSTGRES:
+        # Widget and migration tests import helpers from these apps.
+        prefixes += tuple(f"{root}/{app}/" for app in ("forms_tests", "migrations", "user_commands"))
     if EXTENDED:
         # select_for_update imports TestRouter without installing its test app.
         prefixes += (f"{root}/multiple_database/",)
@@ -1238,7 +1278,25 @@ class CompilerCoverage:
         for location, calls in (("on", self.on_loop), ("off", self.off_loop)):
             cases = len({name for name, _ in calls})
             print(f"Sync test bodies made {calls.total()} as_sql() calls {location} the caller loop in {cases} cases")
-        if MODELS:
+        if POSTGRES:
+            for case in (
+                "db_functions.text.test_sha256.SHA256Tests.test_transform",
+                "postgres_tests.test_aggregates.TestAggregateDistinct.test_jsonb_agg_distinct_true",
+                "postgres_tests.test_aggregates.TestStatisticsAggregate.test_corr_general",
+                "postgres_tests.test_array.TestQuerying.test_isnull",
+                "postgres_tests.test_array.TestQuerying.test_contains",
+                "postgres_tests.test_array.TestQuerying.test_index",
+                "postgres_tests.test_hstore.TestQuerying.test_has_key",
+                "postgres_tests.test_hstore.TestQuerying.test_key_transform",
+                "postgres_tests.test_trigram.TrigramTest.test_trigram_concat_precedence",
+            ):
+                self.require(case, compiler.SQLCompiler)
+            self.require(
+                "postgres_tests.test_functions.TestRandomUUID.test_random_uuid",
+                compiler.SQLInsertCompiler,
+                on_loop=WRITES,
+            )
+        elif MODELS:
             self.require("db_functions.text.test_chr.ChrTests.test_annotate", compiler.SQLCompiler)
             self.require(
                 "model_fields.test_textfield.TextFieldTests.test_emoji", compiler.SQLInsertCompiler, on_loop=WRITES
@@ -1538,6 +1596,84 @@ class ParityRunner(DiscoverRunner):
         return super().suite_result(suite, result, **kwargs)
 
 
+class TransactionRunner(ParityRunner):
+    """Run fixtures, sync transactions and cleanup on the same Django thread."""
+
+    def get_resultclass(self):
+        runner = self
+
+        class TransactionResult(TextTestResult):
+            def startTest(self, test):
+                super().startTest(test)
+                runner.compilation.active = test.id(), runner.loop
+
+            def stopTest(self, test):
+                runner.compilation.active = None
+                super().stopTest(test)
+
+        return TransactionResult
+
+    def run_suite(self, suite, **kwargs):
+        from django_bolt import async_orm  # noqa: PLC0415
+
+        self.compilation = CompilerCoverage()
+        self.routes = Counter()
+        pool = async_orm._Pool
+        codes = (pool.fetch.__code__, pool.insert.__code__, pool.command.__code__)
+
+        def record(code, offset, result):
+            active = self.compilation.active
+            if active and result is not None:
+                if _get_running_loop() is not active[1]:
+                    raise RuntimeError("Driver ran outside the caller loop")
+                self.routes[active[0].rsplit(".", 2)[1], code.co_name] += 1
+
+        async def run():
+            self.loop = asyncio.get_running_loop()
+            self.result = await sync_to_async(super(TransactionRunner, self).run_suite)(suite, **kwargs)
+
+        with (
+            self.compilation.monitor(),
+            monitor_codes(sys.monitoring.events.PY_RETURN, codes, record),
+            operation_runner(TestCase(), run) as submit,
+        ):
+            submit()
+        return self.result
+
+    def verify(self):
+        # Only the autocommit reads and writes may use the loop pool. Django's
+        # outer TestCase transactions and manual commit mode keep every query.
+        expected = Counter(
+            {
+                ("AtomicTests", "fetch"): 21,
+                ("AtomicErrorsTests", "fetch"): 1,
+                ("AtomicMergeTests", "fetch"): 2,
+                ("DurableTransactionTests", "fetch"): 4,
+                ("TestConnectionOnCommit", "fetch"): 22,
+            }
+        )
+        if WRITES:
+            expected.update(
+                {
+                    ("AtomicErrorsTests", "insert"): 1,
+                    ("AtomicMiscTests", "insert"): 2,
+                    ("TestConnectionOnCommit", "insert"): 3,
+                }
+            )
+        if self.routes != expected:
+            raise RuntimeError(f"Unexpected transaction routes: {self.routes} != {expected}")
+        hooks = "transaction_hooks.tests.TestConnectionOnCommit.test_"
+        self.compilation.require(hooks + "db_query_in_hook", compiler.SQLCompiler)
+        self.compilation.require(
+            hooks + "executes_immediately_if_no_transaction", compiler.SQLInsertCompiler, on_loop=WRITES
+        )
+        for name in ("AtomicInsideTransactionTests", "AtomicWithoutAutocommitTests", "DurableTests"):
+            case = f"transactions.tests.{name}.test_commit"
+            self.compilation.require(case, compiler.SQLInsertCompiler, on_loop=False)
+            self.compilation.require(case, compiler.SQLCompiler, on_loop=False)
+        print(f"Verified {self.routes.total()} autocommit statements on the loop and synchronous transaction affinity")
+
+
 class AuthFixtures:
     def _fixture_teardown(self):
         # AuthRouter deliberately denies migrations on one database. Flush
@@ -1574,6 +1710,9 @@ class BoltRunner(ParityRunner):
                     apps.extend(("django.contrib.sessions", "django.contrib.auth"))
                 if apps[0] in {"m2m_through_regress", "multiple_database", "proxy_models"}:
                     apps.extend(("django.contrib.auth", "django.contrib.contenttypes"))
+                # The upstream base class adds the type handlers during class setup.
+                if "postgres_tests" in apps and any(base.__name__ == "PostgreSQLTestCase" for base in cls.__mro__):
+                    apps.append("django.contrib.postgres")
                 if "extra_regress" in apps:
                     apps = None  # Auth fixtures require the full post_migrate signal.
                 bases = (cls,)
@@ -1612,7 +1751,7 @@ class BoltRunner(ParityRunner):
             or inspect.iscoroutinefunction(method)
         ):
             return True
-        if not (EXTENDED or EXTRA or MODELS) or case.id().startswith("async.") or not isinstance(case, TestCase):
+        if not (EXTENDED or ADDITIONAL) or case.id().startswith("async.") or not isinstance(case, TestCase):
             return False
         # Preserve transaction, query-count, thread-local feature overrides,
         # and GC assertions in their original execution environment.
@@ -1622,6 +1761,7 @@ class BoltRunner(ParityRunner):
             "connection",
             "connections",
             "select_for_update",
+            "TransactionNow",  # Requires the outer TestCase transaction across two updates.
             "setup_gc_debug",
             "atomic",
         }.intersection(names)
@@ -1667,6 +1807,10 @@ def configure(*, standalone=False):
         "--disable-native", action="store_true", help="Disable native compilation. --native should then fail."
     )
     selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--transactions", action="store_true", help="Run full Django transaction and commit hook tests"
+    )
+    selection.add_argument("--postgres", action="store_true", help="Run PostgreSQL extensions and generated fields")
     selection.add_argument("--native", action="store_true", help="Require native SELECTs on loop-built QuerySets")
     selection.add_argument("--extended", action="store_true", help="Run complete upstream ORM test modules")
     selection.add_argument(
@@ -1677,8 +1821,10 @@ def configure(*, standalone=False):
     params = conninfo_to_dict(os.environ["DJANGO_BOLT_TEST_POSTGRES_DSN"])
     settings.configure(
         SECRET_KEY="orm-parity",
+        # Match Django's runtests.py. The PostgreSQL tests install and remove the app.
+        SILENCED_SYSTEM_CHECKS=["postgres.E005"] if POSTGRES else [],
         # A router makes implicit aliases ineligible for direct sync_to_async calls.
-        DATABASE_ROUTERS=[] if NATIVE else [FieldTables()],
+        DATABASE_ROUTERS=[] if NATIVE or POSTGRES else [FieldTables()],
         MIGRATION_MODULES={"auth": None, "contenttypes": None},
         INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth", *APPS],
         ROOT_URLCONF=__name__,
@@ -1712,7 +1858,10 @@ def configure(*, standalone=False):
         # The upstream db_functions migration installs pgcrypto for its
         # SHA text tests. These independent suites only need the models.
         settings.MIGRATION_MODULES["db_functions"] = None
-    if EXTENDED or EXTRA or MODELS:
+    if TRANSACTIONS:
+        # SavepointTests checks Django's deprecation warning as an exception.
+        warnings.simplefilter("error", RemovedAfterNextVersionWarning)
+    if EXTENDED or ADDITIONAL:
         for category in (RemovedAfterNextVersionWarning, RemovedInNextVersionWarning, RuntimeWarning):
             warnings.simplefilter("error", category)
         settings.TEMPLATES = [{"BACKEND": "django.template.backends.django.DjangoTemplates"}]
@@ -1742,12 +1891,16 @@ def main(report):
         if STANDALONE
         else override_settings(BOLT_ASYNC_ORM_ON_LOOP=True, BOLT_ASYNC_ORM_WRITES_ON_LOOP=WRITES)
     ):
-        runner = BoltRunner(interactive=False, verbosity=1)
+        runner_class = TransactionRunner if TRANSACTIONS else BoltRunner
+        runner = runner_class(interactive=False, verbosity=1)
         if runner.run_tests(SUITES):
             return 1
         expected = json.loads(report.read_text())
         if runner.outcomes != expected:
             raise RuntimeError(f"Upstream test outcomes differ: {runner.outcomes} != {expected}")
+        if TRANSACTIONS:
+            runner.verify()
+            return 0
         if NATIVE:
             if missing := set(SUITES) - runner.covered:
                 raise RuntimeError(f"Missing upstream native coverage: {missing}")

@@ -15,6 +15,7 @@ Each stage can defer to Django. The [user guide](src/topics/async-orm.md#build-a
 | Resolve expressions | `_orm_expressions.py`, `src/orm/expressions.rs`, `annotations.rs`, `annotated_sql.rs` | Resolve field references, aliases, output types, groups, aggregate filters and HAVING. |
 | Compile a write | `_orm_native_writes.py`, `src/orm/writes.rs` | Reuse the predicate compiler. Keep Django's field preparation, conflict rules, routing and transaction boundaries. |
 | Compile a terminal operation | `src/orm/query.rs`, `sql.rs`, `_orm_postgres.py` | Check the actual backend. Return SQL, separate bound values and a description of the result. |
+| Check Django SQL | `_orm_eligibility.py`, `_orm_contrib.py` | Check the resolved query and live hooks. Let Django compile eligible SQL on the caller loop. |
 | Execute the statement | `async_orm.py`, `_orm_transaction.py` | Use the existing pool or the transaction's connection. Preserve logging, cancellation and cursor ownership. |
 | Build results | `_orm_rows.py`, `src/orm/rows.rs` | Use decoded values. Preserve Django's model state, row class, result cache and prefetch behavior. |
 
@@ -40,6 +41,12 @@ Django selects the root columns first, then the annotations, then the related co
 Build the selected objects and set the relation caches before you expose the result.
 If a hook changes during I/O, give Django the fetched rows.
 A loop transaction cannot transfer its connection to a synchronous hook.
+
+Check optional PostgreSQL classes only after the application imports them.
+An import can register new lookups on core Django fields.
+Use `sql_only` for resolved SELECTs when a Django thread still owns the results.
+Check array elements and cast parameters before moving compilation to the loop.
+Keep the stricter checks for direct reads, parameters and writes.
 
 Keep the observation of short queries separate from compilation.
 Each pool stores up to 128 SQL fingerprints to schedule repeated reads.
@@ -78,6 +85,8 @@ python scripts/django_orm_parity.py --native --standalone --compiler --server-bi
 python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --models
 python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --extended
 python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --extra
+python scripts/django_orm_parity.py --transactions --standalone --server-binding --writes
+python scripts/django_orm_parity.py --postgres --standalone --server-binding --writes
 ```
 
 The native suite checks successful compilation, execution and row processing.
@@ -85,6 +94,10 @@ For writes, it matches the SQL of the native compiler to the statement that the 
 As a negative control, add `--disable-native` to a `--native` command. The coverage checks must fail.
 The broader suites compare Django's test outcomes and count operations on the loop.
 A query can run on the loop even when Django compiles it.
+The transaction suite runs setup, each test and cleanup on one Django thread.
+It counts autocommit statements on the loop and checks that active transactions keep their connection.
+The PostgreSQL suite needs ICU collations and permission to install extensions, including `pgcrypto`.
+It checks that Django compiles selected array, hstore, trigram and aggregate queries on the caller loop.
 Run the local differential tests on each supported Django series and on free-threaded Python.
 
 For performance measurements, build release wheels with the same compiler settings.

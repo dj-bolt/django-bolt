@@ -424,6 +424,9 @@ jobs:
             args+=(--extended)
             uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding --writes
             uv run --no-sync python scripts/django_orm_parity.py --models --standalone --compiler --server-binding --writes
+            uv run --no-sync python scripts/django_orm_parity.py --extra --standalone --compiler --server-binding --writes
+            uv run --no-sync python scripts/django_orm_parity.py --postgres --standalone --server-binding --writes
+            uv run --no-sync python scripts/django_orm_parity.py --transactions --standalone --server-binding --writes
           fi
           uv run --no-sync python scripts/django_orm_parity.py "${args[@]}"
           uv run --no-sync python scripts/django_orm_parity.py "${args[@]}" --server-binding --writes
