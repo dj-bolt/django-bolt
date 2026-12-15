@@ -3,6 +3,7 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
 fn check_width(row: &Bound<'_, PyTuple>, count: usize) -> PyResult<()> {
@@ -33,6 +34,32 @@ fn _orm_dict_rows<'py>(
     Ok(result)
 }
 
+/// PostgreSQL can already return the exact numeric type of an annotation.
+/// Copy the batch and each affected tuple only when a value needs a cast.
+#[pyfunction]
+fn _orm_cast_rows<'py>(
+    rows: &Bound<'py, PyList>,
+    casts: Vec<(usize, Bound<'py, PyType>)>,
+) -> PyResult<Bound<'py, PyList>> {
+    let mut result = None;
+    for (i, row) in rows.iter().enumerate() {
+        let row = row.cast::<PyTuple>()?;
+        let mut values: Option<Vec<_>> = None;
+        for (index, convert) in &casts {
+            let value = row.get_borrowed_item(*index)?;
+            if !value.is_none() && !value.is_exact_instance(convert) {
+                let values = values.get_or_insert_with(|| row.iter().collect());
+                values[*index] = convert.call1((value,))?;
+            }
+        }
+        if let Some(values) = values {
+            let output = result.get_or_insert_with(|| rows.get_slice(0, rows.len()));
+            output.set_item(i, PyTuple::new(rows.py(), values)?)?;
+        }
+    }
+    Ok(result.unwrap_or_else(|| rows.clone()))
+}
+
 type Converter<'py> = (usize, Bound<'py, PyAny>, Bound<'py, PyAny>);
 
 /// Keep Django's column converters. They receive each value, the original Col
@@ -59,9 +86,31 @@ fn _orm_convert_rows<'py>(
     Ok(result)
 }
 
+struct Instance<'py> {
+    object: Bound<'py, PyAny>,
+    state: Bound<'py, PyAny>,
+    cache: Option<Bound<'py, PyDict>>,
+}
+
+impl<'py> Instance<'py> {
+    /// Create Django's cache only when the first relationship needs it.
+    fn attach(&mut self, name: &Bound<'py, PyString>, child: &Bound<'py, PyAny>) -> PyResult<()> {
+        let cache = match self.cache.as_ref() {
+            Some(cache) => cache,
+            None => {
+                let py = self.object.py();
+                let cache = PyDict::new(py);
+                self.state.setattr(intern!(py, "fields_cache"), &cache)?;
+                self.cache.insert(cache)
+            }
+        };
+        cache.set_item(name, child)
+    }
+}
+
 /// Share the constructor and attribute names across the entire batch.
 struct Factory<'a, 'py> {
-    new: Bound<'py, PyAny>,
+    new: &'py Bound<'py, PyAny>,
     state: &'a Bound<'py, PyType>,
     db: &'a Bound<'py, PyAny>,
     mode: &'a Bound<'py, PyAny>,
@@ -81,8 +130,13 @@ impl<'a, 'py> Factory<'a, 'py> {
         deferred: &'a Bound<'py, PyAny>,
     ) -> PyResult<Self> {
         let py = db.py();
+        // object.__new__ belongs to an immutable built-in type.
+        static NEW: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+        let new = NEW.get_or_try_init(py, || {
+            py.get_type::<PyAny>().getattr("__new__").map(Bound::unbind)
+        })?;
         Ok(Self {
-            new: py.get_type::<PyAny>().getattr(intern!(py, "__new__"))?,
+            new: new.bind(py),
             state,
             db,
             mode,
@@ -102,16 +156,28 @@ impl<'a, 'py> Factory<'a, 'py> {
         names: &Bound<'py, PyTuple>,
         row: &Bound<'py, PyTuple>,
         start: usize,
-    ) -> PyResult<Bound<'py, PyAny>> {
+        scalar: bool,
+    ) -> PyResult<Instance<'py>> {
         let obj = self.new.call1((model,))?;
         let state = self.state.call0()?;
-        let data = obj.getattr(self.dict_name)?;
-        let data = data.cast::<PyDict>()?;
-        data.set_item(self.state_name, &state)?;
+        // Plain descriptors have no setter. Keep attribute storage inline
+        // until something asks for __dict__. Skip file and relation setters.
+        let data = if scalar {
+            obj.setattr(self.state_name, &state)?;
+            None
+        } else {
+            let data = obj.getattr(self.dict_name)?.cast_into::<PyDict>()?;
+            data.set_item(self.state_name, &state)?;
+            Some(data)
+        };
         for (i, name) in names.iter_borrowed().enumerate() {
             let value = row.get_borrowed_item(start + i)?;
-            if !value.is(self.deferred) {
-                data.set_item(name, value)?;
+            if value.is(self.deferred) {
+                continue;
+            }
+            match &data {
+                Some(data) => data.set_item(name, value)?,
+                None => obj.setattr(name.cast::<PyString>()?, value)?,
             }
         }
         state.setattr(self.adding_name, false)?;
@@ -119,12 +185,17 @@ impl<'a, 'py> Factory<'a, 'py> {
         if !self.mode.is_none() {
             state.setattr(self.mode_name, self.mode)?;
         }
-        Ok(obj)
+        Ok(Instance {
+            object: obj,
+            state,
+            cache: None,
+        })
     }
 }
 
 /// Also accept Django's iterator when its compiler converts fields first.
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 fn _orm_model_rows<'py>(
     model: &Bound<'py, PyType>,
     names: &Bound<'py, PyTuple>,
@@ -133,6 +204,7 @@ fn _orm_model_rows<'py>(
     state_type: &Bound<'py, PyType>,
     mode: &Bound<'py, PyAny>,
     deferred: &Bound<'py, PyAny>,
+    scalar: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let factory = Factory::new(state_type, alias, mode, deferred)?;
     let result = PyList::empty(rows.py());
@@ -140,7 +212,7 @@ fn _orm_model_rows<'py>(
         let row = row?;
         let row = row.cast::<PyTuple>()?;
         check_width(row, names.len())?;
-        result.append(factory.build(model, names, row, 0)?)?;
+        result.append(factory.build(model, names, row, 0, scalar)?.object)?;
     }
     Ok(result)
 }
@@ -200,46 +272,42 @@ fn _orm_related_rows<'py>(
             .ok_or_else(|| PyValueError::new_err("Too many ORM columns"))?;
     }
     let result = PyList::empty(py);
-    let cache = intern!(py, "fields_cache");
+    let missing = py.None().into_bound(py);
     let mut objects = Vec::with_capacity(links.len() + 1);
     for row in rows.try_iter()? {
         let row = row?;
         let row = row.cast::<PyTuple>()?;
         check_width(row, width)?;
         objects.clear();
-        objects.push(factory.build(&root.0, &root.1, row, 0)?);
+        let instance = factory.build(&root.0, &root.1, row, 0, false)?;
+        result.append(&instance.object)?;
+        objects.push(Some(instance));
         let mut start = root.1.len();
         for (parent, model, names, pk, _, _) in &links {
             let child =
                 if objects[*parent].is_none() || row.get_borrowed_item(start + pk)?.is_none() {
-                    py.None().into_bound(py)
+                    None
                 } else {
-                    factory.build(model, names, row, start)?
+                    Some(factory.build(model, names, row, start, false)?)
                 };
             objects.push(child);
             start += names.len();
         }
         for &i in &order {
             let (parent, _, _, _, local, remote) = &links[i - 1];
-            let parent = &objects[*parent];
-            if parent.is_none() {
+            let (parents, children) = objects.split_at_mut(i);
+            let Some(parent) = &mut parents[*parent] else {
                 continue;
-            }
-            let child = &objects[i];
-            parent
-                .getattr(factory.state_name)?
-                .getattr(cache)?
-                .set_item(local, child)?;
-            if let Some(remote) = remote
-                && !child.is_none()
-            {
-                child
-                    .getattr(factory.state_name)?
-                    .getattr(cache)?
-                    .set_item(remote, parent)?;
+            };
+            if let Some(child) = &mut children[0] {
+                parent.attach(local, &child.object)?;
+                if let Some(remote) = remote {
+                    child.attach(remote, &parent.object)?;
+                }
+            } else {
+                parent.attach(local, &missing)?;
             }
         }
-        result.append(&objects[0])?;
     }
     Ok(result)
 }
@@ -247,6 +315,7 @@ fn _orm_related_rows<'py>(
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_orm_dict_rows, m)?)?;
     m.add_function(wrap_pyfunction!(_orm_convert_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(_orm_cast_rows, m)?)?;
     m.add_function(wrap_pyfunction!(_orm_model_rows, m)?)?;
     m.add_function(wrap_pyfunction!(_orm_related_rows, m)?)?;
     Ok(())

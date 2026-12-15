@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from django.db import connections, models
 from django.db.models import DEFERRED, Model, QuerySet, query, utils
+from django.db.models import base as model_base
 from django.db.models.base import ModelBase, ModelState
 from django.db.models.fields.files import FileDescriptor, ImageFileDescriptor
 from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
@@ -42,17 +43,34 @@ def _uses(cls, name, original):
     return False
 
 
-_iterators = {
-    cls: original(cls, "__iter__")
+_iterator_checks = {
+    cls: _core._OrmGuard((constants(vars(cls), __iter__=original(cls, "__iter__")),)).unchanged
     for cls in (ModelIterable, ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable)
 }
 _row_factory = vars(query).get("create_namedtuple_class")
 _fetch_one = getattr(models, "FETCH_ONE", None)
 _fetch_raise = getattr(models, "FETCH_RAISE", None)
 _db_property = original(QuerySet, "db", property)
+_standard_db = _core._OrmGuard((constants(vars(QuerySet), db=_db_property),)).unchanged
 _get_related_selections = original(SQLCompiler, "get_related_selections")
 _from_db = original(Model, "from_db", classmethod)
 _model_hooks = frozenset({"__init__", "__new__", "__setattr__", "__getattribute__", "__dict__", "_state", "from_db"})
+
+
+def _state_checks():
+    """Assign state directly only while Django's descriptors have no setters."""
+    attrs = vars(ModelState)
+    members = {"adding": True, "db": None}
+    descriptors = [("fields_cache", model_base.ModelStateFieldsCacheDescriptor)]
+    if _fetch_one is not None:
+        descriptors.append(("fetch_mode", model_base.ModelStateFetchModeDescriptor))
+    for name, cls in descriptors:
+        descriptor = attrs.get(name)
+        members[name] = descriptor if type(descriptor) is cls else object()
+        yield constants(vars(cls), ("__set__", "__delete__"), __get__=original(cls, "__get__"))
+    yield constants(attrs, ("__init__", "__new__", "__setattr__", "__getattribute__"), **members)
+
+
 _model_guard = _core._OrmGuard(
     (
         constants(
@@ -61,7 +79,9 @@ _model_guard = _core._OrmGuard(
             __init__=original(Model, "__init__"),
             from_db=_from_db,
         ),
-        constants(vars(DeferredAttribute), ("__set__", "__getattribute__", "field")),
+        constants(vars(model_base), ModelState=ModelState),
+        *_state_checks(),
+        constants(vars(DeferredAttribute), ("__set__", "__delete__", "__getattribute__", "field")),
     )
 )
 _file_guard = _core._OrmGuard(
@@ -103,7 +123,10 @@ _row_guard = _core._OrmRowGuard(
             for cls in _KINDS
             if cls is not models.FileField and cls is not models.ImageField
         ),
-    )
+    ),
+    tuple(_model_hooks),
+    _model_guard,
+    DeferredAttribute,
 )
 
 
@@ -126,7 +149,9 @@ def _named_checks():
             constants(vars(utils), create_namedtuple_class=_row_factory, namedtuple=namedtuple),
             constants(vars(_row_factory), __wrapped__=wrapped),
             constants(vars(NamedValuesListIterable), ("__init__", "__new__")),
-            constants(vars(ValuesListIterable), ("__init__", "__new__"), __iter__=_iterators[ValuesListIterable]),
+            constants(
+                vars(ValuesListIterable), ("__init__", "__new__"), __iter__=original(ValuesListIterable, "__iter__")
+            ),
             constants(vars(BaseIterable), ("__new__",), __init__=original(BaseIterable, "__init__")),
         )
     )
@@ -137,11 +162,7 @@ _named_guard = _named_checks()
 
 def standard_iterator(iterable: type) -> bool:
     """Select only the original Django iterators that Bolt implements."""
-    return (
-        type(iterable) is type
-        and (original := _iterators.get(iterable)) is not None
-        and vars(iterable).get("__iter__") is original
-    )
+    return type(iterable) is type and (check := _iterator_checks.get(iterable)) is not None and check()
 
 
 def _has_listeners(model: type[Model]) -> bool:
@@ -173,26 +194,28 @@ def _abstract_bases(model: type[Model]) -> bool:
     return True
 
 
-def _plain(model: type[Model], names: tuple[str, ...] | list[str]) -> bool:
-    """Check the constructor and signals for each batch, even on a SQL cache hit."""
+def _scalar_model(model: type[Model], names: tuple[str, ...] | list[str]) -> bool | None:
+    """Check each batch. Return None for Django, False for models with file or relation setters."""
     if type(model) is not ModelBase or (model.__bases__ != (Model,) and not _abstract_bases(model)):
-        return False
+        return None
     attrs = vars(model)
-    if (
-        not attrs.keys().isdisjoint(_model_hooks)
-        or not _model_guard.unchanged()
-        or model._meta.abstract
-        or _has_listeners(model)
-    ):
-        return False
-    fields = model._meta.concrete_fields
-    return isinstance(fields, tuple) and _row_guard.unchanged(attrs, fields, tuple(names))
+    options = attrs.get("_meta")
+    if type(options) is not Options or options.abstract or _has_listeners(model):
+        return None
+    fields = options.concrete_fields
+    return _row_guard.assignment(attrs, fields, tuple(names)) if isinstance(fields, tuple) else None
+
+
+def _plain(model: type[Model], names: tuple[str, ...] | list[str]) -> bool:
+    return _scalar_model(model, names) is not None
 
 
 def native_supported(queryset: QuerySet, names: tuple[str, ...]) -> bool:
     """Check the result shape before SQL. The native compiler checks field converters."""
     iterable = queryset._iterable_class
-    if not names or not standard_iterator(iterable) or not _uses(type(queryset), "db", _db_property):
+    if not names or not standard_iterator(iterable):
+        return False
+    if not (_standard_db() if type(queryset) is QuerySet else _uses(type(queryset), "db", _db_property)):
         return False
     if iterable is NamedValuesListIterable:
         return (
@@ -429,13 +452,14 @@ def native_rows(
     model = queryset.model
     mode = getattr(queryset, "_fetch_mode", None)
     # A receiver or model hook can change while PostgreSQL processes the query.
-    if not _plain(model, names):
+    scalar = _scalar_model(model, names)
+    if scalar is None:
         if defer_hooks:
             return None
         from_db = row_constructor(model, mode)
         fields = list(names)
         return [from_db(alias, fields, row) for row in rows]
-    return _core._orm_model_rows(model, names, rows, alias, ModelState, mode, DEFERRED)
+    return _core._orm_model_rows(model, names, rows, alias, ModelState, mode, DEFERRED, scalar)
 
 
 def _django_rows(from_db: Any, alias: str, names: tuple[str, ...] | list[str], rows: Any, mode: Any) -> list:
@@ -508,7 +532,7 @@ def model_rows(queryset: QuerySet, compiler: Any, rows: list, alias: str) -> lis
 
     names = [compiler.select[i][0].target.attname for i in positions]
     # The checks cost more than the constructor savings for small results.
-    if len(rows) >= 4 and _plain(model, names):
+    if len(rows) >= 4 and (scalar := _scalar_model(model, names)) is not None:
         converted = compiler.results_iter((rows,), tuple_expected=True)
-        return _core._orm_model_rows(model, tuple(names), converted, alias, ModelState, mode, DEFERRED)
+        return _core._orm_model_rows(model, tuple(names), converted, alias, ModelState, mode, DEFERRED, scalar)
     return _django_rows(model.from_db, alias, names, compiler.results_iter((rows,)), mode)

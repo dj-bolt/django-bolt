@@ -554,21 +554,18 @@ class AnnotationRows:
         if not rows:
             return rows
         model = qs.model
-        native = not self.extras or (
-            (self.related.unchanged() if self.related is not None else _orm_rows._plain(model, self.base))
-            and _safe_attributes(model, self.extras)
-        )
+        native = True
+        if self.extras:
+            if self.related is None:
+                scalar = _orm_rows._scalar_model(model, self.base)
+                native = scalar is not None
+            else:
+                native = self.related.unchanged()
+            native = native and _safe_attributes(model, self.extras)
         if not native and defer_hooks:
             return None
         if self.casts:
-            converted = []
-            for row in rows:
-                values = list(row)
-                for index, convert in self.casts:
-                    if values[index] is not None:
-                        values[index] = convert(values[index])
-                converted.append(tuple(values))
-            rows = converted
+            rows = _core._orm_cast_rows(rows, self.casts)
         if not self.extras:
             return _orm_rows.native_rows(qs, self.shape, rows, alias, defer_hooks=defer_hooks)
         mode = getattr(qs, "_fetch_mode", None)
@@ -577,7 +574,9 @@ class AnnotationRows:
                 return _core._orm_related_rows(
                     (model, self.shape), self.related.links, rows, alias, _orm_rows.ModelState, mode, _orm_rows.DEFERRED
                 )
-            return _core._orm_model_rows(model, self.shape, rows, alias, _orm_rows.ModelState, mode, _orm_rows.DEFERRED)
+            return _core._orm_model_rows(
+                model, self.shape, rows, alias, _orm_rows.ModelState, mode, _orm_rows.DEFERRED, scalar
+            )
         # A hook installed during the await must see only model columns at init.
         result = []
         size = len(self.base)

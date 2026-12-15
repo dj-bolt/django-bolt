@@ -325,72 +325,98 @@ impl SchemaGuard {
 type FieldRule = (Py<PyType>, Py<PyType>, Option<Py<Guard>>, bool);
 
 #[pyclass(frozen, name = "_OrmRowGuard", module = "django_bolt._core")]
-struct RowGuard(Vec<FieldRule>);
+struct RowGuard {
+    rules: Vec<FieldRule>,
+    model_hooks: Vec<Py<PyString>>,
+    model: Py<Guard>,
+    scalar_descriptor: Py<PyType>,
+}
 
 #[pymethods]
 impl RowGuard {
     #[new]
-    fn new(rules: Vec<FieldRule>) -> Self {
-        Self(rules)
+    fn new(
+        rules: Vec<FieldRule>,
+        model_hooks: Vec<Py<PyString>>,
+        model: Py<Guard>,
+        scalar_descriptor: Py<PyType>,
+    ) -> Self {
+        Self {
+            rules,
+            model_hooks,
+            model,
+            scalar_descriptor,
+        }
     }
 
     /// Django can replace a field or its descriptor while a query is in flight.
-    fn unchanged(
+    /// Return None for a hook. True permits attribute assignment without a setter.
+    fn assignment(
         &self,
         attrs: &Bound<'_, PyMappingProxy>,
         fields: &Bound<'_, PyTuple>,
         names: &Bound<'_, PyTuple>,
-    ) -> PyResult<bool> {
+    ) -> PyResult<Option<bool>> {
         if fields.len() != names.len() {
-            return Ok(false);
+            return Ok(None);
         }
         let py = attrs.py();
+        if !self.model.get().unchanged(py)? {
+            return Ok(None);
+        }
+        for name in &self.model_hooks {
+            if attrs.contains(name.bind(py))? {
+                return Ok(None);
+            }
+        }
         let mut checked = None;
+        let mut scalar = true;
         for (field, name) in fields.iter_borrowed().zip(names.iter_borrowed()) {
             let cls = field.get_type();
             let Some((_, expected, hooks, relation)) =
-                self.0.iter().find(|(kind, ..)| cls.is(kind.bind(py)))
+                self.rules.iter().find(|(kind, ..)| cls.is(kind.bind(py)))
             else {
-                return Ok(false);
+                return Ok(None);
             };
+            scalar &= expected.as_ptr() == self.scalar_descriptor.as_ptr();
             if let Some(guard) = hooks {
                 if checked != Some(guard.as_ptr()) && !guard.get().unchanged(py)? {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 checked = Some(guard.as_ptr());
             }
             if !name.is_exact_instance_of::<PyString>() {
-                return Ok(false);
+                return Ok(None);
             }
             let descriptor = match attrs.get_item(name) {
                 Ok(d) if d.is_exact_instance(expected.bind(py)) => d,
-                Ok(_) => return Ok(false),
-                Err(e) if e.is_instance_of::<PyKeyError>(py) => return Ok(false),
+                Ok(_) => return Ok(None),
+                Err(e) if e.is_instance_of::<PyKeyError>(py) => return Ok(None),
                 Err(e) => return Err(e),
             };
             if !descriptor
                 .getattr_opt(intern!(py, "field"))?
                 .is_some_and(|f| f.is(field))
             {
-                return Ok(false);
+                return Ok(None);
             }
             let data = field.getattr(intern!(py, "__dict__"))?;
             let Ok(data) = data.cast_exact::<PyDict>() else {
-                return Ok(false);
+                return Ok(None);
             };
             if *relation && data.contains(intern!(py, "is_cached"))? {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(attname) = data.get_item(intern!(py, "attname"))? else {
-                return Ok(false);
+                return Ok(None);
             };
             if !attname.is(name)
                 && (!attname.is_exact_instance_of::<PyString>() || !attname.eq(name)?)
             {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(true)
+        Ok(Some(scalar))
     }
 }
 
@@ -431,25 +457,31 @@ class Surprise:
 field = Model.key.field = Field()
 field.attname = "key"
 hooks = _OrmGuard(((vars(Descriptor), frozenset({"__set__"}), ()),))
-guard = _OrmRowGuard(((Field, Descriptor, hooks, True),))
+guard = _OrmRowGuard(((Field, Descriptor, hooks, True),), ("from_db",), _OrmGuard(()), object)
 args = (vars(Model), (field,), ("key",))
-assert guard.unchanged(*args)
-assert not guard.unchanged(vars(Model), (), ("key",))
-assert not guard.unchanged(vars(Model), (field,), (Surprise(),))
+assert guard.assignment(*args) is False
+plain = _OrmRowGuard(((Field, Descriptor, hooks, False),), ("from_db",), _OrmGuard(()), Descriptor)
+assert plain.assignment(*args) is True
+Model.from_db = Surprise()
+assert guard.assignment(*args) is None
+del Model.from_db
+assert guard.assignment(*args) is False
+assert guard.assignment(vars(Model), (), ("key",)) is None
+assert guard.assignment(vars(Model), (field,), (Surprise(),)) is None
 field.is_cached = object()
-assert not guard.unchanged(*args)
+assert guard.assignment(*args) is None
 del field.is_cached
 Descriptor.__set__ = object()
-assert not guard.unchanged(*args)
+assert guard.assignment(*args) is None
 del Descriptor.__set__
 field.attname = Surprise()
-assert not guard.unchanged(*args)
+assert guard.assignment(*args) is None
 field.attname = "key"
-assert guard.unchanged(*args)
+assert guard.assignment(*args) is False
 Model.key = Descriptor()
-assert not guard.unchanged(*args)
+assert guard.assignment(*args) is None
 del Model.key
-assert not guard.unchanged(*args)
+assert guard.assignment(*args) is None
 "#,
                 Some(&module.dict()),
                 None,
