@@ -14,6 +14,8 @@ Use --builder for checked reads from Group.objects with changing parameters.
 Each mixed_4 operation includes a lookup, count, page and annotation.
 Use --trace-builder for a separate pass that counts Django query construction,
 compiler calls, successful native SELECTs and batches of native rows.
+Use --trace-loop to count coroutine starts and suspensions, futures, tasks
+and scheduled callbacks on the caller loop for the same warm reads.
 Add --no-native to keep loop execution and disable the native builder.
 Use --writes to compare single-statement updates and bulk inserts.
 Use --trace-writes to count native insert, update, bulk update and delete statements.
@@ -48,6 +50,8 @@ import secrets
 import statistics
 import sys
 import time
+from collections import Counter
+from inspect import CO_COROUTINE
 
 import django
 from asgiref.sync import AsyncToSync, SyncToAsync, sync_to_async
@@ -352,6 +356,58 @@ def traced_writes():
             raise RuntimeError("Wrong delete count")
 
     return {"create": create, "insert_8": bulk_create, "update": update, "update_8": bulk_update, "delete": delete}
+
+
+async def trace_loop(checks):
+    """Count warm operations separately from timing. A resume is not a new coroutine."""
+    from django_bolt import async_orm  # noqa: PLC0415
+
+    loop = asyncio.get_running_loop()
+    for run in checks.values():
+        await run(0)
+    methods = {
+        method.__code__: label
+        for label in ("call_soon", "create_future", "create_task")
+        if hasattr(method := getattr(loop, label), "__code__")
+    }
+    methods[asyncio.Handle.__init__.__code__] = "handles"
+    methods[CursorWrapper.execute.__code__] = "execute"
+
+    def start(code, _offset):
+        if asyncio._get_running_loop() is loop:
+            if code.co_filename == async_orm.__file__ and code.co_flags & CO_COROUTINE:
+                starts[code.co_qualname] += 1
+            if code in methods:
+                counts[methods[code]] += 1
+
+    def suspend(code, _offset, _value):
+        if (
+            code.co_filename == async_orm.__file__
+            and code.co_flags & CO_COROUTINE
+            and asyncio._get_running_loop() is loop
+        ):
+            yields[code.co_qualname] += 1
+
+    monitor = sys.monitoring
+    tool = monitor.PROFILER_ID
+    results = {}
+    monitor.use_tool_id(tool, "ORM loop")
+    try:
+        monitor.register_callback(tool, monitor.events.PY_START, start)
+        monitor.register_callback(tool, monitor.events.PY_YIELD, suspend)
+        for name, run in checks.items():
+            starts, yields = Counter(), Counter()
+            counts = dict.fromkeys(methods.values(), 0)
+            monitor.set_events(tool, monitor.events.PY_START | monitor.events.PY_YIELD)
+            await run(1)
+            monitor.set_events(tool, 0)
+            results[name] = {**counts, "orm_coroutines": starts.total(), "starts": starts, "yields": yields}
+    finally:
+        monitor.set_events(tool, 0)
+        monitor.register_callback(tool, monitor.events.PY_START, None)
+        monitor.register_callback(tool, monitor.events.PY_YIELD, None)
+        monitor.free_tool_id(tool)
+    return results
 
 
 async def trace_dispatch(checks, *, builder=False, writes=False):
@@ -776,7 +832,7 @@ def measure(args):
         seed_count = STREAM_ROWS
     if not args.construction:
         Group.objects.bulk_create([Group(name=f"group {n}") for n in range(seed_count)])
-    if args.prefetch or args.scalars or args.combined or args.builder or args.trace_builder:
+    if args.prefetch or args.scalars or args.combined or args.builder or args.trace_builder or args.trace_loop:
         seed_relations()
     if args.trace_writes:
         write_trace = traced_writes()
@@ -794,7 +850,7 @@ def measure(args):
 
         if args.trace_writes:
             return await sample(write_trace)
-        if args.construction or args.builder or args.trace_builder:
+        if args.construction or args.builder or args.trace_builder or args.trace_loop:
             return await sample(builder_checks(Group, collect, args.construction))
 
         verify = None
@@ -858,6 +914,8 @@ def measure(args):
 
         samples = {name: [] for name in checks}
         try:
+            if args.trace_loop:
+                return await trace_loop(checks)
             if args.trace_dispatch or args.trace_builder or args.trace_writes:
                 return await trace_dispatch(checks, builder=args.trace_builder, writes=args.trace_writes)
             for batch in range(6):
@@ -914,6 +972,7 @@ def main():
     workloads.add_argument("--construction", action="store_true", help="Build fresh QuerySets without database access")
     workloads.add_argument("--builder", action="store_true", help="Build and execute fresh SELECTs with changing binds")
     workloads.add_argument("--trace-builder", action="store_true", help="Trace one warm call per builder workload")
+    workloads.add_argument("--trace-loop", action="store_true", help="Trace coroutine starts, yields and scheduling")
     workloads.add_argument("--trace-writes", action="store_true", help="Trace the compiler and dispatch for writes")
     workloads.add_argument("--writes", action="store_true", help="Measure updates and eight-row inserts")
     workloads.add_argument("--mutations", action="store_true", help="Measure model saves, creates and bulk updates")
