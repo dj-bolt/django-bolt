@@ -111,18 +111,20 @@ def compare(state, qs, *, exists=True):
 )
 def test_filtering_aliases_uses_the_expressions_output_field(expression, value):
     state = pending()
-    state.plan = plan_for(state, (), {"other": expression}, True)
+    state = state._replace(plan=plan_for(state, (), {"other": expression}, True))
     assert state.plan is not None
-    state.plan = state.plan.filter(Q, (), {"other": value}, False)
+    state = state._replace(plan=state.plan.filter(Q, (), {"other": value}, False))
     compare(state, Item.objects.annotate(other=expression).filter(other=value))
 
 
 def test_grouped_having_without_a_column():
     state = pending()
-    state.plan = plan_for(state, (), {"static": Value("plain")}, True).project(("static",))
-    state.plan = plan_for(state, (), {"total_size": Sum("size")}, True)
+    state = state._replace(plan=plan_for(state, (), {"static": Value("plain")}, True).project(("static",)))
+    state = state._replace(plan=plan_for(state, (), {"total_size": Sum("size")}, True))
     assert state.plan is not None
-    state.plan = state.plan.filter(Q, (), {"total_size__gte": 0}, False).project(("total_size",)).order_by(())
+    state = state._replace(
+        plan=state.plan.filter(Q, (), {"total_size__gte": 0}, False).project(("total_size",)).order_by(())
+    )
     compare(
         state,
         Item.objects.values(static=Value("plain"))
@@ -145,22 +147,22 @@ def test_grouping_order_and_projection_match_django(fields, order, mask, n, havi
     state = pending()
     qs = Item.objects.all()
     if fields is not None:
-        state.plan = state.plan.project(tuple(fields))
+        state = state._replace(plan=state.plan.project(tuple(fields)))
         qs = qs.values(*fields)
     inputs = {
         "adjusted": n + F("rank"),
         "num": Count("uid", filter=Q(label__contains="λ%")),
     }
-    state.plan = plan_for(state, (), inputs, True)
+    state = state._replace(plan=plan_for(state, (), inputs, True))
     qs = qs.annotate(**inputs)
     if order is not None:
-        state.plan = state.plan.order_by(tuple(order))
+        state = state._replace(plan=state.plan.order_by(tuple(order)))
         qs = qs.order_by(*order)
     if mask is not None:
-        state.plan = state.plan.project(tuple(mask))
+        state = state._replace(plan=state.plan.project(tuple(mask)))
         qs = qs.values(*mask)
     if having:
-        state.plan = state.plan.filter(Q, (), {"num__gt": n}, False)
+        state = state._replace(plan=state.plan.filter(Q, (), {"num__gt": n}, False))
         qs = qs.filter(num__gt=n)
     compare(state, qs)
 
@@ -168,7 +170,7 @@ def test_grouping_order_and_projection_match_django(fields, order, mask, n, havi
 def test_annotated_rows_recheck_constructor_and_signal_hooks():
     schema = _orm_schema.schema_for(Reading)
     state = _Pending(Reading, schema, schema.plan)
-    state.plan = plan_for(state, (), {"next_id": F("pk") + 1}, True)
+    state = state._replace(plan=plan_for(state, (), {"next_id": F("pk") + 1}, True))
     qs = Reading.objects.all()
     shape = expr.row_shape(qs, schema, state.plan)
     rows = [(7, "xyz", True, 8)]
@@ -232,16 +234,16 @@ def test_column_comparisons_match_django(lhs, rhs, op, delta, before, after):
     if before:
         condition = Q(live=True) | Q(size__gt=3)
         qs = qs.filter(condition)
-        state.plan = state.plan.filter(Q, (condition,), {}, False)
+        state = state._replace(plan=state.plan.filter(Q, (condition,), {}, False))
     expression = F(rhs)
     if delta is not None:
         expression = expression + delta
     kwargs = {f"{lhs}__{op}": expression, "label__startswith": "a_"}
     state, plan = _filter_plan(state, (), kwargs, False)
     assert plan is not None
-    state.plan = plan
+    state = state._replace(plan=plan)
     qs = qs.filter(**kwargs)
     if after:
         qs = qs.filter(total__lt=20, live=True)
-        state.plan = state.plan.filter(Q, (), {"total__lt": 20, "live": True}, False)
+        state = state._replace(plan=state.plan.filter(Q, (), {"total__lt": 20, "live": True}, False))
     compare(state, qs)

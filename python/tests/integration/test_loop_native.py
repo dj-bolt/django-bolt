@@ -21,7 +21,7 @@ from django.db.models.sql.compiler import SQLCompiler
 from django.db.models.sql.query import Query
 from django.test import override_settings
 
-from django_bolt import BoltAPI, async_orm
+from django_bolt import BoltAPI, _orm_native, async_orm
 from django_bolt.testing import TestClient
 from tests.test_models import Author, BlogPost, Tag
 
@@ -90,6 +90,36 @@ def test_intercept_before_query_construction_through_hydration(on_loop, loop_sel
             assert [a async for a in authors[:0]] == []
         assert not calls, calls
         assert len(loop_selects) == 9
+        return {"ok": True}
+
+    check(api)
+
+
+def test_unchanged_branches_share_only_immutable_query_metadata(on_loop):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        root = Author.objects.all()
+        authors = root.using(pg.ALIAS)
+        state = _orm_native.pending(root)
+        assert state is not None and _orm_native.pending(authors) is state
+        assert authors is not root and authors._db == pg.ALIAS and root._db is None
+        assert authors._hints is not root._hints
+        with pytest.raises(AttributeError):
+            state.chained = True
+        # Only the first clone of a filtered plan has to clear used aliases on replay.
+        filtered = authors.filter(name="Ada")
+        copy = filtered.all()
+        another = copy.all()
+        assert _orm_native.pending(copy) is not _orm_native.pending(filtered)
+        assert _orm_native.pending(another) is _orm_native.pending(copy)
+        copy.query.add_q(Q(pk=-1))
+        assert not await copy.aexists()
+        assert (await another.aget()).name == "Ada"
+        assert (await filtered.aget()).name == "Ada"
+        assert authors.query is not root.query
+        assert await authors.acount() == 3
         return {"ok": True}
 
     check(api)

@@ -10,6 +10,7 @@ import sys
 from asyncio.events import _get_running_loop
 from functools import wraps
 from types import FunctionType
+from typing import NamedTuple
 
 import django
 from django.conf import settings
@@ -107,16 +108,13 @@ def _apply_ordering(query, fields):
     query.add_ordering(*fields)
 
 
-class _Pending:
-    """Keep a snapshot per clone. A pending QuerySet can outlive configure()."""
+class _Pending(NamedTuple):
+    """A read-only snapshot. Resolving it gives the caller a private Django query."""
 
-    __slots__ = ("chained", "model", "plan", "schema")
-
-    def __init__(self, model, schema, plan, chained=False):
-        self.chained = chained
-        self.model = model
-        self.schema = schema
-        self.plan = plan
+    model: type
+    schema: _orm_schema.Schema | _orm_relations.RelatedSchema
+    plan: _core._OrmQuery
+    chained: bool = False
 
     def resolve(self, query_class=Query):
         # Replay into one fresh Django query. Each operation starts with its
@@ -259,15 +257,22 @@ def _copy(qs, state, plan):
         # copy, so no Query.chain() or change to the parent is necessary.
         query = state.resolve()
         query.used_aliases.clear()
+    elif plan is state.plan and (state.chained or plan is state.schema.plan):
+        # An empty plan has no aliases. A chained plan already clears them on replay.
+        query = state
     else:
         query = _Pending(qs.model, state.schema, plan, plan is state.plan)
-    clone = type(qs)(model=qs.model, query=query, using=qs._db, hints=qs._hints)
+    if type(qs) is QuerySet and plan is not None:
+        clone = QuerySet(qs.model, query, qs._db, qs._hints)
+    else:
+        clone = type(qs)(model=qs.model, query=query, using=qs._db, hints=qs._hints)
     # A reused writer must still ask the primary router, including for reads.
     clone._for_write = qs._for_write
     clone._fields = qs._fields
     clone._iterable_class = qs._iterable_class
     clone._known_related_objects = qs._known_related_objects
-    clone._prefetch_related_lookups = qs._prefetch_related_lookups[:]
+    # pending() requires an exact tuple.
+    clone._prefetch_related_lookups = qs._prefetch_related_lookups
     if hasattr(qs, "_fetch_mode"):
         clone._fetch_mode = qs._fetch_mode
     return clone
@@ -541,7 +546,7 @@ _active = _core._OrmGuard(
     (
         *_BASE,
         *Q_HOOKS,
-        constants(vars(QuerySet), query=_resolve, **{name: native for name, _, native in _HOOKS}),
+        constants(vars(QuerySet), ("__new__",), query=_resolve, **{name: native for name, _, native in _HOOKS}),
     )
 )
 
