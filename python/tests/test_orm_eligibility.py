@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from functools import wraps
 
 import psycopg
@@ -599,6 +600,31 @@ def test_unresolved_filter_rejects_lookup_sql_overrides(monkeypatch, lookup):
     assert safe_filters(Tag, (), {"name": None})
     monkeypatch.setattr(lookup, "as_postgresql", hook, raising=False)
     assert not safe_filters(Tag, (), {"name": None})
+
+
+def test_binding_treats_only_exact_psycopg_numbers_as_scalars():
+    numeric = psycopg.types.numeric
+    numbers = (numeric.Int2(1), numeric.Int4(2), numeric.Int8(3), numeric.Float4(4), numeric.Float8(5))
+    walked = []
+
+    def observe(frame, event, arg):
+        if event == "call" and frame.f_code is safe_value.__code__:
+            walked.append(frame.f_locals["value"])
+
+    previous = sys.getprofile()
+    sys.setprofile(observe)
+    try:
+        assert can_bind(numbers, psycopg)
+    finally:
+        sys.setprofile(previous)
+    assert walked == []
+
+    class ApplicationInt(numeric.Int4):
+        def __int__(self):
+            raise AssertionError("Binding eligibility must not convert application values.")
+
+    assert not can_bind((ApplicationInt(3),), psycopg)
+    assert not can_bind(([ApplicationInt(3)],), psycopg)
 
 
 def test_binding_checks_typed_postgres_arrays_recursively():

@@ -653,6 +653,20 @@ def _query(query, pending, seen, sql_only) -> bool:
     return True
 
 
+def _driver_number(cls, database) -> bool:
+    """Typed PostgreSQL parameters are scalars, including inside UNNEST arrays."""
+    if cls.__base__ is not int and cls.__base__ is not float:
+        return False
+    numeric = database.types.numeric
+    return (
+        cls is numeric.Int4
+        or cls is numeric.Int8
+        or cls is numeric.Int2
+        or cls is numeric.Float4
+        or cls is numeric.Float8
+    )
+
+
 def safe_value(value: Any, *, database=None, sql_only=False) -> bool:
     """Walk arguments, including nested queries and expressions.
 
@@ -673,6 +687,8 @@ def safe_value(value: Any, *, database=None, sql_only=False) -> bool:
         # adding any entries to the cycle detector.
         if cls in _SCALARS or (cls in _CONTAINERS and not value):
             continue
+        if database is not None and _driver_number(cls, database):
+            continue
         key = id(value)
         if key in seen:
             continue
@@ -682,6 +698,12 @@ def safe_value(value: Any, *, database=None, sql_only=False) -> bool:
         elif cls is dict:
             pending.extend(value)
             pending.extend(value.values())
+        elif database is not None and cls is database.types.json.Jsonb:
+            if value.dumps is not None and value.dumps is not json.dumps:
+                return False
+            pending.append(value.obj)
+        elif database is not None and cls is database.Binary:
+            pending.append(value.obj)
         elif cls in _FIELDS:
             if not _field(value):
                 return False
@@ -722,18 +744,6 @@ def safe_value(value: Any, *, database=None, sql_only=False) -> bool:
         elif sql_only:
             if not _field(value, sql_only=True):
                 return False
-        elif database is not None:
-            # PostgreSQL's UNNEST arrays also contain typed parameters.
-            if cls is database.types.json.Jsonb:
-                if value.dumps is not None and value.dumps is not json.dumps:
-                    return False
-                pending.append(value.obj)
-            elif cls is database.Binary:
-                pending.append(value.obj)
-            else:
-                numeric = database.types.numeric
-                if cls not in (numeric.Int2, numeric.Int4, numeric.Int8, numeric.Float4, numeric.Float8):
-                    return False
         else:
             return False
     return True
@@ -769,8 +779,11 @@ def can_bind(params, database) -> bool:
         return params is None
     for value in params:
         cls = type(value)
-        if type(cls) is type and cls in _SCALARS:
-            continue
+        if type(cls) is type:
+            if cls in _SCALARS:
+                continue
+            if database is not None and _driver_number(cls, database):
+                continue
         if not safe_value(value, database=database):
             return False
     return True
