@@ -360,14 +360,18 @@ def _native_oids(cursor: Any, encoding: str) -> list[int]:
     implementation = getattr(sys.modules.get("psycopg._cmodule"), "_psycopg", None)
     types = {
         16: boolean.BoolLoader,
+        17: string.ByteaLoader,
         20: numeric.IntLoader,
         21: numeric.IntLoader,
         23: numeric.IntLoader,
+        26: numeric.IntLoader,  # oid
         700: numeric.FloatLoader,
         701: numeric.FloatLoader,
     }
     if encoding == "utf-8":
-        types.update({25: string.TextLoader, 1043: string.TextLoader})
+        # char, name, text, cidr, inet, bpchar, varchar and jsonb. Django
+        # installs TextLoader for the network types and jsonb.
+        types.update(dict.fromkeys((18, 19, 25, 650, 869, 1042, 1043, 3802), string.TextLoader))
     return [
         oid
         for oid, loader in types.items()

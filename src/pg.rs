@@ -27,7 +27,7 @@
 use once_cell::race::OnceBox;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -159,6 +159,8 @@ libpq! {
     getvalue = "PQgetvalue": fn(Res, c_int, c_int) -> *const c_char;
     getlength = "PQgetlength": fn(Res, c_int, c_int) -> c_int;
     getisnull = "PQgetisnull": fn(Res, c_int, c_int) -> c_int;
+    unescape_bytea = "PQunescapeBytea": fn(*const u8, *mut usize) -> *mut u8;
+    freemem = "PQfreemem": fn(*mut c_void) -> ();
     result_error_field = "PQresultErrorField": fn(Res, c_int) -> *const c_char;
     result_error_message = "PQresultErrorMessage": fn(Res) -> *const c_char;
     clear = "PQclear": fn(Res) -> ();
@@ -185,20 +187,29 @@ fn address(addresses: &Bound<'_, PyDict>, name: &str) -> PyResult<usize> {
 #[derive(Clone, Copy)]
 struct Pointer(usize);
 
-/// The results of one query. Each result is cleared one time, also when the
-/// task of the query stops before its end.
-struct Results {
-    api: Api,
-    list: Vec<Pointer>,
+/// The result to deliver at a pipeline sync point. A prepare or eviction
+/// can share that point with a query. Keep the first error or the final
+/// success and free each superseded result immediately.
+struct PgResult {
+    ptr: Pointer,
+    status: c_int,
+    clear: unsafe extern "C" fn(Res),
 }
 
-impl Drop for Results {
+impl PgResult {
+    fn success(&self) -> bool {
+        matches!(
+            self.status,
+            PGRES_EMPTY_QUERY | PGRES_COMMAND_OK | PGRES_TUPLES_OK
+        )
+    }
+}
+
+impl Drop for PgResult {
     fn drop(&mut self) {
-        for result in &self.list {
-            // SAFETY: the result came from PQgetResult. A result stays valid
-            // after its connection closes, until this call.
-            unsafe { (self.api.clear)(result.0 as Res) };
-        }
+        // SAFETY: PQgetResult gave us this result. It stays valid after
+        // the connection closes. Only this owner calls PQclear on it.
+        unsafe { (self.clear)(self.ptr.0 as Res) };
     }
 }
 
@@ -371,7 +382,7 @@ impl Query {
 
 /// How a statement ended.
 enum Outcome {
-    Results(Results),
+    Results(Option<PgResult>),
     /// The server did not get the statement. Another connection can send it.
     Stale(String),
     /// The connection ended after the send. The server can have run the statement.
@@ -402,7 +413,7 @@ fn deliver(shared: &Shared, done: &mut Vec<Ended>) {
             };
             let result = match &outcome {
                 Outcome::Results(results) => {
-                    payload(py, &shared.api, &results.list, &shared.native_oids)
+                    payload(py, &shared.api, results.as_ref(), &shared.native_oids)
                 }
                 Outcome::Stale(text) => message(STALE, text),
                 Outcome::Failed(text) => message(CONNECTION_ERROR, text),
@@ -425,7 +436,7 @@ fn deliver(shared: &Shared, done: &mut Vec<Ended>) {
 fn end_first(
     shared: &Shared,
     in_flight: &mut VecDeque<(Py<PyAny>, u64)>,
-    results: Results,
+    results: Option<PgResult>,
 ) -> Ended {
     let (token, sent) = in_flight.pop_front().expect("a statement is in flight");
     let now = clock();
@@ -448,11 +459,7 @@ async fn drive(
     // Each statement that libpq got, in the order of the results: its token,
     // and the time of its send when the connection was idle then, else 0.
     let mut in_flight: VecDeque<(Py<PyAny>, u64)> = VecDeque::new();
-    // The results of the first statement in flight that are here.
-    let mut current = Results {
-        api: shared.api,
-        list: Vec::with_capacity(1),
-    };
+    let mut current: Option<PgResult> = None;
     let mut done: Vec<Ended> = Vec::new();
     // True while libpq holds data that the socket did not take.
     let mut unsent = false;
@@ -524,28 +531,21 @@ async fn drive(
                         if status == PGRES_PIPELINE_SYNC {
                             // The sync point of the first statement: its results are complete.
                             (api.clear)(result);
-                            let results = std::mem::replace(
-                                &mut current,
-                                Results {
-                                    api: *api,
-                                    list: Vec::with_capacity(1),
-                                },
-                            );
-                            done.push(end_first(&shared, &mut in_flight, results));
+                            done.push(end_first(&shared, &mut in_flight, current.take()));
                             continue;
                         }
-                        current.list.push(Pointer(result as usize));
+                        let item = PgResult {
+                            ptr: Pointer(result as usize),
+                            status,
+                            clear: api.clear,
+                        };
+                        if current.as_ref().is_none_or(PgResult::success) {
+                            current = Some(item);
+                        }
                         if matches!(status, PGRES_COPY_OUT | PGRES_COPY_IN | PGRES_COPY_BOTH) {
                             // The connection stays in the copy. Python reports
                             // the statement, and the connection ends here.
-                            let results = std::mem::replace(
-                                &mut current,
-                                Results {
-                                    api: *api,
-                                    list: Vec::new(),
-                                },
-                            );
-                            done.push(end_first(&shared, &mut in_flight, results));
+                            done.push(end_first(&shared, &mut in_flight, current.take()));
                             return Err(Failure::Connection(
                                 "the connection is in a COPY".to_owned(),
                             ));
@@ -631,12 +631,19 @@ fn none(py: Python<'_>) -> Bound<'_, PyAny> {
 /// PostgreSQL built-in text formats only. The connection supplies the subset
 /// eligible for direct conversion, including the encoding check for strings.
 fn decode<'py>(py: Python<'py>, oid: u32, bytes: &[u8]) -> Option<Bound<'py, PyAny>> {
-    let text = std::str::from_utf8(bytes).ok()?;
     Some(match oid {
-        16 if matches!(text, "t" | "f") => PyBool::new(py, text == "t").to_owned().into_any(),
-        20 | 21 | 23 => PyInt::new(py, text.parse::<i64>().ok()?).into_any(),
-        700 | 701 => PyFloat::new(py, text.parse::<f64>().ok()?).into_any(),
-        25 | 1043 => PyString::new(py, text).into_any(),
+        16 if matches!(bytes, b"t" | b"f") => PyBool::new(py, bytes == b"t").to_owned().into_any(),
+        20 | 21 | 23 | 26 => {
+            PyInt::new(py, std::str::from_utf8(bytes).ok()?.parse::<i64>().ok()?).into_any()
+        }
+        700 | 701 => {
+            PyFloat::new(py, std::str::from_utf8(bytes).ok()?.parse::<f64>().ok()?).into_any()
+        }
+        // Check UTF-8 once, when Python builds the string. Django registers
+        // the same text loader for cidr, inet and jsonb as for text.
+        18 | 19 | 25 | 650 | 869 | 1042 | 1043 | 3802 => {
+            PyString::from_bytes(py, bytes).ok()?.into_any()
+        }
         _ => return None,
     })
 }
@@ -649,40 +656,42 @@ fn decode<'py>(py: Python<'py>, oid: u32, bytes: &[u8]) -> Option<Bound<'py, PyA
 /// - `(NO_ROWS, status, count)`: command status and affected rows, if known.
 /// - `(SERVER_ERROR, fields, message)`: the error fields as `{code: bytes}`,
 ///   and the error message of libpq as `bytes`.
-///
-/// A prepare or eviction shares the read's sync point. Return the first
-/// failure or the final result, skipping successful maintenance commands.
 fn payload(
     py: Python<'_>,
     api: &Api,
-    results: &[Pointer],
+    results: Option<&PgResult>,
     native_oids: &[u32],
 ) -> PyResult<Py<PyAny>> {
-    let Some(last) = results.last() else {
+    let Some(chosen) = results else {
         let message = "the query gave no result".into_pyobject(py)?.into_any();
         return triple(py, CONNECTION_ERROR, none(py), message);
     };
-    // SAFETY: each result is live until its `Results` drops, and each index is in its range.
+    // SAFETY: chosen owns this live result. Each index is in its range.
     unsafe {
-        let status = |result: &Pointer| (api.result_status)(result.0 as Res);
-        let chosen = results
-            .iter()
-            .find(|result| {
-                !matches!(
-                    status(result),
-                    PGRES_EMPTY_QUERY | PGRES_COMMAND_OK | PGRES_TUPLES_OK
-                )
-            })
-            .unwrap_or(last);
-        let result = chosen.0 as Res;
-        match status(chosen) {
+        let result = chosen.ptr.0 as Res;
+        match chosen.status {
             PGRES_TUPLES_OK => {
-                let columns = (api.nfields)(result);
-                let oids: Vec<_> = (0..columns).map(|col| (api.ftype)(result, col)).collect();
-                let native =
-                    !native_oids.is_empty() && oids.iter().all(|oid| native_oids.contains(oid));
-                let rows = PyList::empty(py);
-                for row in 0..(api.ntuples)(result) {
+                let columns = (api.nfields)(result) as usize;
+                // Keep short projections on the stack. Wider rows have
+                // the same decoder and use one buffer for the batch.
+                let mut inline = [0; 16];
+                let mut wide;
+                let oids = if columns <= inline.len() {
+                    &mut inline[..columns]
+                } else {
+                    wide = vec![0; columns];
+                    &mut wide[..]
+                };
+                let mut native = !native_oids.is_empty();
+                for (col, oid) in oids.iter_mut().enumerate() {
+                    *oid = (api.ftype)(result, col as c_int);
+                    native = native && native_oids.contains(oid);
+                }
+                // libpq gives the exact length. Fill the new list once, without
+                // reallocating it as rows arrive. No Python code sees a partial list.
+                let count = (api.ntuples)(result);
+                let rows = Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(count as isize))?;
+                for row in 0..count {
                     let mut invalid = false;
                     let values = oids.iter().enumerate().map(|(column, &oid)| {
                         let column = column as c_int;
@@ -690,6 +699,19 @@ fn payload(
                             return none(py);
                         }
                         let start = (api.getvalue)(result, row, column) as *const u8;
+                        if native && oid == 17 {
+                            // PQgetvalue gives a terminated text field. Use psycopg's
+                            // libpq to read both the hex and escape forms of bytea.
+                            let mut length = 0;
+                            let data = (api.unescape_bytea)(start, &mut length);
+                            if data.is_null() {
+                                invalid = true;
+                                return none(py);
+                            }
+                            let value = PyBytes::new(py, std::slice::from_raw_parts(data, length));
+                            (api.freemem)(data.cast());
+                            return value.into_any();
+                        }
                         let length = (api.getlength)(result, row, column) as usize;
                         let bytes = std::slice::from_raw_parts(start, length);
                         if native {
@@ -701,18 +723,25 @@ fn payload(
                             PyBytes::new(py, bytes).into_any()
                         }
                     });
-                    rows.append(PyTuple::new(py, values)?)?;
+                    let tuple = PyTuple::new(py, values)?;
                     if invalid {
                         // Preserve psycopg's errors on unexpected input.
+                        drop(rows);
                         return payload(py, api, results, &[]);
+                    }
+                    // SAFETY: row is in bounds. SetItem takes this owned reference
+                    // even on error. Each slot is set once before we return the list.
+                    if pyo3::ffi::PyList_SetItem(rows.as_ptr(), row as isize, tuple.into_ptr()) < 0
+                    {
+                        return Err(PyErr::fetch(py));
                     }
                 }
                 let types = if native {
                     none(py)
                 } else {
-                    PyTuple::new(py, oids)?.into_any()
+                    PyTuple::new(py, oids.iter().copied())?.into_any()
                 };
-                triple(py, ROWS, types, rows.into_any())
+                triple(py, ROWS, types, rows)
             }
             PGRES_COMMAND_OK => {
                 // Read the command tag before clearing this PGresult. This
