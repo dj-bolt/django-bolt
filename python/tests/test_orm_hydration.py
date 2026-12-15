@@ -152,3 +152,45 @@ def test_annotation_keeps_the_planned_named_row_type():
     values._iterable_class = models.query.ValuesListIterable
     (row,) = _orm_rows.native_rows(values, shape, [(True, "a")], "replica")
     assert type(row) is row_type and row.rank == 1 and type(row.rank) is int and row.name == "a"
+
+
+@pytest.mark.parametrize("casts", [None, ((0, float),)])
+@pytest.mark.parametrize("count", [1, 2, 6])
+def test_dictionary_batch_allocates_only_the_requested_list_slots(casts, count):
+    rows = [(1, "a")] * count
+    result = _core._orm_dict_rows(OWNER, rows, casts)
+    assert result == [{"id": 1, "name": "a"}] * count
+    assert all(type(item["id"]) is (float if casts else int) for item in result)
+    # Compare against the input list on this interpreter, independent of pointer size.
+    assert result.__sizeof__() == rows.__sizeof__()
+    assert len({id(item) for item in result}) == count
+
+
+@pytest.mark.parametrize("prefix", [[], [(1, "a"), (2, "b")], [(1, "a")] * 6])
+@pytest.mark.parametrize("casts", [None, ((0, float),)])
+def test_dictionary_checks_each_driver_row_before_using_it(prefix, casts):
+    with pytest.raises(ValueError, match="number of columns"):
+        _core._orm_dict_rows(OWNER, [*prefix, (3,)], casts)
+    with pytest.raises(TypeError):
+        _core._orm_dict_rows(OWNER, [*prefix, [3, "c"]], casts)
+    if casts:
+        with pytest.raises(ValueError, match="could not convert"):
+            _core._orm_dict_rows(OWNER, [*prefix, ("bad", "c")], casts)
+
+
+def test_converter_cannot_silently_truncate_the_result():
+    rows = [(1,), (2,)]
+
+    def remove_later(value, col, connection):
+        rows.pop()
+        return value
+
+    with pytest.raises(IndexError):
+        _core._orm_convert_rows(rows, [(0, remove_later, None)], None)
+
+
+def test_materialized_model_batch_allocates_only_its_result_slots():
+    rows = [(1, "a"), (2, "b")]
+    result = _orm_rows.native_rows(Owner.objects.all(), OWNER, rows, "default", defer_hooks=True)
+    assert [item.name for item in result] == ["a", "b"]
+    assert result.__sizeof__() == rows.__sizeof__()

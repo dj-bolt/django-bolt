@@ -6,8 +6,8 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
-fn check_width(row: &Bound<'_, PyTuple>, count: usize) -> PyResult<()> {
-    if row.len() != count {
+fn check_width(width: usize, count: usize) -> PyResult<()> {
+    if width != count {
         return Err(PyValueError::new_err(
             "Unexpected number of columns in an ORM row",
         ));
@@ -28,6 +28,33 @@ fn numeric_cast<'py>(
     }
 }
 
+// Let PyList::new propagate the first row error while filling the final list.
+struct BuiltRow<'py, T>(PyResult<Bound<'py, T>>);
+
+impl<'py, T> IntoPyObject<'py> for BuiltRow<'py, T> {
+    type Target = T;
+    type Output = Bound<'py, T>;
+    type Error = PyErr;
+
+    fn into_pyobject(self, _py: Python<'py>) -> PyResult<Self::Output> {
+        self.0
+    }
+}
+
+fn build_batch<'py, T>(
+    rows: &Bound<'py, PyList>,
+    build: impl Fn(&Bound<'py, PyTuple>) -> PyResult<Bound<'py, T>>,
+) -> PyResult<Bound<'py, PyList>> {
+    // Index a fixed range. A converter can run Python and change the source list.
+    let items = (0..rows.len()).map(|index| {
+        BuiltRow(
+            rows.get_item(index)
+                .and_then(|row| build(row.cast::<PyTuple>()?)),
+        )
+    });
+    PyList::new(rows.py(), items)
+}
+
 #[pyfunction]
 #[pyo3(signature = (names, rows, casts=None))]
 fn _orm_dict_rows<'py>(
@@ -35,32 +62,49 @@ fn _orm_dict_rows<'py>(
     rows: &Bound<'py, PyList>,
     casts: Option<Vec<Cast<'py>>>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let py = rows.py();
-    let result = PyList::empty(py);
-    for row in rows.iter() {
-        let row = row.cast::<PyTuple>()?;
-        check_width(row, names.len())?;
-        let values = PyDict::new(py);
-        // Annotation shape emits numeric conversions in SELECT order.
-        let mut remaining = casts.as_deref().unwrap_or_default();
-        for (index, (name, value)) in names.iter_borrowed().zip(row.iter_borrowed()).enumerate() {
-            if let Some(((position, convert), rest)) = remaining.split_first()
-                && *position == index
-            {
-                remaining = rest;
-                if let Some(converted) = numeric_cast(value, convert)? {
-                    values.set_item(name, converted)?;
-                    continue;
-                }
-            }
+    let casts = casts.as_deref().unwrap_or_default();
+    // With only a few rows, reading the tuple again is cheaper than a second allocation.
+    if rows.len() < 6 {
+        return build_batch(rows, |row| dictionary(names.iter_borrowed(), row, casts));
+    }
+    let names: Vec<_> = names.iter_borrowed().collect();
+    build_batch(rows, |row| dictionary(names.iter().copied(), row, casts))
+}
+
+fn dictionary<'a, 'py: 'a>(
+    names: impl ExactSizeIterator<Item = Borrowed<'a, 'py, PyAny>>,
+    row: &Bound<'py, PyTuple>,
+    casts: &[Cast<'py>],
+) -> PyResult<Bound<'py, PyDict>> {
+    let columns = row.iter_borrowed();
+    check_width(columns.len(), names.len())?;
+    let values = PyDict::new(row.py());
+    let pairs = names.zip(columns);
+    if casts.is_empty() {
+        for (name, value) in pairs {
             values.set_item(name, value)?;
         }
-        if !remaining.is_empty() {
-            return Err(PyValueError::new_err("Invalid ORM cast column"));
-        }
-        result.append(values)?;
+        return Ok(values);
     }
-    Ok(result)
+
+    // Annotation shape emits numeric conversions in SELECT order.
+    let mut remaining = casts;
+    for (index, (name, value)) in pairs.enumerate() {
+        if let Some(((position, convert), rest)) = remaining.split_first()
+            && *position == index
+        {
+            remaining = rest;
+            if let Some(converted) = numeric_cast(value, convert)? {
+                values.set_item(name, converted)?;
+                continue;
+            }
+        }
+        values.set_item(name, value)?;
+    }
+    if !remaining.is_empty() {
+        return Err(PyValueError::new_err("Invalid ORM cast column"));
+    }
+    Ok(values)
 }
 
 /// PostgreSQL can already return the exact numeric type of an annotation.
@@ -99,10 +143,7 @@ fn _orm_convert_rows<'py>(
     columns: Vec<Converter<'py>>,
     connection: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyList>> {
-    let py = rows.py();
-    let result = PyList::empty(py);
-    for row in rows.iter() {
-        let row = row.cast::<PyTuple>()?;
+    build_batch(rows, |row| {
         let mut values: Vec<_> = row.iter().collect();
         for (index, convert, col) in &columns {
             let value = values.get_mut(*index).ok_or_else(|| {
@@ -110,9 +151,8 @@ fn _orm_convert_rows<'py>(
             })?;
             *value = convert.call1((&*value, col, connection))?;
         }
-        result.append(PyTuple::new(py, values)?)?;
-    }
-    Ok(result)
+        PyTuple::new(row.py(), values)
+    })
 }
 
 struct Instance<'py> {
@@ -236,12 +276,16 @@ fn _orm_model_rows<'py>(
     scalar: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let factory = Factory::new(state_type, alias, mode, deferred)?;
+    let build = |row: &Bound<'py, PyTuple>| {
+        check_width(row.len(), names.len())?;
+        Ok(factory.build(model, names, row, 0, scalar)?.object)
+    };
+    if let Ok(batch) = rows.cast_exact::<PyList>() {
+        return build_batch(batch, build);
+    }
     let result = PyList::empty(rows.py());
     for row in rows.try_iter()? {
-        let row = row?;
-        let row = row.cast::<PyTuple>()?;
-        check_width(row, names.len())?;
-        result.append(factory.build(model, names, row, 0, scalar)?.object)?;
+        result.append(build(row?.cast::<PyTuple>()?)?)?;
     }
     Ok(result)
 }
@@ -306,7 +350,7 @@ fn _orm_related_rows<'py>(
     for row in rows.try_iter()? {
         let row = row?;
         let row = row.cast::<PyTuple>()?;
-        check_width(row, width)?;
+        check_width(row.len(), width)?;
         objects.clear();
         let instance = factory.build(&root.0, &root.1, row, 0, false)?;
         result.append(&instance.object)?;
