@@ -21,6 +21,8 @@ Each client sends one request at a time over a persistent HTTP/1.1 connection.
 For Bolt, --processes starts separate Linux workers and --workers sets the
 threads in each process. Both default to one. Linux CPU and connection counts
 use ascending worker PID order. Summed RSS counts shared pages in each worker.
+Total proportional set size (PSS) includes the supervisor and splits shared pages
+between processes. It is null when Linux does not expose smaps_rollup.
 Add --no-access-log to suppress Bolt's successful request lines. Uvicorn
 already disables its access log in the Django control.
 JSON lines report successful requests and nearest-rank percentiles. A failed
@@ -440,7 +442,24 @@ def worker_usage(pids):
     return round(rss_kib / 1024, 2), ticks
 
 
-async def measure(port, pids, count, args, keys):
+def total_pss(pids):
+    """Measure the server including its supervisor outside the timed batch."""
+    kib = 0
+    for pid in pids:
+        try:
+            lines = Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
+        except OSError:
+            return None
+        for line in lines:
+            if line.startswith("Pss:"):
+                kib += int(line.split()[1])
+                break
+        else:
+            return None
+    return round(kib / 1024, 2)
+
+
+async def measure(port, pids, parent, count, args, keys):
     sockets = []
     pairs = workload_requests() if args.workload else None
 
@@ -464,11 +483,14 @@ async def measure(port, pids, count, args, keys):
         if args.warmup:
             await batch(args.warmup, [])
         samples = []
+        server_pids = {parent, *pids}
+        pss_before = total_pss(server_pids)
         before, start_ticks = worker_usage(pids)
         start = time.perf_counter()
         await batch(args.duration, samples)
         elapsed = time.perf_counter() - start
         after, end_ticks = worker_usage(pids)
+        pss_after = total_pss(server_pids)
     finally:
         for _, writer in sockets:
             writer.close()
@@ -505,6 +527,8 @@ async def measure(port, pids, count, args, keys):
         **{f"p{p}_ms": round(samples[math.ceil(len(samples) * p / 100) - 1] / 1e6, 3) for p in (50, 95, 99)},
         "server_rss_before_mib": before,
         "server_rss_after_mib": after,
+        "total_pss_before_mib": pss_before,
+        "total_pss_after_mib": pss_after,
     }
 
 
@@ -530,7 +554,7 @@ async def benchmark(process, port, args):
     writes = args.create or args.locked_update or args.workload in ("mixed", "increment")
     keys = iter(range(1, sys.maxsize)) if writes else None
     for count in args.concurrency:
-        print(json.dumps(await measure(port, sorted(ready), count, args, keys)), flush=True)
+        print(json.dumps(await measure(port, sorted(ready), process.pid, count, args, keys)), flush=True)
     return next(keys) - 1 if keys is not None else None
 
 

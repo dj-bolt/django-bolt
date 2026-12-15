@@ -293,6 +293,9 @@ Keep your existing handlers. Bolt reads the setting when the server starts.
 
 1. Bolt builds and compiles supported queries in Rust. Django compiles other queries.
 2. Bolt sends the statement on a connection of the event loop. The loop serves other requests while PostgreSQL works.
+   On a Bolt worker, Rust puts each result on the ready queue of the loop that sent the query.
+   The waiting task resumes in its own Python context.
+   Standard asyncio loops, debug mode and custom schedulers use Python callbacks.
 3. Bolt builds plain model instances, projections and supported objects from `select_related()`.
    Django handles custom conversions, model hooks and other related objects.
 
@@ -423,7 +426,12 @@ With `aiterator()`, prefetching runs per nonempty chunk. Inside an atomic ORM bl
 
 ### PostgreSQL parameters and prepared statements
 
-Bolt decodes rows directly in Rust when all columns use the standard psycopg loaders for booleans, integers, floats, or UTF-8 `text` and `varchar`. Other results, including rows with custom loaders, go through psycopg. Bolt applies Django's field converters before building model instances.
+Bolt can decode a row in Rust when all its columns use supported loaders on the active cursor.
+These include the stock psycopg loaders for booleans, integers, OIDs, floats and `bytea`.
+On a UTF-8 connection, Bolt also recognizes the standard text loader for character types, `name`, `inet`, `cidr` and `jsonb`.
+Django installs the text loader for the network types and `jsonb`.
+Custom loaders and time zone conversions stay with psycopg.
+Bolt applies Django's field converters before building model instances.
 
 By default, Django's cursor formats parameters on the client. To send the parameters separately and allow PostgreSQL to reuse statements, set Django's existing database options. These options also affect synchronous queries on the same alias.
 
@@ -468,6 +476,8 @@ Use `--trace-loop` to count coroutine starts and suspensions in `async_orm.py` f
 Each entry in `starts` counts a new coroutine once. The `yields` field counts suspensions in each stack frame.
 One database wait can suspend several nested coroutines.
 The trace also counts futures, tasks and callbacks created on the caller loop.
+`delivery_handles` counts handles that post a result from the database reactor to the worker.
+The `handles` field includes the callback that resumes the waiting task.
 Warmup and tracing run separately from throughput measurements.
 Use `--trace-writes` to check inserts, updates, bulk operations and deletes.
 Add `--no-native` to repeat a trace with Django's compiler and the same loop driver.
@@ -538,6 +548,9 @@ python python/benchmark/async_orm_http.py --db-delay-ms 2
 The benchmark uses Bolt's default access log. Uvicorn runs with its access log off.
 Use `--no-access-log` on Bolt to compare both servers without a log line per successful response.
 The output field `access_log` shows which trials include these lines.
+Use `--server-binding` to measure bound parameters without prepared statements.
+Add `--prepare-threshold 5` to allow preparation after five executions on the same connection.
+The output records both options for each trial.
 
 On Linux, compare one Bolt process with two. Keep the total limit at four database connections.
 Use `--workers` to set the number of Actix threads per process. Both options default to one.
@@ -551,7 +564,9 @@ The client checks that every process answers before it opens the persistent conn
 `worker_connections` gives the number of those connections per process.
 `worker_cpu_seconds` gives the CPU time for each process in the same order.
 `server_cpu_seconds` sums these times. The RSS totals count shared pages in each process.
-These measurements exclude the supervisor and PostgreSQL.
+The CPU and RSS measurements exclude the supervisor and PostgreSQL.
+When Linux exposes `smaps_rollup`, `total_pss_after_mib` reports the proportional set size of the workers and their supervisor after the run.
+This measure divides shared pages among the processes that use them.
 
 For a standard Django ASGI application, install Uvicorn and `psycopg_pool` in the benchmark environment.
 Use one Uvicorn worker and Django's standard PostgreSQL backend for each run.

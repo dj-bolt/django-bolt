@@ -16,7 +16,8 @@ BENCHMARK = Path(__file__).resolve().parents[2] / "benchmark" / "async_orm_http.
 @pytest.mark.server_integration
 @pytest.mark.postgres
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux balances SO_REUSEPORT connections.")
-def test_multiprocess_benchmark_counts_connections_and_worker_cpu():
+@pytest.mark.parametrize("binding", [False, True])
+def test_multiprocess_benchmark_counts_connections_and_worker_cpu(binding):
     dsn = os.environ.get("DJANGO_BOLT_TEST_POSTGRES_DSN")
     if not dsn:
         pytest.skip("Set DJANGO_BOLT_TEST_POSTGRES_DSN to run the PostgreSQL tests.")
@@ -29,6 +30,7 @@ def test_multiprocess_benchmark_counts_connections_and_worker_cpu():
             sys.executable,
             str(BENCHMARK),
             "--no-access-log",
+            *(["--server-binding", "--prepare-threshold", "0"] if binding else []),
             "--processes",
             "2",
             "--workers",
@@ -53,9 +55,14 @@ def test_multiprocess_benchmark_counts_connections_and_worker_cpu():
         assert result["processes"] == 2
         assert result["workers_per_process"] == 1
         assert result["access_log"] is False
+        assert result["server_binding"] is binding
+        assert result["prepare_threshold"] == (0 if binding else None)
         assert result["requests"] > 0 and result["errors"] == 0
         assert result["concurrency"] == sum(result["worker_connections"]) == clients
         cpu = result["worker_cpu_seconds"]
         assert len(cpu) == 2
         assert result["server_cpu_seconds"] == pytest.approx(sum(cpu))
         assert result["server_rss_before_mib"] > 0 and result["server_rss_after_mib"] > 0
+        for field in ("total_pss_before_mib", "total_pss_after_mib"):
+            # Some Linux containers restrict access to other processes' memory maps.
+            assert result[field] is None or result[field] > 0
