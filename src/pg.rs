@@ -33,7 +33,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyT
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use tokio::io::Interest;
@@ -231,9 +231,16 @@ struct Link {
     task: Option<tokio::task::AbortHandle>,
 }
 
+/// psycopg's loader tables and the original text table. Registering a
+/// loader replaces the text table after the copy made at connection setup.
+type LoaderGuard = (Py<PyList>, Py<PyDict>);
+
 struct Shared {
     /// Types for which this cursor has psycopg's unmodified text loaders.
     native_oids: Vec<u32>,
+    loader_guard: Option<LoaderGuard>,
+    /// The original loader configuration can no longer be used.
+    refresh_loaders: AtomicBool,
     api: Api,
     conn: Pointer,
     link: Mutex<Link>,
@@ -252,6 +259,24 @@ struct Shared {
 }
 
 impl Shared {
+    fn decoder_oids(&self, py: Python<'_>) -> &[u32] {
+        if self.refresh_loaders.load(Ordering::Relaxed) {
+            return &[];
+        }
+        if let Some((tables, original)) = &self.loader_guard
+            && tables
+                .bind(py)
+                .get_item(0)
+                .is_ok_and(|text| text.is(original.bind(py)))
+        {
+            return &self.native_oids;
+        }
+        // A dumper can install a loader on the cursor during binding.
+        // Once the table is private it can change in place on later calls.
+        self.refresh_loaders.store(true, Ordering::Relaxed);
+        &[]
+    }
+
     /// Call libpq with the connection. No step starts after `close`.
     fn step<T>(&self, step: impl FnOnce(&Api, Conn) -> Result<T, Failure>) -> Result<T, Failure> {
         let link = self.link.lock().unwrap();
@@ -405,7 +430,7 @@ fn deliver_one(py: Python<'_>, shared: &Shared, (token, outcome, service): Ended
         |kind: i32, text: &str| triple(py, kind, none(py), text.into_pyobject(py)?.into_any());
     let result = match &outcome {
         Outcome::Results(results) => {
-            payload(py, &shared.api, results.as_ref(), &shared.native_oids)
+            payload(py, &shared.api, results.as_ref(), shared.decoder_oids(py))
         }
         Outcome::Stale(text) => message(STALE, text),
         Outcome::Failed(text) => message(CONNECTION_ERROR, text),
@@ -961,7 +986,7 @@ impl LibpqConnection {
     /// requests the process reactor. Bolt workers use their current runtime.
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (addresses, connection, socket, owner, call_soon, deliver, native_oids, standalone=false, worker=None))]
+    #[pyo3(signature = (addresses, connection, socket, owner, call_soon, deliver, native_oids, standalone=false, worker=None, loader_guard=None))]
     fn new(
         addresses: &Bound<'_, PyDict>,
         connection: usize,
@@ -972,6 +997,7 @@ impl LibpqConnection {
         native_oids: Vec<u32>,
         standalone: bool,
         worker: Option<Py<bolt_loop::WorkerLoopScheduler>>,
+        loader_guard: Option<LoaderGuard>,
     ) -> PyResult<Self> {
         if connection == 0 {
             return Err(PyValueError::new_err("the connection has no address"));
@@ -1008,6 +1034,8 @@ impl LibpqConnection {
         let watcher = Arc::new(watcher);
         let shared = Arc::new(Shared {
             native_oids,
+            loader_guard,
+            refresh_loaders: AtomicBool::new(false),
             api,
             conn: Pointer(connection),
             link: Mutex::new(Link {
@@ -1027,6 +1055,11 @@ impl LibpqConnection {
             .spawn(drive(Arc::clone(&shared), watcher, statements));
         shared.link.lock().unwrap().task = Some(task.abort_handle());
         Ok(Self { shared, queue })
+    }
+
+    #[getter]
+    fn refresh_loaders(&self) -> bool {
+        self.shared.refresh_loaders.load(Ordering::Relaxed)
     }
 
     /// Send `sql` after the statements that are in flight. Returns false

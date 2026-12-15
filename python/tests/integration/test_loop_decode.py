@@ -229,3 +229,55 @@ def test_mixed_custom_loaders_run_in_task_and_stop_at_first_error(on_loop):
         check(api)
     finally:
         connection_created.disconnect(install)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+def test_dumper_can_install_a_result_loader_during_parameter_adaptation(on_loop):
+    class Label(psycopg.adapt.Loader):
+        def load(self, data):
+            return self.label, bytes(data).decode()
+
+    class First(Label):
+        label = "first"
+
+    class Second(Label):
+        label = "second"
+
+    class Switch(psycopg.types.string.StrDumperUnknown):
+        def __init__(self, cls, context):
+            super().__init__(cls, context)
+            self.adapters = context.adapters
+
+        def dump(self, obj):
+            self.adapters.register_loader("jsonb", First if obj == "first" else Second)
+            return super().dump(obj)
+
+    def install(connection, **kwargs):
+        if connection.alias == pg.ALIAS:
+            connection.connection.adapters.register_dumper(str, Switch)
+
+    sql = """
+        SELECT i, %s::text, jsonb_build_array(i), i::numeric, TRUE, i::oid, i::bigint
+        FROM generate_series(1, 8) i
+    """
+    labels = ("first", "second")
+    expected = []
+    for label in labels:
+        with connections[pg.ALIAS].cursor() as cursor:
+            cursor.adapters.register_dumper(str, Switch)
+            cursor.execute(sql, (label,))
+            expected.append(cursor.fetchall())
+    assert [rows[0][2] for rows in expected] == [(label, "[1]") for label in labels]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for label, rows in zip(labels, expected, strict=True):
+            assert await async_orm.fetch(pg.ALIAS, sql, (label,)) == rows
+        return {"ok": True}
+
+    connection_created.connect(install)
+    try:
+        check(api)
+    finally:
+        connection_created.disconnect(install)

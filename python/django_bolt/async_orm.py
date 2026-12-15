@@ -358,6 +358,33 @@ class _OnThread(Exception):  # noqa: N818 - not an error of the caller: the read
     """The pool found that only a thread can run its reads: see ``_Pool._open``."""
 
 
+def _loader_guard(cursor: Any, database: Any) -> tuple[list, dict] | None:
+    """Pin the current text loader table using psycopg's copy-on-write adapter map."""
+    adapters = cursor.adapters
+    adapter_map = getattr(database.adapt, "AdaptersMap", None)
+    if type(adapters) is not adapter_map:
+        return None
+    tables = getattr(adapters, "_loaders", None)
+    if type(tables) is not list or len(tables) != 2 or type(tables[0]) is not dict:
+        return None
+    # A loader may already have been registered directly on this cursor.
+    # Sharing its map forces the next registration to replace the table.
+    snapshot = adapter_map(adapters)
+    saved = getattr(snapshot, "_loaders", None)
+    if type(saved) is not list or len(saved) != 2 or saved is tables or saved[0] is not tables[0]:
+        return None
+    if getattr(adapters, "_own_loaders", None) != [False, False]:
+        return None
+    return tables, saved[0]
+
+
+def _fresh_transformer(link: _Connection, oids: tuple) -> Any:
+    """Construct loaders under the connection lock. Some inspect libpq settings."""
+    transformer = link.database.adapt.Transformer(link.cursor)
+    transformer.set_loader_types(oids, link.database.pq.Format.TEXT)
+    return transformer
+
+
 def _native_oids(cursor: Any, encoding: str) -> list[int]:
     """Only bypass psycopg when the actual cursor still has its stock loaders."""
     from psycopg.types import bool as boolean  # noqa: PLC0415
@@ -538,6 +565,7 @@ class _Connection:
         "closed",
         "connection",
         "create_future",
+        "cursor",
         "cursors",
         "database",
         "encoding",
@@ -559,6 +587,7 @@ class _Connection:
         self.connection = connection
         self.database = database
         self.encoding = connection.info.encoding
+        self.cursor = cursor
         self.binding = None
         if pool.settings_dict["OPTIONS"].get("server_side_binding") is True:
             self.binding = _Binding(cursor, pool)
@@ -590,6 +619,7 @@ class _Connection:
         schedule = loop.call_soon if worker else _orm_runtime.scheduler(loop)
         # Keep Python scheduling for debug mode and instrumented loops.
         direct = worker and not loop.get_debug() and getattr(schedule, "__func__", None) is _WORKER_CALL_SOON
+        loader_guard = _loader_guard(cursor, database)
         self.native = _Libpq(
             pool.addresses,
             pgconn.pgconn_ptr,
@@ -597,9 +627,10 @@ class _Connection:
             connection,
             schedule,
             _worker_result if direct else _deliver,
-            _native_oids(cursor, self.encoding),
+            _native_oids(cursor, self.encoding) if loader_guard is not None else [],
             not worker,
             loop._scheduler if direct else None,
+            loader_guard,
         )
 
         self.bind_and_send = None
@@ -751,10 +782,13 @@ class _Statement:
         oids, rows = result
         if oids is None:
             return rows
-        transformer = link.transformer
-        if oids != link.oids:
-            transformer.set_loader_types(oids, link.database.pq.Format.TEXT)
-            link.oids = oids
+        if link.native.refresh_loaders:
+            transformer = link.native.exclusive(_fresh_transformer, link, oids)
+        else:
+            transformer = link.transformer
+            if oids != link.oids:
+                transformer.set_loader_types(oids, link.database.pq.Format.TEXT)
+                link.oids = oids
         if type(rows) is not list:
             # Mixed batches keep only the columns for psycopg in each loader call.
             return rows.load_rows(transformer.load_sequence)
