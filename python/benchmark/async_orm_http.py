@@ -13,6 +13,8 @@ builder on the loop and --django for Django's regular async ORM.
 Use --asgi for a Django ASGI application on Uvicorn. With --django the worker
 does not import Bolt. To reuse connections in this control, add --django-pool 4.
 Use --workload reads to compare regular Django with registering django_bolt.orm.
+Use --server-binding to bind parameters on PostgreSQL. Set --prepare-threshold
+separately to measure prepared statements.
 Use --workload mixed for 3 point reads, 2 joins, 1 annotation, 1 grouped
 aggregate and 1 atomic counter increment per 8 requests per client.
 Each client sends one request at a time over a persistent HTTP/1.1 connection.
@@ -159,6 +161,8 @@ def serve(dsn, args):
         raise RuntimeError("Expected a disposable benchmark database")
     params = conninfo_to_dict(dsn)
     options = {k: v for k, v in params.items() if k != "dbname"}
+    if args.server_binding:
+        options.update(server_side_binding=True, prepare_threshold=args.prepare_threshold)
     apps = ["django.contrib.contenttypes", "django.contrib.auth"]
     config = {}
     if args.asgi:
@@ -483,6 +487,8 @@ async def measure(port, pids, count, args, keys):
         "django_pool": args.django_pool,
         "mode": "django" if args.django else "loop",
         "native": not (args.django or args.no_native),
+        "server_binding": args.server_binding,
+        "prepare_threshold": args.prepare_threshold,
         "operation": args.workload or ("locked_update" if args.locked_update else "acreate" if args.create else "aget"),
         "remote_db": args.remote_db,
         "emulated_db_rtt_ms": args.db_delay_ms,
@@ -543,6 +549,8 @@ def main():
     parser.add_argument("--processes", type=int, default=1, help="Bolt server processes on Linux")
     parser.add_argument("--workers", type=int, default=1, help="Actix threads per Bolt process")
     parser.add_argument("--no-access-log", action="store_true", help="Suppress successful access lines on Bolt")
+    parser.add_argument("--server-binding", action="store_true", help="Enable PostgreSQL server-side binding")
+    parser.add_argument("--prepare-threshold", type=int, help="Number of executions before preparing a statement")
     parser.add_argument("--remote-db", action="store_true", help="Use DJANGO_BOLT_BENCH_REMOTE_DSN")
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
@@ -554,6 +562,8 @@ def main():
     parser.add_argument("--db-delay-ms", type=float, default=0, help="Emulated PostgreSQL round-trip delay in ms")
     parser.add_argument("--worker-port", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.prepare_threshold is not None and (not args.server_binding or args.prepare_threshold < 0):
+        parser.error("--prepare-threshold requires --server-binding and a non-negative count")
     if args.processes < 1 or not 1 <= args.workers <= 512:
         parser.error("Use a positive process count and 1 to 512 workers")
     if args.asgi and (args.processes != 1 or args.workers != 1):
@@ -599,6 +609,10 @@ def main():
     command.extend(("--processes", str(args.processes), "--workers", str(args.workers)))
     if args.no_access_log:
         command.append("--no-access-log")
+    if args.server_binding:
+        command.append("--server-binding")
+        if args.prepare_threshold is not None:
+            command.extend(("--prepare-threshold", str(args.prepare_threshold)))
     if args.asgi:
         command.append("--asgi")
     if args.django_pool:
