@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 import psycopg
 import pytest
-from django.db import connections
+from django.db import DataError, connections
 from django.db.backends.signals import connection_created
 
 from django_bolt import BoltAPI, async_orm
@@ -20,14 +22,15 @@ pytestmark = pytest.mark.postgres
 
 
 @contextmanager
-def native_batches():
+def native_batches(*, with_oids=False):
     """Record whether each delivered batch still needs psycopg's loaders."""
     batches = []
     fetchall = async_orm._Statement.fetchall.__code__
 
     def trace(frame, event, arg):
         if event == "call" and frame.f_code is fetchall:
-            batches.append(frame.f_locals["self"].result[0] is None)
+            oids = frame.f_locals["self"].result[0]
+            batches.append(oids if with_oids else oids is None)
 
     previous = sys.getprofile()
     sys.setprofile(trace)
@@ -148,3 +151,81 @@ def test_binary_columns_decode_both_postgres_text_formats(on_loop):
         return {"ok": True}
 
     check(api)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+def test_mixed_rows_leave_only_remaining_columns_to_psycopg(on_loop):
+    sql = """
+        SELECT i, i * 1.235, i::text, TRUE, md5(i::text)::uuid, i::bigint,
+               '猫'::varchar, NULL::int, i::float8, 'a'::bytea,
+               CASE WHEN i > 1 THEN '2000-02-29 01:02:03.123456+05'::timestamptz END
+        FROM generate_series(1, 32) i
+    """
+    with connections[pg.ALIAS].cursor() as cursor:
+        cursor.execute(sql)
+        expected = cursor.fetchall()
+        fallback = tuple(cursor.description[i].type_code for i in (1, 4, 10))
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with native_batches(with_oids=True) as batches:
+            rows = await async_orm.fetch(pg.ALIAS, sql, None)
+            assert rows == expected
+            assert rows[1][-1].tzinfo == expected[1][-1].tzinfo
+            # Change the projection. The same cached loaders can serve raw and mixed rows.
+            plain = "SELECT 1.235::numeric, md5('1')::uuid, NULL::timestamptz"
+            assert await async_orm.fetch(pg.ALIAS, plain, None) == [(expected[0][1], expected[0][4], None)]
+            assert await async_orm.fetch(pg.ALIAS, sql, None) == expected
+        assert batches == [fallback, fallback, fallback]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_mixed_custom_loaders_run_in_task_and_stop_at_first_error(on_loop):
+    context = ContextVar("loader_request")
+    seen = []
+
+    class CustomSmallInt(psycopg.adapt.Loader):
+        def load(self, data):
+            task, error = context.get()
+            assert asyncio.current_task() is task
+            value = int(data)
+            seen.append(value)
+            if value == -3 and error is not None:
+                raise error
+            return ("custom", value)
+
+    def install(sender, connection, **kwargs):
+        if connection.alias == pg.ALIAS:
+            connection.connection.adapters.register_loader("int2", CustomSmallInt)
+
+    sql = """
+        SELECT i::smallint, i, i::text, FALSE, i::bigint, ''::varchar, NULL::int,
+               CASE WHEN i <> 2 THEN -i::smallint END, i::float8
+        FROM generate_series(1, 32) i
+    """
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with native_batches(with_oids=True) as batches:
+            for error, expected in ((psycopg.DataError, DataError), (asyncio.CancelledError, asyncio.CancelledError)):
+                context.set((asyncio.current_task(), error("bad smallint")))
+                with pytest.raises(expected, match="bad smallint"):
+                    await async_orm.fetch(pg.ALIAS, sql, None)
+                assert seen == [1, -1, 2, 3, -3]
+                seen.clear()
+            context.set((asyncio.current_task(), None))
+            rows = await async_orm.fetch(pg.ALIAS, sql, None)
+            assert rows[1] == (("custom", 2), 2, "2", False, 2, "", None, None, 2.0)
+            assert seen == [v for i in range(1, 33) for v in (i, -i) if v != -2]
+        assert batches == [(21, 21)] * 3
+        return {"ok": True}
+
+    connection_created.connect(install)
+    try:
+        check(api)
+    finally:
+        connection_created.disconnect(install)

@@ -27,9 +27,9 @@
 mod bind;
 
 use once_cell::race::OnceBox;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -665,10 +665,50 @@ fn decode<'py>(py: Python<'py>, oid: u32, bytes: &[u8]) -> Option<Bound<'py, PyA
     })
 }
 
+/// A batch with both native values and bytes for psycopg. Keep it flat
+/// until the request task can run the loaders and build the final tuples.
+#[pyclass]
+struct MixedRows {
+    width: usize,
+    raw: Vec<usize>,
+    cells: Vec<Py<PyAny>>,
+}
+
+#[pymethods]
+impl MixedRows {
+    fn __len__(&self) -> usize {
+        self.cells.len() / self.width
+    }
+
+    fn load_rows<'py>(
+        &mut self,
+        py: Python<'py>,
+        load: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyList>> {
+        let rows = PyList::empty(py);
+        let mut cells = std::mem::take(&mut self.cells).into_iter();
+        while !cells.as_slice().is_empty() {
+            let raw = PyTuple::new(py, self.raw.iter().map(|&i| &cells.as_slice()[i]))?;
+            let loaded = load.call1((raw,))?.cast_into::<PyTuple>()?;
+            if loaded.len() != self.raw.len() {
+                return Err(PyValueError::new_err(
+                    "unexpected number of columns from psycopg",
+                ));
+            }
+            for (&i, value) in self.raw.iter().zip(loaded.iter()) {
+                cells.as_mut_slice()[i] = value.unbind();
+            }
+            rows.append(PyTuple::new(py, cells.by_ref().take(self.width))?)?;
+        }
+        Ok(rows)
+    }
+}
+
 /// The result of a query for Python:
 ///
 /// - `(ROWS, oids, rows)`: the type of each column, and each row as a tuple
 ///   of `bytes` or `None`.
+/// - `(ROWS, oids, MixedRows)`: only the columns for psycopg have OIDs.
 /// - `(ROWS, None, rows)`: fully decoded native rows.
 /// - `(NO_ROWS, status, count)`: command status and affected rows, if known.
 /// - `(SERVER_ERROR, fields, message)`: the error fields as `{code: bytes}`,
@@ -704,41 +744,87 @@ fn payload(
                     *oid = (api.ftype)(result, col as c_int);
                     native = native && native_oids.contains(oid);
                 }
+                let count = (api.ntuples)(result);
+                let read = |row: c_int, column: c_int, oid: u32, native: bool| {
+                    if (api.getisnull)(result, row, column) != 0 {
+                        return Some(none(py));
+                    }
+                    let start = (api.getvalue)(result, row, column) as *const u8;
+                    if native && oid == 17 {
+                        // PQgetvalue gives a terminated text field. Use psycopg's
+                        // libpq to read both the hex and escape forms of bytea.
+                        let mut length = 0;
+                        let data = (api.unescape_bytea)(start, &mut length);
+                        if data.is_null() {
+                            return None;
+                        }
+                        let value = PyBytes::new(py, std::slice::from_raw_parts(data, length));
+                        (api.freemem)(data.cast());
+                        return Some(value.into_any());
+                    }
+                    let length = (api.getlength)(result, row, column) as usize;
+                    let bytes = std::slice::from_raw_parts(start, length);
+                    if native {
+                        decode(py, oid, bytes)
+                    } else {
+                        Some(PyBytes::new(py, bytes).into_any())
+                    }
+                };
+
+                // Splitting a batch costs a tuple per row. Keep small batches
+                // and results with mostly raw columns on the psycopg path.
+                const MIN_NATIVE_COLUMNS: usize = 4;
+                if !native && !native_oids.is_empty() && count >= 8 && columns > MIN_NATIVE_COLUMNS
+                {
+                    let raw: Vec<_> = oids
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, oid)| (!native_oids.contains(oid)).then_some(i))
+                        .collect();
+                    let typed = columns - raw.len();
+                    if typed >= MIN_NATIVE_COLUMNS && typed > raw.len() {
+                        let types = PyTuple::new(py, raw.iter().map(|&i| oids[i]))?;
+                        for &i in &raw {
+                            // InvalidOid marks each column that still needs its loader.
+                            oids[i] = 0;
+                        }
+                        let mut cells = Vec::new();
+                        cells
+                            .try_reserve_exact(columns.saturating_mul(count as usize))
+                            .map_err(|_| {
+                                PyMemoryError::new_err("cannot allocate PostgreSQL result")
+                            })?;
+                        for row in 0..count {
+                            for (column, &oid) in oids.iter().enumerate() {
+                                let Some(value) = read(row, column as c_int, oid, oid != 0) else {
+                                    drop(cells);
+                                    return payload(py, api, results, &[]);
+                                };
+                                cells.push(value.unbind());
+                            }
+                        }
+                        let rows = Bound::new(
+                            py,
+                            MixedRows {
+                                width: columns,
+                                raw,
+                                cells,
+                            },
+                        )?;
+                        return triple(py, ROWS, types.into_any(), rows.into_any());
+                    }
+                }
+
                 // libpq gives the exact length. Fill the new list once, without
                 // reallocating it as rows arrive. No Python code sees a partial list.
-                let count = (api.ntuples)(result);
                 let rows = Bound::from_owned_ptr_or_err(py, pyo3::ffi::PyList_New(count as isize))?;
                 for row in 0..count {
                     let mut invalid = false;
                     let values = oids.iter().enumerate().map(|(column, &oid)| {
-                        let column = column as c_int;
-                        if (api.getisnull)(result, row, column) != 0 {
-                            return none(py);
-                        }
-                        let start = (api.getvalue)(result, row, column) as *const u8;
-                        if native && oid == 17 {
-                            // PQgetvalue gives a terminated text field. Use psycopg's
-                            // libpq to read both the hex and escape forms of bytea.
-                            let mut length = 0;
-                            let data = (api.unescape_bytea)(start, &mut length);
-                            if data.is_null() {
-                                invalid = true;
-                                return none(py);
-                            }
-                            let value = PyBytes::new(py, std::slice::from_raw_parts(data, length));
-                            (api.freemem)(data.cast());
-                            return value.into_any();
-                        }
-                        let length = (api.getlength)(result, row, column) as usize;
-                        let bytes = std::slice::from_raw_parts(start, length);
-                        if native {
-                            decode(py, oid, bytes).unwrap_or_else(|| {
-                                invalid = true;
-                                none(py)
-                            })
-                        } else {
-                            PyBytes::new(py, bytes).into_any()
-                        }
+                        read(row, column as c_int, oid, native).unwrap_or_else(|| {
+                            invalid = true;
+                            none(py)
+                        })
                     });
                     let tuple = PyTuple::new(py, values)?;
                     if invalid {

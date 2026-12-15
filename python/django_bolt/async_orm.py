@@ -755,6 +755,9 @@ class _Statement:
         if oids != link.oids:
             transformer.set_loader_types(oids, link.database.pq.Format.TEXT)
             link.oids = oids
+        if type(rows) is not list:
+            # Mixed batches keep only the columns for psycopg in each loader call.
+            return rows.load_rows(transformer.load_sequence)
         return list(map(transformer.load_sequence, rows))
 
     def _server_error(self, fields: dict[int, bytes], message: bytes) -> Exception:
