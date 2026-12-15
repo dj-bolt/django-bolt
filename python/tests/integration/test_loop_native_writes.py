@@ -22,7 +22,7 @@ from django.db.models.sql.query import Query
 from django.test import override_settings
 from django.test.utils import isolate_apps, register_lookup
 
-from django_bolt import BoltAPI, _orm_transaction, async_orm
+from django_bolt import BoltAPI, _orm_native_writes, _orm_transaction, async_orm
 from django_bolt.testing import TestClient
 
 from . import test_async_orm_on_loop_postgres as pg
@@ -55,12 +55,19 @@ def record(on_loop):
 
 
 @contextmanager
-def observe():
+def observe(*, write_checks=None):
     compilers = {cls.as_sql.__code__: cls.__name__ for cls in (SQLInsertCompiler, SQLUpdateCompiler, SQLDeleteCompiler)}
     counts = Counter()
     statements = []
 
     def trace(frame, event, arg):
+        if (
+            write_checks is not None
+            and event == "c_call"
+            and frame.f_globals is vars(_orm_native_writes)
+            and arg.__name__ == "unchanged"
+        ):
+            write_checks.append(arg.__self__)
         if event != "call":
             return
         code = frame.f_code
@@ -296,6 +303,44 @@ def test_duplicate_case_keys_custom_lookup_and_expressions(record):
                 assert await rows.abulk_update([first], ["count"]) == 0
             assert counts["SQLUpdateCompiler"] == 1 and "FALSE" in statements[0][0]
         assert [v async for v in rows.order_by("label").values_list("count", flat=True)] == [2, 7]
+        return {"ok": True}
+
+    run(api)
+
+
+def test_check_shared_write_hooks_once_and_notice_late_changes(record, monkeypatch):
+    api = BoltAPI()
+    original = models.IntegerField.get_db_prep_save
+    calls = []
+
+    def prepare(field, value, connection):
+        calls.append(field.name)
+        return original(field, value + 1, connection)
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        obj = await rows.acreate(label="owner")
+        row = rows.filter(pk=obj.pk)
+        # The primary key and the target of the self-reference share a field class.
+        checks = []
+        with observe(write_checks=checks) as (counts, statements):
+            assert await row.aupdate(count=3) == 1
+        assert not counts and len(statements) == 1
+        assert checks
+        assert len(checks) == len(set(checks))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(models.IntegerField, "get_db_prep_save", prepare)
+            with observe() as (counts, statements):
+                assert await row.aupdate(count=4) == 1
+            assert counts["SQLUpdateCompiler"] == 1 and len(statements) == 1
+        assert calls == ["count"]
+        assert (await row.aget()).count == 5
+        with observe() as (counts, statements):
+            assert await row.aupdate(count=6) == 1
+        assert not counts and len(statements) == 1
+        assert (await row.aget()).count == 6
         return {"ok": True}
 
     run(api)

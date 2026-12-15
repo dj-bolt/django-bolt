@@ -1,4 +1,4 @@
-"""Describe one PostgreSQL table. Recheck Django's mutable hooks before each native read."""
+"""Describe one PostgreSQL table. Recheck Django's mutable hooks before each native operation."""
 
 from __future__ import annotations
 
@@ -58,6 +58,37 @@ _KINDS = {
     models.GenericIPAddressField: "other",
 }
 _RELATIONS = {models.ForeignKey: ManyToOneRel, models.OneToOneField: OneToOneRel}
+# A readable column can still have file, JSON, or other save-time behavior.
+# Keep this set independent of the read schema, including F() sources.
+WRITE_FIELDS = frozenset(
+    {
+        models.SmallIntegerField,
+        models.IntegerField,
+        models.BigIntegerField,
+        models.SmallAutoField,
+        models.AutoField,
+        models.BigAutoField,
+        models.PositiveSmallIntegerField,
+        models.PositiveIntegerField,
+        models.PositiveBigIntegerField,
+        models.DateField,
+        models.DateTimeField,
+        models.TimeField,
+        models.DurationField,
+        models.UUIDField,
+        models.DecimalField,
+        models.BooleanField,
+        models.FloatField,
+        models.CharField,
+        models.TextField,
+        models.SlugField,
+        models.EmailField,
+        models.URLField,
+        models.FilePathField,
+        models.ForeignKey,
+        models.OneToOneField,
+    }
+)
 _PLAIN = {
     "exact": lookups.Exact,
     "gt": lookups.GreaterThan,
@@ -158,6 +189,19 @@ _FIELD_METHODS = (
     "target_field",
 )
 _FIELD_CLASSES = django_hooks((*_KINDS, *_RELATIONS), _FIELD_METHODS)
+_WRITE_CLASSES = django_hooks(
+    WRITE_FIELDS,
+    (
+        "get_db_prep_save",
+        "pre_save",
+        "get_placeholder",
+        "get_placeholder_sql",
+        "db_type",
+        "cast_db_type",
+        "db_type_parameters",
+        "rel_db_type",
+    ),
+)
 _FILTER_CHECKS = {
     cls: _core._OrmGuard((*_COLUMN_CLASS, *(_FIELD_CLASSES[base] for base in cls.__mro__[:-1])))
     for cls in (*_KINDS, *_RELATIONS)
@@ -330,6 +374,7 @@ class Schema:
         "conversions",
         "names",
         "plan",
+        "write_checks",
     )
 
     def __init__(self, model, opts, fields, targets, ordering, plan, indirect=()):
@@ -350,6 +395,9 @@ class Schema:
         # A field class can share several base classes with another column.
         bases = {base for cls in classes for base in cls.__mro__[:-1]}
         self._checks = _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases)))
+        self.write_checks = (
+            _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in bases)) if classes <= WRITE_FIELDS else None
+        )
 
     def can_filter(self, lookups: tuple[tuple[int, str], ...]) -> bool:
         """Check only the fields touched by this filter before deferring it."""

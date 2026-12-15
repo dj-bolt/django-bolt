@@ -21,38 +21,6 @@ from . import _core, _orm_expressions, _orm_native, _orm_postgres, _orm_schema
 from ._orm_eligibility import safe_value
 from ._orm_hooks import constants, django_hooks
 
-# A readable column can still have file, JSON, or other save-time behavior.
-# Keep this set independent of the read schema, including F() sources.
-_FIELDS = frozenset(
-    {
-        models.SmallIntegerField,
-        models.IntegerField,
-        models.BigIntegerField,
-        models.SmallAutoField,
-        models.AutoField,
-        models.BigAutoField,
-        models.PositiveSmallIntegerField,
-        models.PositiveIntegerField,
-        models.PositiveBigIntegerField,
-        models.DateField,
-        models.DateTimeField,
-        models.TimeField,
-        models.DurationField,
-        models.UUIDField,
-        models.DecimalField,
-        models.BooleanField,
-        models.FloatField,
-        models.CharField,
-        models.TextField,
-        models.SlugField,
-        models.EmailField,
-        models.URLField,
-        models.FilePathField,
-        models.ForeignKey,
-        models.OneToOneField,
-    }
-)
-
 _MISSING = object()
 
 
@@ -100,20 +68,6 @@ def _compiler(query, compiler):
 _INSERT = _compiler(InsertQuery, pg.SQLInsertCompiler)
 _UPDATE = _compiler(UpdateQuery, pg.SQLUpdateCompiler)
 _DELETE = _compiler(DeleteQuery, pg.SQLDeleteCompiler)
-_FIELD_HOOKS = django_hooks(
-    _FIELDS,
-    (
-        "get_db_prep_save",
-        "pre_save",
-        "get_placeholder",
-        "get_placeholder_sql",
-        "db_type",
-        "cast_db_type",
-        "db_type_parameters",
-        "rel_db_type",
-    ),
-)
-_FIELD_CHECKS = {cls: _core._OrmGuard(tuple(_FIELD_HOOKS[base] for base in cls.__mro__[:-1])) for cls in _FIELDS}
 _RETURNING = _core._OrmGuard(
     (
         constants(vars(pg), SQLInsertCompiler=pg.SQLInsertCompiler),
@@ -155,15 +109,11 @@ def _adapters(schema, plan, wrapper, compiler):
         or not _OPS.isdisjoint(vars(wrapper.ops))
         or not _operations(type(wrapper.ops)).unchanged()
         or not schema.names
+        or schema.write_checks is None
         or not schema.accepts(lookups)
+        or not schema.write_checks.unchanged()
     ):
         return None
-    for _, cls, _, _ in schema._fields:
-        if (checks := _FIELD_CHECKS.get(cls)) is None or not checks.unchanged():
-            return None
-    for _, _, cls in schema._targets.values():
-        if (checks := _FIELD_CHECKS.get(cls)) is None or not checks.unchanged():
-            return None
     return adapters
 
 
@@ -208,7 +158,7 @@ def _target(qs, wrapper, filters, compiler):
 
 def _ordinary(field):
     return (
-        type(field) in _FIELDS
+        type(field) in _orm_schema.WRITE_FIELDS
         and not field.generated
         and not hasattr(field, "get_placeholder_sql")
         and not hasattr(field, "get_placeholder")
