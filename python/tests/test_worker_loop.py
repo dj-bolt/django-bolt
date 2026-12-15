@@ -12,11 +12,13 @@ import contextvars
 import socket
 import subprocess
 import sys
+import threading
 
 import pytest
 
 from django_bolt import BoltAPI
 from django_bolt._worker_loop import start_worker_task, worker_sync_dispatch
+from django_bolt.responses import PlainText
 from django_bolt.testing import TestClient
 
 
@@ -272,3 +274,29 @@ def test_dispatch_gives_the_resolver_the_original_task(suspend, factory):
         "result": "child",
         "parent": "parent",
     }
+
+
+@pytest.mark.parametrize("suspend", [False, True])
+def test_the_worker_releases_response_metadata_when_it_parses_the_wire(suspend):
+    """Release the status on the worker before another thread attaches to Python."""
+    api = BoltAPI()
+    created = []
+    released = []
+
+    class Status(int):
+        def __del__(self):
+            released.append(threading.get_ident())
+
+    @api.get("/wire")
+    async def endpoint():
+        if suspend:
+            await asyncio.sleep(0)
+        created.append(threading.get_ident())
+        return PlainText("ok", status_code=Status(201))
+
+    with TestClient(api) as client:
+        for _ in range(3):
+            response = client.get("/wire")
+            assert response.status_code == 201, response.text
+            assert response.text == "ok"
+            assert released == created

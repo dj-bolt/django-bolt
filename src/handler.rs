@@ -8,6 +8,7 @@ use actix_web::{
 use ahash::AHashMap;
 use bytes::Bytes;
 use futures_util::StreamExt;
+use futures_util::future::Either;
 use futures_util::stream;
 use pyo3::prelude::*;
 use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
@@ -58,15 +59,12 @@ use std::pin::Pin;
 use crate::error_formatter::{Formatted, format_error_response, format_without_await, render_args};
 use crate::response_body::AttachedBytes;
 
-/// Result of the unified dispatch block.
-/// Sync-eligible routes return Ready (no async bridge overhead).
-/// Async routes return Pending (existing coroutine + future path).
-enum DispatchOutcome {
+/// The worker can finish a task before it suspends. Only suspended tasks and
+/// lane requests need a future. Keep that future inline in the request.
+enum DispatchOutcome<F> {
     Ready(HttpResponse),
-    /// Sync dispatch completed but body requires async post-processing (stream/file).
-    /// Carries the already-parsed wire to avoid re-acquiring GIL and re-parsing.
-    SyncResult(ParsedResponseWire),
-    Pending(Pin<Box<dyn Future<Output = PyResult<Py<PyAny>>> + Send>>),
+    Parsed(ParsedResponseWire),
+    Pending(F),
 }
 
 static STREAMING_RESPONSE_CLASS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -367,8 +365,8 @@ fn invalid_wire_status(item: &Bound<'_, PyAny>) -> PyErr {
     ))
 }
 
-fn parse_response_wire(py: Python<'_>, result_obj: &Py<PyAny>) -> PyResult<ParsedResponseWire> {
-    let obj = result_obj.bind(py);
+fn parse_response_wire(py: Python<'_>, result_obj: Py<PyAny>) -> PyResult<ParsedResponseWire> {
+    let obj = result_obj.into_bound(py);
     let tuple = obj.cast::<PyTuple>()?;
     if tuple.len() != 4 {
         return Err(pyo3::exceptions::PyTypeError::new_err(
@@ -626,15 +624,24 @@ fn log_invalid_response(req: &HttpRequest, err: &PyErr) {
     );
 }
 
-pub async fn response_from_wire_result(
-    result_obj: Py<PyAny>,
+async fn response_from_dispatch<F: Future<Output = PyResult<Py<PyAny>>>>(
+    result: PyResult<DispatchOutcome<F>>,
     skip_compression: bool,
     skip_cors: bool,
     is_head_request: bool,
     req: &HttpRequest,
     stream_config: StreamConfig,
 ) -> PyResult<HttpResponse> {
-    let parsed = Python::attach(|py| parse_response_wire(py, &result_obj))?;
+    let parsed = match result? {
+        DispatchOutcome::Ready(response) => return Ok(response),
+        DispatchOutcome::Parsed(parsed) => parsed,
+        DispatchOutcome::Pending(future) => {
+            let wire = future.await?;
+            // Drop the temporary tuple on the worker while attached to Python.
+            Python::attach(|py| parse_response_wire(py, wire))
+                .inspect_err(|err| log_invalid_response(req, err))?
+        }
+    };
     Ok(build_response_from_parsed(
         parsed,
         skip_compression,
@@ -1714,12 +1721,9 @@ async fn route_request(
         None => None,
     };
 
-    // Unified GIL block: build request + dispatch (sync or async).
-    // OPTIMIZATION: The ONLY GIL acquisition on the happy path. Dispatch goes
-    // through the per-route bound callables (partial(handler, handler_id))
-    // stored in the Route — single-argument calls, no per-request handler
-    // clone_ref or handler_id conversion.
-    let dispatch_result: Result<DispatchOutcome, PyErr> = Python::attach(|py| {
+    // Start the worker task while still attached for request construction.
+    // If it finishes immediately, parse its wire before detaching as well.
+    let dispatch_result: PyResult<DispatchOutcome<_>> = Python::attach(|py| {
         // Create context dict only if auth context is present
         let context = if let Some(ref auth) = auth_ctx {
             let ctx_dict = PyDict::new(py);
@@ -1865,6 +1869,16 @@ async fn route_request(
         };
         let request_obj = Py::new(py, request)?;
 
+        let start_task = |dispatch, request| {
+            let mut task = bolt_loop::start(py, dispatch, request)?;
+            match task.try_result() {
+                Some(result) => parse_response_wire(py, result?)
+                    .inspect_err(|err| log_invalid_response(&req, err))
+                    .map(DispatchOutcome::Parsed),
+                None => Ok(DispatchOutcome::Pending(Either::Left(task.result()))),
+            }
+        };
+
         if can_sync_dispatch {
             // SYNC PATH: Call dispatch_sync directly → returns wire tuple or bare
             // body bytes (not a coroutine). Parse and build the HTTP response in
@@ -1899,11 +1913,10 @@ async fn route_request(
             // is bytes or a tuple, so it is never callable. Run the call on the
             // worker loop, as the async path runs the dispatch.
             if result_obj.bind(py).is_callable() {
-                let fut = bolt_loop::dispatch(result_obj, request_obj.into_any());
-                return Ok(DispatchOutcome::Pending(Box::pin(fut)));
+                return start_task(result_obj, request_obj.into_any());
             }
 
-            let parsed = parse_response_wire(py, &result_obj)
+            let parsed = parse_response_wire(py, result_obj)
                 .inspect_err(|err| log_invalid_response(&req, err))?;
             let meta_ref = parsed.meta.as_ref();
             let response = match parsed.body {
@@ -1931,7 +1944,7 @@ async fn route_request(
                 // needs async processing (e.g. StreamingResponse from a trivially-async handler).
                 // Pass the already-parsed wire to avoid re-acquiring GIL and re-parsing.
                 _ => {
-                    return Ok(DispatchOutcome::SyncResult(parsed));
+                    return Ok(DispatchOutcome::Parsed(parsed));
                 }
             };
             Ok(DispatchOutcome::Ready(response))
@@ -1941,67 +1954,26 @@ async fn route_request(
                 route.dispatch_sync.clone_ref(py),
                 request_obj.into_any(),
             );
-            Ok(DispatchOutcome::Pending(Box::pin(fut)))
+            Ok(DispatchOutcome::Pending(Either::Right(fut)))
         } else {
-            // ASYNC PATH: submit to this worker thread's WorkerLoop, whose
-            // ready queue is serviced by a persistent Tokio pump on this thread.
-            let dispatch = route.dispatch.clone_ref(py);
-            let fut = bolt_loop::dispatch(dispatch, request_obj.into());
-            Ok(DispatchOutcome::Pending(Box::pin(fut)))
+            start_task(route.dispatch.clone_ref(py), request_obj.into_any())
         }
     });
 
-    let mut response = match dispatch_result {
-        Ok(DispatchOutcome::Ready(response)) => response,
-        // Sync dispatch completed but body needs async post-processing (stream/file).
-        // Already parsed — no duplicate GIL acquire or wire re-parse.
-        Ok(DispatchOutcome::SyncResult(parsed)) => {
-            build_response_from_parsed(
-                parsed,
-                skip_compression,
-                skip_cors,
-                is_head_request,
-                &req,
-                state.stream_config,
-            )
-            .await
-        }
-        Ok(DispatchOutcome::Pending(fut)) => match fut.await {
-            Ok(result_obj) => {
-                match response_from_wire_result(
-                    result_obj,
-                    skip_compression,
-                    skip_cors,
-                    is_head_request,
-                    &req,
-                    state.stream_config,
-                )
-                .await
-                {
-                    Ok(response) => response,
-                    Err(e) => {
-                        log_invalid_response(&req, &e);
-                        Python::attach(|py| {
-                            handle_python_error(
-                                py,
-                                e,
-                                req.path(),
-                                req.method().as_str(),
-                                state.debug,
-                            )
-                        })
-                    }
-                }
-            }
-            Err(e) => Python::attach(|py| {
-                // Cold path: reconstruct from HttpRequest (strings were moved into PyRequest)
-                handle_python_error(py, e, req.path(), req.method().as_str(), state.debug)
-            }),
-        },
-        Err(e) => Python::attach(|py| {
-            handle_python_error(py, e, req.path(), req.method().as_str(), state.debug)
-        }),
-    };
+    let mut response = response_from_dispatch(
+        dispatch_result,
+        skip_compression,
+        skip_cors,
+        is_head_request,
+        &req,
+        state.stream_config,
+    )
+    .await
+    .unwrap_or_else(|err| {
+        Python::attach(|py| {
+            handle_python_error(py, err, req.path(), req.method().as_str(), state.debug)
+        })
+    });
 
     // RFC 9110, section 9.3.2: a HEAD answer has the header fields of the GET
     // answer and no body. The compression middleware reads the size of the
