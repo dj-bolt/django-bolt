@@ -85,3 +85,25 @@ def test_a_setting_that_is_not_a_bool_stops_the_server_at_startup(make_server_pr
     assert "BOLT_GC_FREEZE must be a bool, got str 'yes'." in stderr, f"stdout:\n{stdout}\nstderr:\n{stderr}"
     # The server refuses the setting before its startup: it prints no banner with its address.
     assert "127.0.0.1" not in stdout, f"stdout:\n{stdout}\nstderr:\n{stderr}"
+
+
+@pytest.mark.parametrize(
+    ("options", "can_freeze", "freeze_child"),
+    [
+        ("", True, True),
+        ("BOLT_GC_FREEZE = False", False, False),
+        ("import gc\ngc.disable()", False, True),
+        ("import gc\ngc.freeze()", False, True),
+    ],
+)
+def test_supervisor_freezes_shared_objects_only_with_a_fresh_collector(
+    make_server_project, options, can_freeze, freeze_child
+):
+    """The child inherits the shared objects before it starts its own lifespan."""
+    project = make_server_project(api_module=app_module("gc_freeze_lifespan"), settings_extra=options)
+
+    with project.start(processes=2) as server:
+        state = server.get("/collector").json()
+
+    assert state["inherited_frozen"] is (can_freeze and state["frozen_on_import"] == 0)
+    assert state["collector_reads_the_startup_object"] is not freeze_child

@@ -373,6 +373,12 @@ The garbage collector of Python then does not read the objects of the startup: t
 A full collection is thus much shorter, and the server answers no request during a collection.
 Measured with one process and 2,000 requests in one second: a full collection took 30 to 45 ms with `False`, and 1 to 4 ms with `True`.
 
+With multiple processes, the supervisor collects garbage once and freezes shared objects before it forks the workers.
+This adds work at startup, but each worker copies fewer pages of memory during its first full collection.
+The supervisor skips this step if the collector is disabled or already has frozen objects.
+Python 3.12 usually starts with frozen objects.
+The supervisor unfreezes the objects it froze when it stops. Each worker still freezes the objects it creates at startup.
+
 Reference counts still free a frozen object. The collector does not free a frozen object in a reference cycle.
 Set `False` when your application drops large objects of its startup later, and these objects have reference cycles.
 `TestClient` does not freeze objects.

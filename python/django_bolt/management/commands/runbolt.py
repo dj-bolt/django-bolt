@@ -24,7 +24,7 @@ from django.utils.autoreload import iter_all_python_module_files
 
 from django_bolt import _core
 from django_bolt._bridge import make_bound_dispatch
-from django_bolt._gc import freeze_setting
+from django_bolt._gc import freeze_before_fork, freeze_setting
 from django_bolt._script_prefix import asgi_mounts, mcp_mounts, refuse_files_at_script_name
 from django_bolt._script_prefix import configure as configure_script_prefix
 from django_bolt._urlconf import served_apis
@@ -932,7 +932,8 @@ class Command(BaseCommand):
 
         startup = WorkerStartup() if processes > 1 and sys.platform.startswith("linux") else None
         try:
-            exit_code = supervisor.run()
+            with freeze_before_fork(processes):
+                exit_code = supervisor.run()
         finally:
             if startup is not None:  # A fork failed before we reached the last slot.
                 startup.close_parent()
