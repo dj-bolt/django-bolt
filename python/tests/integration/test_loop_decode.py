@@ -268,7 +268,10 @@ def test_mixed_custom_loaders_run_in_task_and_stop_at_first_error(on_loop):
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
-def test_dumper_can_install_a_result_loader_during_parameter_adaptation(on_loop):
+def test_dumper_can_install_a_result_loader_during_parameter_adaptation(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", "2")
+
     class Label(psycopg.adapt.Loader):
         def load(self, data):
             return self.label, bytes(data).decode()
@@ -308,8 +311,83 @@ def test_dumper_can_install_a_result_loader_during_parameter_adaptation(on_loop)
 
     @api.get("/read")
     async def read():
+        assert await async_orm.fetch(pg.ALIAS, "SELECT 1", ()) == [(1,)]
+        # Both statements use the same physical cursor before either fetches its rows.
+        assert await asyncio.gather(*(async_orm.fetch(pg.ALIAS, sql, (label,)) for label in labels)) == expected
         for label, rows in zip(labels, expected, strict=True):
             assert await async_orm.fetch(pg.ALIAS, sql, (label,)) == rows
+        return {"ok": True}
+
+    connection_created.connect(install)
+    try:
+        check(api)
+    finally:
+        connection_created.disconnect(install)
+
+
+def test_loader_constructor_can_register_a_loader_for_a_later_column(on_loop):
+    class JSON(psycopg.adapt.Loader):
+        def load(self, data):
+            return "loaded", bytes(data)
+
+    class FirstColumn(psycopg.adapt.Loader):
+        def __init__(self, oid, context):
+            super().__init__(oid, context)
+            if context.adapters.get_loader(3802, 0) is not JSON:
+                context.adapters.register_loader("jsonb", JSON)
+
+        def load(self, data):
+            return int(data)
+
+    def install(connection, **kwargs):
+        if connection.alias == pg.ALIAS:
+            connection.connection.adapters.register_loader("int2", FirstColumn)
+
+    sql = """
+        SELECT i::smallint, jsonb_build_array(i), i::text, TRUE, i::oid, i::bigint
+        FROM generate_series(1, 8) i
+    """
+    with connections[pg.ALIAS].cursor() as cursor:
+        cursor.adapters.register_loader("int2", FirstColumn)
+        cursor.execute(sql)
+        expected = cursor.fetchall()
+    assert expected[0][1] == ("loaded", b"[1]")
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert await async_orm.fetch(pg.ALIAS, sql, None) == expected
+        return {"ok": True}
+
+    connection_created.connect(install)
+    try:
+        check(api)
+    finally:
+        connection_created.disconnect(install)
+
+
+def test_unrelated_loader_descriptors_are_not_called_during_setup(on_loop):
+    class Untouched:
+        def __get__(self, instance, owner):
+            raise AssertionError("unrelated loader was inspected")
+
+    class CustomSmallInt(psycopg.adapt.Loader):
+        __init__ = Untouched()
+
+        def load(self, data):
+            return int(data)
+
+    def install(connection, **kwargs):
+        if connection.alias == pg.ALIAS:
+            connection.connection.adapters.register_loader("int2", CustomSmallInt)
+
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        sql = "SELECT i, i::text, TRUE, i::oid, i::numeric FROM generate_series(1, 8) i"
+        rows = await async_orm.fetch(pg.ALIAS, sql, None)
+        assert rows == [(i, str(i), True, i, i) for i in range(1, 9)]
         return {"ok": True}
 
     connection_created.connect(install)

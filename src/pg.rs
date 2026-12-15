@@ -232,9 +232,9 @@ struct Link {
     task: Option<tokio::task::AbortHandle>,
 }
 
-/// psycopg's loader tables and the original text table. Registering a
-/// loader replaces the text table after the copy made at connection setup.
-type LoaderGuard = (Py<PyList>, Py<PyDict>);
+/// psycopg's loader tables, original text table and permission to split
+/// mixed batches. Registering a text loader replaces the original table.
+type LoaderGuard = (Py<PyList>, Py<PyDict>, bool);
 
 struct Shared {
     /// Types for which this cursor has psycopg's unmodified text loaders.
@@ -260,24 +260,6 @@ struct Shared {
 }
 
 impl Shared {
-    fn decoder_oids(&self, py: Python<'_>) -> &[u32] {
-        if self.refresh_loaders.load(Ordering::Relaxed) {
-            return &[];
-        }
-        if let Some((tables, original)) = &self.loader_guard
-            && tables
-                .bind(py)
-                .get_item(0)
-                .is_ok_and(|text| text.is(original.bind(py)))
-        {
-            return &self.native_oids;
-        }
-        // A dumper can install a loader on the cursor during binding.
-        // Once the table is private it can change in place on later calls.
-        self.refresh_loaders.store(true, Ordering::Relaxed);
-        &[]
-    }
-
     /// Call libpq with the connection. No step starts after `close`.
     fn step<T>(&self, step: impl FnOnce(&Api, Conn) -> Result<T, Failure>) -> Result<T, Failure> {
         let link = self.link.lock().unwrap();
@@ -431,7 +413,16 @@ fn deliver_one(py: Python<'_>, shared: &Shared, (token, outcome, service): Ended
         |kind: i32, text: &str| triple(py, kind, none(py), text.into_pyobject(py)?.into_any());
     let result = match &outcome {
         Outcome::Results(results) => {
-            payload(py, &shared.api, results.as_ref(), shared.decoder_oids(py))
+            let oids: &[u32] = if shared.refresh_loaders.load(Ordering::Relaxed) {
+                &[]
+            } else {
+                &shared.native_oids
+            };
+            let mixed = shared
+                .loader_guard
+                .as_ref()
+                .is_some_and(|(_, _, mixed)| *mixed);
+            payload(py, &shared.api, results.as_ref(), oids, mixed)
         }
         Outcome::Stale(text) => message(STALE, text),
         Outcome::Failed(text) => message(CONNECTION_ERROR, text),
@@ -750,6 +741,7 @@ fn payload(
     api: &Api,
     results: Option<&PgResult>,
     native_oids: &[u32],
+    mixed: bool,
 ) -> PyResult<Py<PyAny>> {
     let Some(chosen) = results else {
         let message = "the query gave no result".into_pyobject(py)?.into_any();
@@ -806,7 +798,11 @@ fn payload(
                 // Splitting a batch costs a tuple per row. Keep small batches
                 // and results with mostly raw columns on the psycopg path.
                 const MIN_NATIVE_COLUMNS: usize = 4;
-                if !native && !native_oids.is_empty() && count >= 8 && columns > MIN_NATIVE_COLUMNS
+                if mixed
+                    && !native
+                    && !native_oids.is_empty()
+                    && count >= 8
+                    && columns > MIN_NATIVE_COLUMNS
                 {
                     let raw: Vec<_> = oids
                         .iter()
@@ -830,7 +826,7 @@ fn payload(
                             for (column, &oid) in oids.iter().enumerate() {
                                 let Some(value) = read(row, column as c_int, oid, oid != 0) else {
                                     drop(cells);
-                                    return payload(py, api, results, &[]);
+                                    return payload(py, api, results, &[], false);
                                 };
                                 cells.push(value.unbind());
                             }
@@ -862,7 +858,7 @@ fn payload(
                     if invalid {
                         // Preserve psycopg's errors on unexpected input.
                         drop(rows);
-                        return payload(py, api, results, &[]);
+                        return payload(py, api, results, &[], false);
                     }
                     // SAFETY: row is in bounds. SetItem takes this owned reference
                     // even on error. Each slot is set once before we return the list.
@@ -928,13 +924,26 @@ pub struct LibpqConnection {
 }
 
 impl LibpqConnection {
-    fn enqueue(&self, sql: impl Into<Vec<u8>>, token: Py<PyAny>) -> PyResult<bool> {
+    fn enqueue(&self, sql: impl Into<Vec<u8>>, token: Bound<'_, PyAny>) -> PyResult<bool> {
         let sql = CString::new(sql)
             .map_err(|_| PyValueError::new_err("a query cannot have a NUL character"))?;
-        Ok(self
-            .queue
-            .send((Query { sql, binding: None }, token))
-            .is_ok())
+        self.submit(Query { sql, binding: None }, token)
+    }
+
+    fn submit(&self, query: Query, token: Bound<'_, PyAny>) -> PyResult<bool> {
+        // A dumper can install a loader. Preserve this statement's adapters
+        // before the next statement in this pipeline gets to change them.
+        let py = token.py();
+        if let Some((tables, original, _)) = &self.shared.loader_guard
+            && !tables
+                .bind(py)
+                .get_item(0)
+                .is_ok_and(|text| text.is(original.bind(py)))
+        {
+            self.shared.refresh_loaders.store(true, Ordering::Relaxed);
+            token.call_method0(pyo3::intern!(py, "_capture_loaders"))?;
+        }
+        Ok(self.queue.send((query, token.unbind())).is_ok())
     }
 }
 
@@ -1043,8 +1052,8 @@ impl LibpqConnection {
         let watcher = Arc::new(watcher);
         let shared = Arc::new(Shared {
             native_oids,
+            refresh_loaders: AtomicBool::new(loader_guard.is_none()),
             loader_guard,
-            refresh_loaders: AtomicBool::new(false),
             api,
             conn: Pointer(connection),
             link: Mutex::new(Link {
@@ -1082,7 +1091,7 @@ impl LibpqConnection {
     /// `(CONNECTION_ERROR, None, message)`. A connection that ended before
     /// the send gives `(STALE, None, message)`. A statement that `close`
     /// stops gives no call.
-    fn query(&self, sql: &[u8], token: Py<PyAny>) -> PyResult<bool> {
+    fn query(&self, sql: &[u8], token: Bound<'_, PyAny>) -> PyResult<bool> {
         self.enqueue(sql, token)
     }
 
@@ -1094,7 +1103,7 @@ impl LibpqConnection {
         transformer: &Bound<'_, PyAny>,
         sql: &Bound<'_, PyString>,
         params: &Bound<'_, PyTuple>,
-        token: Py<PyAny>,
+        token: Bound<'_, PyAny>,
     ) -> PyResult<Option<bool>> {
         let rendered = {
             // A busy connection takes the ordinary path. It releases the GIL
@@ -1109,9 +1118,7 @@ impl LibpqConnection {
         };
         // Preserve the exact SQL for Django's query log before publishing the send.
         let py = sql.py();
-        token
-            .bind(py)
-            .setattr(pyo3::intern!(py, "query"), PyBytes::new(py, &rendered))?;
+        token.setattr(pyo3::intern!(py, "query"), PyBytes::new(py, &rendered))?;
         self.enqueue(rendered, token).map(Some)
     }
 
@@ -1126,7 +1133,7 @@ impl LibpqConnection {
     fn query_bound(
         &self,
         sql: &[u8],
-        token: Py<PyAny>,
+        token: Bound<'_, PyAny>,
         types: Vec<u32>,
         formats: Vec<c_int>,
         mut values: Vec<Option<Vec<u8>>>,
@@ -1175,16 +1182,13 @@ impl LibpqConnection {
             name: (id != 0).then(|| CString::new(format!("_bolt_{id}")).unwrap()),
             evict: (evict != 0).then(|| CString::new(format!("DEALLOCATE _bolt_{evict}")).unwrap()),
         };
-        Ok(self
-            .queue
-            .send((
-                Query {
-                    sql,
-                    binding: Some(Box::new(binding)),
-                },
-                token,
-            ))
-            .is_ok())
+        self.submit(
+            Query {
+                sql,
+                binding: Some(Box::new(binding)),
+            },
+            token,
+        )
     }
 
     /// True when the first statement in flight is the first for more than

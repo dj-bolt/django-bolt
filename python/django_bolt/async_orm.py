@@ -44,6 +44,8 @@ import time
 from collections.abc import Coroutine
 from copy import copy
 from functools import lru_cache, partial
+from inspect import getattr_static
+from types import BuiltinFunctionType, FunctionType
 from typing import Any, NamedTuple
 
 import django
@@ -358,29 +360,61 @@ class _OnThread(Exception):  # noqa: N818 - not an error of the caller: the read
     """The pool found that only a thread can run its reads: see ``_Pool._open``."""
 
 
-def _loader_guard(cursor: Any, database: Any) -> tuple[list, dict] | None:
+class _LoaderContext(NamedTuple):
+    """psycopg adaptation context for one statement in a pipeline."""
+
+    adapters: Any
+    connection: Any
+
+
+def _can_split_columns(loaders: dict, database: Any) -> bool:
+    # A custom constructor can register loaders for later columns. Inspect
+    # the constructor without invoking user descriptors or metaclasses.
+    implementation = getattr(sys.modules.get("psycopg._cmodule"), "_psycopg", None)
+    loader_meta = type(database.adapt.Loader)
+    for loader in loaders.values():
+        if type(loader) is not type and type(loader) is not loader_meta:
+            return False
+        init = getattr_static(loader, "__init__", None)
+        new = getattr_static(loader, "__new__", None)
+        if implementation is not None and init is object.__init__ and type(new) is BuiltinFunctionType:
+            # psycopg's generated array loaders inherit their C constructor.
+            base = new.__self__
+            if type(base) is type and getattr(implementation, base.__name__, None) is base:
+                continue
+        if type(init) is not FunctionType or new is not object.__new__:
+            return False
+        source = init.__globals__.get("__name__", "")
+        if type(source) is not str or not source.startswith(("psycopg.", "django.db.backends.postgresql.")):
+            return False
+    return True
+
+
+def _loader_guard(cursor: Any, database: Any) -> tuple[Any, tuple[list, dict, bool] | None]:
     """Pin the current text loader table using psycopg's copy-on-write adapter map."""
     adapters = cursor.adapters
     adapter_map = getattr(database.adapt, "AdaptersMap", None)
     if type(adapters) is not adapter_map:
-        return None
+        return cursor, None
     tables = getattr(adapters, "_loaders", None)
     if type(tables) is not list or len(tables) != 2 or type(tables[0]) is not dict:
-        return None
+        return cursor, None
     # A loader may already have been registered directly on this cursor.
     # Sharing its map forces the next registration to replace the table.
     snapshot = adapter_map(adapters)
     saved = getattr(snapshot, "_loaders", None)
     if type(saved) is not list or len(saved) != 2 or saved is tables or saved[0] is not tables[0]:
-        return None
+        return cursor, None
     if getattr(adapters, "_own_loaders", None) != [False, False]:
-        return None
-    return tables, saved[0]
+        return cursor, None
+    return _LoaderContext(snapshot, cursor.connection), (tables, saved[0], _can_split_columns(saved[0], database))
 
 
-def _fresh_transformer(link: _Connection, oids: tuple) -> Any:
+def _fresh_transformer(statement: _Statement, oids: tuple) -> Any:
     """Construct loaders under the connection lock. Some inspect libpq settings."""
-    transformer = link.database.adapt.Transformer(link.cursor)
+    link = statement.link
+    context = getattr(statement, "_loader_context", link.loader_context)
+    transformer = link.database.adapt.Transformer(context)
     transformer.set_loader_types(oids, link.database.pq.Format.TEXT)
     return transformer
 
@@ -571,6 +605,7 @@ class _Connection:
         "encoding",
         "idle_since",
         "in_flight",
+        "loader_context",
         "native",
         "oids",
         "pool",
@@ -616,7 +651,7 @@ class _Connection:
         schedule = loop.call_soon if worker else _orm_runtime.scheduler(loop)
         # Choose Python scheduling for debug or instrumented loops when the connection opens.
         direct = worker and not loop.get_debug() and getattr(schedule, "__func__", None) is _WORKER_CALL_SOON
-        loader_guard = _loader_guard(cursor, database)
+        self.loader_context, loader_guard = _loader_guard(cursor, database)
         self.native = _Libpq(
             pool.addresses,
             pgconn.pgconn_ptr,
@@ -685,7 +720,18 @@ class _Statement:
     ``CursorWrapper`` of Django uses this object as a cursor: ``execute``.
     """
 
-    __slots__ = ("abandoned", "fingerprint", "link", "pending", "plan", "query", "result", "rowcount", "waiter")
+    __slots__ = (
+        "_loader_context",
+        "abandoned",
+        "fingerprint",
+        "link",
+        "pending",
+        "plan",
+        "query",
+        "result",
+        "rowcount",
+        "waiter",
+    )
 
     def __init__(self, link: _Connection, fingerprint: int | None = None) -> None:
         self.link = link
@@ -700,6 +746,11 @@ class _Statement:
         # The statement with its parameters. Django logs it when the statement has an error.
         self.query: bytes | None = None
         self.result: Any = None
+
+    def _capture_loaders(self) -> None:
+        """Called before submission only if a loader was registered during binding."""
+        link = self.link
+        self._loader_context = _LoaderContext(link.database.adapt.AdaptersMap(link.cursor.adapters), link.connection)
 
     @property
     def _query(self) -> _Statement:
@@ -787,7 +838,7 @@ class _Statement:
         if oids is None:
             return rows
         if link.native.refresh_loaders:
-            transformer = link.native.exclusive(_fresh_transformer, link, oids)
+            transformer = link.native.exclusive(_fresh_transformer, self, oids)
         else:
             transformer = link.transformer
             if oids != link.oids:
