@@ -1,0 +1,59 @@
+"""Run the benchmark with real workers and a disposable local PostgreSQL database."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+BENCHMARK = Path(__file__).resolve().parents[2] / "benchmark" / "async_orm_http.py"
+
+
+@pytest.mark.server_integration
+@pytest.mark.postgres
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux balances SO_REUSEPORT connections.")
+def test_multiprocess_benchmark_counts_connections_and_worker_cpu():
+    dsn = os.environ.get("DJANGO_BOLT_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Set DJANGO_BOLT_TEST_POSTGRES_DSN to run the PostgreSQL tests.")
+    from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415
+
+    if conninfo_to_dict(dsn).get("host") != "127.0.0.1":
+        pytest.skip("The benchmark needs a local PostgreSQL server.")
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            str(BENCHMARK),
+            "--processes",
+            "2",
+            "--workers",
+            "1",
+            "--workload",
+            "mixed",
+            "--concurrency",
+            "1",
+            "32",
+            "--warmup",
+            "0.1",
+            "--duration",
+            "0.2",
+        ],
+        text=True,
+        timeout=90,
+    )
+    one, many = map(json.loads, output.splitlines())
+    # An idle worker must stay in the report. The client keeps each connection.
+    assert sorted(one["worker_connections"]) == [0, 1]
+    for result, clients in ((one, 1), (many, 32)):
+        assert result["processes"] == 2
+        assert result["workers_per_process"] == 1
+        assert result["requests"] > 0 and result["errors"] == 0
+        assert result["concurrency"] == sum(result["worker_connections"]) == clients
+        cpu = result["worker_cpu_seconds"]
+        assert len(cpu) == 2
+        assert result["server_cpu_seconds"] == pytest.approx(sum(cpu))
+        assert result["server_rss_before_mib"] > 0 and result["server_rss_after_mib"] > 0

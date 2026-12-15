@@ -524,6 +524,20 @@ python python/benchmark/async_orm_http.py
 python python/benchmark/async_orm_http.py --db-delay-ms 2
 ```
 
+On Linux, compare one Bolt process with two. Keep the total limit at four database connections.
+Use `--workers` to set the number of Actix threads per process. Both options default to one.
+
+```shell
+DJANGO_BOLT_LOOP_CONNECTIONS=4 python python/benchmark/async_orm_http.py --workload mixed --concurrency 32
+DJANGO_BOLT_LOOP_CONNECTIONS=2 python python/benchmark/async_orm_http.py --workload mixed --concurrency 32 --processes 2
+```
+
+The client checks that every process answers before it opens the persistent connections for a trial.
+`worker_connections` gives the number of those connections per process.
+`worker_cpu_seconds` gives the CPU time for each process in the same order.
+`server_cpu_seconds` sums these times. The RSS totals count shared pages in each process.
+These measurements exclude the supervisor and PostgreSQL.
+
 For a standard Django ASGI application, install Uvicorn and `psycopg_pool` in the benchmark environment.
 Use one Uvicorn worker and Django's standard PostgreSQL backend for each run.
 Keep the client count, database settings and test data the same across runs.

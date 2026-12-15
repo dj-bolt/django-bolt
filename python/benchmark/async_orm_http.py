@@ -1,4 +1,4 @@
-"""Measure HTTP through one Bolt or Django ASGI worker against a disposable PostgreSQL database.
+"""Measure HTTP through Bolt or Django ASGI against a disposable PostgreSQL database.
 
 Set DJANGO_BOLT_TEST_POSTGRES_DSN to a 127.0.0.1 server with CREATEDB privileges.
 For an explicitly selected remote test server, pass --remote-db and set
@@ -16,6 +16,9 @@ Use --workload reads to compare regular Django with registering django_bolt.orm.
 Use --workload mixed for 3 point reads, 2 joins, 1 annotation, 1 grouped
 aggregate and 1 atomic counter increment per 8 requests per client.
 Each client sends one request at a time over a persistent HTTP/1.1 connection.
+For Bolt, --processes starts separate Linux workers and --workers sets the
+threads in each process. Both default to one. Linux CPU and connection counts
+use ascending worker PID order. Summed RSS counts shared pages in each worker.
 JSON lines report successful requests and nearest-rank percentiles. A failed
 request or incorrect payload aborts the run. RSS measurements require Linux.
 """
@@ -305,8 +308,24 @@ def serve(dsn, args):
             api.post(path, status_code=200)(handler)
         else:
             api.get(path)(handler)
+    if args.processes > 1:
+        # Probe the same TCP connections before the warmup. A keep-alive
+        # connection stays with the process that accepted it.
+        @api.get("/worker")
+        def worker():
+            return {"pid": os.getpid()}
+
     call_command(
-        "runbolt", "--no-admin", "--host", HOST, "--port", str(args.worker_port), "--processes", "1", "--workers", "1"
+        "runbolt",
+        "--no-admin",
+        "--host",
+        HOST,
+        "--port",
+        str(args.worker_port),
+        "--processes",
+        str(args.processes),
+        "--workers",
+        str(args.workers),
     )
 
 
@@ -379,16 +398,38 @@ async def client(reader, writer, offset, deadline, samples, keys, args, pairs):
         offset += 1
 
 
-def rss_mib(pid):
-    path = Path(f"/proc/{pid}/status")
-    if path.exists():
-        for line in path.read_text().splitlines():
+async def worker_pid(reader, writer):
+    """Identify the process serving this connection, outside the timed trial."""
+    writer.write(f"GET /worker HTTP/1.1\r\nHost: {HOST}\r\nConnection: keep-alive\r\n\r\n".encode())
+    async with asyncio.timeout(30):
+        headers = await reader.readuntil(b"\r\n\r\n")
+        length = headers.lower().partition(b"\r\ncontent-length:")[2].partition(b"\r\n")[0]
+        if not headers.startswith(b"HTTP/1.1 200 ") or not length:
+            raise RuntimeError(f"Worker probe failed: {headers[:200]!r}")
+        pid = json.loads(await reader.readexactly(int(length)))["pid"]
+        if type(pid) is not int or pid <= 0:
+            raise RuntimeError("Invalid worker PID")
+        return pid
+
+
+def worker_usage(pids):
+    """Read the serving processes only. The supervisor does no request work."""
+    if not Path("/proc/self/stat").is_file():
+        return None, None
+    rss_kib = 0
+    ticks = []
+    for pid in pids:
+        proc = Path(f"/proc/{pid}")
+        fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        ticks.append(int(fields[11]) + int(fields[12]))  # utime and stime include every thread.
+        for line in (proc / "status").read_text().splitlines():
             if line.startswith("VmRSS:"):
-                return round(int(line.split()[1]) / 1024, 2)
-    return None
+                rss_kib += int(line.split()[1])
+                break
+    return round(rss_kib / 1024, 2), ticks
 
 
-async def measure(port, pid, count, args, keys):
+async def measure(port, pids, count, args, keys):
     sockets = []
     pairs = workload_requests() if args.workload else None
 
@@ -401,19 +442,31 @@ async def measure(port, pid, count, args, keys):
     try:
         for _ in range(count):
             sockets.append(await asyncio.open_connection(HOST, port))
+        connections = dict.fromkeys(pids, 0)
+        if args.processes > 1:
+            async with asyncio.TaskGroup() as tasks:
+                probes = [tasks.create_task(worker_pid(reader, writer)) for reader, writer in sockets]
+            for probe in probes:
+                connections[probe.result()] += 1
+        else:
+            connections[pids[0]] = count
         if args.warmup:
             await batch(args.warmup, [])
         samples = []
-        before = rss_mib(pid)
+        before, start_ticks = worker_usage(pids)
         start = time.perf_counter()
         await batch(args.duration, samples)
         elapsed = time.perf_counter() - start
-        after = rss_mib(pid)
+        after, end_ticks = worker_usage(pids)
     finally:
         for _, writer in sockets:
             writer.close()
         await asyncio.gather(*(writer.wait_closed() for _, writer in sockets))
 
+    cpu = None
+    if start_ticks is not None and end_ticks is not None:
+        clock = os.sysconf("SC_CLK_TCK")
+        cpu = [(end - start) / clock for start, end in zip(start_ticks, end_ticks, strict=True)]
     samples.sort()
     if not samples:
         raise RuntimeError("Increase --duration to allow at least one request")
@@ -425,6 +478,11 @@ async def measure(port, pid, count, args, keys):
         "operation": args.workload or ("locked_update" if args.locked_update else "acreate" if args.create else "aget"),
         "remote_db": args.remote_db,
         "emulated_db_rtt_ms": args.db_delay_ms,
+        "processes": args.processes,
+        "workers_per_process": args.workers,
+        "worker_connections": list(connections.values()),
+        "worker_cpu_seconds": cpu,
+        "server_cpu_seconds": round(sum(cpu), 6) if cpu else None,
         "concurrency": count,
         "requests": len(samples),
         "errors": 0,
@@ -437,22 +495,28 @@ async def measure(port, pid, count, args, keys):
 
 
 async def benchmark(process, port, args):
+    ready = set()
     async with asyncio.timeout(60):
-        while True:
+        # A successful connect only proves that one listener is ready.
+        while len(ready) < args.processes:
             if process.poll() is not None:
                 raise RuntimeError(f"HTTP worker exited with code {process.returncode}")
             try:
-                _, writer = await asyncio.open_connection(HOST, port)
+                reader, writer = await asyncio.open_connection(HOST, port)
             except ConnectionRefusedError:
                 await asyncio.sleep(0.05)
-            else:
+                continue
+            try:
+                ready.add(await worker_pid(reader, writer) if args.processes > 1 else process.pid)
+            finally:
                 writer.close()
                 await writer.wait_closed()
-                break
+            if len(ready) < args.processes:
+                await asyncio.sleep(0.01)
     writes = args.create or args.locked_update or args.workload in ("mixed", "increment")
     keys = iter(range(1, sys.maxsize)) if writes else None
     for count in args.concurrency:
-        print(json.dumps(await measure(port, process.pid, count, args, keys)), flush=True)
+        print(json.dumps(await measure(port, sorted(ready), count, args, keys)), flush=True)
     return next(keys) - 1 if keys is not None else None
 
 
@@ -468,6 +532,8 @@ def main():
     modes.add_argument("--no-native", action="store_true", help="Keep Django's builder with on-loop execution")
     parser.add_argument("--asgi", action="store_true", help="Run a standard Django ASGI worker on Uvicorn and asyncio")
     parser.add_argument("--django-pool", type=int, help="Size of Django's psycopg pool with --asgi --django")
+    parser.add_argument("--processes", type=int, default=1, help="Bolt server processes on Linux")
+    parser.add_argument("--workers", type=int, default=1, help="Actix threads per Bolt process")
     parser.add_argument("--remote-db", action="store_true", help="Use DJANGO_BOLT_BENCH_REMOTE_DSN")
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
@@ -479,6 +545,12 @@ def main():
     parser.add_argument("--db-delay-ms", type=float, default=0, help="Emulated PostgreSQL round-trip delay in ms")
     parser.add_argument("--worker-port", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.processes < 1 or not 1 <= args.workers <= 512:
+        parser.error("Use a positive process count and 1 to 512 workers")
+    if args.asgi and (args.processes != 1 or args.workers != 1):
+        parser.error("--asgi runs one Uvicorn worker")
+    if args.processes > 1 and not sys.platform.startswith("linux"):
+        parser.error("--processes requires Linux SO_REUSEPORT load balancing")
     if args.django_pool is not None and not (args.asgi and args.django and args.django_pool > 0):
         parser.error("--django-pool requires a positive size and --asgi --django")
     if not (0 < args.duration < math.inf and 0 <= args.warmup < math.inf and min(args.concurrency) >= 1):
@@ -515,6 +587,7 @@ def main():
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     command = [sys.executable, __file__, "--worker-port", str(port)]
+    command.extend(("--processes", str(args.processes), "--workers", str(args.workers)))
     if args.asgi:
         command.append("--asgi")
     if args.django_pool:
@@ -576,7 +649,7 @@ def main():
                 finally:
                     process.terminate()
                     try:
-                        process.wait(timeout=10)
+                        process.wait(timeout=40 if args.processes > 1 else 10)
                     except subprocess.TimeoutExpired:
                         process.kill()
         finally:
