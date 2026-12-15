@@ -17,6 +17,7 @@ from django.middleware.csrf import CsrfViewMiddleware
 from django.utils.deprecation import MiddlewareMixin
 
 from django_bolt import BoltAPI, Request
+from django_bolt._view_context import _current_api
 from django_bolt.auth import APIKeyAuthentication, IsAuthenticated, JWTAuthentication, Requires
 from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack, Middleware, middleware, rate_limit
 from django_bolt.responses import JSON
@@ -189,6 +190,30 @@ def test_the_middleware_of_the_api_gets_each_answer_of_rust(layout, kind):
         headers = dict(with_middleware.headers)
         del headers[header]
         assert headers == dict(without_middleware.headers)
+
+
+def test_a_405_of_a_path_with_a_route_uses_the_route_api_for_the_formatter():
+    """The error page of a 405 belongs to the API of the route of its path."""
+    seen = []
+
+    def formatter(error, request):
+        seen.append(_current_api.get())
+        return JSON({"detail": error.detail}, status_code=error.status)
+
+    child = BoltAPI(error_formatter=formatter, middleware=[DjangoMiddlewareStack([HookRecorder])])
+    parent = BoltAPI(middleware=[DjangoMiddlewareStack([RequestIdMiddleware])])
+
+    @child.get("/thing")
+    def thing():
+        return {}
+
+    parent.mount("/v2", child)
+
+    with TestClient(parent) as client:
+        response = client.post("/v2/thing")
+
+    assert response.status_code == 405
+    assert seen == [child]
 
 
 def test_the_answer_of_a_path_with_no_route_runs_no_process_view():

@@ -167,7 +167,16 @@ class MiddlewareResponse:
     so Rust can handle all header/cookie serialization.
     """
 
-    __slots__ = ("status_code", "headers", "body", "_response_type", "_raw_cookies", "_body_kind")
+    __slots__ = (
+        "status_code",
+        "headers",
+        "body",
+        "_response_type",
+        "_raw_cookies",
+        "_body_kind",
+        "_stream_source",
+        "_stream_cleanup_done",
+    )
 
     def __init__(
         self,
@@ -192,6 +201,9 @@ class MiddlewareResponse:
         self._response_type = response_type  # Preserve for Rust content-type
         self._raw_cookies = raw_cookies or []  # Raw tuples, Rust serializes
         self._body_kind = body_kind
+        # The Django response behind a stream body, so a rejection closes it.
+        self._stream_source = None
+        self._stream_cleanup_done = False
 
     @classmethod
     def from_tuple(cls, response: Any) -> MiddlewareResponse:

@@ -105,6 +105,7 @@ The default status is 200. Set another default on the decorator:
 from django_bolt import status
 
 
+
 @api.post("/articles", status_code=status.HTTP_201_CREATED)
 async def create_article() -> dict:
     return {"id": 2, "title": "New"}
@@ -448,6 +449,8 @@ async def article_page(request: Request, article_id: int):
     article = {"title": "Hello", "body": "First post"}
     return render(request, "blog/article.html", {"article": article})
 ```
+
+`render()` does not run Django middleware. To render an error page with the middleware of the API, see [Error pages with Django middleware](error-handling.md#error-pages-with-django-middleware).
 
 ```html title="blog/templates/blog/article.html"
 <h1>{{ article.title }}</h1>

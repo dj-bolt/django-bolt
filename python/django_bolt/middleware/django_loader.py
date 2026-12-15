@@ -124,8 +124,26 @@ def get_django_middleware_setting() -> list[str]:
         return []
 
 
+def get_django_middleware_stack(api: Any) -> DjangoMiddlewareStack | None:
+    """Return the API-level Django middleware stack of an API, or None.
+
+    This is the stack that ``BoltAPI(django_middleware=...)`` built. Pass it to
+    ``run_view_with_middleware(middleware=...)`` (or ``render_error_template``),
+    or use ``middleware=True`` which reads it lazily from the ``_current_api``
+    ContextVar; no need to call this for ``middleware=True``. The API stack is
+    NOT rebound; ``run_view_with_middleware`` builds a per-call chain around the
+    view that reuses the middleware instances, without mutating the stack.
+    Returns None when ``api`` has no ``DjangoMiddlewareStack``.
+    """
+    return next(
+        (spec for spec in getattr(api, "_middleware", ()) if isinstance(spec, DjangoMiddlewareStack)),
+        None,
+    )
+
+
 __all__ = [
     "load_django_middleware",
     "get_django_middleware_setting",
+    "get_django_middleware_stack",
     "DEFAULT_EXCLUDED_MIDDLEWARE",
 ]

@@ -329,6 +329,16 @@ The other routes of the API run no Django middleware.
 A list of `DjangoMiddleware` runs `process_request` and `process_view` of each class before the next class starts, which is not the order of Django.
 Use `DjangoMiddlewareStack` for more than one class.
 
+### Error pages
+
+`render_error_template()` reuses the Django middleware stack of the API for an error page when `middleware=True` (the default). You do not need `get_django_middleware_stack(api)` for that. The helper runs the view in its own chain, so the routes keep their own stack. See [Error pages with Django middleware](error-handling.md#error-pages-with-django-middleware).
+
+### Run any view through middleware
+
+`run_view_with_middleware()` runs any request-to-response callable through the API's Django middleware, not only error pages. It is not tied to templates or to errors. `middleware=True` (the default) reuses the API stack via `_current_api`; `middleware=False`/`None` runs no middleware; a `DjangoMiddlewareStack` or a list of classes/paths uses that stack. `**kwargs` are forwarded to the view. See [Run any view through Django middleware](error-handling.md#run-any-view-through-django-middleware).
+
+`render_template_with_middleware()` is a thin template helper: it renders a Django template with `shortcuts.render`, with the middleware-modified `HttpRequest`, through `run_view_with_middleware`.
+
 ### Know the cost of Django middleware
 
 A route with Django middleware does more work for each request:

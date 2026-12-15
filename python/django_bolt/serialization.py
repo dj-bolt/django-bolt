@@ -964,6 +964,11 @@ def _to_stream_wire(stream_response: StreamingResponse) -> ResponseWireV1:
     # Auto-wrap EventSourceResponse generator with SSE framing.
     # Mutate in place so ping_interval and other attributes are preserved for Rust.
     if isinstance(stream_response, EventSourceResponse):
+        # Keep the original iterator: helper APIs reject stream bodies after
+        # serialization, and closing only the unstarted framing generator does
+        # not close the source (for example, an async generator owning a file).
+        if not hasattr(stream_response, "_bolt_original_content"):
+            stream_response._bolt_original_content = stream_response.content
         if stream_response.is_async_generator:
             stream_response.content = _wrap_async_sse_chunks(stream_response.content)
         else:
@@ -1608,12 +1613,15 @@ def django_cookie_tuples(response: DjangoHttpResponse) -> list[CookieTuple] | No
     raw_cookies = []
     for morsel in response.cookies.values():
         max_age = morsel.get("max-age")
+        # An empty path means Django omitted Path; preserve it so the browser
+        # applies the cookie's default-directory scope. Explicit "/" stays "/".
         raw_cookies.append(
             (
                 morsel.key,
                 morsel.value,
-                morsel.get("path") or "/",
-                int(max_age) if max_age else None,
+                morsel.get("path", ""),
+                # 0 is a value: max_age=0 deletes the cookie.
+                None if max_age in (None, "") else int(max_age),
                 morsel.get("expires") or None,
                 morsel.get("domain") or None,
                 bool(morsel.get("secure")),

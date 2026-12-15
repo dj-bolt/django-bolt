@@ -11,20 +11,22 @@
 //! that can suspend.
 
 use actix_web::http::StatusCode;
-use actix_web::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
+use actix_web::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue, SET_COOKIE};
 use actix_web::{HttpRequest, HttpResponse};
 use ahash::AHashMap;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyTuple};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use bolt_core::cookies::format_cookie;
 use bolt_core::error::ErrorInfo;
 use bolt_core::middleware::client_ip;
 use bolt_core::request::{PyRequest, client_path};
 use bolt_core::request_pipeline::insert_header_line;
+use bolt_core::response_meta::{CookieData, RawCookieTuple};
 use bolt_core::state::AppState;
 use bolt_core::type_coercion::string_map_to_py_dict;
 
@@ -51,9 +53,10 @@ pub fn format_error_response(
     mut response: HttpResponse,
     req: &HttpRequest,
     state: &Arc<AppState>,
+    handler_id: Option<usize>,
 ) -> Formatted {
     if !state.error_renderer_awaits {
-        return Formatted::Ready(format_without_await(response, req, state));
+        return Formatted::Ready(format_without_await(response, req, state, handler_id));
     }
     let Some(renderer) = state.error_renderer.as_ref() else {
         return Formatted::Ready(response);
@@ -62,7 +65,7 @@ pub fn format_error_response(
         return Formatted::Ready(response);
     };
     let started = Python::attach(|py| {
-        let args = response_render_args(py, &response, &info, req, state)?;
+        let args = response_render_args(py, &response, &info, req, state, handler_id)?;
         let mut task = bolt_loop::start(py, renderer.clone_ref(py), args.into_any().unbind())?;
         match task.try_result() {
             Some(result) => formatted_response(result?.into_bound(py)).map(Ok),
@@ -87,6 +90,7 @@ pub fn format_without_await(
     mut response: HttpResponse,
     req: &HttpRequest,
     state: &Arc<AppState>,
+    handler_id: Option<usize>,
 ) -> HttpResponse {
     let Some(renderer) = state.error_renderer.as_ref() else {
         return response;
@@ -95,7 +99,7 @@ pub fn format_without_await(
         return response;
     };
     let formatted = Python::attach(|py| {
-        let args = response_render_args(py, &response, &info, req, state)?;
+        let args = response_render_args(py, &response, &info, req, state, handler_id)?;
         formatted_response(renderer.bind(py).call1(args)?)
     });
     formatted_or_default(formatted, response)
@@ -119,23 +123,57 @@ fn formatted_or_default(
 }
 
 /// The response for the `(status, headers, body)` of the renderer. None gives None.
+///
+/// Python checks the result. A wrong one here sends the default response.
+/// The result is a 3-tuple without cookies, or a 4-tuple with them.
 fn formatted_response(result: Bound<'_, PyAny>) -> PyResult<Option<HttpResponse>> {
     if result.is_none() {
         return Ok(None);
     }
-    let (status, headers, body): (u16, Vec<(String, String)>, Vec<u8>) = result.extract()?;
-    // Python checks the result. A wrong one here sends the default response.
+    let tuple = result.cast::<PyTuple>()?;
+    let len = tuple.len();
+    if len != 3 && len != 4 {
+        return Err(PyValueError::new_err(
+            "error_formatter result must be a 3- or 4-tuple",
+        ));
+    }
+    let status: u16 = tuple.get_item(0)?.extract()?;
+    let headers: Vec<(String, String)> = tuple.get_item(1)?.extract()?;
+    let body: Vec<u8> = tuple.get_item(2)?.extract()?;
+    let cookies: Option<Vec<RawCookieTuple>> = if len == 4 {
+        tuple.get_item(3)?.extract()?
+    } else {
+        None
+    };
     let status = StatusCode::from_u16(status)
         .ok()
-        .filter(|status| status.is_client_error() || status.is_server_error())
-        .ok_or_else(|| PyValueError::new_err(format!("status {status} is not an error")))?;
+        .filter(|status| {
+            status.is_redirection() || status.is_client_error() || status.is_server_error()
+        })
+        .ok_or_else(|| {
+            PyValueError::new_err(format!("status {status} is not a 3xx, 4xx or 5xx"))
+        })?;
     let mut builder = HttpResponse::build(status);
     for (name, value) in headers {
+        // The helper's CSRF refresh is internal.
+        if name.eq_ignore_ascii_case(bolt_core::response_builder::CSRF_REFRESH_HEADER) {
+            continue;
+        }
         let name =
             HeaderName::try_from(name).map_err(|err| PyValueError::new_err(err.to_string()))?;
         let value =
             HeaderValue::try_from(value).map_err(|err| PyValueError::new_err(err.to_string()))?;
         builder.append_header((name, value));
+    }
+    for cookie in cookies.unwrap_or_default() {
+        if let Some(value) = format_cookie(&CookieData::from_raw_tuple(cookie)) {
+            builder.append_header((SET_COOKIE, value));
+        }
+    }
+    // A 304 response has no body (RFC 9110). Drop the formatter bytes, and
+    // keep the headers and cookies.
+    if status == StatusCode::NOT_MODIFIED {
+        return Ok(Some(builder.finish()));
     }
     Ok(Some(builder.body(body)))
 }
@@ -147,6 +185,7 @@ fn response_render_args<'py>(
     info: &ErrorInfo,
     req: &HttpRequest,
     state: &AppState,
+    handler_id: Option<usize>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     // The skip-CORS marker is internal. The CORS middleware also finds the skip from the route.
     let headers: Vec<(&str, &str)> = response
@@ -157,7 +196,15 @@ fn response_render_args<'py>(
         })
         .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
         .collect();
-    render_args(py, response.status().as_u16(), headers, info, req, state)
+    render_args(
+        py,
+        response.status().as_u16(),
+        headers,
+        info,
+        req,
+        state,
+        handler_id,
+    )
 }
 
 /// The arguments of `error_handlers.render_core_error`, after the formatter.
@@ -168,11 +215,12 @@ pub fn render_args<'py, H>(
     info: &ErrorInfo,
     req: &HttpRequest,
     state: &AppState,
+    handler_id: Option<usize>,
 ) -> PyResult<Bound<'py, PyTuple>>
 where
     H: IntoPyObject<'py>,
 {
-    let request = Py::new(py, error_request(py, req, state)?)?;
+    let request = Py::new(py, error_request(py, req, state, handler_id)?)?;
     match info {
         ErrorInfo::Core {
             kind,
@@ -223,7 +271,12 @@ fn json_bytes<'py>(
 ///
 /// The Rust core can reject a request before the request object exists, so
 /// this builds one.
-fn error_request(py: Python<'_>, req: &HttpRequest, state: &AppState) -> PyResult<PyRequest> {
+fn error_request(
+    py: Python<'_>,
+    req: &HttpRequest,
+    state: &AppState,
+    handler_id: Option<usize>,
+) -> PyResult<PyRequest> {
     let mut headers: AHashMap<String, String> = AHashMap::with_capacity(16);
     for (name, value) in req.headers().iter() {
         if let Ok(value) = value.to_str() {
@@ -243,6 +296,14 @@ fn error_request(py: Python<'_>, req: &HttpRequest, state: &AppState) -> PyResul
     let conn_remote_addr =
         client_ip::resolve_from_headers(req.headers(), peer_ip, &state.trusted_proxies);
     let headers_py = string_map_to_py_dict(py, &headers, &[])?.unbind();
+    // The Python error renderer maps the handler to the API that owns it. The
+    // route is known even when its validation failed before the dispatch.
+    let request_state = std::sync::OnceLock::new();
+    if let Some(handler_id) = handler_id {
+        let state_dict = PyDict::new(py);
+        state_dict.set_item("_handler_id", handler_id)?;
+        let _ = request_state.set(state_dict.unbind());
+    }
     Ok(PyRequest {
         method: req.method().as_str().to_owned().into(),
         path: client_path(state.script_name.as_deref(), req.path().to_owned()),
@@ -257,7 +318,7 @@ fn error_request(py: Python<'_>, req: &HttpRequest, state: &AppState) -> PyResul
         context: None,
         user: None,
         anonymous_user: pyo3::sync::PyOnceLock::new(),
-        state: std::sync::OnceLock::new(),
+        state: request_state,
         form_map: None,
         files_map: None,
         meta_cache: std::sync::OnceLock::new(),

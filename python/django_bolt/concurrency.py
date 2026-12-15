@@ -501,6 +501,36 @@ def in_lane_mode() -> bool:
     return _thread_state.active
 
 
+class _LaneRequestMarker:
+    """A marker of a request that a lane started, kept across thread hops.
+
+    ``async_to_sync`` copies context variables into the coroutine that it runs
+    on another thread. The copies share this object. It turns inactive when the
+    request ends, so a task that outlives the request is not taken for one.
+    """
+
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = True
+
+
+_lane_request_marker: contextvars.ContextVar[_LaneRequestMarker | None] = contextvars.ContextVar(
+    "django_bolt_lane_request", default=None
+)
+
+
+def in_lane_request_context() -> bool:
+    """Whether this call came from a request lane, also across ``async_to_sync``.
+
+    Unlike :func:`in_lane_mode`, which reads the state of the calling thread,
+    this reads a context variable that asgiref carries to the thread of a
+    bridged coroutine.
+    """
+    marker = _lane_request_marker.get()
+    return marker is not None and marker.active
+
+
 def run_on_request_lane[T](coro_fn: Callable[..., Coroutine[object, object, T]], *args: object) -> T:
     """Run a complete request on the calling lane thread.
 
@@ -516,6 +546,8 @@ def run_on_request_lane[T](coro_fn: Callable[..., Coroutine[object, object, T]],
 def _drive_in_lane_mode[T](coro_fn: Callable[..., Coroutine[object, object, T]], args: tuple[object, ...]) -> T:
     # Lane mode ends with the request. The next owner of this lane can be an
     # async request, whose coroutines do suspend.
+    marker = _LaneRequestMarker()
+    marker_token = _lane_request_marker.set(marker)
     _thread_state.active = True
     # ``async_to_sync`` in a sync handler runs its coroutine on a different
     # thread. With this context, its thread-sensitive work returns to the lane.
@@ -524,7 +556,11 @@ def _drive_in_lane_mode[T](coro_fn: Callable[..., Coroutine[object, object, T]],
         return drive_on_lane(coro_fn(*args))
     finally:
         _thread_state.active = False
-        close_lane_request()
+        marker.active = False
+        try:
+            close_lane_request()
+        finally:
+            _lane_request_marker.reset(marker_token)
 
 
 def drive_on_lane[T](coro: Coroutine[object, object, T]) -> T:
@@ -971,8 +1007,10 @@ def run_orm_blocking[T](fn: Callable[..., T], *args: object) -> T:
             return contextvars.copy_context().run(fn, *args)
         raise LaneAffinityError(_OFF_LANE_ORM_CALL)
     context = _thread_sensitive_context.get(None)
-    if context is None:
+    if context is None or _thread_state.is_lane:
         # The loop blocks on this read. Run it here: no hop, no second thread.
+        # A request lane must also stay on its own thread when asyncio.run()
+        # temporarily gives that thread a loop; it has no executor to hand off to.
         # Nothing on this thread observes the running-loop flag during a
         # blocking call, so Django's async_unsafe guard lets the query through.
         # Python 3.14 keeps the current task for each thread. The read also

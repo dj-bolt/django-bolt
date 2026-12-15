@@ -826,7 +826,7 @@ pub async fn handle_request<const ACCESS_LOG: bool>(
             );
             return response;
         }
-        match format_error_response(response, &kept_req, &kept_state) {
+        match format_error_response(response, &kept_req, &kept_state, access_log_route) {
             Formatted::Ready(response) => {
                 log_access(
                     &kept_state,
@@ -1022,13 +1022,14 @@ impl RustAnswer {
         mut answer: HttpResponse,
         req: &HttpRequest,
         state: &Arc<AppState>,
+        handler_id: usize,
     ) -> Result<Self, HttpResponse> {
         let mut unformatted = None;
         let answer = if state.error_renderer_awaits {
             unformatted = answer.extensions_mut().remove::<error::ErrorInfo>();
             answer
         } else if state.error_renderer.is_some() {
-            format_without_await(answer, req, state)
+            format_without_await(answer, req, state, Some(handler_id))
         } else {
             answer
         };
@@ -1053,7 +1054,7 @@ impl RustAnswer {
             });
         };
         Python::attach(|py| {
-            let arguments = render_args(py, status, &headers, &info, req, state)?;
+            let arguments = render_args(py, status, &headers, &info, req, state, Some(handler_id))?;
             let wire = answer_wire(py, status, content_type, headers, &body)?;
             let answer = (wire, arguments).into_pyobject(py)?;
             Ok(Self::Unformatted(answer.into_any().unbind()))
@@ -1707,10 +1708,14 @@ async fn route_request(
 
     // The middleware gets the answer in the form that the client would get.
     let rust_answer = match rust_answer {
-        Some(answer) => match RustAnswer::read(answer, &req, &state) {
-            Ok(answer) => Some(answer),
-            Err(response) => return response,
-        },
+        // The access-log route is the route of the path, also for a 405 that
+        // runs the no-route middleware. The formatter belongs to the same API.
+        Some(answer) => {
+            match RustAnswer::read(answer, &req, &state, access_log_route.unwrap_or(handler_id)) {
+                Ok(answer) => Some(answer),
+                Err(response) => return response,
+            }
+        }
         None => None,
     };
 

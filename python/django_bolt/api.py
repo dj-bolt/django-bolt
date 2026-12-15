@@ -39,7 +39,7 @@ from ._kwargs import (
     field_has_upload_file,
 )
 from ._urlconf import ApiURLConf, join_mount_path
-from ._view_context import _current_action, _current_request
+from ._view_context import _current_action, _current_api, _current_request
 from .admin.routes import AdminRouteRegistrar
 from .analysis import _never_suspends, analyze_dependency_tree, analyze_handler, annotation_globals
 from .auth.backends import revocation_takes_claims
@@ -680,12 +680,19 @@ class _ErrorResponseFailure(Exception):
         self.error = error
 
 
-def _wire_from_error_parts(status: int, headers: list[tuple[str, str]], body: bytes) -> ResponseWireV1:
+def _wire_from_error_parts(
+    status: int,
+    headers: list[tuple[str, str]],
+    body: bytes,
+    cookies: list[tuple] | None = None,
+) -> ResponseWireV1:
     """Convert error-handler parts into ResponseWireV1."""
 
     # Each error handler sets a content-type, and then Rust does not read the
     # response type. Rust also reads an unknown response type as octet-stream.
-    custom_content_type = None  # pragma: no mutate
+    # "" is the sentinel of MiddlewareResponse.to_tuple() for no Content-Type:
+    # Rust then sends no Content-Type header.
+    custom_content_type = ""  # pragma: no mutate
     custom_headers: list[tuple[str, str]] = []
 
     for key, value in headers:
@@ -698,8 +705,13 @@ def _wire_from_error_parts(status: int, headers: list[tuple[str, str]], body: by
         _infer_wire_response_type(custom_content_type) if custom_content_type else "octetstream",  # pragma: no mutate
         custom_content_type,
         custom_headers or None,
-        None,
+        cookies or None,
     )
+    # A 304 has no body (RFC 9110 §15.4.5). Actix writes the bytes that it
+    # gets even though it encodes a 304 without a length, so they would
+    # corrupt the next response of a keep-alive connection.
+    if status == 304:
+        body = b""
     return int(status), meta, _BODY_BYTES, body
 
 
@@ -3470,9 +3482,10 @@ class BoltAPI:
         dispatch. Thus the innermost layer of the middleware chain calls this.
         """
         if in_lane_mode():
-            parts = run_on_worker_loop(render_core_error_async, self._await_formatter, arguments)
+            renderer = functools.partial(render_core_error_async, api=self)
+            parts = run_on_worker_loop(renderer, self._await_formatter, arguments)
         else:
-            parts = await render_core_error_async(self._await_formatter, arguments)
+            parts = await render_core_error_async(self._await_formatter, arguments, api=self)
         return wire if parts is None else _wire_from_error_parts(*parts)
 
     def _log_error_response_failure(self, request: Any, error: Exception) -> None:
@@ -3494,11 +3507,13 @@ class BoltAPI:
         """
         if self._format_error is None:
             return None
+        # Pass the originating API so render_core_error can set `_current_api`
+        # for run_view_with_middleware(middleware=True).
         if self._await_formatter is not None:
-            return _script_prefix.async_entry(
-                functools.partial(render_core_error_async, self._await_formatter), script_prefix
-            )
-        return _script_prefix.sync_entry(functools.partial(render_core_error, self._format_error), script_prefix)
+            renderer = functools.partial(render_core_error_async, self._await_formatter, api=self)
+            return _script_prefix.async_entry(renderer, script_prefix)
+        renderer = functools.partial(render_core_error, self._format_error, api=self)
+        return _script_prefix.sync_entry(renderer, script_prefix)
 
     def _rust_websocket_routes(self, script_prefix: str | None = None) -> list[tuple[str, int, Callable, Any]]:
         """Return the WebSocket routes in the form of ``_core.register_websocket_routes``.
@@ -4002,10 +4017,15 @@ class BoltAPI:
             request: The request dictionary
             handler_id: Handler ID to lookup original API (for merged APIs)
         """
+        _api_token = None
         try:
             # 1. Direct metadata access using handler_id (int key is faster than callable key)
             # Integer hashing is O(1) with minimal overhead vs callable hashing
             meta = self._handler_meta[handler_id]
+            middleware_api = meta["_middleware_api"]
+            # Track the originating API for run_view_with_middleware(middleware=True).
+            # It is active before a revocation error, and reset in `finally`.
+            _api_token = _current_api.set(middleware_api or self._handler_api_map.get(handler_id) or self)
 
             # 2. Lazy user loading (Django pattern)
             # User is only loaded from DB when request.user is actually accessed
@@ -4030,7 +4050,6 @@ class BoltAPI:
             # 3. Middleware runs for the global Python middleware of the API that
             # registered the route, and for its router and route Python middleware.
             # A merged API keeps the middleware chain of that API (Litestar-style).
-            middleware_api = meta["_middleware_api"]
             if middleware_api is not None:
                 return await self._dispatch_with_middleware(handler, request, middleware_api, meta)
             # Fast path: no middleware, execute pre-compiled handler executor directly.
@@ -4055,6 +4074,8 @@ class BoltAPI:
                 return await self._error_response_on_loop(e, request)
             return self._handle_generic_exception(e, request=request)
         finally:
+            if _api_token is not None:
+                _current_api.reset(_api_token)
             # Auto-cleanup UploadFiles to prevent resource leaks
             # Only runs for handlers with file uploads (optimization: skip for 95%+ of requests)
             if meta["has_file_uploads"]:
@@ -4092,6 +4113,10 @@ class BoltAPI:
 
         # One thread-local read for each request. The flags are plain attributes.
         connection_flags = _thread_state.connections
+        # Track the originating API for run_view_with_middleware(middleware=True).
+        # `_dispatch` does this for the lane/async paths; the plain sync path
+        # must do it too, so a sync error formatter sees the same API.
+        _api_token = _current_api.set(meta["_middleware_api"] or self._handler_api_map.get(handler_id) or self)
         try:
             # A thread that opened a connection can hold one that another thread
             # found dead, or one that CONN_MAX_AGE or CONN_HEALTH_CHECKS must check.
@@ -4125,6 +4150,7 @@ class BoltAPI:
                 return self._defer_error_response(e, request, meta)
             return self._handle_generic_exception(e, request=request)
         finally:
+            _current_api.reset(_api_token)
             # A handler that ran the ORM inline on this thread holds a pooled
             # connection. An idle worker thread must not keep a pool slot.
             if connection_flags.holds_pooled:

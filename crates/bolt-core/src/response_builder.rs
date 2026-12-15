@@ -92,6 +92,10 @@ fn log_dropped_header(name: &str) {
     );
 }
 
+/// A private carrier of a helper's CSRF refresh from Python. The enclosing
+/// response phase consumes it, and it must never reach the client.
+pub const CSRF_REFRESH_HEADER: &str = "x-bolt-csrf-refresh";
+
 /// Convert ResponseMeta to a Vec of header tuples.
 /// Used for streaming responses that need headers but use a different builder path.
 #[inline]
@@ -111,7 +115,12 @@ pub fn meta_to_headers(meta: &ResponseMeta) -> Vec<(String, String)> {
     // 2. Custom headers (lowercase keys)
     if let Some(ref custom_headers) = meta.custom_headers {
         for (k, v) in custom_headers {
-            headers.push((k.to_ascii_lowercase(), v.clone()));
+            let name = k.to_ascii_lowercase();
+            // The helper's CSRF refresh is internal.
+            if name == CSRF_REFRESH_HEADER {
+                continue;
+            }
+            headers.push((name, v.clone()));
         }
     }
 
@@ -166,6 +175,10 @@ where
     // so the key needs no lower-case copy.
     if let Some(ref headers) = meta.custom_headers {
         for (k, v) in headers {
+            // The helper's CSRF refresh is internal.
+            if k.eq_ignore_ascii_case(CSRF_REFRESH_HEADER) {
+                continue;
+            }
             if let Ok(name) = HeaderName::from_bytes(k.as_bytes())
                 && let Ok(val) = HeaderValue::try_from(v.as_str())
             {
@@ -191,10 +204,14 @@ where
         builder.insert_header((header::CONTENT_ENCODING, IDENTITY));
     }
 
-    // 5. A 204 has no body (RFC 9110 §15.3.5). Actix drops the content-length
-    // header for it but writes the bytes it gets, so a body would corrupt the
-    // next response on a keep-alive connection.
-    if status == StatusCode::NO_CONTENT {
+    // 5. A 204, 205 and 304 have no body (RFC 9110 §15.3.5, §15.3.6 and
+    // §15.4.5). Actix drops the content-length header for them but writes the
+    // bytes it gets, so a body would corrupt the next response on a
+    // keep-alive connection.
+    if matches!(
+        status,
+        StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+    ) {
         return builder.body(());
     }
 
@@ -304,6 +321,38 @@ mod tests {
     }
 
     #[test]
+    fn test_build_response_from_meta_drops_the_csrf_refresh_carrier() {
+        let meta = ResponseMeta {
+            custom_headers: Some(vec![
+                (CSRF_REFRESH_HEADER.to_string(), "secret".to_string()),
+                ("X-Kept".to_string(), "yes".to_string()),
+            ]),
+            ..meta(ResponseType::Json)
+        };
+        let response = build_response_from_meta(StatusCode::OK, &meta, b"{}".to_vec(), false);
+        assert!(values(&response, CSRF_REFRESH_HEADER).is_empty());
+        assert_eq!(values(&response, "x-kept"), ["yes"]);
+    }
+
+    #[test]
+    fn test_meta_to_headers_drops_the_csrf_refresh_carrier() {
+        let meta = ResponseMeta {
+            custom_headers: Some(vec![
+                (CSRF_REFRESH_HEADER.to_string(), "secret".to_string()),
+                ("X-Kept".to_string(), "yes".to_string()),
+            ]),
+            ..meta(ResponseType::Json)
+        };
+        let headers = meta_to_headers(&meta);
+        assert!(!headers.iter().any(|(name, _)| name == CSRF_REFRESH_HEADER));
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name == "x-kept" && value == "yes")
+        );
+    }
+
+    #[test]
     fn test_meta_to_headers_prefers_the_custom_content_type() {
         let meta = ResponseMeta {
             custom_content_type: Some("application/vnd.api+json".to_string()),
@@ -368,6 +417,30 @@ mod tests {
             false,
         );
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.body().size(), actix_web::body::BodySize::Sized(0));
+    }
+
+    #[test]
+    fn test_build_response_from_meta_reset_content_drops_the_body() {
+        let response = build_response_from_meta(
+            StatusCode::RESET_CONTENT,
+            &meta(ResponseType::Json),
+            b"reset".to_vec(),
+            false,
+        );
+        assert_eq!(response.status(), StatusCode::RESET_CONTENT);
+        assert_eq!(response.body().size(), actix_web::body::BodySize::Sized(0));
+    }
+
+    #[test]
+    fn test_build_response_from_meta_not_modified_drops_the_body() {
+        let response = build_response_from_meta(
+            StatusCode::NOT_MODIFIED,
+            &meta(ResponseType::Json),
+            b"cached".to_vec(),
+            false,
+        );
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(response.body().size(), actix_web::body::BodySize::Sized(0));
     }
 

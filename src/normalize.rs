@@ -172,7 +172,7 @@ fn reject(
 ) -> LocalBoxFuture<'static, Result<ServiceResponse<BoxBody>, Error>> {
     Box::pin(async move {
         if let Some(state) = request.app_data::<web::Data<Arc<AppState>>>() {
-            response = match format_error_response(response, request.request(), state) {
+            response = match format_error_response(response, request.request(), state, None) {
                 Formatted::Ready(response) => response,
                 Formatted::Pending(pending) => pending.await,
             };

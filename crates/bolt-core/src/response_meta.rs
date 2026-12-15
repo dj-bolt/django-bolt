@@ -106,6 +106,38 @@ pub struct CookieData {
     pub samesite: Option<String>,
 }
 
+/// One cookie in the PyO3 wire format:
+/// (name, value, path, max_age, expires, domain, secure, httponly, samesite)
+pub type RawCookieTuple = (
+    String,
+    String,
+    String,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+    Option<String>,
+);
+
+impl CookieData {
+    /// Build cookie data from the 9-tuple that Python sends.
+    pub fn from_raw_tuple(cookie: RawCookieTuple) -> Self {
+        let (name, value, path, max_age, expires, domain, secure, httponly, samesite) = cookie;
+        Self {
+            name,
+            value,
+            path,
+            max_age,
+            expires,
+            domain,
+            secure,
+            httponly,
+            samesite,
+        }
+    }
+}
+
 /// Response metadata for Rust-side header building
 #[derive(Debug)]
 pub struct ResponseMeta {
@@ -184,43 +216,10 @@ impl ResponseMeta {
         let custom_headers: Option<Vec<(String, String)>> = tuple.get_item(2)?.extract()?;
 
         // Element 3: cookies (None or list of 9-tuples)
-        #[expect(
-            clippy::type_complexity,
-            reason = "PyO3 wire format: ResponseWireV1 sends each cookie as one 9-tuple"
-        )]
-        let cookies_raw: Option<
-            Vec<(
-                String,         // name
-                String,         // value
-                String,         // path
-                Option<i64>,    // max_age
-                Option<String>, // expires
-                Option<String>, // domain
-                bool,           // secure
-                bool,           // httponly
-                Option<String>, // samesite
-            )>,
-        > = tuple.get_item(3)?.extract()?;
+        let cookies_raw: Option<Vec<RawCookieTuple>> = tuple.get_item(3)?.extract()?;
 
-        let cookies = cookies_raw.map(|vec| {
-            vec.into_iter()
-                .map(
-                    |(name, value, path, max_age, expires, domain, secure, httponly, samesite)| {
-                        CookieData {
-                            name,
-                            value,
-                            path,
-                            max_age,
-                            expires,
-                            domain,
-                            secure,
-                            httponly,
-                            samesite,
-                        }
-                    },
-                )
-                .collect()
-        });
+        let cookies =
+            cookies_raw.map(|vec| vec.into_iter().map(CookieData::from_raw_tuple).collect());
 
         Ok(ResponseMeta {
             response_type,

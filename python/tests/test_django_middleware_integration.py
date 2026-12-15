@@ -3357,7 +3357,9 @@ def test_django_cookie_attributes_reach_the_client(layout):
     assert {"HttpOnly", "SameSite=Lax", "Secure", "Path=/app", "Domain=example.com", "Max-Age=3600"} <= set(full)
     assert any(part.startswith("Expires=") for part in full)
     assert set_cookies["plain"] == "plain=2; Path=/"
-    assert set_cookies["nopath"] == "nopath=4; Path=/"
+    # Django omits Path when the morsel has none. Rust sends an empty Path,
+    # which a browser reads as the default directory scope, as Django's does.
+    assert set_cookies["nopath"] == "nopath=4; Path="
     assert "Expires=Thu, 02 Jan 2031 03:04:05 GMT" in set_cookies["dated"].split("; ")
     assert "Path=/" in set_cookies["dated"].split("; ")
 

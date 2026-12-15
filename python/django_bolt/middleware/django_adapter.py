@@ -17,10 +17,13 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import io
+import logging
+import threading
 from asyncio.events import _get_running_loop
 from collections.abc import Callable
 from functools import partial
-from inspect import isawaitable
+from http.cookies import SimpleCookie
+from inspect import isawaitable, unwrap
 from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote_to_bytes
 
@@ -29,6 +32,7 @@ import msgspec
 from .. import async_orm
 from .._core import RequestLane, populate_response_cookies
 from .._template_response import DJANGO_HOOKS, HOOK_ERROR_ATTR, render_template_response
+from ..analysis import _never_suspends
 from ..concurrency import drive_on_lane, in_lane_mode, run_orm_blocking
 from ..exceptions import HTTPException, ValidationException
 from ..middleware_response import (
@@ -54,7 +58,8 @@ try:
     from django.conf import settings as django_settings
     from django.core.exceptions import BadRequest, SuspiciousOperation
     from django.db import connections
-    from django.http import HttpRequest, HttpResponse, QueryDict
+    from django.http import HttpRequest, HttpResponse, QueryDict, StreamingHttpResponse
+    from django.http.cookie import parse_cookie
     from django.http.multipartparser import MultiPartParserError
     from django.template.response import SimpleTemplateResponse
     from django.utils.deprecation import MiddlewareMixin
@@ -148,6 +153,8 @@ except ImportError:
     HttpRequest = None
     repercent_broken_unicode = None
     HttpResponse = None
+    StreamingHttpResponse = None
+    parse_cookie = None
     SimpleTemplateResponse = None
     QueryDict = None
     import_string = None
@@ -180,8 +187,21 @@ if TYPE_CHECKING:
 # still having access to the correct call_next at request time
 _request_context: contextvars.ContextVar[dict] = contextvars.ContextVar("_django_middleware_request_context")
 
+logger = logging.getLogger(__name__)
+
+# One hook middleware instance per configured position, also when two chains
+# of one stack are built at the same time.
+_HOOK_INSTANCE_LOCK = threading.Lock()
+
 _PRESERVED_BODY_ATTR = "_bolt_preserved_body"
 _PRESERVED_BODY_KIND_ATTR = "_bolt_preserved_body_kind"
+# Django's SimpleCookie keys cookies by name, but a Bolt response can set two
+# cookies with one name and different Path or Domain. The raw list is kept on
+# the Django response, with the populated morsels and the raw cookie that each
+# one ended at, so only a real middleware change is reconciled.
+_PRESERVED_COOKIES_ATTR = "_bolt_preserved_cookies"
+_PRESERVED_COOKIES_STATE_ATTR = "_bolt_preserved_cookies_state"
+_PRESERVED_COOKIES_JAR_ATTR = "_bolt_preserved_cookies_jar"
 _PRESERVED_BODY_KINDS = frozenset((_BODY_FILE, _BODY_STREAM))
 _REBUILT_BODY_HEADER_NAMES = frozenset(("content-length", "transfer-encoding"))
 # Attributes that HttpRequest.__init__ sets, and those that Bolt copies by name.
@@ -434,9 +454,9 @@ class DjangoMiddleware:
             # __call__ does not run process_view. Django's handler runs it, so the bridge runs it.
             if view_hook is not None and (callback := _view_callback(bolt_request)) is not None:
                 if view_hook is raw_view_hook:
-                    response = view_hook(django_request, callback, _EMPTY_TUPLE, _EMPTY_DICT)
+                    response = view_hook(django_request, callback, _EMPTY_TUPLE, _view_kwargs(bolt_request))
                 else:
-                    response = await view_hook(django_request, callback, _EMPTY_TUPLE, _EMPTY_DICT)
+                    response = await view_hook(django_request, callback, _EMPTY_TUPLE, _view_kwargs(bolt_request))
                 if response is not None:
                     return _render_view_response(response)
                 # process_view can set request attributes for the handler.
@@ -447,7 +467,9 @@ class DjangoMiddleware:
                 bolt_resp = await self.get_response(bolt_request)
             except Exception as exc:
                 return await _answer_exception(bolt_request, exc)
-            return _to_django_response(bolt_resp)
+            django_response = _to_django_response(bolt_resp)
+            _align_csrf_cookie(django_request, django_response)
+            return django_response
 
         # Mark the bridge as a coroutine function so Django's MiddlewareMixin
         # detects it as async and enables async_mode
@@ -535,7 +557,7 @@ class DjangoMiddleware:
                 bolt_request = ctx["bolt_request"]
                 _sync_request_attributes(django_request, bolt_request)
                 if lane_view_hook is not None and (callback := _view_callback(bolt_request)) is not None:
-                    response = lane_view_hook(django_request, callback, _EMPTY_TUPLE, _EMPTY_DICT)
+                    response = lane_view_hook(django_request, callback, _EMPTY_TUPLE, _view_kwargs(bolt_request))
                     if response is not None:
                         return _render_view_response(response)
                     # process_view can set request attributes for the handler.
@@ -544,7 +566,9 @@ class DjangoMiddleware:
                     bolt_resp = drive_on_lane(self.get_response(bolt_request))
                 except Exception as exc:
                     return _answer_exception_sync(bolt_request, exc)
-                return _to_django_response(bolt_resp)
+                django_response = _to_django_response(bolt_resp)
+                _align_csrf_cookie(django_request, django_response)
+                return django_response
 
             self._lane_instance = self.middleware_class(lane_get_response, **self.init_kwargs)
             lane_view_hook = getattr(self._lane_instance, "process_view", None)
@@ -729,7 +753,11 @@ def _answer_exception_sync(request: Request, exception: Exception) -> HttpRespon
             for raw, _ in hooks:
                 response = raw(django_request, exception)
                 if response is not None:
-                    return _render_view_response(response)
+                    response = _render_view_response(response)
+                    # A later process_response can replace this response, so
+                    # the helper must keep the stream until it is final.
+                    _track_helper_django_stream(response)
+                    return response
     return _to_django_response(_error_response(request, exception))
 
 
@@ -746,9 +774,14 @@ async def _answer_exception(request: Request, exception: Exception) -> HttpRespo
                 else:
                     response = await hook(django_request, exception)
                 if response is not None:
-                    return _render_view_response(response)
+                    response = _render_view_response(response)
+                    # A later process_response can replace this response, so
+                    # the helper must keep the stream until it is final.
+                    _track_helper_django_stream(response)
+                    return response
     # An async formatter that can suspend is awaited here. On a lane, its sync call waits.
-    on_loop = request.state["_route_meta"]["_chain_error_response_on_loop"]
+    meta = _route_meta(request)
+    on_loop = meta["_chain_error_response_on_loop"] if meta is not None else None
     if on_loop is None or in_lane_mode():
         return _to_django_response(_error_response(request, exception))
     return _to_django_response(await on_loop(exception, request))
@@ -761,7 +794,104 @@ def _error_response(request: Request, exception: Exception) -> MiddlewareRespons
     ``process_response`` of each middleware gets it, for example to save the
     session or to add a header. This call does not suspend, so it stays on a lane.
     """
-    return request.state["_route_meta"]["_chain_error_response"](exception, request)
+    meta = _route_meta(request)
+    if meta is None:
+        raise exception
+    return meta["_chain_error_response"](exception, request)
+
+
+# The metadata that the current helper chain runs with. It is a ContextVar,
+# because overlapping helper calls on one request share request.state.
+_VIEW_META: contextvars.ContextVar[dict | None] = contextvars.ContextVar("bolt_view_meta", default=None)
+# Middleware attributes written by a nested helper belong to that invocation,
+# not to the enclosing route's shared PyRequest.state dictionary.
+_HELPER_STATE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("bolt_helper_state", default=None)
+
+# The Django request that the innermost middleware chain passes to the helper
+# view. Middleware can copy the request, and the view must get that copy.
+_HELPER_DJANGO_REQUEST: contextvars.ContextVar[Any] = contextvars.ContextVar("bolt_helper_django_request", default=None)
+_HELPER_DJANGO_STREAM_OWNERS: contextvars.ContextVar[list[StreamingHttpResponse] | None] = contextvars.ContextVar(
+    "bolt_helper_django_stream_owners", default=None
+)
+
+
+def _track_helper_django_stream(response: Any) -> None:
+    """Retain a Django stream returned by a helper middleware layer."""
+    owners = _HELPER_DJANGO_STREAM_OWNERS.get()
+    if owners is None or not isinstance(response, StreamingHttpResponse):
+        return
+    if not any(existing is response for existing in owners):
+        owners.append(response)
+
+
+def _route_meta(request: Request) -> dict | None:
+    """Return the metadata of the view that the current chain runs."""
+    meta = _VIEW_META.get()
+    return request.state.get("_route_meta") if meta is None else meta
+
+
+def _is_async_callable(func: Any) -> bool:
+    """Whether calling ``func`` itself is an async operation."""
+    if iscoroutinefunction(func):
+        return True
+    return callable(func) and iscoroutinefunction(type(func).__call__)
+
+
+def _is_async_callable_for_lane(func: Any) -> bool:
+    """Whether ``func`` is async, including a sync decorator around an async view."""
+    if _is_async_callable(func):
+        return True
+    unwrapped = unwrap(func)
+    return unwrapped is not func and _is_async_callable_for_lane(unwrapped)
+
+
+def _async_callable_may_suspend(func: Any) -> bool:
+    """Whether ``func`` can suspend while it is driven inline on a request lane.
+
+    A sync decorator around an async view is classified by the view that it
+    wraps. An async call is classified by its own code, or by the ``__call__``
+    of a callable instance.
+    """
+    if _is_async_callable(func):
+        target = func
+        if getattr(target, "__code__", None) is None:
+            target = type(func).__call__
+        # An async callable with no Python code, such as a C wrapper or a
+        # partial, is not known to finish in one step.
+        return not _never_suspends(target)
+    unwrapped = unwrap(func)
+    return unwrapped is not func and _async_callable_may_suspend(unwrapped)
+
+
+def _await_helper_result_on_bridge(awaitable: Any) -> Any:
+    """Resolve a sync callable's awaitable result on the bridged event loop."""
+
+    async def resolve():
+        return await awaitable
+
+    return async_to_sync(resolve)()
+
+
+def _ensure_sync_view_lane_compatible(view: Any) -> None:
+    """Reject sync helper views on a lane: asyncio.run would lose lane affinity and ORM safety."""
+    if in_lane_mode() and not _is_async_callable_for_lane(view):
+        raise RuntimeError(
+            "run_view_with_middleware() cannot run a synchronous view on a request lane; "
+            "use an async view, or bridge the helper from synchronous code with async_to_sync()"
+        )
+
+
+def _view_kwargs(request: Request) -> dict:
+    """Return the keyword arguments that process_view gets for the view.
+
+    An empty dictionary of the helper stays that dictionary, so a keyword that
+    middleware adds reaches the view.
+    """
+    meta = _route_meta(request)
+    if meta is None:
+        return _EMPTY_DICT
+    view_kwargs = meta.get("view_kwargs")
+    return _EMPTY_DICT if view_kwargs is None else view_kwargs
 
 
 def _view_callback(request: Request) -> Callable | None:
@@ -773,8 +903,8 @@ def _view_callback(request: Request) -> Callable | None:
     Django middleware reads the flags of view decorators on it, for example
     ``csrf_exempt`` (CsrfViewMiddleware) and ``login_required`` (LoginRequiredMiddleware).
     """
-    meta = request.state["_route_meta"]
-    if meta["_takes_rust_answer"] and request._rust_answer is not None:
+    meta = _route_meta(request)
+    if meta is None or (meta["_takes_rust_answer"] and request._rust_answer is not None):
         return None
     return meta["view_func"]
 
@@ -962,6 +1092,7 @@ class DjangoMiddlewareStack:
         "_view_hooks",
         "_response_hooks",
         "_ordered_hook_middleware",  # Hook middleware in declared order
+        "_hook_instances",  # Hook middleware instance by configured position, shared by the chains
         "_needs_lane",
         "_allow_loop_reads_with_lane",
     )
@@ -1000,6 +1131,12 @@ class DjangoMiddlewareStack:
         self._hooks = None
         self._compatibility_chain = None
         self._ordered_hook_middleware = []
+        # A hook middleware instance is stateless across requests, as in Django,
+        # so every chain of this stack reuses it. The position is the key: a
+        # class that is configured twice has two independent instances, as in
+        # Django. Only __call__-only middleware needs an instance per chain,
+        # because it holds get_response.
+        self._hook_instances: dict[int, Any] = {}
         self._request_hooks = self._view_hooks = self._response_hooks = ()
         lane_classes = [mw for mw in middleware_classes if _middleware_needs_lane(mw)]
         self._needs_lane = bool(lane_classes)
@@ -1028,11 +1165,22 @@ class DjangoMiddlewareStack:
             for method_name in ("process_request", "process_view", "process_response")
         )
 
-    def _create_hook_entry(self, middleware_class: type) -> dict[str, Any]:
-        """Create a middleware hook entry with precomputed wrappers."""
+    def _create_hook_entry(self, middleware_class: type, position: int) -> dict[str, Any]:
+        """Create a middleware hook entry with precomputed wrappers.
+
+        ``position`` is the index in the configured stack. It keys the shared
+        instance, so two entries of one class are two instances, and each
+        position keeps its instance across the chains of the stack.
+        """
         is_loop_safe = _is_loop_safe_hook_class(middleware_class)
         response_blocker = _contrib_response_blocker(middleware_class)
-        instance = middleware_class(_noop_get_response)
+        # The registry is shared by the chains of the stack, which can run on
+        # several threads at once. One instance per position is created once.
+        with _HOOK_INSTANCE_LOCK:
+            instance = self._hook_instances.get(position)
+            if instance is None:
+                instance = middleware_class(_noop_get_response)
+                self._hook_instances[position] = instance
         entry = {
             "instance": instance,
             "is_django_builtin": is_loop_safe,
@@ -1084,9 +1232,9 @@ class DjangoMiddlewareStack:
 
         call_only_classes = []
 
-        for middleware_class in self.middleware_classes:
+        for position, middleware_class in enumerate(self.middleware_classes):
             if self._has_hook_methods(middleware_class):
-                entry = self._create_hook_entry(middleware_class)
+                entry = self._create_hook_entry(middleware_class, position)
                 self._ordered_hook_middleware.append(entry)
 
                 if entry["is_django_builtin"]:
@@ -1164,6 +1312,7 @@ class DjangoMiddlewareStack:
         for position, hook in self._request_hooks:
             response = hook(django_request)
             if response is not None:
+                _track_helper_django_stream(response)
                 return response, position
 
         entered = len(self._ordered_hook_middleware)
@@ -1171,17 +1320,22 @@ class DjangoMiddlewareStack:
             _sync_request_attributes(django_request, request)
         if self._view_hooks and (view_func := _view_callback(request)) is not None:
             for hook in self._view_hooks:
-                response = hook(django_request, view_func, _EMPTY_TUPLE, _EMPTY_DICT)
+                response = hook(django_request, view_func, _EMPTY_TUPLE, _view_kwargs(request))
                 if response is not None:
-                    return _render_view_response(response), entered
+                    response = _render_view_response(response)
+                    _track_helper_django_stream(response)
+                    return response, entered
             _sync_request_attributes(django_request, request)
         return None, entered
 
     def _run_response_phase(self, django_request: HttpRequest, django_response: HttpResponse, entered: int):
         """Run process_response of each entered middleware, in reverse order."""
+        _align_csrf_cookie(django_request, django_response)
         for position, hook in self._response_hooks:
             if position <= entered:
                 django_response = hook(django_request, django_response)
+                _track_helper_django_stream(django_response)
+                _align_csrf_cookie(django_request, django_response)
         return django_response
 
     def _build_call_only_chain(self, call_only_classes: list) -> Callable:
@@ -1196,6 +1350,13 @@ class DjangoMiddlewareStack:
             bolt_request = ctx["bolt_request"]
 
             _sync_request_attributes(django_request, bolt_request)
+            request_token = _HELPER_DJANGO_REQUEST.set(django_request)
+            hooks_layer = DJANGO_HOOKS.get()
+            hooks_token = (
+                DJANGO_HOOKS.set((hooks_layer[0], django_request, hooks_layer[2]))
+                if hooks_layer is not None and hooks_layer[0] is self._hooks
+                else None
+            )
             try:
                 if in_lane_mode():
                     bolt_resp = drive_on_lane(self.get_response(bolt_request))
@@ -1204,14 +1365,27 @@ class DjangoMiddlewareStack:
             except Exception as exc:
                 # This function runs on the thread of the request, so the hooks run direct.
                 return _answer_exception_sync(bolt_request, exc)
+            finally:
+                if hooks_token is not None:
+                    DJANGO_HOOKS.reset(hooks_token)
+                _HELPER_DJANGO_REQUEST.reset(request_token)
 
-            return _to_django_response(bolt_resp)
+            django_response = _to_django_response(bolt_resp)
+            _align_csrf_cookie(django_request, django_response)
+            return django_response
 
         chain = innermost_sync_handler
         for middleware_class in reversed(call_only_classes):
-            chain = middleware_class(chain)
-            exception_hooks.extend(_exception_hook_pairs(chain, middleware_class))
-            template_hooks.extend(_template_hooks(chain))
+            instance = middleware_class(chain)
+            exception_hooks.extend(_exception_hook_pairs(instance, middleware_class))
+            template_hooks.extend(_template_hooks(instance))
+
+            def tracking_layer(django_request, *, _instance=instance):
+                response = _instance(django_request)
+                _track_helper_django_stream(response)
+                return response
+
+            chain = tracking_layer
 
         self._hooks = _pack_hooks(tuple(exception_hooks), tuple(template_hooks))
         return chain
@@ -1224,45 +1398,63 @@ class DjangoMiddlewareStack:
         template_hooks: list[Callable] = []
 
         async def terminal(django_request):
-            ctx = _request_context.get()
-            bolt_request = ctx["bolt_request"]
-            entered_hook_entries = ctx["entered_hook_entries"]
+            # Bind the actual request passed by call-only middleware before
+            # process_view. A process_view short-circuit can return a
+            # TemplateResponse, whose template hooks must see this same copy.
+            request_token = _HELPER_DJANGO_REQUEST.set(django_request)
+            hooks_layer = DJANGO_HOOKS.get()
+            hooks_token = (
+                DJANGO_HOOKS.set((hooks_layer[0], django_request, hooks_layer[2]))
+                if hooks_layer is not None and hooks_layer[0] is self._hooks
+                else None
+            )
+            try:
+                ctx = _request_context.get()
+                bolt_request = ctx["bolt_request"]
+                entered_hook_entries = ctx["entered_hook_entries"]
 
-            _sync_request_attributes(django_request, bolt_request)
-
-            view_func = _view_callback(bolt_request)
-            ran_view_hook = False
-
-            if view_func is not None:
-                for entry in entered_hook_entries:
-                    if entry["process_view"] is None:
-                        continue
-                    ran_view_hook = True
-                    response = await self._invoke_hook(
-                        entry["raw_process_view"],
-                        entry["process_view"],
-                        django_request,
-                        view_func,
-                        _EMPTY_TUPLE,
-                        _EMPTY_DICT,
-                    )
-                    if response is not None:
-                        return _render_view_response(response)
-            if ran_view_hook:
-                # process_view can set request attributes for the handler.
                 _sync_request_attributes(django_request, bolt_request)
 
-            try:
-                bolt_response = await self.get_response(bolt_request)
-            except Exception as exc:
-                return await _answer_exception(bolt_request, exc)
-            return _to_django_response(bolt_response)
+                view_func = _view_callback(bolt_request)
+                ran_view_hook = False
+
+                if view_func is not None:
+                    for entry in entered_hook_entries:
+                        if entry["process_view"] is None:
+                            continue
+                        ran_view_hook = True
+                        response = await self._invoke_hook(
+                            entry["raw_process_view"],
+                            entry["process_view"],
+                            django_request,
+                            view_func,
+                            _EMPTY_TUPLE,
+                            _view_kwargs(bolt_request),
+                        )
+                        if response is not None:
+                            response = _render_view_response(response)
+                            _track_helper_django_stream(response)
+                            return response
+                if ran_view_hook:
+                    # process_view can set request attributes for the handler.
+                    _sync_request_attributes(django_request, bolt_request)
+
+                try:
+                    bolt_response = await self.get_response(bolt_request)
+                except Exception as exc:
+                    return await _answer_exception(bolt_request, exc)
+                return _to_django_response(bolt_response)
+            finally:
+                if hooks_token is not None:
+                    DJANGO_HOOKS.reset(hooks_token)
+                _HELPER_DJANGO_REQUEST.reset(request_token)
 
         chain = terminal
 
-        for middleware_class in reversed(self.middleware_classes):
+        for position in range(len(self.middleware_classes) - 1, -1, -1):
+            middleware_class = self.middleware_classes[position]
             if self._has_hook_methods(middleware_class):
-                entry = self._create_hook_entry(middleware_class)
+                entry = self._create_hook_entry(middleware_class, position)
                 if entry["raw_process_exception"] is not None:
                     exception_hooks.append((entry["raw_process_exception"], entry["process_exception"]))
                 template_hooks.extend(entry["process_template_response"])
@@ -1280,12 +1472,17 @@ class DjangoMiddlewareStack:
                                 _entry["process_request"],
                                 django_request,
                             )
+                            if response is not None:
+                                # process_response can replace this response,
+                                # so keep a stream of it before that runs.
+                                _track_helper_django_stream(response)
                         if response is None:
                             response = await _next(django_request)
                     finally:
                         entered_hook_entries.pop()
 
                     if _entry["process_response"] is not None:
+                        _align_csrf_cookie(django_request, response)
                         blocker = _entry["response_may_block"]
                         if blocker is not None and not in_lane_mode() and not blocker(django_request, response):
                             response = _entry["raw_process_response"](django_request, response)
@@ -1296,6 +1493,7 @@ class DjangoMiddlewareStack:
                                 django_request,
                                 response,
                             )
+                    _track_helper_django_stream(response)
                     return response
 
                 chain = hook_layer
@@ -1313,7 +1511,9 @@ class DjangoMiddlewareStack:
                 template_hooks.extend(_template_hooks(instance))
 
                 async def call_layer(django_request, *, _instance=instance):
-                    return await _instance(django_request)
+                    response = await _instance(django_request)
+                    _track_helper_django_stream(response)
+                    return response
 
                 chain = call_layer
                 continue
@@ -1334,8 +1534,11 @@ class DjangoMiddlewareStack:
 
                 async def call_layer(django_request, *, _async_inst=async_instance, _sync_inst=sync_instance):
                     if in_lane_mode():
-                        return _sync_inst(django_request)
-                    return await _call_djdt(_async_inst, django_request)
+                        response = _sync_inst(django_request)
+                    else:
+                        response = await _call_djdt(_async_inst, django_request)
+                    _track_helper_django_stream(response)
+                    return response
 
                 chain = call_layer
                 continue
@@ -1346,15 +1549,20 @@ class DjangoMiddlewareStack:
             if iscoroutinefunction(instance):
 
                 async def call_layer(django_request, *, _instance=instance):
-                    return await _instance(django_request)
+                    response = await _instance(django_request)
+                    _track_helper_django_stream(response)
+                    return response
 
             else:
                 call_layer_async = sync_to_async(instance, thread_sensitive=self._needs_lane)
 
                 async def call_layer(django_request, *, _call_layer=call_layer_async):
                     if in_lane_mode():
-                        return _call_layer.func(django_request)
-                    return await _call_layer(django_request)
+                        response = _call_layer.func(django_request)
+                    else:
+                        response = await _call_layer(django_request)
+                    _track_helper_django_stream(response)
+                    return response
 
             chain = call_layer
 
@@ -1367,11 +1575,12 @@ class DjangoMiddlewareStack:
             return await self._call(request)
         return await _run_request_affine(self._call, request, allow_loop_reads=self._allow_loop_reads_with_lane)
 
-    async def _call(self, request: Request) -> Response:
+    async def _call(self, request: Request, django_request: HttpRequest | None = None) -> Response:
         """
         Process request through the Django middleware stack.
 
-        1. Convert the Bolt request to a Django request one time.
+        1. Convert the Bolt request to a Django request one time, unless the
+           caller already built it.
         2. Select the path:
            a. Hook and ``__call__`` middleware together: the compatibility chain.
            b. Hook middleware only: the request phase, the handler, the response phase.
@@ -1381,7 +1590,8 @@ class DjangoMiddlewareStack:
         3. Convert the Django response to a Bolt response one time.
         """
         # 1. Single Bolt→Django conversion
-        django_request = _convert_request(request)
+        if django_request is None:
+            django_request = _convert_request(request)
 
         # An inner Django middleware and the render of a TemplateResponse call
         # process_exception and process_template_response of this stack, as Django does.
@@ -1437,7 +1647,19 @@ class DjangoMiddlewareStack:
                             return bolt_response
                         django_response = _to_django_response(bolt_response)
                 if inline:
-                    django_response = self._run_response_phase(django_request, django_response, entered)
+                    # A hook that may block (a database-backed session save)
+                    # runs on this lane, with the loop hidden from Django's
+                    # synchronous ORM guard.
+                    if (
+                        _get_running_loop() is not None
+                        and self._conditional_response_checkers
+                        and any(check(django_request, django_response) for check in self._conditional_response_checkers)
+                    ):
+                        django_response = run_orm_blocking(
+                            self._run_response_phase, django_request, django_response, entered
+                        )
+                    else:
+                        django_response = self._run_response_phase(django_request, django_response, entered)
                 elif self._response_phase_async is not None:
                     django_response = await self._response_phase_async(django_request, django_response, entered)
                 elif self._conditional_response_checkers and any(
@@ -1472,6 +1694,333 @@ class DjangoMiddlewareStack:
             if hooks is not None:
                 DJANGO_HOOKS.reset(hooks_token)
 
+    async def run_with_view(
+        self, request: Request, view: Callable[[HttpRequest], Any], view_kwargs: dict[str, Any] | None = None
+    ) -> Any:
+        """Run this stack around ``view(django_request, **view_kwargs)`` and return its response.
+
+        The view gets the same ``HttpRequest`` that the middleware changed, so
+        it sees the session, the user and the messages that middleware set. The
+        error-page helper uses this to render a template in a normal Django flow.
+
+        The stack is cloned, so this does not change the stack of the API while
+        other requests use it.
+        """
+        _ensure_sync_view_lane_compatible(view)
+        kwargs = {} if view_kwargs is None else view_kwargs
+        # The request, CSP nonce binding and META writes all belong to this helper.
+        # Copying the state preserves an inherited lazy nonce, while later writes
+        # (including a fresh CSP nonce) stay local to this invocation.
+        helper_state = dict(request.state)
+        django_request = _convert_request(request, state=helper_state, meta=dict(request.META))
+        initial_csrf_secret = django_request.META.get("CSRF_COOKIE")
+        initial_csrf_needs = bool(django_request.META.get("CSRF_COOKIE_NEEDS_UPDATE"))
+        owned_stream_bodies: list[Any] = []
+        owned_django_streams: list[StreamingHttpResponse] = []
+        # The Django request that the view actually got. A call-only middleware
+        # can forward a copy with its own META, and the CSRF refresh must come
+        # from that copy, not from the helper's original request.
+        view_requests: list[HttpRequest] = []
+
+        async def terminal(_bolt_request):
+            # A call-only middleware can pass a copy of the request to
+            # get_response. The innermost chain records it for the view.
+            view_request = _HELPER_DJANGO_REQUEST.get()
+            if view_request is None:
+                view_request = django_request
+            view_requests.append(view_request)
+            if _is_async_callable(view):
+                result = view(view_request, **kwargs)
+            elif in_lane_mode():
+                # A synchronous decorator around an async view can do sync ORM
+                # work before it returns its coroutine. Temporarily clear the
+                # active loop for that wrapper, but keep the call on this lane.
+                if (
+                    _get_running_loop() is not None
+                    and _is_async_callable_for_lane(view)
+                    and not _is_async_callable(view)
+                ):
+                    result = run_orm_blocking(partial(view, view_request, **kwargs))
+                else:
+                    # The lane owns this thread and its thread-local state. A
+                    # thread hop would leave that state behind.
+                    result = view(view_request, **kwargs)
+            else:
+                # A sync view can block or read the ORM. Run it where Django
+                # allows that, as the __call__ of a middleware runs.
+                result = await sync_to_async(view, thread_sensitive=True)(view_request, **kwargs)
+            if isawaitable(result):
+                # This terminal is already running on an event loop. On a lane,
+                # bridge only when no loop is active on this thread.
+                result = (
+                    _await_helper_result_on_bridge(result)
+                    if in_lane_mode() and _get_running_loop() is None
+                    else await result
+                )
+            if isinstance(result, SimpleTemplateResponse):
+                # Run process_template_response of the stack, then render. The
+                # render can query the database, so it runs where the ORM can.
+                result = run_orm_blocking(render_template_response, result)
+            django_response = _to_django_response(result)
+            if isinstance(django_response, StreamingHttpResponse):
+                # FileResponse and other Django streams pass through unchanged.
+                # A middleware can replace them, so retain ownership until the
+                # complete helper chain has selected its final response.
+                owned_django_streams.append(django_response)
+            else:
+                preserved_body = _load_preserved_body(django_response)
+                if preserved_body is not None and preserved_body[0] != _BODY_BYTES:
+                    # A middleware can replace this response and thereby lose the
+                    # only reference to its iterator. Keep ownership until the
+                    # complete helper chain has selected its final response.
+                    owned_stream_bodies.append(preserved_body[1])
+                stream_source = getattr(django_response, "_bolt_stream_source", None)
+                if stream_source is not None and not any(
+                    existing is stream_source for existing in owned_django_streams
+                ):
+                    # The buffered body hides the stream. Keep the source owned
+                    # so a replacement or rejection closes it.
+                    owned_django_streams.append(stream_source)
+            return django_response
+
+        async def close_owned_stream_body(body: Any) -> None:
+            """Close a discarded helper stream on the thread that created it."""
+            original = getattr(body, "_bolt_original_content", None)
+            content = original if original is not None else getattr(body, "content", body)
+            aclose = getattr(content, "aclose", None)
+            if aclose is not None:
+                close_result = aclose()
+                if isawaitable(close_result):
+                    if in_lane_mode() and _get_running_loop() is None:
+                        _await_helper_result_on_bridge(close_result)
+                    else:
+                        await close_result
+                return
+            close = getattr(content, "close", None)
+            if callable(close):
+                # The sync view/iterator may own thread-affine resources.
+                # With no loop, run the closer in this context. Under an
+                # active loop, run it here too, with the loop hidden from
+                # Django's ORM guard. Only an off-lane call hops.
+                if in_lane_mode():
+                    if _get_running_loop() is None:
+                        close()
+                    else:
+                        run_orm_blocking(close)
+                else:
+                    await sync_to_async(close, thread_sensitive=True)()
+
+        async def close_owned_django_stream(response: StreamingHttpResponse) -> None:
+            """Close a discarded Django stream without firing request_finished."""
+            iterator = getattr(response, "_iterator", None)
+            try:
+                if getattr(response, "is_async", False):
+                    aclose = getattr(iterator, "aclose", None)
+                    if aclose is not None:
+                        close_result = aclose()
+                        if isawaitable(close_result):
+                            if in_lane_mode() and _get_running_loop() is None:
+                                _await_helper_result_on_bridge(close_result)
+                            else:
+                                await close_result
+            finally:
+                try:
+                    # A request lane owns the thread of the response. With no
+                    # loop, run its sync closers in this context. Under an
+                    # active loop, run them here too, with the loop hidden
+                    # from Django's ORM guard.
+                    if in_lane_mode():
+                        if _get_running_loop() is None:
+                            _close_response_resources(response)
+                        else:
+                            run_orm_blocking(_close_response_resources, response)
+                    else:
+                        await sync_to_async(_close_response_resources, thread_sensitive=True)(response)
+                finally:
+                    # The shortcut may reject this stream after the lane exits.
+                    # Record that both iterator and response resources were
+                    # already cleaned here, while the helper still owns the lane.
+                    response._bolt_stream_cleanup_done = True
+
+        stack = self.clone()
+        # The hook instances are stateless across requests, as in Django: the
+        # chain of this render reuses the ones of the stack.
+        stack._hook_instances = self._hook_instances
+        stack._create_middleware_instance(terminal)
+
+        # process_view gets the view that this chain runs, not the route handler.
+        # CsrfViewMiddleware and LoginRequiredMiddleware read its attributes.
+        state = request.state
+
+        def raise_error(exception: Exception, _request: Request):
+            # A failure of the error page goes to the formatter pipeline, which
+            # logs it and sends the default response. Calling the formatter of
+            # the route again would render the same failing page again.
+            raise exception
+
+        async def raise_error_on_loop(exception: Exception, _request: Request):
+            raise exception
+
+        # Each helper call binds its own view and kwargs in this context. They
+        # are not in request.state, which overlapping calls share.
+        previous_meta = state.get("_route_meta")
+        helper_state_token = _HELPER_STATE.set(helper_state)
+        meta_token = _VIEW_META.set(
+            {
+                **(previous_meta or {}),
+                "view_func": view,
+                "view_kwargs": kwargs,
+                "_takes_rust_answer": False,
+                "_chain_error_response": raise_error,
+                "_chain_error_response_on_loop": raise_error_on_loop,
+            }
+        )
+
+        async def cleanup_owned_streams(final_response: Any = None) -> None:
+            """Close helper streams that cannot be returned by this API."""
+            final_source = getattr(final_response, "_stream_source", None)
+            if isinstance(final_response, StreamingHttpResponse):
+                final_source = final_response
+            final_preserved = _load_preserved_body(final_response) if isinstance(final_response, HttpResponse) else None
+            final_body = final_preserved[1] if final_preserved is not None else getattr(final_response, "body", None)
+            final_body_kind = (
+                final_preserved[0]
+                if final_preserved is not None
+                else getattr(final_response, "_body_kind", _BODY_BYTES)
+            )
+
+            cleanup_errors: list[BaseException] = []
+            for owned_response in owned_django_streams:
+                if owned_response is final_source:
+                    continue
+                try:
+                    await close_owned_django_stream(owned_response)
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+            for owned_body in owned_stream_bodies:
+                if owned_body is final_body:
+                    continue
+                try:
+                    await close_owned_stream_body(owned_body)
+                except BaseException as exc:
+                    cleanup_errors.append(exc)
+
+            final_error: BaseException | None = None
+            final_attempted = False
+            if stack._needs_lane and final_source is not None:
+                # Rejecting a final Django stream happens after run_with_view
+                # returns. Close its iterator and registered resources now,
+                # before _run_request_affine releases the lane.
+                final_attempted = True
+                try:
+                    await close_owned_django_stream(final_source)
+                except BaseException as exc:
+                    final_error = exc
+            elif stack._needs_lane and final_body_kind != _BODY_BYTES:
+                final_attempted = True
+                try:
+                    await close_owned_stream_body(final_body)
+                except BaseException as exc:
+                    final_error = exc
+                else:
+                    if hasattr(final_response, "_stream_cleanup_done"):
+                        final_response._stream_cleanup_done = True
+
+            if not final_attempted and cleanup_errors:
+                # A cleanup error ends this call, so the shortcut never gets
+                # the final stream. Close it here instead of abandoning it.
+                if final_source is not None:
+                    try:
+                        await close_owned_django_stream(final_source)
+                    except BaseException as exc:
+                        final_error = exc
+                elif final_body_kind != _BODY_BYTES:
+                    try:
+                        await close_owned_stream_body(final_body)
+                    except BaseException as exc:
+                        final_error = exc
+                    else:
+                        if hasattr(final_response, "_stream_cleanup_done"):
+                            final_response._stream_cleanup_done = True
+
+            # Cancellation takes precedence over ordinary cleanup failures.
+            for error in cleanup_errors:
+                if not isinstance(error, Exception):
+                    raise error
+            if final_error is not None:
+                if not isinstance(final_error, Exception):
+                    raise final_error
+                # The shortcut reports a TypeError for an unsupported stream.
+                raise TypeError("cannot return a file or a stream body") from final_error
+            if cleanup_errors:
+                raise cleanup_errors[0]
+
+        async def run_chain(bolt_request: Request) -> Response:
+            response = None
+            try:
+                response = await stack._call(bolt_request, django_request)
+            except BaseException:
+                try:
+                    await cleanup_owned_streams()
+                except BaseException as cleanup_error:
+                    logger.warning("Discarded helper stream cleanup failed", exc_info=True)
+                    # A cancellation of the cleanup, or another non-ordinary
+                    # failure, must not be replaced by the original error.
+                    if not isinstance(cleanup_error, Exception):
+                        raise
+                raise
+            await cleanup_owned_streams(response)
+            return response
+
+        # The helper is a nested render: it must run the selected stack's
+        # template hooks only, not those of the route around it. The outer
+        # context comes back after the helper, for the route's own response.
+        stream_owners_token = _HELPER_DJANGO_STREAM_OWNERS.set(owned_django_streams)
+        helper_request_token = _HELPER_DJANGO_REQUEST.set(django_request)
+        hooks_token = DJANGO_HOOKS.set(None)
+        try:
+            if stack._needs_lane:
+                response = await _run_request_affine(
+                    run_chain, request, allow_loop_reads=stack._allow_loop_reads_with_lane
+                )
+            else:
+                response = await run_chain(request)
+        finally:
+            DJANGO_HOOKS.reset(hooks_token)
+            _HELPER_DJANGO_REQUEST.reset(helper_request_token)
+            _VIEW_META.reset(meta_token)
+            _HELPER_STATE.reset(helper_state_token)
+            _HELPER_DJANGO_STREAM_OWNERS.reset(stream_owners_token)
+        # Django's CSRF middleware stores its cookie secret and refresh flag in
+        # request.META. The helper uses a private META copy, but a rotated
+        # secret must reach the enclosing CsrfViewMiddleware response phase so
+        # the cookie matches the token rendered by the helper view. Read the
+        # request that the view got: call-only middleware can forward a copy
+        # with its own META dictionary.
+        csrf_request = view_requests[-1] if view_requests else django_request
+        csrf_secret = csrf_request.META.get("CSRF_COOKIE")
+        if csrf_secret is not None and (
+            csrf_secret != initial_csrf_secret or csrf_request.META.get("CSRF_COOKIE_NEEDS_UPDATE")
+        ):
+            # The selected response carries the secret as its cookie, or as a
+            # private header when CSRF_USE_SESSIONS sends no cookie. The
+            # enclosing response phase aligns its request with it, so a
+            # discarded helper response cannot overwrite the selected one.
+            _ensure_csrf_cookie(csrf_request, response)
+            # The base tells the enclosing phase whether it used its token
+            # later, so a stale helper secret cannot replace a newer one.
+            base_needs = "1" if initial_csrf_needs else "0"
+            carrier = f"{initial_csrf_secret or ''}:{base_needs}:{csrf_secret}"
+            if isinstance(response, HttpResponse):
+                response[_CSRF_REFRESH_HEADER] = carrier
+            else:
+                response.headers[_CSRF_REFRESH_HEADER] = carrier
+
+        if isinstance(response, (HttpResponse, StreamingHttpResponse)):
+            # The stack has no middleware, so _call returned the view's own response.
+            return _to_bolt_response(response)
+        return response
+
     def __repr__(self) -> str:
         names = [cls.__name__ for cls in self.middleware_classes]
         return f"DjangoMiddlewareStack([{', '.join(names)}])"
@@ -1482,14 +2031,16 @@ class DjangoMiddlewareStack:
 # ============================================================================
 
 
-def _to_django_request(request: Request) -> HttpRequest:
+def _to_django_request(
+    request: Request, *, state: dict[str, Any] | None = None, meta: dict[str, Any] | None = None
+) -> HttpRequest:
     """Convert Bolt Request to Django HttpRequest.
 
     Performance optimizations:
     - Reuse empty dicts/QueryDicts where possible
     - Use direct attribute assignment (faster than setattr)
     """
-    django_request = _BoltHttpRequest(request.state)
+    django_request = _BoltHttpRequest(request.state if state is None else state)
 
     # Copy basic attributes (direct assignment is faster)
     django_request.method = request.method
@@ -1498,20 +2049,29 @@ def _to_django_request(request: Request) -> HttpRequest:
     if "%" in path:
         # An invalid UTF-8 sequence stays percent-encoded, as in Django's WSGI handler.
         path = repercent_broken_unicode(unquote_to_bytes(path)).decode()
-        request.META["PATH_INFO"] = path
     django_request.path = path
     django_request.path_info = path
 
     # One META dict per request. Rust builds it once (REMOTE_ADDR from the
     # client-ip resolver, SERVER_NAME from Host, HTTP_* headers) and caches it,
     # so middleware writes (CSRF_COOKIE) are visible to the handler's request.META.
-    django_request.META = request.META
+    # A nested helper supplies a private copy so even path normalization stays local.
+    django_request.META = request.META if meta is None else meta
+    if "%" in request.path:
+        django_request.META["PATH_INFO"] = path
 
     # Django reads cookies as strings. A typed Cookie() parameter holds its
     # converted value in request.cookies, so use the strings as they arrived.
     # Note: When django_middleware is enabled, needs_cookies=True is set at registration
-    # time, ensuring Rust always parses and passes cookies to Python
-    django_request.COOKIES = request.raw_cookies
+    # time, ensuring Rust always parses and passes cookies to Python.
+    # A request that Rust built for an error has only the Cookie header, so
+    # parse it here. That lets session, auth and messages read a 404 or 401.
+    cookies = request.raw_cookies
+    if not cookies:
+        cookie_header = request.headers.get("cookie")
+        if cookie_header:
+            cookies = parse_cookie(cookie_header)
+    django_request.COOKIES = cookies
 
     # Query params. Django parses the encoded query string, so a repeated key
     # keeps all its values. Rust gives one value for a key that the handler does not declare as a list.
@@ -1534,19 +2094,21 @@ def _to_django_request(request: Request) -> HttpRequest:
     return django_request
 
 
-def _to_django_request_with_script_name(request: Request) -> HttpRequest:
+def _to_django_request_with_script_name(
+    request: Request, *, state: dict[str, Any] | None = None, meta: dict[str, Any] | None = None
+) -> HttpRequest:
     """Convert a request of a server with ``FORCE_SCRIPT_NAME``, as Django's ``WSGIRequest`` does.
 
     ``request.path`` has the script name, so the Django ``path`` has it too.
     The Django ``path_info`` has no script name.
     """
-    django_request = _to_django_request(request)
+    django_request = _to_django_request(request, state=state, meta=meta)
     path_info = request.path_info
     if "%" in path_info:
         # The script name has no "%" (see _script_prefix.configure), so the
         # decoded path is the script name, then the decoded path info.
         path_info = repercent_broken_unicode(unquote_to_bytes(path_info)).decode()
-        request.META["PATH_INFO"] = path_info
+        django_request.META["PATH_INFO"] = path_info
     django_request.path_info = path_info
     return django_request
 
@@ -1615,11 +2177,121 @@ def _route_sync_force(user: Any) -> None:
     state = user.__dict__
     if state["_wrapped"] is not empty:
         return
-    setupfunc = state["_setupfunc"]
+    # Only SimpleLazyObject exposes _setupfunc. Other LazyObject subclasses
+    # may implement _setup() directly; leave those objects untouched.
+    setupfunc = state.get("_setupfunc")
+    if setupfunc is None:
+        return
     if type(setupfunc) is partial and setupfunc.func is run_orm_blocking:
         return
     # LazyObject.__setattr__ forwards names other than _wrapped to the user, which forces it.
     state["_setupfunc"] = partial(run_orm_blocking, setupfunc)
+
+
+# A private header that carries a helper's CSRF refresh to the enclosing
+# response phase. Rust drops it from the final response.
+_CSRF_REFRESH_HEADER = "X-Bolt-Csrf-Refresh"
+
+
+def _csrf_raw_cookie(secret: str) -> tuple:
+    """One CSRF cookie as the raw tuple that Rust serializes."""
+    return (
+        django_settings.CSRF_COOKIE_NAME,
+        secret,
+        django_settings.CSRF_COOKIE_PATH,
+        django_settings.CSRF_COOKIE_AGE,
+        None,
+        django_settings.CSRF_COOKIE_DOMAIN,
+        bool(django_settings.CSRF_COOKIE_SECURE),
+        bool(django_settings.CSRF_COOKIE_HTTPONLY),
+        django_settings.CSRF_COOKIE_SAMESITE,
+    )
+
+
+def _add_vary_cookie(headers: Any) -> None:
+    """Add Cookie to Vary, as Django's CSRF response does when it sets a cookie."""
+    vary = headers.get("Vary")
+    if vary is None:
+        headers["Vary"] = "Cookie"
+    elif "cookie" not in [part.strip().lower() for part in vary.split(",")]:
+        headers["Vary"] = f"{vary}, Cookie"
+
+
+def _ensure_csrf_cookie(django_request: HttpRequest, response: Any) -> None:
+    """Put the request's CSRF secret on the response, as CsrfViewMiddleware would.
+
+    A helper can rotate the token without a CsrfViewMiddleware in its own
+    stack. The cookie then belongs to the helper response, not to a shared
+    request META that another helper can overwrite.
+    """
+    secret = django_request.META.get("CSRF_COOKIE")
+    if secret is None or django_settings.CSRF_USE_SESSIONS:
+        return
+    if isinstance(response, HttpResponse):
+        morsel = response.cookies.get(django_settings.CSRF_COOKIE_NAME)
+        if morsel is None:
+            # Django's own attributes for the cookie and the Vary header.
+            from django.middleware.csrf import CsrfViewMiddleware  # noqa: PLC0415
+
+            CsrfViewMiddleware(lambda _request: None)._set_csrf_cookie(django_request, response)
+        return
+    raw = getattr(response, "_raw_cookies", None)
+    if raw is None:
+        return
+    if not isinstance(raw, list):
+        raw = list(raw)
+        response._raw_cookies = raw
+    if any(cookie[0] == django_settings.CSRF_COOKIE_NAME for cookie in raw):
+        # A response hook already chose a cookie. Do not replace it.
+        return
+    raw.append(_csrf_raw_cookie(secret))
+    _add_vary_cookie(response.headers)
+
+
+def _align_csrf_cookie(django_request: HttpRequest, response: Any) -> None:
+    """Make the request's CSRF secret agree with the cookie of the response.
+
+    A helper renders a form with one secret, and its response carries that
+    secret as its cookie. An enclosing response phase can still hold another
+    secret, from its own token use or from a helper whose response was
+    discarded. Here the response is the selected one, so its cookie wins,
+    unless the enclosing request rotated the secret after the helper.
+    """
+    headers = getattr(response, "headers", None)
+    carrier = headers.get(_CSRF_REFRESH_HEADER) if headers is not None else None
+    refresh = None
+    if carrier:
+        from django.middleware.csrf import (  # noqa: PLC0415
+            CSRF_ALLOWED_CHARS,
+            CSRF_SECRET_LENGTH,
+        )
+
+        base, _, rest = carrier.partition(":")
+        base_needs, _, candidate = rest.partition(":")
+        if len(candidate) == CSRF_SECRET_LENGTH and all(char in CSRF_ALLOWED_CHARS for char in candidate):
+            current = django_request.META.get("CSRF_COOKIE") or ""
+            current_needs = bool(django_request.META.get("CSRF_COOKIE_NEEDS_UPDATE"))
+            if current != base or (current_needs and base_needs != "1"):
+                # The enclosing request rotated or used its token after the
+                # helper, so its token is the newer one and stays.
+                return
+            refresh = candidate
+
+    cookies = getattr(response, "cookies", None)
+    secret = None
+    if cookies is not None:
+        morsel = cookies.get(django_settings.CSRF_COOKIE_NAME)
+        if morsel is not None and morsel.value:
+            # Only a secret, not a masked token that a template rendered or a
+            # value that another cookie set.
+            from django.middleware.csrf import CSRF_SECRET_LENGTH  # noqa: PLC0415
+
+            if len(morsel.value) == CSRF_SECRET_LENGTH:
+                secret = morsel.value
+    if secret is None:
+        secret = refresh
+    if secret is not None and django_request.META.get("CSRF_COOKIE") != secret:
+        django_request.META["CSRF_COOKIE"] = secret
 
 
 def _sync_request_attributes(django_request: HttpRequest, bolt_request: Request) -> None:
@@ -1638,57 +2310,99 @@ def _sync_request_attributes(django_request: HttpRequest, bolt_request: Request)
     Performance: Uses getattr(obj, attr, None) pattern instead of hasattr() + access
     to avoid double attribute lookup.
     """
+    # A helper gets a private state overlay so middleware attributes cannot
+    # leak into the enclosing route, including across overlapping helper calls.
+    helper_state = _HELPER_STATE.get()
+    state = bolt_request.state if helper_state is None else helper_state
+
     # Sync user (SimpleLazyObject) for sync access - this is a writable attribute on PyRequest
     user = getattr(django_request, "user", None)
     auser = getattr(django_request, "auser", None)
     if user is not None:
+        # Route the helper's fresh lazy user even when Bolt keeps the
+        # enclosing route's user; never preload it on the event loop.
+        _route_sync_force(user)
         if _should_adopt_django_user(user, bolt_request):
-            _route_sync_force(user)
-            bolt_request.user = user
+            if helper_state is None:
+                bolt_request.user = user
             # Sync auser (async callable) for async access via `await request.auser()`
             if auser is not None:
-                bolt_request.state["auser"] = auser
+                state["auser"] = auser
         else:
             # Keep the Bolt-auth user. Without a state entry, request.auser
             # falls back to the async loader of that user (LazyUser.aload),
             # not to Django's session-based (anonymous) auser.
-            bolt_request.state.pop("auser", None)
+            state.pop("auser", None)
+            if helper_state is not None:
+                # The helper renders with this Django request. The rule kept
+                # the Bolt user over Django's lazy one, so show it here too,
+                # and keep auser the async form of the same user.
+                django_request.user = bolt_request.user
+
+                async def auser():
+                    return bolt_request.user
+
+                django_request.auser = auser
     elif auser is not None:
-        bolt_request.state["auser"] = auser
+        state["auser"] = auser
+        if helper_state is not None and bolt_request._has_user:
+            # No AuthenticationMiddleware, but the helper template still
+            # needs the authenticated Bolt identity.
+            django_request.user = bolt_request.user
+
+            async def auser():
+                return bolt_request.user
+
+            django_request.auser = auser
 
     # Sync session to state
     session = getattr(django_request, "session", None)
     if session is not None:
-        bolt_request.state["session"] = session
+        state["session"] = session
+        if helper_state is not None:
+            outer_session = bolt_request.state.get("session")
+            if outer_session is not None and outer_session is not session:
+                # The helper gets a second store for the same session. Share
+                # the request's store so its writes are not overwritten when
+                # the enclosing middleware saves its own copy.
+                django_request.session = outer_session
+                state["session"] = outer_session
 
     # Sync _messages for Django's messages framework
     # This enables {% for message in messages %} in templates when using MessageMiddleware
     messages = getattr(django_request, "_messages", None)
     if messages is not None:
-        bolt_request.state["_messages"] = messages
+        state["_messages"] = messages
 
     # Sync other common middleware attributes to state (use getattr pattern)
     csrf_processing_done = getattr(django_request, "csrf_processing_done", None)
     if csrf_processing_done is not None:
-        bolt_request.state["csrf_processing_done"] = csrf_processing_done
+        state["csrf_processing_done"] = csrf_processing_done
 
     csrf_cookie_needs_reset = getattr(django_request, "csrf_cookie_needs_reset", None)
     if csrf_cookie_needs_reset is not None:
-        bolt_request.state["csrf_cookie_needs_reset"] = csrf_cookie_needs_reset
+        state["csrf_cookie_needs_reset"] = csrf_cookie_needs_reset
 
     # Copy custom middleware attributes, such as the ``tenant`` of
     # django-tenants. An async handler can then read them on any thread.
     for name, value in django_request.__dict__.items():
         if name not in _STANDARD_REQUEST_ATTRS and name[0] != "_":
-            bolt_request.state[name] = value
+            state[name] = value
 
 
 def _extract_preserved_body(response: Any) -> tuple[int, Any] | None:
     """Return special file/stream body payloads that must survive middleware hops."""
-    body_kind = getattr(response, "_body_kind", None)
-    if body_kind not in _PRESERVED_BODY_KINDS or not hasattr(response, "body"):
+    if not hasattr(response, "body"):
         return None
-    return body_kind, response.body
+    body = response.body
+    body_kind = getattr(response, "_body_kind", None)
+    # A middleware can put a stream in ``body`` without changing the slot.
+    # ``MiddlewareResponse.to_tuple()`` reads that as a stream, so this must too.
+    if isinstance(body, StreamingResponse):
+        body_kind = _BODY_STREAM
+    if body_kind not in _PRESERVED_BODY_KINDS:
+        return None
+    return body_kind, body
 
 
 def _store_preserved_body(django_response: HttpResponse, preserved_body: tuple[int, Any] | None) -> None:
@@ -1714,6 +2428,225 @@ def _load_preserved_body(django_response: HttpResponse) -> tuple[int, Any] | Non
     return body_kind, body
 
 
+class _TrackedSimpleCookie(SimpleCookie):
+    """A SimpleCookie that records the cookie names removed from it.
+
+    A name that is removed and set again is a new cookie, not an edit of the
+    old one. The record tells the reconciliation that the old scopes are gone,
+    which the final morsels alone cannot show.
+    """
+
+    def __init__(self) -> None:
+        self.removed: set[str] = set()
+        super().__init__()
+
+    def clear(self) -> None:
+        self.removed.update(self.keys())
+        super().clear()
+
+    def __delitem__(self, key: str) -> None:
+        self.removed.add(key)
+        super().__delitem__(key)
+
+    def pop(self, key: str, *args: Any) -> Any:
+        self.removed.add(key)
+        return super().pop(key, *args)
+
+    def popitem(self) -> tuple[str, Any]:
+        key, value = super().popitem()
+        self.removed.add(key)
+        return key, value
+
+
+# The attributes of a morsel that a raw cookie holds.
+_COOKIE_ATTRIBUTES = ("path", "domain", "max-age", "expires", "secure", "httponly", "samesite")
+
+
+def _morsel_snapshot(morsel: Any) -> dict[str, Any]:
+    """The value and attributes of one morsel, to compare with a later state."""
+    return {"value": morsel.value, **{attribute: morsel.get(attribute) for attribute in _COOKIE_ATTRIBUTES}}
+
+
+def _changed_attributes(baseline: dict[str, Any], morsel: Any) -> set[str]:
+    """The attributes of ``morsel`` that differ from its populated baseline."""
+    current = _morsel_snapshot(morsel)
+    return {key for key, value in current.items() if baseline.get(key) != value}
+
+
+def _morsel_max_age(morsel: Any) -> int | None:
+    """The Max-Age of a morsel. 0 is a value, and None or "" is no value."""
+    max_age = morsel.get("max-age")
+    return None if max_age in (None, "") else int(max_age)
+
+
+def _morsel_tuple(morsel: Any) -> tuple:
+    """One morsel as a raw cookie tuple."""
+    return (
+        morsel.key,
+        morsel.value,
+        morsel.get("path", ""),
+        _morsel_max_age(morsel),
+        morsel.get("expires") or None,
+        morsel.get("domain") or None,
+        bool(morsel.get("secure")),
+        bool(morsel.get("httponly")),
+        morsel.get("samesite") or None,
+    )
+
+
+def _merge_cookie(raw: tuple, morsel: Any, baseline: dict[str, Any]) -> tuple:
+    """Overlay the attributes that middleware changed onto the original cookie.
+
+    An attribute that did not change stays the value of the raw cookie, so an
+    empty path is not normalized to "/" by SimpleCookie.
+    """
+    current = _morsel_snapshot(morsel)
+    changed = _changed_attributes(baseline, morsel)
+    if not changed:
+        return raw
+    name, value, path, max_age, expires, domain, secure, httponly, samesite = raw
+    return (
+        name,
+        current["value"] if "value" in changed else value,
+        (current["path"] or "") if "path" in changed else path,
+        _morsel_max_age(morsel) if "max-age" in changed else max_age,
+        (current["expires"] or None) if "expires" in changed else expires,
+        (current["domain"] or None) if "domain" in changed else domain,
+        bool(current["secure"]) if "secure" in changed else secure,
+        bool(current["httponly"]) if "httponly" in changed else httponly,
+        (current["samesite"] or None) if "samesite" in changed else samesite,
+    )
+
+
+def _initialize_morsel(morsel: Any, raw: tuple) -> None:
+    """Make a reused morsel describe one raw cookie instead of an earlier one.
+
+    SimpleCookie keeps one morsel for a name, so an attribute that a later
+    cookie omits keeps the value of an earlier cookie. The raw cookie is the
+    final state of the name, and the baseline that a middleware change is
+    compared with.
+    """
+    _name, _value, path, max_age, expires, domain, secure, httponly, samesite = raw
+    morsel["path"] = path or ""
+    # A missing Domain is a host-only cookie, the same as an empty one.
+    morsel["domain"] = domain or ""
+    for attribute, value in (("max-age", max_age), ("expires", expires), ("samesite", samesite)):
+        # Morsel reserves these keys with an empty default. Assign the empty
+        # value to clear an inherited one, so middleware can still read it.
+        morsel[attribute] = "" if value is None else value
+    # "" is Django's unset default. It clears an inherited flag and stays
+    # readable, where False would not compare equal to the default.
+    morsel["secure"] = True if secure else ""
+    morsel["httponly"] = True if httponly else ""
+
+
+def _store_preserved_cookies(django_response: HttpResponse, raw_cookies: list) -> None:
+    """Keep the raw cookies, which SimpleCookie cannot hold two of for one name.
+
+    It also keeps the populated morsels and the raw cookie that each name ended
+    at. SimpleCookie reuses one morsel for a name, so the last assignment keeps
+    attributes that an earlier same-name cookie set. Each morsel is initialized
+    from its final raw cookie, so the populated morsel is the baseline of a
+    change, not an inherited cookie. The earlier scopes stay in the raw list.
+    """
+    origins: dict[str, int] = {}
+    for index, raw in enumerate(raw_cookies):
+        origins[raw[0]] = index
+    for name, index in origins.items():
+        morsel = django_response.cookies.get(name)
+        if morsel is not None:
+            _initialize_morsel(morsel, raw_cookies[index])
+    populated = {name: _morsel_snapshot(morsel) for name, morsel in django_response.cookies.items()}
+    setattr(django_response, _PRESERVED_COOKIES_ATTR, tuple(raw_cookies))
+    setattr(django_response, _PRESERVED_COOKIES_STATE_ATTR, (populated, origins))
+    setattr(django_response, _PRESERVED_COOKIES_JAR_ATTR, django_response.cookies)
+
+
+def _load_cookie_tuples(django_response: HttpResponse) -> list | None:
+    """Return the cookies of the response, with the duplicates that SimpleCookie loses.
+
+    Django keys its cookies by name. The raw list of the conversion, with the
+    populated morsels, is kept on the response. Only the attributes that
+    middleware changed are taken from a morsel, and they go onto the raw cookie
+    that the name ended at: an attribute that the morsel inherited from another
+    cookie is not a change. A changed path or domain is a new cookie, and the
+    old scope stays. A name that middleware removed and set again is a new
+    cookie, so its old scopes do not return.
+    """
+    preserved = getattr(django_response, _PRESERVED_COOKIES_ATTR, None)
+    if preserved is None:
+        return django_cookie_tuples(django_response)
+    populated, origins = getattr(django_response, _PRESERVED_COOKIES_STATE_ATTR, ({}, {}))
+    jar = getattr(django_response, _PRESERVED_COOKIES_JAR_ATTR, None)
+    # A replaced collection is a clear: its old names are not the new ones.
+    removed = set(getattr(jar, "removed", ())) if jar is django_response.cookies else set(populated)
+
+    # The edits use the original indices, so the removed entries stay in the
+    # list until every edit is done. Filtering first would shift an index onto
+    # another cookie.
+    result = list(preserved)
+    for name, baseline in populated.items():
+        if name in removed:
+            continue
+        morsel = django_response.cookies.get(name)
+        if morsel is None:
+            continue  # Middleware removed the name.
+        changed = _changed_attributes(baseline, morsel)
+        target = origins.get(name)
+        if not changed or target is None:
+            continue
+        merged = _merge_cookie(preserved[target], morsel, baseline)
+        if "path" in changed or "domain" in changed:
+            # A changed scope is another cookie, but it may replace a scope
+            # that already exists in the preserved raw-cookie list.
+            def cookie_scope(raw):
+                domain = raw[5]
+                # Browsers ignore a leading dot in Domain; host-only None
+                # remains distinct from every explicit Domain attribute.
+                normalized_domain = None if domain is None else domain.lstrip(".").lower()
+                return raw[0], raw[2], normalized_domain
+
+            destination = cookie_scope(merged)
+            destination_index = next(
+                (index for index in range(len(result) - 1, -1, -1) if cookie_scope(result[index]) == destination),
+                None,
+            )
+            if destination_index is None:
+                result.append(merged)
+            else:
+                result[destination_index] = merged
+        else:
+            result[target] = merged
+
+    # A name that middleware removed is removed here, after the edits. If it was
+    # set again, only the new cookie is added below.
+    result = [raw for raw in result if raw[0] not in removed]
+
+    # Cookies with a name that the conversion did not have, or that middleware
+    # removed and set again.
+    for name, morsel in django_response.cookies.items():
+        if name not in populated or name in removed:
+            result.append(_morsel_tuple(morsel))
+
+    # A name that middleware removed from SimpleCookie is removed here too.
+    result = [raw for raw in result if raw[0] in django_response.cookies]
+    return result or None
+
+
+def _close_response_resources(response: HttpResponse) -> None:
+    """Release response resources without emitting Django's request_finished signal."""
+    closers = getattr(response, "_resource_closers", None)
+    if not closers:
+        return
+    response._resource_closers = []
+    for closer in closers:
+        try:
+            closer()
+        except Exception:
+            # Keep releasing resources, but make closer failures visible.
+            logger.warning("Django response resource closer failed", exc_info=True)
+
+
 def _to_django_response(response: Response) -> HttpResponse:
     """Convert Bolt Response/MiddlewareResponse to Django HttpResponse.
 
@@ -1724,8 +2657,20 @@ def _to_django_response(response: Response) -> HttpResponse:
     if isinstance(response, HttpResponse):
         return response
 
+    if isinstance(response, StreamingHttpResponse):
+        # Keep the Django stream available to middleware. The helper rejects
+        # only if a stream survives the complete middleware response phase.
+        return response
+
+    if isinstance(response, (bytes, bytearray, memoryview)):
+        # A raw body has no attribute that holds it.
+        return HttpResponse(bytes(response), content_type="application/octet-stream")
+
     if response.__class__ is not MiddlewareResponse and isinstance(response, _BOLT_RESPONSE_TYPES):
-        response = MiddlewareResponse.from_tuple(serialize_bolt_response(response))
+        serialized = serialize_bolt_response(response)
+        # SSE serialization stores its unwrapped source iterator on the stream
+        # response itself. Keep that body intact for helper rejection cleanup.
+        response = MiddlewareResponse.from_tuple(serialized)
 
     # Handle different response types
     preserved_body = _extract_preserved_body(response)
@@ -1766,9 +2711,18 @@ def _to_django_response(response: Response) -> HttpResponse:
     # Keep ordinary Django morsels for middleware that reads or changes cookies.
     raw_cookies = getattr(response, "_raw_cookies", None)
     if raw_cookies:
+        # The jar records a later removal, so a cleared and reset name is not
+        # reconciled as an edit of the old cookie.
+        django_response.cookies = _TrackedSimpleCookie()
         populate_response_cookies(django_response.cookies, raw_cookies)
+        _store_preserved_cookies(django_response, raw_cookies)
 
     _store_preserved_body(django_response, preserved_body)
+    stream_source = getattr(response, "_stream_source", None)
+    if stream_source is not None:
+        # The buffered body cannot iterate the stream. Keep the source on the
+        # response so the caller that closes it runs the source's closers.
+        django_response._bolt_stream_source = stream_source
     return django_response
 
 
@@ -1792,7 +2746,7 @@ def _to_bolt_response(django_response: HttpResponse) -> MiddlewareResponse:
 
     # Django's set_cookie() stores cookies apart from the headers. Rust serializes them.
     # CsrfViewMiddleware.process_response sets the CSRF cookie this way.
-    raw_cookies = django_cookie_tuples(django_response)
+    raw_cookies = _load_cookie_tuples(django_response)
 
     # A Django streaming response, such as FileResponse, has no ``content``.
     streaming = django_response.streaming
@@ -1810,7 +2764,7 @@ def _to_bolt_response(django_response: HttpResponse) -> MiddlewareResponse:
         # The final Rust file/stream response computes its own transport length.
         headers = {k: v for k, v in headers.items() if k.lower() not in _REBUILT_BODY_HEADER_NAMES}
 
-    return MiddlewareResponse(
+    middleware_response = MiddlewareResponse(
         status_code=django_response.status_code,
         headers=headers,
         body=body,
@@ -1818,6 +2772,13 @@ def _to_bolt_response(django_response: HttpResponse) -> MiddlewareResponse:
         raw_cookies=raw_cookies,
         body_kind=body_kind,
     )
+    if streaming:
+        # A caller that rejects the stream closes the Django response.
+        middleware_response._stream_source = django_response
+    elif getattr(django_response, "_bolt_stream_source", None) is not None:
+        # A buffered wrapper of a stream keeps the source for its closers.
+        middleware_response._stream_source = django_response._bolt_stream_source
+    return middleware_response
 
 
 __all__ = ["DjangoMiddleware", "DjangoMiddlewareStack"]

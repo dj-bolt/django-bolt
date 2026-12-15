@@ -322,8 +322,8 @@ api = BoltAPI(error_formatter=format_error)
 Rules for a formatter:
 
 - It is a sync function or an `async def` function. See [Write an async formatter](#write-an-async-formatter).
-- It must return a status from 400 to 599. It cannot set cookies.
-- Bolt adds `error.headers` to the response. A header that the response sets wins.
+- It must return a status from 300 to 599. It can set cookies.
+- Bolt adds `error.headers` to non-3xx responses. A header that the response sets wins. For a 3xx response, including a redirect, Bolt does not add `error.headers`.
 - When the formatter raises or returns a bad response, Bolt logs the problem and sends the default response.
 - An `HTTPException` with a `body`, or with a status below 400, does not go through the formatter.
 - With a formatter, Bolt does not send the Django debug page.
@@ -368,6 +368,67 @@ A sync formatter has the lowest cost for an error.
 An `async def` formatter with no `await`, `async for` or `async with` has the same cost. Bolt runs it in one step, on the thread of the request, with no event loop.
 Each other async formatter runs as a task of the event loop.
 A sync route with Django middleware runs on its own thread, with no event loop. That thread waits while the event loop runs the formatter. The async ORM calls of the formatter run on that thread.
+
+### Error pages with Django middleware
+
+An error formatter can render a Django template. `render_error_template()` runs the Django middleware of the API around the template, as a normal Django view would:
+
+```python
+from django_bolt import BoltAPI
+from django_bolt.shortcuts import render_error_template
+
+
+async def error_pages(error, request):
+    return await render_error_template(
+        request,
+        f"errors/{error.status}.html",
+        {"error": error},
+        error=error,
+    )
+
+
+api = BoltAPI(django_middleware=True, error_formatter=error_pages)
+```
+
+The formatter must be async, because the helper awaits the middleware.
+
+The template renders with the same `HttpRequest` that the middleware changed, so `request.session`, `request.user`, `request._messages`, the context processors and `{% csrf_token %}` work, and the response keeps the headers and cookies that the middleware set.
+
+`middleware` can be `True` (the default) to reuse the API stack, `False` or `None` for no middleware, a `DjangoMiddlewareStack`, or a list of classes or dotted paths. There is no fallback to `settings.MIDDLEWARE`. The middleware runs a second time for an error that Python raised, because the route already ran it; an unknown-route 404 can run it twice too. Pass a shorter list or `middleware=False` for a middleware with a side effect.
+
+If the middleware answers itself, that response wins, as in Django: `CsrfViewMiddleware` can return a 403 and `CommonMiddleware` a 301. The formatter can therefore return a 3xx status.
+
+### Run any view through Django middleware
+
+`run_view_with_middleware()` runs any request-to-response callable through the API's Django middleware. It is not tied to templates or errors.
+
+```python
+from django.http import HttpResponse
+
+from django_bolt.shortcuts import run_view_with_middleware
+
+
+async def my_view(django_request, kind="not_found"):
+    return HttpResponse(f'{{"kind":"{kind}"}}', status=404, content_type="application/json")
+
+
+# inside a handler or error formatter that has `request`:
+response = await run_view_with_middleware(request, view=my_view, middleware=True, kind="not_found")
+```
+
+`view` receives a Django `HttpRequest` and the `**kwargs`. It returns a Bolt response, a Django `HttpResponse`, a `MiddlewareResponse` or bytes. The result is a plain Bolt `Response`, with the status, content type, body, headers and cookies preserved. A file or stream body is refused. `middleware` works as above.
+
+A synchronous helper view is rejected when called from a request lane. Running it with `asyncio.run()` would either move it away from lane-owned thread-local state or run ORM access under an active event loop. Use an async view in a lane handler. If calling the async helper from synchronous code, bridge the helper with `async_to_sync()` rather than `asyncio.run()`. `async_to_sync()` runs the helper on another thread, so the helper cannot read lane thread-local state directly. Thread-sensitive work, such as `sync_to_async(..., thread_sensitive=True)`, returns to the lane.
+
+A stack that contains synchronous `__call__` middleware cannot drive a suspending async helper view from a request lane, even when the stack also contains hook middleware. Use a hook-only stack for that combination, or call the helper from an async route that does not own a lane.
+
+`render_template_with_middleware()` renders a Django template through the same path:
+
+```python
+from django_bolt.shortcuts import render_template_with_middleware
+
+response = await render_template_with_middleware(request, "errors/404.html", context={"kind": "not_found"})
+```
 
 ## See also
 

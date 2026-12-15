@@ -30,9 +30,11 @@ from django.utils.safestring import SafeString
 from msgspec import Meta
 
 from django_bolt import BoltAPI, UploadFile
+from django_bolt._view_context import _current_api
+from django_bolt.api import _wire_from_error_parts
 from django_bolt.auth import AllowAny, APIKeyAuthentication, IsAuthenticated, JWTAuthentication
 from django_bolt.concurrency import in_lane_mode
-from django_bolt.error_handlers import BoltError, problem_details
+from django_bolt.error_handlers import BoltError, _response_parts, problem_details, render_core_error
 from django_bolt.exceptions import HTTPException, RequestValidationError, ResponseValidationError
 from django_bolt.management.commands.runbolt import Command
 from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack, rate_limit, skip_middleware
@@ -679,7 +681,7 @@ def _formatter_with_a_cookie(error: BoltError, _request) -> JSON:
     return response
 
 
-_STATUS_RANGE = "error_formatter must return a status from 400 to 599, not "
+_STATUS_RANGE = "error_formatter must return a status from 300 to 599, not "
 _RETURN_TYPES = "error_formatter must return Response, JSON, PlainText or HTML, not "
 
 
@@ -687,7 +689,8 @@ _RETURN_TYPES = "error_formatter must return Response, JSON, PlainText or HTML, 
     ("formatter", "reason"),
     [
         pytest.param(lambda _error, _request: 1 / 0, "division by zero", id="raises"),
-        pytest.param(_formatter_with_a_cookie, "error_formatter cannot set cookies on an error response", id="cookie"),
+        # Cookies are now allowed in 4-tuple format results.
+        # pytest.param(_formatter_with_a_cookie, "error_formatter cannot set cookies on an error response", id="cookie"),
         # A float is not a status, even when its value is 404.0.
         pytest.param(
             lambda error, _request: JSON({}, status_code=float(error.status)),
@@ -745,9 +748,6 @@ _RETURN_TYPES = "error_formatter must return Response, JSON, PlainText or HTML, 
             lambda _error, _request: JSON({"kind": "x"}, status_code=204), _STATUS_RANGE + "204", id="status-204"
         ),
         pytest.param(
-            lambda _error, _request: JSON({"kind": "x"}, status_code=302), _STATUS_RANGE + "302", id="status-302"
-        ),
-        pytest.param(
             lambda _error, _request: JSON({"kind": "x"}, status_code=1000), _STATUS_RANGE + "1000", id="status-1000"
         ),
     ],
@@ -770,6 +770,33 @@ def test_broken_formatter_logs_and_sends_the_default_error(formatter, reason, ca
     ]
     # logger.exception() adds the exception of the formatter to each record. The text tells the fix.
     assert str(failures[0].exc_info[1]) == reason
+
+
+def test_three_xx_formatter_result_is_kept():
+    """A formatter may redirect. Django middleware can return a 302."""
+    api = _routes(BoltAPI(error_formatter=lambda _error, _request: JSON({"kind": "x"}, status_code=302)))
+
+    with TestClient(api) as client:
+        response = client.get("/nowhere")
+
+    assert response.status_code == 302
+    assert response.json() == {"kind": "x"}
+
+
+def test_a_304_formatter_response_of_a_route_error_has_no_body():
+    """A 304 of the wire path has no body: Actix writes the bytes that it gets.
+
+    The direct Rust error path drops the body of a 304 (src/error_formatter.rs).
+    A route error goes through build_response_from_meta instead, which drops
+    only the body of a 204.
+    """
+    api = _routes(BoltAPI(error_formatter=lambda _error, _request: JSON({"kind": "x"}, status_code=304)))
+
+    with TestClient(api) as client:
+        response = client.get("/conflict")
+
+    assert response.status_code == 304
+    assert response.content == b""
 
 
 def test_file_response_errors_reach_the_formatter(tmp_path):
@@ -1751,3 +1778,63 @@ def test_a_formatter_reads_the_upload_of_the_request(formatter, path):
     assert response.status_code == (500 if path == "/sync-crash" else 409)
     assert response.json() == {"upload": "12345678"}
     assert [upload.raw_file.closed for upload in _read_uploads] == [True]
+
+
+def test_response_parts_keeps_an_explicit_content_type():
+    """An empty media type does not replace the Content-Type of the response."""
+    error = BoltError(status=404, kind="not_found", detail="missing")
+    response = Response(b"page", status_code=404, media_type="", headers={"Content-Type": "text/html"})
+
+    _status, headers, _body, _cookies = _response_parts(response, error)
+
+    assert ("content-type", "text/html") in headers
+
+
+def test_wire_from_error_parts_sends_no_content_type():
+    """No Content-Type is the "" sentinel, so Rust adds no application/octet-stream."""
+    _status, meta, _body_kind, _body = _wire_from_error_parts(404, [], b"")
+
+    assert meta[1] == ""
+
+
+def test_render_core_error_keeps_the_current_api():
+    """A route's originating API wins over the executor's API."""
+    executor = BoltAPI()
+    origin = BoltAPI()
+    seen = []
+
+    def formatter(error, request):
+        seen.append(_current_api.get())
+        return JSON({}, status_code=error.status)
+
+    token = _current_api.set(origin)
+    try:
+        render_core_error(formatter, 500, "internal_error", "x", None, None, [], object(), None, None, api=executor)
+    finally:
+        _current_api.reset(token)
+
+    assert seen == [origin]
+
+
+def test_response_parts_keeps_a_header_before_the_content_type():
+    """A header before Content-Type is not replaced when the media type is empty."""
+    error = BoltError(status=404, kind="not_found", detail="missing")
+    response = Response(
+        b"page", status_code=404, media_type="", headers={"X-Proof": "kept", "Content-Type": "text/html"}
+    )
+
+    _status, headers, _body, _cookies = _response_parts(response, error)
+
+    assert ("X-Proof", "kept") in headers
+    assert ("content-type", "text/html") in headers
+
+
+def test_a_304_formatter_response_has_no_body():
+    """A 304 of the Rust error path has no body, even when the formatter returns one."""
+    api = BoltAPI(error_formatter=lambda _error, _request: JSON({"x": 1}, status_code=304))
+
+    with TestClient(api) as client:
+        response = client.get("/nowhere")
+
+    assert response.status_code == 304
+    assert response.content == b""

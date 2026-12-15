@@ -52,6 +52,7 @@ from .django_adapter import DjangoMiddleware, DjangoMiddlewareStack
 from .django_loader import (
     DEFAULT_EXCLUDED_MIDDLEWARE,
     get_django_middleware_setting,
+    get_django_middleware_stack,
     load_django_middleware,
 )
 from .middleware import (
@@ -97,5 +98,6 @@ __all__ = [
     "DjangoMiddlewareStack",
     "load_django_middleware",
     "get_django_middleware_setting",
+    "get_django_middleware_stack",
     "DEFAULT_EXCLUDED_MIDDLEWARE",
 ]
