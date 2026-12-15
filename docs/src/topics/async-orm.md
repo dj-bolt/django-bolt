@@ -458,8 +458,13 @@ Use `--construction` to measure the cost of building QuerySets without a databas
 Use `--builder` to time fresh queries with changing values on PostgreSQL.
 The benchmark checks the results of point reads, projections, joins, related models, annotations and grouped counts.
 Run `--trace-builder` separately to count native statements, Django compiler calls and thread changes.
+Use `--trace-loop` to count coroutine starts and suspensions in `async_orm.py` for the same reads.
+Each entry in `starts` counts a new coroutine once. The `yields` field counts suspensions in each stack frame.
+One database wait can suspend several nested coroutines.
+The trace also counts futures, tasks and callbacks created on the caller loop.
+Warmup and tracing run separately from throughput measurements.
 Use `--trace-writes` to check inserts, updates, bulk operations and deletes.
-Add `--no-native` to repeat either trace with Django's compiler and the same loop driver.
+Add `--no-native` to repeat a trace with Django's compiler and the same loop driver.
 
 ```shell
 python python/benchmark/async_orm.py --standalone --construction --iterations 2000
@@ -523,6 +528,10 @@ python python/benchmark/async_orm_http.py --no-native
 python python/benchmark/async_orm_http.py
 python python/benchmark/async_orm_http.py --db-delay-ms 2
 ```
+
+The benchmark uses Bolt's default access log. Uvicorn runs with its access log off.
+Use `--no-access-log` on Bolt to compare both servers without a log line per successful response.
+The output field `access_log` shows which trials include these lines.
 
 On Linux, compare one Bolt process with two. Keep the total limit at four database connections.
 Use `--workers` to set the number of Actix threads per process. Both options default to one.

@@ -19,6 +19,8 @@ Each client sends one request at a time over a persistent HTTP/1.1 connection.
 For Bolt, --processes starts separate Linux workers and --workers sets the
 threads in each process. Both default to one. Linux CPU and connection counts
 use ascending worker PID order. Summed RSS counts shared pages in each worker.
+Add --no-access-log to suppress Bolt's successful request lines. Uvicorn
+already disables its access log in the Django control.
 JSON lines report successful requests and nearest-rank percentiles. A failed
 request or incorrect payload aborts the run. RSS measurements require Linux.
 """
@@ -28,6 +30,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import math
 import multiprocessing
 import os
@@ -195,6 +198,10 @@ def serve(dsn, args):
         **config,
     )
     django.setup()
+    if args.no_access_log and not args.asgi:
+        # The Rust access logger reads the level at startup. BoltAPI's
+        # enable_logging switch controls exception logging and path filters.
+        logging.getLogger("django.server").setLevel(logging.WARNING)
     from asgiref.sync import sync_to_async  # noqa: PLC0415
     from django.contrib.auth.models import Group  # noqa: PLC0415
     from django.db import connections, models, transaction  # noqa: PLC0415
@@ -472,6 +479,7 @@ async def measure(port, pids, count, args, keys):
         raise RuntimeError("Increase --duration to allow at least one request")
     return {
         "server": "django-asgi" if args.asgi else "bolt",
+        "access_log": not (args.asgi or args.no_access_log),
         "django_pool": args.django_pool,
         "mode": "django" if args.django else "loop",
         "native": not (args.django or args.no_native),
@@ -534,6 +542,7 @@ def main():
     parser.add_argument("--django-pool", type=int, help="Size of Django's psycopg pool with --asgi --django")
     parser.add_argument("--processes", type=int, default=1, help="Bolt server processes on Linux")
     parser.add_argument("--workers", type=int, default=1, help="Actix threads per Bolt process")
+    parser.add_argument("--no-access-log", action="store_true", help="Suppress successful access lines on Bolt")
     parser.add_argument("--remote-db", action="store_true", help="Use DJANGO_BOLT_BENCH_REMOTE_DSN")
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
@@ -588,6 +597,8 @@ def main():
         port = sock.getsockname()[1]
     command = [sys.executable, __file__, "--worker-port", str(port)]
     command.extend(("--processes", str(args.processes), "--workers", str(args.workers)))
+    if args.no_access_log:
+        command.append("--no-access-log")
     if args.asgi:
         command.append("--asgi")
     if args.django_pool:

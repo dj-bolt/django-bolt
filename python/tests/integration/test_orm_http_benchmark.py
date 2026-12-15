@@ -28,6 +28,7 @@ def test_multiprocess_benchmark_counts_connections_and_worker_cpu():
         [
             sys.executable,
             str(BENCHMARK),
+            "--no-access-log",
             "--processes",
             "2",
             "--workers",
@@ -51,6 +52,7 @@ def test_multiprocess_benchmark_counts_connections_and_worker_cpu():
     for result, clients in ((one, 1), (many, 32)):
         assert result["processes"] == 2
         assert result["workers_per_process"] == 1
+        assert result["access_log"] is False
         assert result["requests"] > 0 and result["errors"] == 0
         assert result["concurrency"] == sum(result["worker_connections"]) == clients
         cpu = result["worker_cpu_seconds"]
