@@ -33,7 +33,7 @@ from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQ
 from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
 from django.utils.functional import cached_property
 
-from . import _core
+from . import _core, _orm_contrib
 from ._orm_hooks import _native, constants, custom_scalar, django_hooks, standard_q
 
 _COMPILERS = {
@@ -150,9 +150,70 @@ def _column(opts, name, parents=()):
     return None
 
 
-def _field(field, path=()) -> bool:
+_PG_FIELD_HOOKS = (
+    "__getattribute__",
+    "__getattr__",
+    "get_col",
+    "cached_col",
+    "get_transform",
+    "get_lookup",
+    "db_type_parameters",
+    "db_type",
+    "cast_db_type",
+    "get_internal_type",
+    "get_placeholder",
+    "get_placeholder_sql",
+    "get_prep_value",
+    "get_db_prep_value",
+    "get_db_prep_save",
+    "select_format",
+    "from_db_value",
+)
+_ARRAY_FIELD_HOOKS = (*_PG_FIELD_HOOKS, "base_field", "size", "db_collation")
+_TYPE_PARAMETERS = ("max_length", "max_digits", "decimal_places")
+_ARRAY_BASES = {
+    cls: _core._OrmGuard(tuple(django_hooks((cls,), (*_PG_FIELD_HOOKS, *_TYPE_PARAMETERS)).values()))
+    for cls in _GENERATED_OUTPUTS
+    if cls is not models.JSONField
+}
+
+
+def _postgres_field(field, path):
+    """Only compile resolved columns. Django's original thread still converts their results."""
     cls = type(field)
-    if cls is not models.AutoField and (type(cls) is not type or cls not in _FIELDS):
+    if not _orm_contrib.standard(cls, "fields.array", ("ArrayField",), _ARRAY_FIELD_HOOKS):
+        return _orm_contrib.standard(cls, "fields.hstore", ("HStoreField",), _PG_FIELD_HOOKS) or _orm_contrib.standard(
+            cls, "search", ("SearchVectorField", "SearchQueryField"), _PG_FIELD_HOOKS
+        )
+    if id(field) in path:
+        return False
+    data = vars(field)
+    if (
+        type(data) is not dict
+        or type(data.get("size")) not in (NoneType, int)
+        or type(data.get("db_collation")) not in (NoneType, str)
+    ):
+        return False
+    base = data.get("base_field")
+    if type(type(base)) is not type:
+        return False
+    if type(base) not in _FIELDS:
+        return _field(base, (*path, id(field)), sql_only=True)
+    guard = _ARRAY_BASES.get(type(base))
+    if guard is None or not guard.unchanged() or not _field(base):
+        return False
+    # Django interpolates these values into the PostgreSQL cast.
+    data = vars(base)
+    return all(type(data.get(name)) in (NoneType, int) for name in _TYPE_PARAMETERS)
+
+
+def _field(field, path=(), *, sql_only=False) -> bool:
+    cls = type(field)
+    if (
+        cls is not models.AutoField
+        and (type(cls) is not type or cls not in _FIELDS)
+        and (not sql_only or not _postgres_field(field, path))
+    ):
         return False
     data = field.__dict__
     if type(data) is not dict or not _FIELD_HOOKS.isdisjoint(data):
@@ -442,7 +503,7 @@ def _reverse_model(model, name):
     return None
 
 
-def _model(model, related, seen, projected=False) -> bool:
+def _model(model, related, seen, projected=False, *, sql_only=False) -> bool:
     """Check columns that Django can add during compilation, including implicit joins."""
     if type(model) is not ModelBase or type(opts := vars(model).get("_meta")) is not Options:
         return False
@@ -453,12 +514,12 @@ def _model(model, related, seen, projected=False) -> bool:
     if type(opts.parents) is not dict or type(related) not in (bool, dict):
         return False
     for parent in opts.parents:
-        if not _model(parent, related is True, seen):
+        if not _model(parent, related is True, seen, sql_only=sql_only):
             return False
     attrs = vars(model)
     for field in opts.local_fields:
         cls = type(field)
-        if not _field(field):
+        if not _field(field, sql_only=sql_only):
             # Resolved expressions carry their actual Col targets. The walk
             # below rejects any reference to this application field.
             if (
@@ -478,7 +539,7 @@ def _model(model, related, seen, projected=False) -> bool:
             related is True
             and cls in _RELATIONS
             and not field.null
-            and not _model(field.remote_field.model, True, seen)
+            and not _model(field.remote_field.model, True, seen, sql_only=sql_only)
         ):
             return False
     if type(related) is dict:
@@ -492,7 +553,7 @@ def _model(model, related, seen, projected=False) -> bool:
                 target = field.remote_field.model
             else:
                 return False
-            if not _model(target, child, seen):
+            if not _model(target, child, seen, sql_only=sql_only):
                 return False
     return True
 
@@ -527,7 +588,7 @@ def _insert(query, pending) -> bool:
     return True
 
 
-def _query(query, pending, seen) -> bool:
+def _query(query, pending, seen, sql_only) -> bool:
     cls = type(query)
     data = vars(query)
     if (
@@ -563,7 +624,7 @@ def _query(query, pending, seen) -> bool:
             and type(ordering) in (tuple, list)
             and all(type(term) is str for term in ordering)
         )
-        if not _model(query.model, query.select_related, seen, projected):
+        if not _model(query.model, query.select_related, seen, projected, sql_only=sql_only):
             return False
     if type(query.extra) is not dict or not _ordering(query.model, ordering, pending, seen, query.annotations, query):
         return False
@@ -592,8 +653,11 @@ def _query(query, pending, seen) -> bool:
     return True
 
 
-def safe_value(value: Any, *, database=None) -> bool:
-    """Walk stored arguments once, including nested queries and expression inputs."""
+def safe_value(value: Any, *, database=None, sql_only=False) -> bool:
+    """Walk arguments, including nested queries and expressions.
+
+    With sql_only, the original Django thread retains result conversion.
+    """
     if type(type(value)) is type and type(value) in _SCALARS:
         return True
     pending = [value]
@@ -621,8 +685,11 @@ def safe_value(value: Any, *, database=None) -> bool:
         elif cls in _FIELDS:
             if not _field(value):
                 return False
-        elif cls in _NODES:
-            if not _standard_sql(cls, seen):
+        elif cls in _COMPILERS:
+            if not _query(value, pending, seen, sql_only):
+                return False
+        elif (core_node := cls in _NODES) or (sql_only and _orm_contrib.node(value, pending)):
+            if core_node and not _standard_sql(cls, seen):
                 return False
             if cls in (expressions.OrderBy, expressions.F) and not _ORDER_HOOKS.unchanged():
                 return False
@@ -645,15 +712,15 @@ def safe_value(value: Any, *, database=None) -> bool:
                         return False
                 elif name not in ("_constructor_args", "identity"):
                     pending.append(item)
-        elif cls in _COMPILERS:
-            if not _query(value, pending, seen):
-                return False
         elif cls in (ManyToOneRel, OneToOneRel, ForeignObjectRel):
             if type(data := vars(value)) is not dict or "get_extra_restriction" in data:
                 return False
             pending.append(value.field)
         elif cls in (dt.time, dt.datetime):
             if type(value.tzinfo) not in (NoneType, dt.timezone, ZoneInfo):
+                return False
+        elif sql_only:
+            if not _field(value, sql_only=True):
                 return False
         elif database is not None:
             # PostgreSQL's UNNEST arrays also contain typed parameters.
@@ -672,9 +739,9 @@ def safe_value(value: Any, *, database=None) -> bool:
     return True
 
 
-def can_compile_query(query: Query) -> bool:
+def can_compile_query(query: Query, *, sql_only=False) -> bool:
     """Inspect a resolved query without invoking its methods."""
-    return type(type(query)) is type and type(query) in _COMPILERS and safe_value(query)
+    return type(type(query)) is type and type(query) in _COMPILERS and safe_value(query, sql_only=sql_only)
 
 
 def can_compile(compiler: Any) -> bool:
@@ -686,7 +753,12 @@ def can_compile(compiler: Any) -> bool:
     if type(data) is not dict or not _COMPILER_HOOKS.isdisjoint(data):
         return False
     query = compiler.query
-    return can_compile_query(query) and _COMPILERS[type(query)] is cls and safe_value(data.get("returning_fields"))
+    # Only the SQL moves to the loop here. Direct calls must also check row construction.
+    return (
+        can_compile_query(query, sql_only=cls in (pg.SQLCompiler, pg.SQLAggregateCompiler))
+        and _COMPILERS[type(query)] is cls
+        and safe_value(data.get("returning_fields"))
+    )
 
 
 def can_bind(params, database) -> bool:
