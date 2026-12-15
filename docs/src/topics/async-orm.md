@@ -295,7 +295,9 @@ Keep your existing handlers. Bolt reads the setting when the server starts.
 2. Bolt sends the statement on a connection of the event loop. The loop serves other requests while PostgreSQL works.
    On a Bolt worker, Rust puts each result on the ready queue of the loop that sent the query.
    The waiting task resumes in its own Python context.
-   Standard asyncio loops, debug mode and custom schedulers use Python callbacks.
+   Bolt selects this path when it opens the connection.
+   It uses Python callbacks for standard asyncio loops and custom schedulers.
+   It also uses callbacks if debug mode is on when the worker opens the connection.
 3. Bolt builds plain model instances, projections and supported objects from `select_related()`.
    Django handles custom conversions, model hooks and other related objects.
 
@@ -426,11 +428,15 @@ With `aiterator()`, prefetching runs per nonempty chunk. Inside an atomic ORM bl
 
 ### PostgreSQL parameters and prepared statements
 
-Bolt can decode a row in Rust when all its columns use supported loaders on the active cursor.
+Bolt checks the loaders on the active cursor before it decodes rows in Rust.
 These include the stock psycopg loaders for booleans, integers, OIDs, floats and `bytea`.
 On a UTF-8 connection, Bolt also recognizes the standard text loader for character types, `name`, `inet`, `cidr` and `jsonb`.
 Django installs the text loader for the network types and `jsonb`.
-Custom loaders and time zone conversions stay with psycopg.
+If every column uses a supported loader, Rust decodes the entire result.
+For mixed results, Bolt can split the work between Rust and psycopg in batches of eight or more rows.
+Rust must support at least four columns and more than half of all columns.
+Otherwise, psycopg decodes the full batch.
+Custom loaders and time zone conversions run in the task that requested the rows.
 Bolt applies Django's field converters before building model instances.
 
 By default, Django's cursor formats parameters on the client. To send the parameters separately and allow PostgreSQL to reuse statements, set Django's existing database options. These options also affect synchronous queries on the same alias.
