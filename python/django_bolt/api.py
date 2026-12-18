@@ -3463,16 +3463,50 @@ class BoltAPI:
                 with suppress(Exception):  # pragma: no mutate
                     upload.close_sync()
 
-    async def _format_rust_answer(self, wire: Response, arguments: tuple[Any, ...]) -> Response:
+    async def _format_rust_answer(self, wire: Response, arguments: tuple[Any, ...], request: Any) -> Response:
         """Return the formatted form of an answer of Rust, or ``wire`` when the formatter gives none.
 
         Rust does not wait for an async formatter that can suspend before the
         dispatch. Thus the innermost layer of the middleware chain calls this.
+        It formats the answer for a formatter that never suspends too, so that
+        formatter also gets the request of the chain.
+
+        ``request`` is the Bolt request of the chain, which the middleware
+        processed: it has the attributes that the middleware synced, as a
+        handler's request does. The request in ``arguments`` was built by Rust
+        and has none of them.
         """
-        if in_lane_mode():
-            parts = run_on_worker_loop(render_core_error_async, self._await_formatter, arguments)
-        else:
-            parts = await render_core_error_async(self._await_formatter, arguments)
+        try:
+            if self._await_formatter is None:
+                # The formatter never suspends. It is sync code that can block or use
+                # the ORM, so run it where the sync work of the request runs: inline
+                # on a lane, or in the request's worker thread otherwise. Never on
+                # the event loop.
+                renderer = functools.partial(
+                    render_core_error, self._format_error, *arguments, request_override=request
+                )
+                parts = await sync_to_thread(renderer)
+            elif in_lane_mode():
+                renderer = functools.partial(render_core_error_async, request_override=request)
+                parts = run_on_worker_loop(renderer, self._await_formatter, arguments)
+            else:
+                parts = await render_core_error_async(self._await_formatter, arguments, request_override=request)
+        except BaseException as exc:
+            # The formatter raised something that is not an Exception, for
+            # example SystemExit. Before the chain formatted the answer, Rust
+            # caught it and sent the default answer. Keep that: a 404 must not
+            # become a 500.
+            #
+            # A cancelled task stays cancelled. A CancelledError that the
+            # formatter raised itself is a failure like any other.
+            if isinstance(exc, asyncio.CancelledError):
+                task = None
+                with suppress(RuntimeError):
+                    task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+            logger.exception("error_formatter failed for a Rust answer. Bolt sends the default response.")
+            return wire
         return wire if parts is None else _wire_from_error_parts(*parts)
 
     def _log_error_response_failure(self, request: Any, error: Exception) -> None:
@@ -3818,8 +3852,8 @@ class BoltAPI:
                 rust_answer = req._rust_answer
                 if rust_answer is not None:
                     if len(rust_answer) == 2:
-                        # An answer that an async formatter must format: (wire, arguments).
-                        rust_answer = await self._format_rust_answer(*rust_answer)
+                        # An answer that the formatter must format: (wire, arguments).
+                        rust_answer = await self._format_rust_answer(*rust_answer, req)
                     return MiddlewareResponse.from_tuple(rust_answer)
                 return await execute_route(req)
 

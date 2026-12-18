@@ -326,6 +326,7 @@ Rules for a formatter:
 - Bolt adds `error.headers` to the response. A header that the response sets wins.
 - When the formatter raises or returns a bad response, Bolt logs the problem and sends the default response.
 - An `HTTPException` with a `body`, or with a status below 400, does not go through the formatter.
+- When a Python middleware chain delivers an answer of the Rust layer, the formatter gets the Bolt request of that chain. This covers a 404 or 405 of no route, and a 401 or 403 of auth or a guard. The request is the same object that a handler gets. The query and the cookies work. The session and the user work when their middleware runs. An async formatter can run on the event loop. Read a database-backed session or user with `await request.session.aget(...)` and `await request.auser()`. A session change that the formatter makes is saved by the session middleware, as a handler's would be.
 - With a formatter, Bolt does not send the Django debug page.
 - With more than one API, set the same formatter on each, or on one. Two different formatters stop the startup.
 
@@ -365,7 +366,7 @@ A sync function that returns a coroutine is not async. Bolt logs the problem and
 
 A formatter does not change the speed of a request that has no error.
 A sync formatter has the lowest cost for an error.
-An `async def` formatter with no `await`, `async for` or `async with` has the same cost. Bolt runs it in one step, on the thread of the request, with no event loop.
+An `async def` formatter with no `await`, `async for` or `async with` has the same cost. Bolt runs it in one step, without a task of the event loop.
 Each other async formatter runs as a task of the event loop.
 A sync route with Django middleware runs on its own thread, with no event loop. That thread waits while the event loop runs the formatter. The async ORM calls of the formatter run on that thread.
 

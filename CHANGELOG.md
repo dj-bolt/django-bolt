@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The error formatter of a Rust answer gets the request of the middleware chain** - the formatter of a Rust answer now gets the Bolt request of the middleware chain, the same request object that a handler gets. This covers a 404 or 405 of no route, and a 401 or 403 of auth or a guard. The request has the session, the user and the other attributes that the middleware set. Before, it got a request built from scratch, which had none of them. This applies to a formatter that never suspends too: the chain formats the answer at its innermost point. A Rust answer that no middleware chain runs for keeps the inline path, with the request as before. A `content-length` header that the formatter sets is not sent, because it cannot match the body.
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

@@ -438,8 +438,13 @@ _STATUS_TITLES: dict[int, str] = {
 _VALIDATION_DETAIL = "Request validation failed"
 
 # RFC 9110 token characters for a header name, and the characters that a header value must not have.
+# A lone surrogate has no UTF-8 encoding, so Rust cannot read it as a header value.
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
-_HEADER_VALUE_FORBIDDEN = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_HEADER_VALUE_FORBIDDEN = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\ud800-\udfff]")
+
+# Headers that Bolt does not send from a formatted error. Rust drops them too:
+# the body is sent as it is, so a length of the formatter cannot match it.
+_UNSENT_HEADERS = frozenset(("content-length",))
 
 
 class BoltError(msgspec.Struct, frozen=True, kw_only=True):
@@ -642,13 +647,14 @@ def _response_parts(response: Any, error: BoltError) -> tuple[int, list[tuple[st
     headers = [("content-type", content_type)]
     names = {"content-type"}
     for name, value in response.headers.items():
-        if name.lower() == "content-type":
+        lowered = name.lower()
+        if lowered == "content-type":
             headers[0] = ("content-type", value)
-        else:
+        elif lowered not in _UNSENT_HEADERS:
             headers.append((name, value))
-            names.add(name.lower())
+            names.add(lowered)
     for name, value in error.headers.items():
-        if name.lower() not in names:
+        if name.lower() not in names and name.lower() not in _UNSENT_HEADERS:
             headers.append((name, value))
     for name, value in headers:
         _check_header(name, value)
@@ -805,6 +811,8 @@ def render_core_error(
     request: Any,
     exception: BaseException | None,
     reason: str | None,
+    *,
+    request_override: Any | None = None,
 ) -> tuple[int, list[tuple[str, str]], bytes] | None:
     """Format an error response of the Rust core. Rust calls this only on an error.
 
@@ -812,23 +820,34 @@ def render_core_error(
     not get it. The result is None when the formatter fails, or for an
     HTTPException with a typed body or a status below 400. Then Rust sends its
     default response.
+
+    ``request_override`` is the request that the formatter gets instead of
+    ``request``: the Bolt request of the live middleware chain.
     """
     error = _core_error(status, kind, detail, errors_json, extra_json, headers, exception)
     if error is None:
         return None
+    if request_override is not None:
+        request = request_override
     return _log_core_error(render_error(formatter, error, request), error, reason)
 
 
 async def render_core_error_async(
-    formatter: ErrorFormatter, arguments: tuple[Any, ...]
+    formatter: ErrorFormatter, arguments: tuple[Any, ...], *, request_override: Any | None = None
 ) -> tuple[int, list[tuple[str, str]], bytes] | None:
     """The form of ``render_core_error`` for an async formatter that can suspend.
 
     ``arguments`` holds the arguments of ``render_core_error`` after the
     formatter. Rust starts this as a task of the worker loop.
+
+    ``request_override`` is the request that the formatter gets instead of the
+    one in ``arguments``: the Bolt request of the live middleware chain, which
+    the middleware processed.
     """
     status, kind, detail, errors_json, extra_json, headers, request, exception, reason = arguments
     error = _core_error(status, kind, detail, errors_json, extra_json, headers, exception)
     if error is None:
         return None
+    if request_override is not None:
+        request = request_override
     return _log_core_error(await render_error_async(formatter, error, request), error, reason)
