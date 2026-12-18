@@ -342,6 +342,22 @@ api.mount("/ops", ops_api)
 
 `OpenAPIConfig(exclude_paths=[...])` leaves out each path under a prefix. A prefix matches whole path segments: `/admin` matches `/admin` and `/admin/users`, not `/administrators`. The default is `["/admin", "/static"]`. The docs path is always left out.
 
+### Django mounts
+
+Mounted Django apps are hidden from the schema by default:
+
+```python
+api.mount_django("/django")
+```
+
+`include_in_schema=None` (the default) uses the `BoltAPI` value. A Django mount has no `True` default, so at the root it stays hidden unless the mount or the API sets `True`. Set `include_in_schema=True` to discover their URL patterns:
+
+```python
+api.mount_django("/plugins", clear_root_path=True, include_in_schema=True)
+```
+
+Bolt adds only endpoints found in the Django URLconf. It documents paths, path parameters, methods, docstrings and URL namespaces. Path parameter schemas come from the Django converters, and a named regex group is a plain string parameter; request bodies and response schemas are not guessed. It marks unknown inputs with `x-django-openapi-unknown-inputs: true` and unknown access control with `x-django-openapi-auth-unknown: true`. `POST`, `PUT`, `PATCH` and `DELETE` operations also get an empty `requestBody` with a note. A Bolt route with the same method and path wins. `OpenAPIConfig(exclude_paths=...)` also applies. See [ASGI Mounts](asgi-mounts.md#openapi-discovery).
+
 ## Document authentication
 
 A route with `auth` gets a `security` requirement, with one entry for each backend. A request needs one of them. Bolt adds each scheme to `components.securitySchemes`:

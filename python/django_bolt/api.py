@@ -897,6 +897,13 @@ class BoltAPI:
             self._openapi_config = openapi_config
 
         self._openapi_schema: dict[str, Any] | None = None
+        # The file scopes that the running server installed, filled by runbolt
+        # at startup. None reads the settings.
+        self._installed_file_scope_prefixes: tuple[str, ...] | None = None
+        # The schema is generated in a worker thread on first use; one
+        # generation at a time fills the cache. Reentrant, because URLconf code
+        # can run during generation and a test client clears the cache.
+        self._openapi_schema_lock = threading.RLock()
         self._openapi_routes_registered = False
         # The OpenAPIConfig values and the docs routes of the test clients. They are not in _routes.
         self._client_docs_routes: tuple[Any, list[tuple[Any, ...]]] | None = None
@@ -906,6 +913,7 @@ class BoltAPI:
         self._asgi_mounts: list[tuple[str, Callable[..., Any]]] = []
         # Routers with a parent that include_router() registered, for each prefix of the call.
         self._included_child_routers: dict[str, set[Router]] = {}
+        self._asgi_mount_openapi: dict[str, dict[str, Any]] = {}
         # MCP mount definitions (dicts consumed by _core.register_mcp_mounts).
         # Populated by bolt_mcp.mount_mcp; empty for APIs without MCP.
         self._mcp_mounts: list[dict[str, Any]] = []
@@ -4394,6 +4402,13 @@ class BoltAPI:
             self._asgi_mount_prefixes.add(new_asgi_prefix)
             self._asgi_mounts.append((new_asgi_prefix, asgi_app))
 
+            mount_meta = app._asgi_mount_openapi.get(asgi_prefix)
+            if mount_meta is not None:
+                self._asgi_mount_openapi[new_asgi_prefix] = {
+                    **mount_meta,
+                    "include_in_schema": _layer(mount_meta["include_in_schema"], app.include_in_schema),
+                }
+
         self._mcp_mounts.extend(child_mcp_mounts)
         # A server of this API also runs the lifespans of the mounted API. An
         # API that is mounted two times still starts one time.
@@ -4430,11 +4445,8 @@ class BoltAPI:
             served._mount(self, mount_path, functools.partial(join_mount_path, prefix))
         return served
 
-    def mount_asgi(self, path: str, app: Callable[..., Any]) -> None:
-        """Mount an ASGI app at a static prefix (evaluated after Bolt route miss)."""
-        if not callable(app):
-            raise TypeError(f"mount_asgi() expects a callable ASGI application, got {type(app).__name__}")
-
+    def _resolve_asgi_mount_path(self, path: str) -> str:
+        """Normalize an ASGI mount path with this API's prefix."""
         mount_path = _normalize_mount_prefix(path)
 
         if self.prefix:
@@ -4443,13 +4455,30 @@ class BoltAPI:
             else:
                 mount_path = _normalize_mount_prefix(self.prefix + mount_path)
 
+        return mount_path
+
+    def mount_asgi(self, path: str, app: Callable[..., Any]) -> None:
+        """Mount an ASGI app at a static prefix (evaluated after Bolt route miss)."""
+        if not callable(app):
+            raise TypeError(f"mount_asgi() expects a callable ASGI application, got {type(app).__name__}")
+
+        mount_path = self._resolve_asgi_mount_path(path)
+
         if mount_path in self._asgi_mount_prefixes:
             raise ValueError(f"Duplicate ASGI mount prefix: {mount_path}")
 
         self._asgi_mount_prefixes.add(mount_path)
         self._asgi_mounts.append((mount_path, app))
 
-    def mount_django(self, path: str, app: Any | None = None, *, clear_root_path: bool = False) -> None:
+    def mount_django(
+        self,
+        path: str,
+        app: Any | None = None,
+        *,
+        clear_root_path: bool = False,
+        include_in_schema: bool | None = None,
+        urlconf: Any | None = None,
+    ) -> None:
         """Mount Django's ASGI app at a path prefix (convenience wrapper over mount_asgi).
 
         Args:
@@ -4458,7 +4487,25 @@ class BoltAPI:
             clear_root_path: Set ``root_path=""`` before Django sees the scope.
                 Required when URL patterns already include the mount prefix
                 (e.g. ``/admin/...``).
+            include_in_schema: Discover Django URL patterns for OpenAPI output.
+                ``None`` uses the value of this API's ``include_in_schema``.
+                A Django mount has no ``True`` default: it is documented only
+                when this value or the API value is ``True``. The generated
+                operations are conservative. Bolt routes win on path and
+                method collisions.
+            urlconf: The URLconf that the mounted app serves, for discovery.
+                ``None`` uses ``settings.ROOT_URLCONF``. It changes only what
+                discovery reads, not what the app serves: pass the URLconf the
+                app actually uses, and give ``app`` when it is not the default.
         """
+        if include_in_schema is not None and not isinstance(include_in_schema, bool):
+            raise TypeError(f"include_in_schema must be a bool or None, got {type(include_in_schema).__name__}")
+        if urlconf is not None and app is None:
+            raise ValueError(
+                "urlconf requires app: get_asgi_application() serves settings.ROOT_URLCONF, "
+                "so discovery would document a URLconf that the mount does not serve"
+            )
+
         asgi_app = app
         if asgi_app is None:
             asgi_app = get_asgi_application()
@@ -4483,7 +4530,17 @@ class BoltAPI:
         if isinstance(asgi_app, ASGIHandler):
             django_mount_wrapper._bolt_http_only = True
 
+        before = set(self._asgi_mount_prefixes)
         self.mount_asgi(path, django_mount_wrapper)
+        # The registration decides the prefixes; an override of mount_asgi can
+        # register other paths than the one passed here, or several aliases.
+        # Without a registered prefix there is no mount, so there is no metadata.
+        for mount_path in self._asgi_mount_prefixes - before:
+            self._asgi_mount_openapi[mount_path] = {
+                "include_in_schema": include_in_schema,
+                "clear_root_path": clear_root_path,
+                "urlconf": urlconf,
+            }
 
     def mount_mcp(
         self,

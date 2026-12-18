@@ -76,3 +76,13 @@ class BaseSchemaObject:
                 result[key] = value
 
         return result
+
+    def _merge_extensions(self, schema: dict[str, Any]) -> dict[str, Any]:
+        """Add the ``x-`` fields of ``extensions`` to a serialized schema."""
+        extensions = getattr(self, "extensions", None)
+        if extensions:
+            for key, value in extensions.items():
+                if not key.startswith("x-"):
+                    key = f"x-{key}"
+                schema[key] = value
+        return schema

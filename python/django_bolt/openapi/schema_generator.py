@@ -5,6 +5,8 @@ import decimal
 import enum
 import http.client
 import inspect
+import logging
+import os
 import re
 import uuid
 from collections.abc import Callable
@@ -42,6 +44,7 @@ from .diagnostics import (
     find_unsupported_value,
     handler_label,
 )
+from .django_urls import discover_django_operations, encode_route_path
 from .spec import (
     Example,
     OpenAPI,
@@ -64,7 +67,15 @@ if TYPE_CHECKING:
     from ..api import BoltAPI
     from .config import OpenAPIConfig
 
-__all__ = ("ComponentNameCollisionError", "OpenAPISchemaError", "OpenAPIStrictError", "SchemaGenerator")
+__all__ = (
+    "ComponentNameCollisionError",
+    "OpenAPISchemaError",
+    "OpenAPIStrictError",
+    "SchemaGenerator",
+    "installed_file_scope_prefixes",
+)
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAPIStrictError(ValueError):
@@ -89,6 +100,237 @@ _RESPONSE_CLASS_MEDIA: tuple[tuple[type, str, Schema], ...] = (
     (File, "application/octet-stream", Schema(type="string", format="binary")),
     (FileResponse, "application/octet-stream", Schema(type="string", format="binary")),
 )
+
+_HTTP_METHOD_FIELDS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+
+
+def _canonical_path(path: str) -> str:
+    """Return a collision key that ignores a trailing slash."""
+    return "/" if path == "/" else path.rstrip("/")
+
+
+def _merge_slashes(path: str) -> str:
+    """Return the path as the server's MergeSlashes middleware gives it."""
+    return re.sub(r"/{2,}", "/", path)
+
+
+def _path_shape(path: str) -> str:
+    """Return the path with each parameter name removed, for template collisions.
+
+    OpenAPI forbids two paths with the same shape and different parameter names,
+    such as ``/items/{id}`` and ``/items/{slug}``.
+    """
+    return re.sub(r"\{[^}]+\}", "{}", path)
+
+
+_ACTIX_PROTECTED = frozenset(b"%/+")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _actix_path(path: str) -> str:
+    """Return the path that actix-router matches for a request path.
+
+    actix-web gives its resources ``Url::new(uri)``, whose default quoter
+    percent-decodes the path but protects ``%``, ``/`` and ``+``, then reads
+    the bytes as lossy UTF-8 (actix-router 0.5.4, url.rs and quoter.rs).
+    """
+    data = path.encode("utf-8")
+    decoded = bytearray()
+    index = 0
+    while index < len(data):
+        byte = data[index]
+        if byte == ord("%") and index + 2 < len(data):
+            high, low = chr(data[index + 1]), chr(data[index + 2])
+            if high in _HEX_DIGITS and low in _HEX_DIGITS:
+                value = int(high + low, 16)
+                if value not in _ACTIX_PROTECTED:
+                    decoded.append(value)
+                    index += 3
+                    continue
+        decoded.append(byte)
+        index += 1
+    return decoded.decode("utf-8", "replace")
+
+
+def _path_matcher(path: str) -> re.Pattern[str]:
+    """Return the matcher of a path as written.
+
+    ``{name}`` matches one segment, and ``{name:path}`` matches the rest.
+    """
+    parts: list[str] = []
+    for piece in re.split(r"(\{[^}]+\})", path):
+        if piece.startswith("{") and piece.endswith("}"):
+            _name, _, converter = piece[1:-1].partition(":")
+            # matchit's catch-all needs a non-empty remainder: a route that
+            # ends in {name:path} does not match the prefix without one.
+            parts.append(".+" if converter == "path" else "[^/]+")
+        else:
+            parts.append(re.escape(piece))
+    return re.compile("".join(parts))
+
+
+def _route_matcher(path: str) -> re.Pattern[str]:
+    """Return the matcher of a Bolt HTTP route path, as the router reads it.
+
+    The HTTP router compares the normalized request path.
+    """
+    return _path_matcher(encode_route_path(path))
+
+
+def _bolt_owns(matchers: list[re.Pattern[str]], path: str) -> bool:
+    """Whether a Bolt route owns ``path``: the exact form or the slash redirect.
+
+    The router looks up the exact request path, then the other slash form for a
+    308. It does not collapse the two forms, so ``/items//`` is not ``/items/``.
+    """
+    if any(matcher.fullmatch(path) for matcher in matchers):
+        return True
+    if path == "/":
+        return False
+    alternate = path.rstrip("/") if path.endswith("/") else path + "/"
+    return any(matcher.fullmatch(alternate) for matcher in matchers)
+
+
+def _bolt_route_matchers(api: Any) -> list[re.Pattern[str]]:
+    """Return a matcher for each registered HTTP route, hidden ones too.
+
+    A WebSocket route is separate: see ``_websocket_route_matchers``.
+    """
+    paths = [path for _method, path, _handler_id, _handler in api._routes]
+    paths += [path for _method, path, _capsule in api._native_routes]
+    return [_route_matcher(path) for path in paths]
+
+
+def _websocket_route_matchers(api: Any) -> list[re.Pattern[str]]:
+    """Return a matcher for each registered WebSocket route.
+
+    A WebSocket route is an Actix resource at the path that was registered.
+    Actix matches it against the requoted request path (see ``_actix_path``),
+    and a request of another method gets Actix's 405, so an ASGI mount never
+    sees that path. The other slash form is not a resource path, so it still
+    reaches the mount.
+    """
+    return [_path_matcher(path) for path, _handler_id, _handler in api._websocket_routes]
+
+
+# The methods that the Rust router handles: others go to a mount. (TRACE and
+# CONNECT are not routable; a Bolt route does not take them.)
+_ROUTABLE_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options", "query"})
+
+
+def _mcp_owns_path(api: Any, path: str) -> bool:
+    """Whether an MCP mount answers ``path``: the exact path or one trailing slash."""
+    for definition in getattr(api, "_mcp_mounts", ()):
+        mount = str(definition.get("path", ""))
+        if not mount:
+            continue
+        if path == mount or (len(path) == len(mount) + 1 and path.endswith("/") and path.startswith(mount)):
+            return True
+    return False
+
+
+def _under_mount(path: str, prefix: str) -> bool:
+    """Whether ``path`` belongs to the ASGI mount ``prefix``, by whole segments."""
+    normalized = prefix.rstrip("/") or "/"
+    if normalized == "/":
+        return True
+    path = path.rstrip("/") or "/"
+    return path == normalized or path.startswith(normalized + "/")
+
+
+def _without_script_name(url: str, script_name: str | None) -> str:
+    """Remove FORCE_SCRIPT_NAME from a STATIC_URL or MEDIA_URL, as the server does."""
+    script = (script_name or "").rstrip("/")
+    if not script or not url.startswith(script) or not url[len(script) :].startswith("/"):
+        return url
+    return "/" + url[len(script) :].lstrip("/")
+
+
+def _file_scope_prefix(url: Any, script_name: str | None) -> str | None:
+    """The scope prefix of a file URL, or None when the server would not mount it."""
+    if not isinstance(url, str) or not url:
+        return None
+    url = _without_script_name(url, script_name)
+    if not url.startswith("/"):
+        return None
+    prefix = url.rstrip("/")
+    if not prefix or "{" in prefix or "}" in prefix:
+        return None
+    return prefix
+
+
+def _static_files_dirs() -> Any:
+    """Return STATICFILES_DIRS, materialized once for every reader.
+
+    A one-shot iterator would be consumed by the first reader (this module),
+    and the native startup would then install no scope. It is written back as
+    a list, so both read the same entries.
+    """
+    entries = getattr(django_settings, "STATICFILES_DIRS", None) or ()
+    try:
+        iterator = iter(entries)
+    except TypeError:
+        # The native startup skips a value that is not a list of directories.
+        return ()
+    if iterator is not entries:
+        return entries
+    materialized = list(iterator)
+    django_settings.STATICFILES_DIRS = materialized
+    return materialized
+
+
+def _static_files_exist() -> bool:
+    """Whether STATIC_ROOT or STATICFILES_DIRS names a directory.
+
+    A malformed setting is skipped, as the native startup skips it: a value
+    that is not a path must not stop the server.
+    """
+    root = getattr(django_settings, "STATIC_ROOT", None)
+    if isinstance(root, (str, os.PathLike)) and os.path.isdir(root):
+        return True
+    for entry in _static_files_dirs():
+        if isinstance(entry, (list, tuple)):
+            if len(entry) != 2:
+                continue
+            prefix, directory = entry
+            if not isinstance(prefix, str):
+                # The native startup rejects a non-string prefix.
+                continue
+        else:
+            directory = entry
+        if isinstance(directory, (str, os.PathLike)) and os.path.isdir(directory):
+            return True
+    return False
+
+
+def installed_file_scope_prefixes() -> tuple[str, ...]:
+    """The static and media scopes that the server registers, as prefixes.
+
+    The rules are those of the Rust startup (src/server.rs): the static scope
+    exists when DEBUG is on or a directory exists, and the media scope needs an
+    existing MEDIA_ROOT. ``runbolt`` snapshots this at startup on the API, so a
+    later filesystem change does not rewrite the routing table. A test client
+    can replace the static config, which the schema cannot see.
+    """
+    script_name = getattr(django_settings, "FORCE_SCRIPT_NAME", None)
+    prefixes: list[str] = []
+
+    static_prefix = _file_scope_prefix(getattr(django_settings, "STATIC_URL", None), script_name)
+    if static_prefix and (getattr(django_settings, "DEBUG", False) or _static_files_exist()):
+        prefixes.append(static_prefix)
+
+    media_root = getattr(django_settings, "MEDIA_ROOT", None)
+    media_prefix = _file_scope_prefix(getattr(django_settings, "MEDIA_URL", None), script_name)
+    if (
+        media_prefix
+        and media_root
+        and str(media_root)
+        and os.path.isabs(str(media_root))
+        and os.path.isdir(str(media_root))
+    ):
+        prefixes.append(media_prefix)
+
+    return tuple(prefixes)
 
 
 # The response of a handler that returns a plain ``str`` or plain ``bytes``.
@@ -441,6 +683,8 @@ class SchemaGenerator:
         self._opaque_operations: list[str] = []
         self._qualified_components: list[str] = []
         self._untyped_errors = False
+        self._django_problems: set[str] = set()
+        self._django_skips: set[str] = set()
 
     @staticmethod
     def _schema_kwargs(**kwargs: Any) -> dict[str, Any]:
@@ -780,6 +1024,10 @@ class SchemaGenerator:
         Returns:
             OpenAPI schema object.
         """
+        # Each attempt starts clean: a corrected URLconf must not raise with a
+        # diagnostic that an earlier call of this instance collected.
+        self._django_problems = set()
+        self._django_skips = set()
         openapi = self.config.to_openapi_schema()
 
         # The security schemes of the auth backends, filled by _extract_security calls.
@@ -873,7 +1121,172 @@ class SchemaGenerator:
                 paths[ws_path].extensions = {}
             paths[ws_path].extensions["x-websocket"] = True
 
+        # Process Django URL patterns from mounts that opt in to documentation.
+        # Bolt routes are already in ``paths``, so a matching method and path
+        # keeps the Bolt operation. Trailing slashes do not affect collisions.
+        # A routable method is answered by Bolt before the ASGI mounts: its
+        # route or its 405 wins. TRACE is not routable, so a mount gets it.
+        # Hidden and native routes count, and a template route owns each
+        # concrete path that it matches.
+        bolt_matchers: list[re.Pattern[str]] = []
+        websocket_matchers: list[re.Pattern[str]] = []
+        bolt_keys: set[tuple[str, str]] = set()
+        # One path shape has one path template, because OpenAPI forbids two
+        # templates with the same shape and different parameter names.
+        path_by_shape: dict[str, str] = {}
+        django_keys: set[tuple[str, str]] = set()
+        file_prefixes: tuple[str, ...] = ()
+        indexes_ready = False
+        # Operations that a more specific opted-in mount should document. They
+        # are checked against the final document, whose order is unknown.
+        deferred_shadowed: list[tuple[str, str, str, str]] = []
+
+        for mount_prefix, mount_meta in self.api._asgi_mount_openapi.items():
+            mount_in_schema = _layer(mount_meta["include_in_schema"], self.api.include_in_schema)
+            # A Django mount has no root default of True: only an explicit
+            # value (its own or the API's) documents it.
+            if mount_in_schema is not True:
+                continue
+            if not indexes_ready:
+                # Only an opted-in mount needs these indexes.
+                bolt_matchers = _bolt_route_matchers(self.api)
+                websocket_matchers = _websocket_route_matchers(self.api)
+                bolt_keys = {
+                    (method, _canonical_path(encode_route_path(raw_path)))
+                    for raw_path, item in paths.items()
+                    for method in _HTTP_METHOD_FIELDS
+                    if getattr(item, method, None) is not None
+                }
+                path_by_shape = {_path_shape(raw_path): raw_path for raw_path in paths}
+                # The running server installed its scopes at startup. Without
+                # that snapshot (a direct caller), read the settings now.
+                file_prefixes = getattr(self.api, "_installed_file_scope_prefixes", None)
+                if file_prefixes is None:
+                    file_prefixes = installed_file_scope_prefixes()
+                indexes_ready = True
+
+            discovered_operations = discover_django_operations(
+                prefix=mount_prefix,
+                clear_root_path=mount_meta["clear_root_path"],
+                config=self.config,
+                diagnostics=self._django_problems,
+                skipped=self._django_skips,
+                urlconf=mount_meta.get("urlconf"),
+            )
+
+            for discovered in discovered_operations:
+                if self._is_excluded(discovered.path):
+                    continue
+
+                method = discovered.method.lower()
+                # Django matched a decoded path. The document key is the wire
+                # path, so a client that sends it reaches the same view.
+                public_path = discovered.wire_path or discovered.path
+                # Bolt's matcher uses the router's normalized request-path
+                # spelling, while the schema and mount selection retain the
+                # registered wire spelling above.
+                ownership_path = encode_route_path(public_path)
+                # Actix resources (WebSockets, file scopes) match the requoted
+                # path instead: see _actix_path.
+                actix_path = _actix_path(public_path)
+                canonical = _canonical_path(ownership_path)
+                if _merge_slashes(public_path) != public_path:
+                    # The server merges // before routing, so this pattern can
+                    # never see the request that its path describes.
+                    self._django_problems.add(
+                        "mounted Django operation with a path that the server normalizes: "
+                        f"{discovered.method} {discovered.path}"
+                    )
+                    continue
+                if any(actix_path.startswith(prefix + "/") for prefix in file_prefixes):
+                    self._django_problems.add(
+                        f"mounted Django operation shadowed by a file scope: {discovered.method} {discovered.path}"
+                    )
+                    continue
+                if _bolt_owns(bolt_matchers, ownership_path) and method in _ROUTABLE_METHODS:
+                    label = (
+                        "shadowed by a Bolt route"
+                        if (method, canonical) in bolt_keys
+                        else "unreachable behind a Bolt route"
+                    )
+                    self._django_problems.add(
+                        f"mounted Django operation {label}: {discovered.method} {discovered.path}"
+                    )
+                    continue
+                if any(matcher.fullmatch(actix_path) for matcher in websocket_matchers):
+                    # The WebSocket resource owns every method at its path,
+                    # not only its GET.
+                    self._django_problems.add(
+                        "mounted Django operation shadowed by a Bolt WebSocket route: "
+                        f"{discovered.method} {discovered.path}"
+                    )
+                    continue
+                if _mcp_owns_path(self.api, public_path):
+                    self._django_problems.add(
+                        f"mounted Django operation served by an MCP mount: {discovered.method} {discovered.path}"
+                    )
+                    continue
+                owner = None
+                for mount in self.api._asgi_mount_prefixes:
+                    if _under_mount(public_path, mount) and (owner is None or len(mount) > len(owner)):
+                        owner = mount
+                if owner is not None and owner.rstrip("/") != mount_prefix.rstrip("/"):
+                    owner_meta = self.api._asgi_mount_openapi.get(owner)
+                    if owner_meta is not None and _layer(owner_meta["include_in_schema"], self.api.include_in_schema):
+                        # The more specific mount documents the operation:
+                        # check what it publishes before suppressing the report.
+                        deferred_shadowed.append((method, public_path, discovered.method, discovered.path))
+                        continue
+                    self._django_problems.add(
+                        "mounted Django operation behind a more specific ASGI mount: "
+                        f"{discovered.method} {discovered.path}"
+                    )
+                    continue
+                # Django serves "items" and "items/" as different URLs, so
+                # merge those exactly. Bolt's trailing-slash rule is above.
+                key = (method, public_path)
+                if key in django_keys:
+                    self._django_problems.add(
+                        f"duplicate mounted Django operation: {discovered.method} {discovered.path}"
+                    )
+                    continue
+                shape = _path_shape(public_path)
+                existing_path = path_by_shape.get(shape)
+                if existing_path is not None and existing_path != public_path:
+                    self._django_problems.add(
+                        "mounted Django operation with a conflicting path template: "
+                        f"{discovered.method} {discovered.path} (also {existing_path})"
+                    )
+                    continue
+                path_item = paths.get(public_path)
+                if path_item is not None and getattr(path_item, method, None) is not None:
+                    # A WebSocket GET is handled above. Keep any other Bolt
+                    # operation of the path (its parameters and responses).
+                    self._django_problems.add(
+                        f"mounted Django operation shadowed by a Bolt route: {discovered.method} {discovered.path}"
+                    )
+                    continue
+
+                django_keys.add(key)
+                operation_id = discovered.operation.operation_id or f"{method}_{canonical.strip('/')}"
+                discovered.operation.operation_id = self._unique_operation_id(operation_id)
+                path_by_shape.setdefault(shape, public_path)
+                if path_item is None:
+                    path_item = paths[public_path] = PathItem()
+                setattr(path_item, method, discovered.operation)
+                if discovered.operation.tags:
+                    collected_tags.update(discovered.operation.tags)
+
         openapi.paths = paths
+
+        for method, public_path, reported_method, reported_path in deferred_shadowed:
+            path_item = paths.get(public_path)
+            if path_item is None or getattr(path_item, method, None) is None:
+                # The more specific mount opted in, but it did not publish the
+                # operation: the drop is a real contradiction after all.
+                self._django_problems.add(
+                    f"mounted Django operation behind a more specific ASGI mount: {reported_method} {reported_path}"
+                )
 
         if has_query_operation:
             openapi.openapi = "3.2.0"
@@ -892,7 +1305,9 @@ class SchemaGenerator:
         # Collect and merge tags
         openapi.tags = self._collect_tags(collected_tags)
 
-        if self.config.strict and (self._opaque_operations or self._qualified_components or self._untyped_errors):
+        if self.config.strict and (
+            self._opaque_operations or self._qualified_components or self._untyped_errors or self._django_problems
+        ):
             problems = []
             if self._opaque_operations:
                 problems.append(
@@ -911,7 +1326,21 @@ class SchemaGenerator:
                     f"the error_formatter {name} has no error_schema, so the error responses have no body "
                     "schema (decorate the formatter with error_schema)"
                 )
+            problems.extend(sorted(self._django_problems))
             raise OpenAPIStrictError("OpenAPI strict mode: " + "; ".join(problems))
+
+        # Unsupported Django patterns are best effort: strict mode does not
+        # raise for them, but the reason for a missing endpoint stays in the
+        # debug log. Strict mode raised above for the contradictions.
+        for message in sorted(self._django_problems | self._django_skips):
+            logger.debug("OpenAPI: %s", message)
+        if self._django_skips:
+            # The document says what it left out, so the inventory is not
+            # silently incomplete.
+            openapi.extensions = {
+                **(openapi.extensions or {}),
+                "django-openapi-skipped": sorted(self._django_skips),
+            }
 
         return openapi
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .base import BaseSchemaObject
 
@@ -104,3 +104,15 @@ class Operation(BaseSchemaObject):
     If an alternative ``server`` object is specified at the Path Item Object or Root level, it will be overridden by
     this value.
     """
+
+    extensions: dict[str, Any] | None = None
+    """OpenAPI extensions (fields starting with x-) for this operation."""
+
+    @property
+    def _exclude_fields(self) -> set[str]:
+        """Exclude extensions from default serialization."""
+        return {"extensions"}
+
+    def to_schema(self) -> dict[str, Any]:
+        """Convert Operation to a schema dict, including extensions."""
+        return self._merge_extensions(super().to_schema())
