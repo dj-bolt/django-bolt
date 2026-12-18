@@ -5,6 +5,7 @@ import decimal
 import enum
 import http.client
 import inspect
+import logging
 import re
 import uuid
 from collections.abc import Callable
@@ -42,6 +43,7 @@ from .diagnostics import (
     find_unsupported_value,
     handler_label,
 )
+from .django_urls import _discover_django_operations, encode_route_path
 from .spec import (
     Example,
     OpenAPI,
@@ -64,7 +66,14 @@ if TYPE_CHECKING:
     from ..api import BoltAPI
     from .config import OpenAPIConfig
 
-__all__ = ("ComponentNameCollisionError", "OpenAPISchemaError", "OpenAPIStrictError", "SchemaGenerator")
+__all__ = (
+    "ComponentNameCollisionError",
+    "OpenAPISchemaError",
+    "OpenAPIStrictError",
+    "SchemaGenerator",
+)
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAPIStrictError(ValueError):
@@ -89,6 +98,18 @@ _RESPONSE_CLASS_MEDIA: tuple[tuple[type, str, Schema], ...] = (
     (File, "application/octet-stream", Schema(type="string", format="binary")),
     (FileResponse, "application/octet-stream", Schema(type="string", format="binary")),
 )
+
+_HTTP_METHOD_FIELDS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+
+
+def _path_shape(path: str) -> str:
+    """Return a path template without parameter names."""
+    return re.sub(r"\{[^}]+\}", "{}", path)
+
+
+def _under_mount(path: str, prefix: str) -> bool:
+    prefix = prefix.rstrip("/")
+    return not prefix or path == prefix or path.startswith(prefix + "/")
 
 
 # The response of a handler that returns a plain ``str`` or plain ``bytes``.
@@ -441,6 +462,8 @@ class SchemaGenerator:
         self._opaque_operations: list[str] = []
         self._qualified_components: list[str] = []
         self._untyped_errors = False
+        self._django_problems: set[str] = set()
+        self._django_skips: set[str] = set()
 
     @staticmethod
     def _schema_kwargs(**kwargs: Any) -> dict[str, Any]:
@@ -780,6 +803,10 @@ class SchemaGenerator:
         Returns:
             OpenAPI schema object.
         """
+        # Each attempt starts clean: a corrected URLconf must not raise with a
+        # diagnostic that an earlier call of this instance collected.
+        self._django_problems = set()
+        self._django_skips = set()
         openapi = self.config.to_openapi_schema()
 
         # The security schemes of the auth backends, filled by _extract_security calls.
@@ -873,6 +900,74 @@ class SchemaGenerator:
                 paths[ws_path].extensions = {}
             paths[ws_path].extensions["x-websocket"] = True
 
+        # Bolt answers a method miss with 405 before forwarding to an ASGI mount.
+        # Include hidden routes, which have the same dispatch precedence.
+        # A registered path also owns its alternate trailing-slash form.
+        bolt_paths = {
+            encode_route_path(path).removesuffix("/") or "/"
+            for _method, path, _handler_id, _handler in self.api._routes
+        }
+        bolt_paths.update(
+            encode_route_path(path).removesuffix("/") or "/" for _method, path, _capsule in self.api._native_routes
+        )
+        bolt_shapes = {_path_shape(path) for path in bolt_paths}
+        path_by_shape = {_path_shape(path): path for path in paths}
+        django_keys: set[tuple[str, str]] = set()
+
+        def django_route_excluded(path: str, public_path: str, mount_prefix: str) -> bool:
+            bolt_shape = _path_shape(public_path.removesuffix("/") or "/")
+            if self._is_excluded(path) or bolt_shape in bolt_shapes:
+                return True
+            return any(
+                len(other) > len(mount_prefix)
+                and _under_mount(other, mount_prefix)
+                and _under_mount(public_path, other)
+                for other in self.api._asgi_mount_prefixes
+            )
+
+        for mount_prefix, mount_meta in self.api._asgi_mount_openapi.items():
+            if mount_meta["include_in_schema"] is not True:
+                continue
+            unhandled: list[tuple[str, str]] = []
+            discovered_operations = _discover_django_operations(
+                prefix=mount_prefix,
+                clear_root_path=mount_meta["clear_root_path"],
+                config=self.config,
+                diagnostics=self._django_problems,
+                skipped=self._django_skips,
+                urlconf=mount_meta.get("urlconf"),
+                unhandled=unhandled,
+            )
+            for path, public_path in unhandled:
+                if not django_route_excluded(path, public_path, mount_prefix):
+                    self._django_skips.add(f"Skipping Django view without supported HTTP method metadata: {path}")
+            for discovered in discovered_operations:
+                public_path = discovered.wire_path or discovered.path
+                method = discovered.method.lower()
+                key = (method, public_path)
+                if django_route_excluded(discovered.path, public_path, mount_prefix):
+                    continue
+                if key in django_keys:
+                    self._django_problems.add(f"Duplicate Django operation: {method} {public_path}")
+                    continue
+                shape = _path_shape(public_path)
+                existing_path = path_by_shape.get(shape)
+                if existing_path is not None and existing_path != public_path:
+                    self._django_problems.add(f"Conflicting Django path template: {public_path} and {existing_path}")
+                    continue
+                path_item = paths.get(public_path)
+                if path_item is not None and getattr(path_item, method, None) is not None:
+                    continue
+                django_keys.add(key)
+                path_by_shape.setdefault(shape, public_path)
+                operation = discovered.operation
+                operation.operation_id = self._unique_operation_id(operation.operation_id or f"{method}_{public_path}")
+                if path_item is None:
+                    path_item = paths[public_path] = PathItem()
+                setattr(path_item, method, operation)
+                if operation.tags:
+                    collected_tags.update(operation.tags)
+
         openapi.paths = paths
 
         if has_query_operation:
@@ -892,7 +987,9 @@ class SchemaGenerator:
         # Collect and merge tags
         openapi.tags = self._collect_tags(collected_tags)
 
-        if self.config.strict and (self._opaque_operations or self._qualified_components or self._untyped_errors):
+        if self.config.strict and (
+            self._opaque_operations or self._qualified_components or self._untyped_errors or self._django_problems
+        ):
             problems = []
             if self._opaque_operations:
                 problems.append(
@@ -911,7 +1008,22 @@ class SchemaGenerator:
                     f"the error_formatter {name} has no error_schema, so the error responses have no body "
                     "schema (decorate the formatter with error_schema)"
                 )
+            problems.extend(sorted(self._django_problems))
             raise OpenAPIStrictError("OpenAPI strict mode: " + "; ".join(problems))
+
+        # Strict mode raises for contradictions. Unsupported routes remain best effort.
+        for message in sorted(self._django_problems):
+            logger.debug("OpenAPI: %s", message)
+        if self._django_skips:
+            if django_settings.DEBUG:
+                for message in sorted(self._django_skips):
+                    logger.debug("Django OpenAPI: %s", message)
+            else:
+                logger.warning(
+                    "Django OpenAPI: skipped %d unsupported Django routes. "
+                    "The schema may omit discovered routes.",
+                    len(self._django_skips),
+                )
 
         return openapi
 

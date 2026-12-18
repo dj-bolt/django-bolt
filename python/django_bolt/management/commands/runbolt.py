@@ -1565,6 +1565,14 @@ class Command(BaseCommand):
                 route_map[asgi_key] = api_path
                 merged._asgi_mounts.append((asgi_prefix, asgi_app))
                 merged._asgi_mount_prefixes.add(asgi_prefix)
+                mount_meta = getattr(api, "_asgi_mount_openapi", {}).get(asgi_prefix)
+                if mount_meta is not None:
+                    merged._asgi_mount_openapi[asgi_prefix] = {
+                        **mount_meta,
+                        # The merged API is a new root: keep the value that the
+                        # mount inherited from its own API.
+                        "include_in_schema": mount_meta["include_in_schema"],
+                    }
 
             # Same key as a Python route, so a clash fails here, before
             # runbolt starts its worker processes.

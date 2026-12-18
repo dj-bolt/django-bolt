@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .base import BaseSchemaObject
 from .components import Components
@@ -85,3 +85,15 @@ class OpenAPI(BaseSchemaObject):
 
     external_docs: ExternalDocumentation | None = None
     """Additional external documentation."""
+
+    extensions: dict[str, Any] | None = None
+    """OpenAPI extensions (fields starting with x-) for this document."""
+
+    @property
+    def _exclude_fields(self) -> set[str]:
+        """Exclude extensions from default serialization."""
+        return {"extensions"}
+
+    def to_schema(self) -> dict[str, Any]:
+        """Convert the document to a schema dict, including extensions."""
+        return self._merge_extensions(super().to_schema())

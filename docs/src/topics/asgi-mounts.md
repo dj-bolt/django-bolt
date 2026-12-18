@@ -64,7 +64,7 @@ Each other path under `/legacy` goes to Django.
 
 ## Mount Django views
 
-`api.mount_django(path, app=None, *, clear_root_path=False)` mounts Django's ASGI application.
+`api.mount_django(path, app=None, *, clear_root_path=False, include_in_schema=False, urlconf=None)` mounts Django's ASGI application.
 The default app is `django.core.asgi.get_asgi_application()`.
 Django runs its own `MIDDLEWARE` for each request, as under any ASGI server.
 
@@ -114,6 +114,39 @@ Mount Django at `/` to serve each path that has no Bolt route:
 ```python
 api.mount_django("/", clear_root_path=True)
 ```
+
+### OpenAPI discovery
+
+`mount_django()` can document the endpoints of the mounted Django URLconf:
+
+```python
+api.mount_django("/plugins", clear_root_path=True, include_in_schema=True)
+```
+
+The default is `include_in_schema=False`. The API-level setting does not enable Django discovery.
+Bolt reads `urlconf` when supplied, or `settings.ROOT_URLCONF` otherwise.
+An explicit `app` is required with `urlconf`. The setting only selects the URLconf for discovery.
+The mounted app must serve the same URLconf.
+
+Bolt documents `path()`, nested `include()`, namespaces, and converters with single-segment values.
+Simple anchored `re_path()` expressions can use named groups, alternatives and optional groups.
+Bolt skips unsupported expressions and parameters that span segments.
+With Django's `DEBUG=True`, Bolt logs each reason at debug level.
+With `DEBUG=False`, Bolt logs a warning with the number of skipped routes.
+The schema does not contain skip diagnostics.
+An `i18n_patterns()` prefix becomes a `{locale}` parameter with the configured languages.
+
+Bolt reads methods from class views, DRF action mappings and `require_http_methods()` decorators.
+Bolt skips functions without method metadata and logs the reason.
+Use `require_http_methods()` to declare methods.
+Bolt omits TRACE. The URLconf does not describe request or response bodies, so Bolt uses a default response.
+Bolt owns registered paths. A method miss at that path returns 405 before the mount. Conflicting path templates produce a strict-mode error.
+Discovery compares equivalent templates and exact paths.
+It can still document a concrete Django path covered by a different Bolt template.
+For example, Bolt's `/items/{id}` can take precedence over Django's `/items/12`.
+Use `exclude_paths` to omit that Django operation when needed.
+Bolt does not resolve sample URLs or execute views during discovery.
+
 
 ## Serve the Django admin
 

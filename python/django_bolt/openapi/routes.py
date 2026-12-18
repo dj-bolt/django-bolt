@@ -113,25 +113,41 @@ class OpenAPIRouteRegistrar:
         self.api._openapi_routes_registered = True
 
     def _get_schema(self) -> _RenderedSchema:
-        """Return a snapshot, even if another TestClient clears the cache."""
-        schema = self.api._openapi_schema
-        if schema is None:
-            generator = SchemaGenerator(self.api, self.api._openapi_config)
-            openapi = generator.generate()
-            schema = _RenderedSchema(_json_safe_copy(openapi.to_schema()))
-            assert_json_safe(schema)
-            self.api._openapi_schema = schema
+        """Return a snapshot, even if another TestClient clears the cache.
 
+        This call can walk a large Django URLconf, so a request handler uses
+        ``_get_schema_async`` instead, which moves it off the event loop.
+        """
+        schema = self.api._openapi_schema
+        if schema is not None:
+            return schema
+        # One generation at a time: a concurrent request waits for the first
+        # one instead of walking the URLconf again.
+        with self.api._openapi_schema_lock:
+            schema = self.api._openapi_schema
+            if schema is None:
+                generator = SchemaGenerator(self.api, self.api._openapi_config)
+                openapi = generator.generate()
+                schema = _RenderedSchema(_json_safe_copy(openapi.to_schema()))
+                assert_json_safe(schema)
+                self.api._openapi_schema = schema
         return schema
 
-    def _served_schema(self) -> _RenderedSchema:
+    async def _get_schema_async(self) -> _RenderedSchema:
+        """Return the schema without blocking the event loop on its generation."""
+        schema = self.api._openapi_schema
+        if schema is not None:
+            return schema
+        return await sync_to_thread(self._get_schema)
+
+    async def _served_schema(self) -> _RenderedSchema:
         """The schema for a docs request.
 
         Under ``FORCE_SCRIPT_NAME``, the API is behind the script name. The
         default server ``/`` is the root of the host, so the script name
         replaces it. A server list that the user sets stays.
         """
-        schema = self._get_schema()
+        schema = await self._get_schema_async()
         if isinstance(self.api._openapi_config.servers, DefaultServers):
             script_name = get_script_prefix().rstrip("/")
             if script_name and schema.get("servers") == [{"url": "/"}]:
@@ -171,7 +187,8 @@ class OpenAPIRouteRegistrar:
 
             async def openapi_json_handler(request):
                 try:
-                    return Response(self._served_schema().json_bytes, media_type=plugin.media_type)
+                    schema = await self._served_schema()
+                    return Response(schema.json_bytes, media_type=plugin.media_type)
                 except Exception as e:
                     raise Exception(f"Failed to generate OpenAPI JSON schema: {type(e).__name__}: {str(e)}") from e
 
@@ -180,7 +197,7 @@ class OpenAPIRouteRegistrar:
         if type(plugin) is YamlRenderPlugin:
 
             async def openapi_yaml_handler(request):
-                schema = self._served_schema()
+                schema = await self._served_schema()
                 data = schema.yaml_bytes
                 if data is None:
                     data = await sync_to_thread(schema.render_yaml, plugin)
@@ -205,7 +222,7 @@ class OpenAPIRouteRegistrar:
 
         async def ui_handler(request):
             try:
-                schema = self._served_schema()
+                schema = await self._served_schema()
                 rendered = plugin.render(schema if builtin else _json_safe_copy(schema), self._schema_url(schema_url))
                 return response_class(rendered, headers={"content-type": plugin.media_type})
             except Exception as e:

@@ -313,16 +313,19 @@ See [ASGI mounts](../topics/asgi-mounts.md).
 
 <!-- fragment -->
 ```python
-api.mount_django(path: str, app: Any | None = None, *, clear_root_path: bool = False) -> None
+api.mount_django(path: str, app: Any | None = None, *, clear_root_path: bool = False, include_in_schema: bool | None = None, urlconf: Any | None = None) -> None
 ```
 
 Serve Django's ASGI application under a path. It calls `mount_asgi()`.
+Set `include_in_schema=True` to discover the mounted Django URL patterns for the OpenAPI document. `None` uses the value of the `BoltAPI`. `urlconf` is the URLconf to discover, and defaults to `settings.ROOT_URLCONF`. See [OpenAPI discovery](../topics/asgi-mounts.md#openapi-discovery).
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `path` | `str` | (required) | The path, for example `"/admin"`. |
 | `app` | `Any \| None` | `None` | The ASGI application. `None` uses `get_asgi_application()`. |
 | `clear_root_path` | `bool` | `False` | Give Django an empty `root_path`. Use it when your URL patterns already have the mount path, for example `admin/`. |
+| `include_in_schema` | `bool \| None` | `None` | Discover the mounted Django URL patterns for the OpenAPI document. `None` uses the `BoltAPI` value. A Django mount has no `True` default. |
+| `urlconf` | `Any \| None` | `None` | The URLconf that the mounted app serves, for discovery. `None` uses `settings.ROOT_URLCONF`. It needs an explicit `app`; the default app serves the root URLconf. |
 
 See [ASGI mounts](../topics/asgi-mounts.md).
 

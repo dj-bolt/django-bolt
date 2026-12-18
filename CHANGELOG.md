@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **OpenAPI discovery for Django mounts** - Set `include_in_schema=True` on each mount to document its URLconf.
+  The API-level setting does not enable Django discovery.
+  Discovery walks Django patterns without resolving sample URLs.
+  It supports common regex classes and infers methods from DRF actions and Django views.
+  Bolt skips undecorated functions without method metadata.
+  Bolt routes take precedence at matching paths.
+  Unsupported routes produce debug messages in development and a warning summary in production.
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

@@ -82,9 +82,12 @@ def _prepare_api(api: BoltAPI) -> list[tuple[Any, ...]]:
         # Rust answers a request with no route through this route.
         api._no_route_handler()
         docs_routes = _docs_routes(api)
-        # A new client generates the schema again, so it has the routes added before it.
+    # A new client generates the schema again, so it has the routes added
+    # before it. Outside the preparation lock: its thread can hold the schema
+    # lock (generation), and the two locks must not nest.
+    with api._openapi_schema_lock:
         api._openapi_schema = None
-        return docs_routes
+    return docs_routes
 
 
 def _docs_routes(api: BoltAPI) -> list[tuple[Any, ...]]:

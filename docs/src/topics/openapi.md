@@ -342,6 +342,30 @@ api.mount("/ops", ops_api)
 
 `OpenAPIConfig(exclude_paths=[...])` leaves out each path under a prefix. A prefix matches whole path segments: `/admin` matches `/admin` and `/admin/users`, not `/administrators`. The default is `["/admin", "/static"]`. The docs path is always left out.
 
+### Django mounts
+
+Mounted Django apps are hidden from the schema by default:
+
+```python
+api.mount_django("/django")
+```
+
+Django mounts remain hidden unless you set `include_in_schema=True` on each mount.
+The API-level setting does not enable discovery for Django mounts.
+
+```python
+api.mount_django("/plugins", clear_root_path=True, include_in_schema=True)
+```
+
+Bolt reads the URLconf during schema generation. It documents supported paths, converter parameters,
+view docstrings and namespaces. It infers methods from class views, DRF actions and method decorators.
+Bolt skips undecorated functions without method metadata and logs the reason.
+TRACE is never included. With Django's `DEBUG=True`, Bolt logs each skip at debug level.
+With `DEBUG=False`, Bolt logs a concise warning for skipped routes.
+Bolt routes own their paths. A method miss at that path returns 405 before the mount. `OpenAPIConfig(exclude_paths=...)` also applies.
+See [ASGI Mounts](asgi-mounts.md#openapi-discovery) for supported patterns and mount options.
+
+
 ## Document authentication
 
 A route with `auth` gets a `security` requirement, with one entry for each backend. A request needs one of them. Bolt adds each scheme to `components.securitySchemes`:
