@@ -226,7 +226,8 @@ fn _orm_registered<'py>(
     merged.get_item(name)
 }
 
-type FilterRule = (Py<Guard>, Py<PyTuple>);
+// Some field types need Python checks in addition to the registry checks.
+type FilterRule = (Py<Guard>, Py<PyTuple>, bool);
 
 /// Check fields and lookup classes in one pass per table. A filter needs
 /// only the columns it touches. A terminal must recheck the entire table.
@@ -264,27 +265,37 @@ impl SchemaGuard {
         }
     }
 
-    fn accepts(&self, fields: &Bound<'_, PyTuple>, keys: &Bound<'_, PyAny>) -> PyResult<bool> {
+    fn accepts(
+        &self,
+        fields: &Bound<'_, PyTuple>,
+        keys: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<bool>> {
         let py = fields.py();
-        Ok(self.hooks.get().unchanged(py)?
-            && self.fields.get().unchanged(
+        if !self.hooks.get().unchanged(py)?
+            || !self.fields.get().unchanged(
                 fields,
                 self.columns.bind(py),
                 self.table.bind(py),
                 self.model.bind(py),
             )?
-            && self.check(keys, false)?)
+        {
+            return Ok(Some(false));
+        }
+        self.check(keys, false)
     }
 
-    fn can_filter(&self, keys: &Bound<'_, PyAny>) -> PyResult<bool> {
+    fn can_filter(&self, keys: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
         self.check(keys, true)
     }
 }
 
 impl SchemaGuard {
-    fn check(&self, keys: &Bound<'_, PyAny>, filter: bool) -> PyResult<bool> {
+    // None requests the remaining Python checks. Keep walking the entire
+    // batch so a later invalid lookup still rejects the operation.
+    fn check(&self, keys: &Bound<'_, PyAny>, filter: bool) -> PyResult<Option<bool>> {
         let py = keys.py();
         let columns = self.columns.bind(py);
+        let mut extra = false;
         let mut last: Option<(usize, Bound<'_, PyString>)> = None;
         for key in keys.try_iter()? {
             let key = key?;
@@ -298,9 +309,10 @@ impl SchemaGuard {
             {
                 continue;
             }
-            let Some((hooks, registries)) = self.filters.get(index) else {
-                return Ok(false);
+            let Some((hooks, registries, needs_extra)) = self.filters.get(index) else {
+                return Ok(Some(false));
             };
+            extra |= *needs_extra;
             let row = columns.get_borrowed_item(index)?.cast::<PyTuple>()?;
             let field = row.get_borrowed_item(0)?;
             if filter && !same {
@@ -315,26 +327,26 @@ impl SchemaGuard {
                         Some(&column),
                     )?
                 {
-                    return Ok(false);
+                    return Ok(Some(false));
                 }
             }
             let allowed = row.get_borrowed_item(3)?.cast_exact::<PyDict>()?;
             let Some(expected) = allowed.get_item(name)? else {
-                return Ok(false);
+                return Ok(Some(false));
             };
             let Some(guard) = self.lookups.bind(py).get_item(&expected)? else {
-                return Ok(false);
+                return Ok(Some(false));
             };
             if guard.is_none()
                 || !_orm_registered(&field, &name, registries.bind(py))?
                     .is_some_and(|actual| actual.is(&expected))
                 || !guard.cast::<Guard>()?.get().unchanged(py)?
             {
-                return Ok(false);
+                return Ok(Some(false));
             }
             last = Some((index, name.to_owned()));
         }
-        Ok(true)
+        Ok((!extra).then_some(true))
     }
 }
 

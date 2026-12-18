@@ -255,10 +255,9 @@ impl<'py> Group<'py> {
 }
 
 impl<'py> Compiler<'py> {
-    pub(super) fn predicate(&self, node: &Bound<'py, PyAny>) -> Result<Sql<'py>> {
-        let kind = self.kind(node)?;
-        if kind.as_str() != "WhereNode" {
-            return self.predicate_leaf(node, kind.as_str());
+    pub(super) fn predicate(&self, node: &Bound<'py, PyAny>, kind: &str) -> Result<Sql<'py>> {
+        if kind != "WhereNode" {
+            return self.predicate_leaf(node, kind);
         }
         // Keep the active group inline. Flat predicates never allocate a stack.
         let mut group = Group::open(node.clone())?;
@@ -376,7 +375,7 @@ impl<'py> Compiler<'py> {
         let rhs = node.getattr(intern!(py, "rhs"))?;
         let name = node
             .getattr(intern!(py, "lookup_name"))?
-            .extract::<String>()?;
+            .extract::<PyBackedStr>()?;
         let name = name.as_str();
         let kind = self.kind(&lhs)?;
         if json && let Some(sql) = self.json_lookup(node, &lhs, &rhs, &kind, name)? {
@@ -435,7 +434,7 @@ impl<'py> Compiler<'py> {
             let field = lhs.getattr(intern!(py, "output_field"))?;
             let ty = field
                 .call_method0(intern!(py, "get_internal_type"))?
-                .extract::<String>()?;
+                .extract::<PyBackedStr>()?;
             if matches!(ty.as_str(), "IPAddressField" | "GenericIPAddressField") {
                 test.text = format!("HOST({})", test.text);
             } else {
@@ -525,11 +524,14 @@ impl<'py> Compiler<'py> {
         direct: bool,
     ) -> Result<Sql<'py>> {
         Ok(if direct {
-            let mut values = self.prepared(node, rhs)?;
-            if values.len() != 1 {
+            let params = self.prepared(node, rhs)?;
+            if params.len() != 1 {
                 return Err(Error::Unsupported);
             }
-            Sql::parameter(values.remove(0))
+            Sql {
+                text: "%s".to_owned(),
+                params,
+            }
         } else {
             self.expression_rhs(rhs, Self::expr)?
         })
@@ -587,7 +589,7 @@ impl<'py> Compiler<'py> {
             (rhs, &self.connection),
         )?;
         let response = response.cast_exact::<PyTuple>()?;
-        if response.len() != 2 || !response.get_item(0)?.eq("%s")? {
+        if response.len() != 2 || !response.get_item(0)?.eq(intern!(self.py, "%s"))? {
             return Err(Error::Unsupported);
         }
         Ok(response.get_item(1)?.extract()?)

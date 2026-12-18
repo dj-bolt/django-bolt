@@ -389,7 +389,6 @@ class Schema:
 
     __slots__ = (
         "_checks",
-        "_extra",
         "_fields",
         "_indirect",
         "_model",
@@ -426,11 +425,15 @@ class Schema:
             self._fields,
             _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases)), replacement=_orm_nested.REPLACEMENT),
             _FIELD_GUARD,
-            tuple((_FILTER_CHECKS[cls], _REGISTRIES[cls]) for _, cls, _, _ in fields),
+            tuple(
+                (
+                    _FILTER_CHECKS[cls],
+                    _REGISTRIES[cls],
+                    allowed is _RELATED or cls in _TEMPORAL or cls is models.DecimalField,
+                )
+                for _, cls, _, allowed in fields
+            ),
             _LOOKUP_CLASSES,
-        )
-        self._extra = bool(targets) or any(
-            column[3] in ("decimal", "naive_datetime", "datetime", "date", "time") for _, _, column, _ in fields
         )
         self.write_checks = (
             _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in bases)) if classes <= WRITE_FIELDS else None
@@ -438,7 +441,8 @@ class Schema:
 
     def can_filter(self, lookups: tuple[tuple[int, str], ...]) -> bool:
         """Check only the fields touched by this filter before deferring it."""
-        return self._checks.can_filter(lookups) and (not self._extra or self._extra_lookups(lookups, True))
+        valid = self._checks.can_filter(lookups)
+        return self._extra_lookups(lookups, True) if valid is None else valid
 
     def changed_lookups(self, lookups):
         """Return the lookup classes that a newer registration would replace."""
@@ -503,14 +507,15 @@ class Schema:
         for i, key in enumerate(self._ordering):
             if order[i] is not key:
                 return False
-        if not self._checks.accepts(fields, lookups):
+        valid = self._checks.accepts(fields, lookups)
+        if valid is False:
             return False
         if self.conversions and not all(_standard_json(field) for field in self.conversions.values()):
             return False
         for field, target, cls in self._targets.values():
             if not _same_target(field, target, cls):
                 return False
-        return not self._extra or self._extra_lookups(lookups, False)
+        return self._extra_lookups(lookups, False) if valid is None else valid
 
 
 @lru_cache(maxsize=128)

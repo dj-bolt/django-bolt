@@ -135,9 +135,9 @@ Keep version differences in that feature map where possible. For example, Django
 
 Run the upstream tests with the matching Django installation and a disposable PostgreSQL server.
 The harness checks the source archive against `uv.lock` or the pinned release hashes in `scripts/django_orm_parity.py`.
-The `--native`, `--transactions` and `--postgres` selections also support Django 5.2.20 and 6.0.11.
-Use `--owned` with `--models`, `--extended`, `--extra` or `--connections` on those releases.
-The `--owned --additional` selection also works on Django 6.0.11.
+The `--native`, `--transactions`, `--postgres`, `--models`, `--extended` and `--extra` selections also support Django 5.2.20 and 6.0.11 on the loop.
+The `--additional` selection supports Django 6.0.11 and the locked release.
+The `--connections` selection always requires `--owned`.
 Install Pillow to include the optional ImageField tests.
 Use PostgreSQL 17 for `--postgres` on Django 5.2.20. Two upstream index tests can raise `KeyError: 'type'` on PostgreSQL 18 before Bolt loads.
 Review each expected query count when Django changes a test.

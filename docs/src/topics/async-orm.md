@@ -406,7 +406,8 @@ If a change makes compilation unsafe, Bolt raises `NotSupportedError` instead of
 
 A custom compiler, a replaced Django method or a query that Bolt cannot safely
 render can still use Django's SQL compiler. Bolt decides before sending the SQL.
-Explicit SQL inspection with `str(queryset.query)` continues to use Django.
+For supported queries, `str(queryset.query)` and `queryset.query.sql_with_params()` use Rust.
+Calling a Django compiler's `as_sql()` method directly keeps Django’s implementation.
 
 To compare the two compilers, keep loop reads on and disable native compilation.
 
@@ -421,6 +422,8 @@ The explicit transaction pool has a separate limit of 128.
 A template contains SQL around the `WHERE` clause and column metadata.
 Django compiles the filter with fresh values on each call.
 Both Rust compilation paths work without a template hit.
+When a QuerySet already contains a Django query, Rust checks its live fields and expressions
+and rebuilds the SQL and column metadata. A warm template can be faster for repeated queries of this kind.
 
 For example, `Article.objects.filter(pk__in=ids).aexists()` can reuse a template when the length of `ids` changes.
 Each execution sends the correct number of parameters.
@@ -614,6 +617,16 @@ The output field `access_log` shows which trials include these lines.
 Use `--server-binding` to measure bound parameters without prepared statements.
 Add `--prepare-threshold 5` to allow preparation after five executions on the same connection.
 The output records both options for each trial.
+
+By default, each request starts from a model manager. Use `--prebuilt` to start from
+an unevaluated QuerySet created before the worker loop starts. Each request still
+uses fresh parameters and fetches its own results. Compare the same traffic with
+`--no-native` to measure the cost of compiling existing Django queries on the loop.
+
+```shell
+python python/benchmark/async_orm_http.py --workload mixed --concurrency 32 --no-access-log --prebuilt
+python python/benchmark/async_orm_http.py --workload mixed --concurrency 32 --no-access-log --prebuilt --no-native
+```
 
 On Linux, compare one Bolt process with two. Keep the total limit at four database connections.
 Use `--workers` to set the number of Actix threads per process. Both options default to one.

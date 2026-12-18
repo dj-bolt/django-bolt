@@ -77,7 +77,12 @@ impl<'py> Sql<'py> {
 
     fn append(&mut self, other: Self) {
         self.text.push_str(&other.text);
-        self.params.extend(other.params);
+        // A parameterless projection can take the WHERE bindings directly.
+        if self.params.is_empty() {
+            self.params = other.params;
+        } else {
+            self.params.extend(other.params);
+        }
     }
 
     // Selected columns retain their SQL for compiler.select and grouping.
@@ -237,12 +242,15 @@ impl<'py> Compiler<'py> {
             }
             let q = &self.query;
             let external = q.getattr(intern!(py, "external_aliases"))?;
-            let bare = q.getattr(intern!(py, "extra_select"))?.contains(name)?
-                || (!q.getattr(intern!(py, "table_map"))?.contains(name)?
-                    && (q.getattr(intern!(py, "alias_map"))?.contains(name)?
+            // Reuse one exact str and its hash across the alias dictionaries.
+            // A str subclass may supply its own hashing or equality.
+            let key = PyString::new(py, name);
+            let bare = q.getattr(intern!(py, "extra_select"))?.contains(&key)?
+                || (!q.getattr(intern!(py, "table_map"))?.contains(&key)?
+                    && (q.getattr(intern!(py, "alias_map"))?.contains(&key)?
                         || external
                             .cast::<PyDict>()?
-                            .get_item(name)?
+                            .get_item(&key)?
                             .map(|value| value.is_truthy())
                             .transpose()?
                             .unwrap_or(false)));

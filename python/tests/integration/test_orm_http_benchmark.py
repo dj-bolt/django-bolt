@@ -66,3 +66,42 @@ def test_multiprocess_benchmark_counts_connections_and_worker_cpu(binding):
         for field in ("total_pss_before_mib", "total_pss_after_mib"):
             # Some Linux containers restrict access to other processes' memory maps.
             assert result[field] is None or result[field] > 0
+
+
+@pytest.mark.server_integration
+@pytest.mark.postgres
+@pytest.mark.parametrize("native", [False, True])
+def test_prebuilt_benchmark_extends_shared_querysets(native):
+    dsn = os.environ.get("DJANGO_BOLT_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Set DJANGO_BOLT_TEST_POSTGRES_DSN to run the PostgreSQL tests.")
+    from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415
+
+    if conninfo_to_dict(dsn).get("host") != "127.0.0.1":
+        pytest.skip("The benchmark needs a local PostgreSQL server.")
+    # Each response and the database counters are verified inside the benchmark.
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            str(BENCHMARK),
+            "--prebuilt",
+            "--no-access-log",
+            *([] if native else ["--no-native"]),
+            "--workload",
+            "mixed",
+            "--concurrency",
+            "8",
+            "--warmup",
+            "0.1",
+            "--duration",
+            "0.2",
+        ],
+        text=True,
+        timeout=90,
+    )
+    result = json.loads(output)
+    assert result["prebuilt"] is True
+    assert result["native"] is native
+    assert result["operation"] == "mixed"
+    assert result["requests"] >= 8
+    assert result["errors"] == 0

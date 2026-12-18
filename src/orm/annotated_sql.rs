@@ -432,7 +432,6 @@ pub(super) fn compile<'py>(
         .as_ref()
         .and_then(|joins| joins.expand_order(select, order));
     let order = expanded.as_deref().unwrap_or(order);
-    let predicates: Vec<_> = filters.iter().map(|f| &f.predicate).collect();
     if select.high == Some(select.low) {
         return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
     }
@@ -504,12 +503,14 @@ pub(super) fn compile<'py>(
         related.map_or("", |j| &j.related_columns),
         &extra,
     )?;
-    if let Some(joins) = &schema.joins
-        && joins
+    if let Some(joins) = &schema.joins {
+        let predicates: Vec<_> = filters.iter().map(|f| &f.predicate).collect();
+        if joins
             .append(&mut compiler.sql, select, &predicates, order, terminal)
             .is_none()
-    {
-        return Ok(None);
+        {
+            return Ok(None);
+        }
     }
     let aliases = filters
         .iter()

@@ -194,3 +194,27 @@ def test_joined_cast_and_extract_keep_original_lookup_on_replay():
         assert not state.schema.can_filter(plan.lookups())
         assert not state.schema.accepts(plan.lookups())
         assert pending.resolve().get_compiler(connection=POSTGRES).as_sql() == expected
+
+
+@pytest.mark.parametrize("temporal_first", [True, False])
+@pytest.mark.parametrize("owner", [Event._meta.pk, ExtractMonth.output_field])
+@override_settings(USE_TZ=False)
+def test_mixed_lookups_notice_late_registrations_in_either_order(temporal_first, owner):
+    class CustomGreaterThan(GreaterThan):
+        def __init__(self, *args, **kwargs):
+            raise AssertionError("A late registration changed a prepared filter.")
+
+    month = Q(day__month__gt=4)
+    pk = Q(pk__gt=3)
+    condition = month & pk if temporal_first else pk & month
+    schema = schema_for(Event)
+    plan = schema.plan.filter(Q, (condition,), {}, False)
+    expected = Event.objects.filter(condition).query.get_compiler(connection=POSTGRES).as_sql()
+    with register_lookup(owner, CustomGreaterThan):
+        assert not schema.can_filter(plan.lookups())
+        assert not schema.accepts(plan.lookups())
+        query = _Pending(Event, schema, plan).resolve()
+        assert query.get_compiler(connection=POSTGRES).as_sql() == expected
+    assert schema.can_filter(plan.lookups())
+    assert schema.accepts(plan.lookups())
+    assert_compiles(plan, "all", Event.objects.filter(condition).query)

@@ -126,6 +126,7 @@ _KINDS["generic_join"] = generic_join
 _pg_quote = original(pg.SQLCompiler, "quote_name_unless_alias")
 _KINDS["pg_alias_check"] = type(_pg_quote) is FunctionType and _pg_quote.__globals__ is vars(pg)
 _KINDS.update(
+    Col=Col,
     F=F,
     RawSQL=RawSQL,
     temporal=resolved_temporal,

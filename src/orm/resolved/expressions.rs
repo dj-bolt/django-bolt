@@ -9,6 +9,23 @@ impl<'py> Compiler<'py> {
         self.expr_forwarding(node, None)
     }
 
+    pub(super) fn col_sql(&self, node: &Bound<'py, PyAny>) -> Result<Sql<'py>> {
+        let py = self.py;
+        let alias = node.getattr(intern!(py, "alias"))?;
+        let target = node.getattr(intern!(py, "target"))?;
+        let column = target.getattr(intern!(py, "column"))?;
+        let column = column.cast::<PyString>()?.to_str()?;
+        if !alias.is_truthy()? {
+            return Ok(Sql::new(self.alias(column)?));
+        }
+        let alias = alias.cast::<PyString>()?.to_str()?;
+        let mut text = String::with_capacity(alias.len() + column.len() + 5);
+        self.alias_into(&mut text, alias)?;
+        text.push('.');
+        self.alias_into(&mut text, column)?;
+        Ok(Sql::new(text))
+    }
+
     // A collapsed CASE can change the parameter container in Django 5.2 and
     // 6.0. Only callers that observe it supply a slot. Carry it through
     // forwarding wrappers, never into functions building their own arguments.
@@ -21,21 +38,7 @@ impl<'py> Compiler<'py> {
         let py = self.py;
         let kind = self.kind(node)?;
         match kind.as_str() {
-            "Col" => {
-                let alias = node.getattr(intern!(py, "alias"))?;
-                let target = node.getattr(intern!(py, "target"))?;
-                let column = target.getattr(intern!(py, "column"))?;
-                let column = column.cast::<PyString>()?.to_str()?;
-                if !alias.is_truthy()? {
-                    return Ok(Sql::new(self.alias(column)?));
-                }
-                let alias = alias.cast::<PyString>()?.to_str()?;
-                let mut text = String::with_capacity(alias.len() + column.len() + 5);
-                self.alias_into(&mut text, alias)?;
-                text.push('.');
-                self.alias_into(&mut text, column)?;
-                Ok(Sql::new(text))
-            }
+            "Col" => self.col_sql(node),
             "ColPairs" => self.list(&node.call_method0(intern!(py, "get_cols"))?),
             "Tuple" => Ok(self.list(&node.getattr(intern!(py, "source_expressions"))?)?.wrap()),
             "Value" => self.value(node),
@@ -104,7 +107,7 @@ impl<'py> Compiler<'py> {
             "Case" => self.case_expr(node, forwarded),
             "LiteralCase" => self.literal_case(node),
             "When" => self.when_expr(node),
-            "WhereNode" | "lookup" | "json_lookup" => self.predicate(node),
+            "WhereNode" | "lookup" | "json_lookup" => self.predicate(node, kind.as_str()),
             "KeyTransform" | "KeyTextTransform" => self.json_key(node, kind == "KeyTextTransform"),
             "JSONNull" => self.json_null(node),
             "Query" | "Subquery" | "Exists" | "PostgresArraySubquery" => self.subselect(&kind, node),

@@ -13,6 +13,7 @@ builder on the loop and --django for Django's regular async ORM.
 Use --asgi for a Django ASGI application on Uvicorn. With --django the worker
 does not import Bolt. To reuse connections in this control, add --django-pool 4.
 Use --workload reads to compare regular Django with registering django_bolt.orm.
+Use --prebuilt to extend an unevaluated Django QuerySet created before startup.
 Use --server-binding to bind parameters on PostgreSQL. Set --prepare-threshold
 separately to measure prepared statements.
 Use --workload mixed for 3 point reads, 2 joins, 1 annotation, 1 grouped
@@ -247,29 +248,41 @@ def serve(dsn, args):
         )
     connections.close_all()
 
+    def query_source(model):
+        # A synchronous helper or a module can supply a Django query before
+        # the worker loop exists. Resolve its representation without a fetch.
+        if not args.prebuilt:
+            return model.objects
+        base = model.objects.all()
+        _ = base.query
+        return base
+
+    groups = query_source(Group)
+
     async def group(pk: int):
         if not args.asgi and async_orm.enabled == use_django:
             raise RuntimeError("Unexpected async ORM mode")
-        row = await Group.objects.aget(pk=pk)
+        row = await groups.aget(pk=pk)
         return {"id": row.pk, "name": row.name}
 
     operations = {}
     if args.workload:
+        items = query_source(Item)
 
         async def joined(pk: int):
-            row = await Item.objects.select_related("group").aget(pk=pk, group__name=f"group-{pk}")
+            row = await items.select_related("group").aget(pk=pk, group__name=f"group-{pk}")
             return {"id": row.pk, "name": row.group.name, "rank": row.rank}
 
         async def annotated(pk: int):
-            row = await Item.objects.annotate(score=models.F("rank") + 1).values("id", "score").aget(pk=pk)
+            row = await items.annotate(score=models.F("rank") + 1).values("id", "score").aget(pk=pk)
             return row
 
         async def grouped(pk: int):
-            groups = Item.objects.filter(group_id=pk).values("group_id")
-            return await groups.annotate(size=models.Count("id"), highest=models.Max("rank")).aget()
+            selected = items.filter(group_id=pk).values("group_id")
+            return await selected.annotate(size=models.Count("id"), highest=models.Max("rank")).aget()
 
         async def update(pk: int):
-            count = await Item.objects.filter(pk=pk).aupdate(hits=models.F("hits") + 1)
+            count = await items.filter(pk=pk).aupdate(hits=models.F("hits") + 1)
             return {"id": pk, "updated": count}
 
         operations.update(joined=joined, annotated=annotated, grouped=grouped, increment=update)
@@ -282,7 +295,7 @@ def serve(dsn, args):
     @sync_to_async
     def on_thread(pk):
         with transaction.atomic():
-            row = Group.objects.select_for_update().get(pk=pk)
+            row = groups.select_for_update().get(pk=pk)
             value = increment(row)
             row.save(update_fields=["name"])
             return value
@@ -296,13 +309,15 @@ def serve(dsn, args):
                 value = await on_thread(pk)
             else:
                 async with async_orm.atomic():
-                    row = await Group.objects.select_for_update().aget(pk=pk)
+                    row = await groups.select_for_update().aget(pk=pk)
                     value = increment(row)
                     await row.asave(update_fields=["name"])
             return {"id": pk, "value": value}
         if not create:
             raise RuntimeError("No write benchmark requested")
-        row = await Group.objects.acreate(name=f"group-{key}")
+        # create() sets _for_write on its own QuerySet.
+        source = groups.all() if args.prebuilt else groups
+        row = await source.acreate(name=f"group-{key}")
         return {"id": row.pk, "name": row.name}
 
     if args.asgi:
@@ -509,6 +524,7 @@ async def measure(port, pids, parent, count, args, keys):
         "django_pool": args.django_pool,
         "mode": "django" if args.django else "loop",
         "native": not (args.django or args.no_native),
+        "prebuilt": args.prebuilt,
         "server_binding": args.server_binding,
         "prepare_threshold": args.prepare_threshold,
         "operation": args.workload or ("locked_update" if args.locked_update else "acreate" if args.create else "aget"),
@@ -568,6 +584,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--django", action="store_true", help="Turn off BOLT_ASYNC_ORM_ON_LOOP")
     modes.add_argument("--no-native", action="store_true", help="Keep Django's builder with on-loop execution")
+    parser.add_argument("--prebuilt", action="store_true", help="Start requests from a prebuilt Django QuerySet")
     parser.add_argument("--asgi", action="store_true", help="Run a standard Django ASGI worker on Uvicorn and asyncio")
     parser.add_argument("--django-pool", type=int, help="Size of Django's psycopg pool with --asgi --django")
     parser.add_argument("--processes", type=int, default=1, help="Bolt server processes on Linux")
@@ -645,6 +662,8 @@ def main():
         command.append("--django")
     if args.no_native:
         command.append("--no-native")
+    if args.prebuilt:
+        command.append("--prebuilt")
     if args.workload:
         command.extend(("--workload", args.workload))
     if args.remote_db:

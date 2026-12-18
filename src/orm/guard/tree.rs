@@ -10,7 +10,7 @@ use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple, PyType};
 
 // Holding each class makes the address key valid for the guard's lifetime.
-type Rule = (Py<PyType>, Option<Py<Guard>>);
+type Rule = (Py<PyType>, Option<Py<Guard>>, bool);
 
 #[pyclass(frozen, name = "_OrmTreeGuard", module = "django_bolt._core")]
 pub(super) struct TreeGuard {
@@ -24,16 +24,16 @@ impl TreeGuard {
     #[new]
     fn new(
         scalars: Vec<Py<PyType>>,
-        nodes: Vec<(Py<PyType>, Py<Guard>)>,
+        nodes: Vec<(Py<PyType>, Py<Guard>, bool)>,
         column: Py<PyType>,
         hooks: Py<PyFrozenSet>,
     ) -> Self {
         let mut rules = AHashMap::with_capacity(scalars.len() + nodes.len());
         for class in scalars {
-            rules.insert(class.as_ptr() as usize, (class, None));
+            rules.insert(class.as_ptr() as usize, (class, None, false));
         }
-        for (class, guard) in nodes {
-            rules.insert(class.as_ptr() as usize, (class, Some(guard)));
+        for (class, guard, function) in nodes {
+            rules.insert(class.as_ptr() as usize, (class, Some(guard), function));
         }
         Self {
             rules,
@@ -60,7 +60,7 @@ impl TreeGuard {
         let mut visited = AHashSet::new();
         while let Some(value) = stack.pop() {
             let kind = value.get_type_ptr() as usize;
-            if let Some((class, guard)) = self.rules.get(&kind) {
+            if let Some((class, guard, function)) = self.rules.get(&kind) {
                 let Some(guard) = guard else {
                     // An exact scalar never needs inspection.
                     continue;
@@ -79,7 +79,7 @@ impl TreeGuard {
                     return Ok(false);
                 };
                 let before = stack.len();
-                if !self.children(data, class.is(&self.column), &mut stack)? {
+                if !self.children(data, class.is(&self.column), *function, &mut stack)? {
                     // A converter, relation or transform needs Python's
                     // complete rule for this node, including all its children.
                     stack.truncate(before);
@@ -93,6 +93,14 @@ impl TreeGuard {
                 if !items.is_empty() && visited.insert(value.as_ptr() as usize) {
                     with_critical_section(items, || stack.extend(items.iter()));
                 }
+            } else if let Ok(items) = value.cast_exact::<PySet>() {
+                if !items.is_empty() && visited.insert(value.as_ptr() as usize) {
+                    with_critical_section(items, || stack.extend(items.iter()));
+                }
+            } else if let Ok(items) = value.cast_exact::<PyFrozenSet>() {
+                if !items.is_empty() && visited.insert(value.as_ptr() as usize) {
+                    stack.extend(items.iter());
+                }
             } else if let Ok(items) = value.cast_exact::<PyDict>() {
                 if !items.is_empty() && visited.insert(value.as_ptr() as usize) {
                     with_critical_section(items, || {
@@ -104,8 +112,12 @@ impl TreeGuard {
                 remaining.push(value);
             }
         }
-        remaining.reverse();
-        pending.set_slice(start, end, PyList::new(py, remaining)?.as_any())?;
+        if remaining.is_empty() {
+            pending.del_slice(start, end)?;
+        } else {
+            remaining.reverse();
+            pending.set_slice(start, end, PyList::new(py, remaining)?.as_any())?;
+        }
         Ok(true)
     }
 }
@@ -115,11 +127,13 @@ impl TreeGuard {
         &self,
         data: &Bound<'py, PyDict>,
         column: bool,
+        function: bool,
         stack: &mut Vec<Bound<'py, PyAny>>,
     ) -> PyResult<bool> {
         let py = data.py();
         let mut target = None;
         let mut output = None;
+        let mut plain_function = !function;
         with_critical_section(data, || {
             for (name, item) in data.iter() {
                 let Ok(name) = name.cast_exact::<PyString>() else {
@@ -136,13 +150,27 @@ impl TreeGuard {
                     {
                         return Ok(false);
                     }
+                    // Let ordinary_instance() verify nonempty options, instance
+                    // templates and custom renderers using the original node.
+                    Ok("function" | "template" | "arg_joiner" | "filter_template") if function => {
+                        return Ok(false);
+                    }
+                    Ok("extra") if function => {
+                        plain_function = item.cast_exact::<PyDict>().is_ok_and(|d| d.is_empty());
+                        continue;
+                    }
                     Ok("target") if column => target = Some(item.as_ptr()),
-                    Ok("output_field") if column => output = Some(item.as_ptr()),
+                    Ok("output_field") if column => {
+                        // The normal Col stores the same field twice. If they
+                        // differ, defer the entire node to the Python walk.
+                        output = Some(item.as_ptr());
+                        continue;
+                    }
                     _ => {}
                 }
                 stack.push(item);
             }
-            Ok(!column || target == output)
+            Ok(plain_function && (!column || target == output))
         })
     }
 }

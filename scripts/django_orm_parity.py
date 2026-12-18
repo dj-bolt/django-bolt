@@ -53,8 +53,9 @@ on standard asyncio loops without starting a Bolt API or worker.
 
 The database user needs CREATEDB. Django creates and drops a randomly named
 test database for each run. The tests come from the locked Django sdist.
-The native, transaction and PostgreSQL suites also accept Django 5.2.20 and 6.0.11.
-Use --owned for --extended, --models and --extra on these older releases.
+The native, transaction, PostgreSQL, extended, models and extra suites also
+accept Django 5.2.20 and 6.0.11. The additional suite requires Django 6.0.11
+or the locked release. Connection tests always require --owned.
 """
 
 from __future__ import annotations
@@ -264,7 +265,6 @@ CONTRIB = "--additional" in sys.argv
 ADDITIONAL = EXTRA or MODELS or POSTGRES or CONTRIB
 COMPILER = "--compiler" in sys.argv or POSTGRES or CONTRIB
 NATIVE = "--native" in sys.argv
-OWNED = "--owned" in sys.argv
 TRANSACTIONS = "--transactions" in sys.argv
 CONNECTIONS = "--connections" in sys.argv
 if EXTENDED:
@@ -449,7 +449,11 @@ if MODELS:
         "model_fields.test_textfield.TextFieldTests.test_emoji",
         "model_forms.test_modelchoicefield.ModelChoiceFieldTests.test_basics",
         "multiple_database.tests.QueryTestCase.test_select_related",
-        "pagination.tests.ModelPaginationTests.test_aget_object_list",
+        # Django added AsyncPaginator in 6.0. The full pagination module
+        # runs on every release. Require a loop read from an existing case.
+        "pagination.tests.ModelPaginationTests.test_aget_object_list"
+        if django.VERSION >= (6, 0)
+        else "pagination.tests.ModelPaginationTests.test_page_getitem",
         "proxy_models.tests.ProxyModelTests.test_select_related",
         "timezones.tests.LegacyDatabaseTests.test_auto_now_and_auto_now_add",
     ]
@@ -953,8 +957,8 @@ def upstream_tests(directory, *, full=False):
     lock = tomllib.loads((Path(__file__).resolve().parents[1] / "uv.lock").read_text())
     package = next(p for p in lock["package"] if p["name"] == "django")
     version = django.get_version()
-    owned_release = EXTENDED or MODELS or EXTRA or CONNECTIONS or (CONTRIB and django.VERSION >= (6, 0))
-    compare_releases = full or NATIVE or TRANSACTIONS or POSTGRES or (OWNED and owned_release)
+    pinned_suites = (NATIVE, TRANSACTIONS, POSTGRES, EXTENDED, MODELS, EXTRA, CONNECTIONS)
+    compare_releases = full or any(pinned_suites) or (CONTRIB and django.VERSION >= (6, 0))
     if version == package["version"]:
         url, digest = package["sdist"]["url"], package["sdist"]["hash"]
     elif compare_releases and version in PINNED_SDISTS:

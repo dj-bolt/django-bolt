@@ -340,3 +340,21 @@ def test_malformed_inheritance_graph_never_enters_lock_traversal(entries, monkey
     assert _orm_resolved.compile_statement(compiler, leased=True) is None
     # Metadata may also change after the eligibility check on the owning thread.
     assert _orm_resolved.compile_statement(compiler, checked=True, leased=True) is None
+
+
+def test_joined_column_parameter_containers_are_independent(entries):
+    db = DatabaseWrapper({"OPTIONS": {}})
+    query = entries.select_related("parent").annotate(extra=models.Value(1)).query
+    control = query.clone().get_compiler(connection=db)
+    expected = control.as_sql()
+    mutable = []
+    for _ in range(2):
+        compiler = query.clone().get_compiler(connection=db)
+        assert _orm_resolved.compile_statement(compiler) == expected
+        assert compiler.select == control.select
+        for (_, (_, params), _), (_, (_, reference), _) in zip(compiler.select, control.select, strict=True):
+            assert type(params) is type(reference)
+            if isinstance(params, list):
+                mutable.append(params)
+    assert len({id(params) for params in mutable}) == len(mutable)
+    assert db.connection is None

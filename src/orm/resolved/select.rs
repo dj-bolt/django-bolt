@@ -45,6 +45,11 @@ impl<'py> Compiler<'py> {
         if expr.is_instance(&fixed)? {
             return Ok(());
         }
+        self.validate_field(expr, checked)
+    }
+
+    fn validate_field(&self, expr: &Bound<'py, PyAny>, checked: &mut Vec<usize>) -> Result<()> {
+        let py = self.py;
         let field = expr.getattr(intern!(py, "output_field"))?;
         let cls = field.get_type();
         let key = cls.as_ptr() as usize;
@@ -186,6 +191,13 @@ impl<'py> Compiler<'py> {
         let mut columns = Vec::with_capacity(selections.len());
         let mut serial = 0;
         let mut checked = Vec::new();
+        // Base and joined fields usually return the exact same expression
+        // class. Keep subclasses and live worker hooks on the general path.
+        let col_type = if self.extensions {
+            None
+        } else {
+            self.kinds.get_item(intern!(py, "Col"))?
+        };
         for (expr, mut alias) in selections {
             if let Some(name) = &alias {
                 // Django retains an empty alias in compiler.select, without
@@ -197,7 +209,16 @@ impl<'py> Compiler<'py> {
                 serial += 1;
                 alias = Some(format!("col{serial}"));
             }
-            let (sql, pair) = self.column(&expr, &mut checked)?;
+            let (sql, pair) = if col_type.as_ref().is_some_and(|cls| expr.get_type().is(cls)) {
+                let sql = {
+                    let _frame = self.enter()?;
+                    self.col_sql(&expr)?
+                };
+                self.validate_field(&expr, &mut checked)?;
+                (sql, PairFormat::Expression)
+            } else {
+                self.column(&expr, &mut checked)?
+            };
             columns.push(Column {
                 expr,
                 alias,
@@ -413,7 +434,17 @@ impl<'py> Compiler<'py> {
         } else if qualified {
             (sql, clauses) = self.qualify(&layout.columns, &clauses, &mut ordering)?;
         } else {
-            sql = Sql::new("SELECT ");
+            // The projection is already rendered. Leave room for a short
+            // FROM and WHERE without repeatedly growing the statement.
+            let projection_len = layout
+                .columns
+                .iter()
+                .map(|col| {
+                    col.sql.text.len() + 2 + col.alias.as_ref().map_or(0, |alias| alias.len() + 6)
+                })
+                .sum::<usize>();
+            sql = Sql::new(String::with_capacity(projection_len + 64));
+            sql.text.push_str("SELECT ");
             let distinct = q.getattr(intern!(py, "distinct"))?.is_truthy()?;
             let distinct_fields = q.getattr(intern!(py, "distinct_fields"))?;
             let on = distinct_fields.is_truthy()?;

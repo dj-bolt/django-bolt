@@ -268,7 +268,9 @@ impl Query {
         let Some(mut filter) = parse(&self.schema)? else {
             return Ok(None);
         };
-        let mut schema = self.schema.clone();
+        // push() already shares the schema. Only replace it when the
+        // filter actually introduces a new alias for a repeated join.
+        let mut replacement = None;
         if let Some(joins) = &self.schema.joins {
             let Some(repeated) = joins.filter_paths(&filter.predicate).and_then(|paths| {
                 joins.repeated(&self.select, self.filters().map(|f| &f.predicate), paths)
@@ -279,11 +281,11 @@ impl Query {
                 let Some(expanded) = joins.duplicate(&self.schema, repeated) else {
                     return Ok(None);
                 };
-                schema = expanded;
-                let Some(scoped) = parse(&schema)? else {
+                let Some(scoped) = parse(&expanded)? else {
                     return Ok(None);
                 };
                 filter = scoped;
+                replacement = Some(expanded);
             }
         }
         let mut select = self.select.clone();
@@ -291,7 +293,7 @@ impl Query {
             select.annotations.get_or_insert_with(Arc::default);
         }
         let mut query = self.push(select, Step::Filter(filter, negate));
-        if let Some(query) = query.as_mut() {
+        if let (Some(query), Some(schema)) = (query.as_mut(), replacement) {
             query.schema = schema;
         }
         Ok(query)
@@ -488,8 +490,18 @@ impl Query {
             combined.lookups(&mut keys);
             return PyTuple::new(py, keys.into_iter().map(logical));
         }
-        let keys: Vec<_> = self
-            .filters()
+        let mut filters = self.filters();
+        let Some(first) = filters.next() else {
+            return Ok(PyTuple::empty(py));
+        };
+        // A single filter already has an exact-size slice. Pass that
+        // directly to PyTuple instead of collecting a temporary Vec.
+        let Some(second) = filters.next() else {
+            return PyTuple::new(py, first.lookups().iter().copied().map(logical));
+        };
+        let keys: Vec<_> = [first, second]
+            .into_iter()
+            .chain(filters)
             .flat_map(|f| f.lookups().iter().copied())
             .collect();
         PyTuple::new(py, keys.into_iter().map(logical))

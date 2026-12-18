@@ -286,15 +286,31 @@ _SQL = {
 _TREE_GUARD = _core._OrmTreeGuard(
     tuple(_SCALARS),
     [
-        (cls, _SQL[cls])
+        (cls, _SQL[cls], cls in _FUNCTIONS)
         for cls in (
             WhereNode,
             NothingNode,
             BaseTable,
             expressions.Value,
             expressions.Col,
+            expressions.ColPairs,
+            expressions.Case,
+            expressions.When,
+            expressions.ExpressionWrapper,
+            expressions.NegatedExpression,
+            expressions.Ref,
+            expressions.CombinedExpression,
+            expressions.DurationExpression,
+            expressions.TemporalSubtraction,
+            expressions.Subquery,
+            expressions.Exists,
+            expressions.Star,
+            expressions.DatabaseDefault,
+            expressions.RawSQL,
             *(_LOOKUPS - _RELATED_TUPLES),
+            *(_FUNCTIONS - {expressions.Func}),
         )
+        if cls in _SQL
     ],
     expressions.Col,
     _SQL_HOOKS,
@@ -2348,44 +2364,53 @@ def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, o
                     pending.append(field)
                     continue
             pending.extend((field, value))
-    for key, item in data.items():
-        # The ordering check traversed related F() paths with this model.
-        # A generic expression walk cannot distinguish fields from transforms.
-        if key in ("order_by", "extra_order_by") and item is ordering:
-            continue
-        if resolved_filters and key in ("_filtered_relations", "alias_map"):
-            continue
-        if key == "select" and columns and type(item) is tuple:
-            for expr in item:
-                attrs = vars(expr) if type(expr) is expressions.Col else None
-                if (
-                    type(attrs) is dict
-                    and id(target := attrs.get("target")) in columns
-                    and attrs.get("output_field") is target
-                    and _COLUMN_HOOKS.isdisjoint(attrs)
-                    and _SQL_HOOKS.isdisjoint(attrs)
-                ):
-                    if not _column_arguments(attrs, pending):
-                        return False
-                else:
-                    pending.append(expr)
-            continue
-        if outer_select and key == "annotations" and item and _masked_literals(query, ordering, pending):
-            continue
-        if cls is Query and sql_only and key == "related_updates":
-            # Query.chain(Query) retains the parent assignments while selecting
-            # the IDs for a multi-table update. A SELECT never reads them.
-            continue
-        if cls is InsertQuery and key == "fields":
-            # _insert verified these fields against each object's values.
-            continue
-        if key == "convert_value":
-            # A selected subquery caches its converter on the Query itself.
-            if not _django_converter(item):
-                return False
-            continue
-        if key not in ("model", "values", "objs"):
-            pending.append(item)
+    # Keep every unknown argument visible to the expression walk. Select
+    # the few special attributes by name instead of testing each rule for
+    # every item on a Django Query. A shallow copy preserves key order.
+    inputs = data.copy()
+    inputs.pop("model", None)
+    inputs.pop("values", None)
+    inputs.pop("objs", None)
+    # The ordering check traversed related F() paths with this model.
+    # A generic expression walk cannot distinguish fields from transforms.
+    if inputs.get("order_by") is ordering:
+        inputs.pop("order_by", None)
+    if inputs.get("extra_order_by") is ordering:
+        inputs.pop("extra_order_by", None)
+    if resolved_filters:
+        inputs.pop("_filtered_relations", None)
+        inputs.pop("alias_map", None)
+    if columns and type(selection := inputs.get("select")) is tuple:
+        operands = []
+        for expr in selection:
+            attrs = vars(expr) if type(expr) is expressions.Col else None
+            if (
+                type(attrs) is dict
+                and id(target := attrs.get("target")) in columns
+                and attrs.get("output_field") is target
+                and _COLUMN_HOOKS.isdisjoint(attrs)
+                and _SQL_HOOKS.isdisjoint(attrs)
+            ):
+                if not _column_arguments(attrs, operands):
+                    return False
+            else:
+                operands.append(expr)
+        inputs["select"] = operands
+    if outer_select and inputs.get("annotations"):
+        operands = []
+        if _masked_literals(query, ordering, operands):
+            inputs["annotations"] = operands
+    if cls is Query and sql_only:
+        # Query.chain(Query) retains the parent assignments while selecting
+        # the IDs for a multi-table update. A SELECT never reads them.
+        inputs.pop("related_updates", None)
+    if cls is InsertQuery:
+        # _insert verified these fields against each object's values.
+        inputs.pop("fields", None)
+    # A selected subquery caches its converter on the Query itself.
+    if "convert_value" in inputs and not _django_converter(inputs.pop("convert_value")):
+        return False
+    pending.extend(inputs.values())
     return True
 
 
