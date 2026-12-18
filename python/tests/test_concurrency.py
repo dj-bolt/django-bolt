@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ import pytest
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
-from django_bolt import BoltAPI
+from django_bolt import BoltAPI, concurrency
 from django_bolt.auth import APIKeyAuthentication, IsAuthenticated
 from django_bolt.concurrency import check_pool_environment, run_in_orm_executor, run_orm_blocking, sync_to_thread
 from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack
@@ -233,3 +234,25 @@ def test_check_pool_environment_refuses_an_invalid_thread_count(monkeypatch, var
 
     with pytest.raises(ImproperlyConfigured, match=rf"^{variable} must be an int of 1 or more, got '0'\.$"):
         check_pool_environment()
+
+
+def test_check_connection_pools_skips_an_alias_without_psycopg_pool(monkeypatch):
+    """OPTIONS["pool"] is not always Django's psycopg pool: another backend reuses the option.
+
+    ``django-vpg`` sets it for its own pool. A project without Django's pool does
+    not install ``psycopg_pool``, so the startup check must not import it.
+    """
+
+    class _ConnectionsWithOnePostgresPool:
+        """The parts of Django's connection handler that the check reads."""
+
+        settings = {"vpg": {"OPTIONS": {"pool": {"max_size": 4}}}}
+
+        def __getitem__(self, alias):
+            return SimpleNamespace(vendor="postgresql")
+
+    monkeypatch.setattr(concurrency, "connections", _ConnectionsWithOnePostgresPool())
+    # A module that is None in sys.modules fails to import.
+    monkeypatch.setitem(sys.modules, "psycopg_pool", None)
+
+    concurrency._check_connection_pools()
