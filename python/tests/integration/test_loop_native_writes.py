@@ -22,10 +22,11 @@ from django.db.models.sql.query import Query
 from django.test import override_settings
 from django.test.utils import isolate_apps, register_lookup
 
-from django_bolt import BoltAPI, _orm_native_writes, _orm_transaction, async_orm
+from django_bolt import BoltAPI, _orm_native_writes, _orm_resolved, _orm_transaction, async_orm
 from django_bolt.testing import TestClient
 
 from . import test_async_orm_on_loop_postgres as pg
+from .test_loop_interception import trace_compilation
 
 on_loop = pg.on_loop
 pytestmark = pytest.mark.postgres
@@ -68,6 +69,12 @@ def observe(*, write_checks=None):
             and arg.__name__ == "unchanged"
         ):
             write_checks.append(arg.__self__)
+        if event == "return" and frame.f_code is _orm_resolved.compile_statement.__code__ and arg is not None:
+            # Count successful compilations of a materialized write query
+            # through either backend. Pending native writes skip both.
+            cls = type(frame.f_locals["compiler"])
+            if cls in (SQLInsertCompiler, SQLUpdateCompiler, SQLDeleteCompiler):
+                counts[cls.__name__] += 1
         if event != "call":
             return
         code = frame.f_code
@@ -312,9 +319,11 @@ def test_check_shared_write_hooks_once_and_notice_late_changes(record, monkeypat
     api = BoltAPI()
     original = models.IntegerField.get_db_prep_save
     calls = []
+    owners = []
 
     def prepare(field, value, connection):
         calls.append(field.name)
+        owners.append(get_ident())
         return original(field, value + 1, connection)
 
     @api.get("/write")
@@ -332,10 +341,13 @@ def test_check_shared_write_hooks_once_and_notice_late_changes(record, monkeypat
 
         with monkeypatch.context() as patch:
             patch.setattr(models.IntegerField, "get_db_prep_save", prepare)
-            with observe() as (counts, statements):
+            with observe() as (_, statements), trace_compilation() as compilers:
                 assert await row.aupdate(count=4) == 1
+            counts = Counter(name for name, _ in compilers)
             assert counts["SQLUpdateCompiler"] == 1 and len(statements) == 1
         assert calls == ["count"]
+        assert owners == [thread for name, thread in compilers if name == "SQLUpdateCompiler"]
+        assert owners[0] != get_ident()
         assert (await row.aget()).count == 5
         with observe() as (counts, statements):
             assert await row.aupdate(count=6) == 1
@@ -351,9 +363,11 @@ def test_django_compiler_and_field_hooks_still_run_once(record, monkeypatch):
     field = record._meta.get_field("label")
     original = field.get_db_prep_save
     calls = []
+    owners = []
 
     def prepare(value, connection):
         calls.append(value)
+        owners.append(get_ident())
         return original(value.upper(), connection)
 
     @api.get("/write")
@@ -362,12 +376,15 @@ def test_django_compiler_and_field_hooks_still_run_once(record, monkeypatch):
         obj = await rows.acreate(label="a")
         with monkeypatch.context() as patch:
             patch.setattr(field, "get_db_prep_save", prepare)
-            with observe() as (counts, _):
+            with trace_compilation() as compilers:
                 await rows.abulk_create([record(label="b")])
                 await rows.filter(pk=obj.pk).aupdate(label="c")
+            counts = Counter(name for name, _ in compilers)
             assert counts["SQLInsertCompiler"] == 1
             assert counts["SQLUpdateCompiler"] == 1
         assert calls == ["b", "c"]
+        assert owners == [thread for name, thread in compilers if name in ("SQLInsertCompiler", "SQLUpdateCompiler")]
+        assert all(thread != get_ident() for thread in owners)
         assert [v async for v in rows.order_by("label").values_list("label", flat=True)] == ["B", "C"]
         original_sql = SQLDeleteCompiler.as_sql
 

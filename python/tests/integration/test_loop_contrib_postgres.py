@@ -18,6 +18,7 @@ from django_bolt import BoltAPI
 from django_bolt._orm_eligibility import can_compile, can_compile_query, safe_value
 
 from . import test_async_orm_on_loop_postgres as pg
+from .test_loop_interception import trace_compilation
 from .test_loop_native import check, django_calls
 
 on_loop = pg.on_loop
@@ -29,7 +30,7 @@ class UnexpectedHook:
         raise AssertionError("eligibility must not bind a PostgreSQL hook")
 
 
-def test_resolved_postgres_aggregates_use_django_compiler_on_loop(on_loop, monkeypatch):
+def test_resolved_postgres_aggregates_use_native_compiler_on_loop(on_loop, monkeypatch):
     def aggregate():
         return pg._posts().aggregate(
             all_published=BoolAnd("published"),
@@ -63,9 +64,10 @@ def test_resolved_postgres_aggregates_use_django_compiler_on_loop(on_loop, monke
 
     @api.get("/read")
     async def read():
-        with django_calls() as calls:
+        with trace_compilation() as compiled, django_calls() as calls:
             assert await sync_to_async(aggregate)() == expected
-        assert calls["SQLCompiler.as_sql"] == 1
+        assert [thread for name, thread in compiled if name == "SQLCompiler"] == [threading.get_ident()]
+        assert not calls["SQLCompiler.as_sql"]
         with monkeypatch.context() as patch:
             patch.setattr(BoolAnd, "as_postgresql", custom_sql, raising=False)
             with django_calls() as calls:
@@ -93,9 +95,10 @@ def test_postgres_array_lookups_and_transforms_on_loop(on_loop, monkeypatch):
 
     @api.get("/read")
     async def read():
-        with django_calls() as calls:
+        with trace_compilation() as compiled, django_calls() as calls:
             assert await sync_to_async(list)(arrays()) == expected
-        assert calls["SQLCompiler.as_sql"] == 1
+        assert [thread for name, thread in compiled if name == "SQLCompiler"] == [threading.get_ident()]
+        assert not calls["SQLCompiler.as_sql"]
         return {"ok": True}
 
     check(api)

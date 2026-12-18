@@ -1,13 +1,40 @@
 //! PostgreSQL SELECT with annotations. Emit parameters as each clause is
 //! rendered. An alias expanded in ORDER BY or HAVING binds its values again.
 
-use super::annotations::{Annotations, Comparison, Output, Right};
+use super::annotations::{ALIAS, Annotations, Comparison, Output, Right};
+use super::expressions::Expression;
+use super::joins::Exclusion;
+use super::operand::Rhs;
 use super::plan::{Order, Predicate, Schema, Select, Terminal};
 use super::predicate::Filter;
-use super::sql::{Clause, Statement, conjunction, limits};
+use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction, limits};
 use pyo3::prelude::*;
-use pyo3::types::PyTuple;
+use pyo3::types::{PyBool, PyTuple};
 use std::fmt::Write;
+
+#[derive(Clone, Copy)]
+enum GroupKey<'a> {
+    Column(usize),
+    Expression(&'a Expression),
+    Exists(&'a Filter, &'a Exclusion),
+}
+
+impl PartialEq for GroupKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Column(lhs), Self::Column(rhs)) => lhs == rhs,
+            (Self::Expression(lhs), Self::Expression(rhs)) => lhs == rhs,
+            (Self::Exists(_, lhs), Self::Exists(_, rhs)) => std::ptr::eq(*lhs, *rhs),
+            _ => false,
+        }
+    }
+}
+
+impl<'a> GroupKey<'a> {
+    fn expression(expr: &'a Expression) -> Self {
+        expr.field.map_or(Self::Expression(expr), Self::Column)
+    }
+}
 
 struct Compiler<'a, 'py> {
     schema: &'a Schema,
@@ -15,6 +42,8 @@ struct Compiler<'a, 'py> {
     columns: Vec<Output<'a>>,
     sql: String,
     params: Vec<Bound<'py, PyAny>>,
+    aliases: Vec<AliasColumn>,
+    alias_params: Vec<Bound<'py, PyAny>>,
     integers: &'a Bound<'py, PyTuple>,
 }
 
@@ -28,30 +57,41 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(())
     }
 
-    fn select(&mut self, terminal: Terminal, subquery: bool, related: &str) -> PyResult<()> {
-        self.sql.push_str("SELECT ");
-        match terminal {
-            Terminal::Exists => {
+    fn select(
+        &mut self,
+        terminal: Terminal,
+        subquery: bool,
+        related: &str,
+        extra: &[usize],
+    ) -> PyResult<()> {
+        if terminal == Terminal::Count && !subquery {
+            self.sql.push_str(r#"COUNT(*) AS "__count""#);
+        } else {
+            for i in 0..self.columns.len() {
+                if i > 0 {
+                    self.sql.push_str(", ");
+                }
+                self.expression(self.columns[i].field, true)?;
+                let column = &self.columns[i];
+                if column.aliased {
+                    write!(self.sql, r#" AS "{}""#, column.name).unwrap();
+                } else if subquery {
+                    write!(self.sql, r#" AS "col{}""#, i + 1).unwrap();
+                }
+            }
+            if terminal == Terminal::Exists {
+                if !self.columns.is_empty() {
+                    self.sql.push_str(", ");
+                }
                 self.sql.push_str(r#"%s AS "a""#);
                 self.params.push(self.integers.get_item(1)?.call1((1,))?);
             }
-            Terminal::Count if !subquery => self.sql.push_str(r#"COUNT(*) AS "__count""#),
-            _ => {
-                for i in 0..self.columns.len() {
-                    if i > 0 {
-                        self.sql.push_str(", ");
-                    }
-                    self.expression(self.columns[i].field, true)?;
-                    let column = &self.columns[i];
-                    if column.aliased {
-                        write!(self.sql, r#" AS "{}""#, column.name).unwrap();
-                    } else if subquery {
-                        write!(self.sql, r#" AS "col{}""#, i + 1).unwrap();
-                    }
-                }
-            }
         }
         self.sql.push_str(related);
+        for &field in extra {
+            self.sql.push_str(", ");
+            self.expression(field, false)?;
+        }
         write!(self.sql, " FROM {}", self.schema.table).unwrap();
         Ok(())
     }
@@ -65,7 +105,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 self.params.push(value.bind(test.kind, self.integers)?);
             }
             Right::Expression(expr, _) => {
-                if expr.field.is_some() {
+                if expr.wrap_rhs() {
                     write!(self.sql, "({})", expr.sql).unwrap();
                 } else {
                     self.sql.push_str(&expr.sql);
@@ -76,10 +116,32 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(())
     }
 
+    /// Expand only the aliases used by the predicate tree. Each occurrence
+    /// can then refer back to the same parameter slice, in clause order.
+    fn filter_aliases(&mut self, mut fields: u64) -> PyResult<()> {
+        while fields != 0 {
+            let index = fields.trailing_zeros() as usize;
+            fields &= fields - 1;
+            let start = self.alias_params.len();
+            let mut sql = String::new();
+            self.annotations.items[index].render(
+                &mut sql,
+                self.integers,
+                &mut self.alias_params,
+                false,
+            )?;
+            self.aliases.push(AliasColumn {
+                field: ALIAS + index,
+                sql,
+                params: start..self.alias_params.len(),
+            });
+        }
+        Ok(())
+    }
+
     fn conditions(
         &mut self,
         filters: &[&Filter],
-        predicates: &[&Predicate],
         comparisons: &[&Comparison],
         having: bool,
     ) -> PyResult<Option<Clause>> {
@@ -96,22 +158,30 @@ impl<'a, 'py> Compiler<'a, 'py> {
             .map(Some)
             .chain(std::iter::once(None))
         {
-            let end = if having {
-                0
-            } else {
-                test.map_or(filters.len(), |item| item.after)
-            };
+            let end = test.map_or(filters.len(), |item| item.after);
             if end > cursor {
                 let mut chunk = Statement::default();
-                match conjunction(self.schema, &predicates[cursor..end], &mut chunk, true) {
+                let predicates = filters[cursor..end]
+                    .iter()
+                    .map(|filter| filter.clause(having));
+                match annotated_conjunction(
+                    self.schema,
+                    predicates,
+                    &mut chunk,
+                    true,
+                    &self.aliases,
+                ) {
                     None => return Ok(None),
                     Some(Clause::Constant(false)) => return Ok(Some(Clause::Constant(false))),
                     Some(Clause::Terms(n)) => {
                         self.sql.push_str(if terms == 0 { prefix } else { " AND " });
                         self.sql.push_str(&chunk.sql);
                         for (filter, value) in chunk.binds {
-                            self.params
-                                .push(filters[cursor + filter].bind(value, self.integers)?);
+                            self.params.push(if filter == ALIAS {
+                                self.alias_params[value].clone()
+                            } else {
+                                filters[cursor + filter].bind(value, self.integers)?
+                            });
                         }
                         terms += n;
                     }
@@ -132,60 +202,173 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(Some(Clause::Terms(terms)))
     }
 
-    fn group_key(&self, field: usize) -> Option<usize> {
+    fn group_key(&self, field: usize) -> Option<GroupKey<'a>> {
         match self.annotations.get(field) {
-            None => Some(field),
-            Some(a) if a.group_key() => Some(a.source.as_ref()?.field.unwrap_or(field)),
+            None => Some(GroupKey::Column(field)),
+            Some(a) if a.group_key() => Some(GroupKey::expression(a.source.as_ref()?)),
             _ => None,
         }
     }
 
-    fn group_by(&mut self, order: &[Order]) -> PyResult<()> {
+    fn filter_keys<'b>(
+        &self,
+        filter: &'b Filter,
+        predicate: &'b Predicate,
+        keys: &mut Vec<GroupKey<'b>>,
+    ) where
+        'a: 'b,
+    {
+        match predicate {
+            Predicate::Test { field, .. } => keys.extend(self.group_key(*field)),
+            Predicate::Comparison(test) => {
+                keys.extend(self.group_key(test.field));
+                if let Rhs::Expression(expr) = &test.rhs {
+                    keys.extend(expr.group_keys().iter().map(|e| GroupKey::expression(e)));
+                }
+            }
+            Predicate::Exists(exclusion) => {
+                if exclusion.group_by_exists {
+                    keys.push(GroupKey::Exists(filter, exclusion));
+                } else {
+                    keys.push(GroupKey::Column(exclusion.outer));
+                }
+                keys.extend(exclusion.nullable.map(GroupKey::Column));
+            }
+            Predicate::Group { children, .. } => {
+                for child in children {
+                    self.filter_keys(filter, child, keys);
+                }
+            }
+        }
+    }
+
+    fn having_keys<'b>(
+        &self,
+        filters: &[&'b Filter],
+        comparisons: &[&'b Comparison],
+    ) -> Vec<GroupKey<'b>>
+    where
+        'a: 'b,
+    {
+        let mut keys = Vec::new();
+        let mut cursor = 0;
+        // Collect the nonaggregate operands of HAVING in expression order.
+        for comparison in comparisons
+            .iter()
+            .copied()
+            .filter(|c| c.having)
+            .map(Some)
+            .chain(std::iter::once(None))
+        {
+            let end = comparison.map_or(filters.len(), |c| c.after);
+            for filter in &filters[cursor..end] {
+                self.filter_keys(filter, filter.clause(true), &mut keys);
+            }
+            if let Some(test) = comparison {
+                keys.extend(self.group_key(test.field));
+                if let Right::Expression(expr, _) = &test.value {
+                    keys.extend(expr.group_keys().iter().map(|e| GroupKey::expression(e)));
+                }
+            }
+            cursor = end;
+        }
+        keys
+    }
+
+    fn group_by(
+        &mut self,
+        select: &Select,
+        order: &[Order],
+        having: &[GroupKey<'_>],
+        subquery: bool,
+    ) -> PyResult<bool> {
         let Some(minimal) = &self.annotations.groups else {
-            return Ok(());
+            return Ok(true);
+        };
+        // get_aggregation() replaces a model's default columns with the
+        // primary key before computing the inner query's grouping.
+        let minimal = if subquery && select.projection.is_none() && select.distinct.is_none() {
+            std::slice::from_ref(&self.schema.pk_order.field)
+        } else {
+            minimal.as_slice()
         };
         let mut groups = Vec::new();
+        let pk = GroupKey::Column(self.schema.pk_order.field);
+        let model_group = minimal.contains(&self.schema.pk_order.field);
+        // Keep HAVING references when the primary key determines the other
+        // columns. Skip redundant model columns before allocating the list.
+        let retained = |key: &GroupKey<'_>| {
+            *key == pk
+                || having.contains(key)
+                || !matches!(key, GroupKey::Column(field) if *field < self.schema.width())
+        };
         // Django starts with the retained grouping and adds selected and
         // explicitly ordered expressions, even when the latter are hidden.
-        for field in minimal
+        for key in minimal
             .iter()
             .copied()
             .chain(self.columns.iter().map(|c| c.field))
             .chain(order.iter().map(|key| key.field))
+            .filter_map(|field| self.group_key(field))
+            .chain(having.iter().copied())
         {
-            if let Some(key) = self.group_key(field)
-                && !groups.contains(&key)
-            {
+            if (!model_group || retained(&key)) && !groups.contains(&key) {
                 groups.push(key);
             }
         }
-        // A managed table's primary key determines its other columns.
-        let pk = self.schema.pk_order.field;
-        if groups.contains(&pk) {
-            groups.retain(|&field| field == pk || field >= self.schema.width());
+        if !model_group && groups.contains(&pk) {
+            groups.retain(retained);
         }
         for (i, key) in groups.into_iter().enumerate() {
             self.sql.push_str(if i == 0 { " GROUP BY " } else { ", " });
             let position = self
                 .columns
                 .iter()
-                .rposition(|c| c.aliased && self.group_key(c.field) == Some(key));
+                .rposition(|c| (c.aliased || subquery) && self.group_key(c.field) == Some(key));
             if let Some(position) = position {
                 write!(self.sql, "{}", position + 1).unwrap();
             } else {
-                self.expression(key, false)?;
+                match key {
+                    GroupKey::Column(field) => self.sql.push_str(&self.schema.columns[field]),
+                    GroupKey::Expression(expr) => {
+                        self.sql.push_str(&expr.sql);
+                        expr.bind(self.integers, &mut self.params)?;
+                    }
+                    GroupKey::Exists(filter, exclusion) => {
+                        let Some(joins) = &self.schema.joins else {
+                            return Ok(false);
+                        };
+                        let mut group = Statement::default();
+                        match joins.render_exists(self.schema, &mut group, 0, exclusion, true) {
+                            Some(Clause::Terms(_)) => {
+                                self.sql.push_str(&group.sql);
+                                for (_, bind) in group.binds {
+                                    self.params.push(filter.bind(bind, self.integers)?);
+                                }
+                            }
+                            Some(Clause::Constant(value)) => {
+                                self.sql.push_str("%s");
+                                self.params.push(
+                                    PyBool::new(self.integers.py(), value).to_owned().into_any(),
+                                );
+                            }
+                            _ => return Ok(false),
+                        }
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn ordering(&mut self, order: &[Order], reverse: bool) -> PyResult<()> {
+    fn ordering(&mut self, select: &Select, order: &[Order], reverse: bool) -> PyResult<()> {
         let mut seen = Vec::new();
         for key in order {
             let position = self
                 .columns
                 .iter()
-                .position(|col| col.aliased && col.name == key.name);
+                .position(|col| col.aliased && col.name == key.name)
+                .map(|index| select.order_position(self.schema, key, index));
             if seen.contains(&(key.field, position)) {
                 continue;
             }
@@ -217,19 +400,32 @@ pub(super) fn compile<'py>(
     integers: &Bound<'py, PyTuple>,
 ) -> PyResult<Option<(String, Bound<'py, PyTuple>)>> {
     if annotations.groups.as_ref().is_some_and(|g| g.is_empty())
-        && (terminal == Terminal::Count
-            || select
-                .orders(schema, Terminal::All)
-                .is_some_and(|order| !order.is_empty())
-                && !select.explicit_ordering())
+        && select
+            .orders(schema, terminal)
+            .is_some_and(|order| !order.is_empty())
+        && !select.explicit_ordering()
     {
         return Ok(None);
     }
-    if matches!(terminal, Terminal::Summary(_)) {
+    if matches!(terminal, Terminal::Summary(_))
+        || (select.distinct_on() && annotations.groups.is_some())
+    {
         return Ok(None);
     }
     let Some(order) = select.orders(schema, terminal) else {
         return Ok(None);
+    };
+    // SQLCompiler adds hidden DISTINCT columns before suppressing a
+    // grouped query's default ordering. They still affect the group keys.
+    let implicit_order = select.distinct.is_some()
+        && annotations.groups.is_some()
+        && !select.explicit_ordering()
+        && (terminal == Terminal::All
+            || (select.is_sliced() && matches!(terminal, Terminal::Count | Terminal::Get)));
+    let order = if implicit_order {
+        &schema.ordering[..]
+    } else {
+        order
     };
     let expanded = schema
         .joins
@@ -241,24 +437,36 @@ pub(super) fn compile<'py>(
         return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
     }
 
-    let subquery =
-        terminal == Terminal::Count && (annotations.groups.is_some() || select.is_sliced());
+    let subquery = terminal == Terminal::Count
+        && (annotations.groups.is_some() || select.is_sliced() || select.distinct.is_some());
     let mut columns = annotations.output(schema, select.projection.as_deref());
     if terminal == Terminal::Exists {
-        columns.clear();
-    } else if subquery {
-        let selected_expression = columns.iter().any(|column| {
-            annotations
-                .get(column.field)
-                .is_some_and(|a| a.function.is_none())
-        });
+        if select.keep_columns(terminal) {
+            // Query.exists() replaces any existing projection named "a".
+            columns.retain(|c| !c.aliased || c.name != "a");
+        } else {
+            columns.clear();
+        }
+    } else if subquery && select.distinct.is_none() {
+        let selected_expression = columns
+            .iter()
+            .any(|column| annotations.get(column.field).is_some_and(|a| a.group_key()));
         columns.retain(|column| {
             if let Some(item) = annotations.get(column.field) {
-                return item.function.is_none();
+                return item.group_key();
             }
             select.projection.is_some()
                 || (!selected_expression && column.field == schema.pk_order.field)
         });
+    }
+    if select.distinct.as_ref().is_some_and(|fields| {
+        fields.iter().any(|&field| {
+            annotations.get(field).is_some() && !columns.iter().any(|c| c.field == field)
+        })
+    }) {
+        // values() and exists() can hide a referenced annotation. Let Django
+        // handle its field-resolution error before sending a statement.
+        return Ok(None);
     }
     if order.iter().any(|key| {
         annotations.get(key.field).is_some_and(|a| {
@@ -276,17 +484,25 @@ pub(super) fn compile<'py>(
         integers,
         sql: String::with_capacity(schema.all.len() + 128),
         params: Vec::new(),
+        aliases: Vec::new(),
+        alias_params: Vec::new(),
     };
     if subquery {
         compiler.sql.push_str("SELECT COUNT(*) FROM (");
     }
-    let related = schema.joins.as_deref().filter(|_| {
-        select.projection.is_none() && !matches!(terminal, Terminal::Count | Terminal::Exists)
+    let related = schema
+        .joins
+        .as_deref()
+        .filter(|_| select.projection.is_none() && select.keep_columns(terminal));
+    let extra = select.extra_order_columns(schema, terminal, order, |field| {
+        compiler.columns.iter().any(|column| column.field == field)
     });
+    select.select_prefix(schema, &mut compiler.sql);
     compiler.select(
         terminal,
         subquery,
         related.map_or("", |j| &j.related_columns),
+        &extra,
     )?;
     if let Some(joins) = &schema.joins
         && joins
@@ -295,21 +511,49 @@ pub(super) fn compile<'py>(
     {
         return Ok(None);
     }
-    match compiler.conditions(filters, &predicates, comparisons, false)? {
+    let aliases = filters
+        .iter()
+        .fold(0, |fields, filter| fields | filter.alias_fields());
+    compiler.filter_aliases(aliases)?;
+    match compiler.conditions(filters, comparisons, false)? {
         None => return Ok(None),
         Some(Clause::Constant(false)) => {
             return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
         }
         _ => (),
     }
-    compiler.group_by(order)?;
+    let has_having = annotations.groups.is_some()
+        && (comparisons.iter().any(|test| test.having)
+            || filters.iter().any(|filter| filter.has_having()));
+    let having = if has_having {
+        compiler.having_keys(filters, comparisons)
+    } else {
+        Vec::new()
+    };
+    if !compiler.group_by(select, order, &having, subquery)? {
+        return Ok(None);
+    }
     if let Some(joins) = related
         && annotations.groups.is_some()
     {
         compiler.sql.push_str(&joins.related_groups);
     }
-    compiler.conditions(&[], &[], comparisons, true)?;
-    compiler.ordering(order, select.reversed ^ (terminal == Terminal::Last))?;
+    if has_having {
+        match compiler.conditions(filters, comparisons, true)? {
+            None => return Ok(None),
+            Some(Clause::Constant(false)) => {
+                return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
+            }
+            _ => (),
+        }
+    }
+    if !implicit_order {
+        compiler.ordering(
+            select,
+            order,
+            select.reversed ^ (terminal == Terminal::Last),
+        )?;
+    }
     limits(select, terminal, &mut compiler.sql);
     if subquery {
         compiler.sql.push_str(") subquery");

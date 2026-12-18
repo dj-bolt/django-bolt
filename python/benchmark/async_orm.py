@@ -445,6 +445,11 @@ async def trace_dispatch(checks, *, builder=False, writes=False):
     for run in checks.values():
         await run(0)
     native = {}
+    # Older wheels have only the plan compiler. Count successfully rendered
+    # Django queries independently, including worker-owned transactions.
+    resolved = getattr(sys.modules.get("django_bolt._orm_resolved"), "compile_statement", None)
+    if resolved is not None:
+        native[resolved.__code__] = "resolved"
     if builder or writes:
         dispatch.update(
             {
@@ -469,7 +474,12 @@ async def trace_dispatch(checks, *, builder=False, writes=False):
             dispatch[rows.__code__] = "native_rows"
 
     def compiled(code, _offset, result):
-        if isinstance(result, tuple) and result[0]:
+        if native[code] == "resolved":
+            if result is not None:
+                where = "loop" if asyncio._get_running_loop() is caller else "thread"
+                statements = result if isinstance(result, list) else (result,)
+                counts[f"resolved_{where}"] += sum(bool(pair[0]) for pair in statements)
+        elif isinstance(result, tuple) and result[0]:
             counts[native[code]] += 1
 
     results = {}
@@ -487,6 +497,7 @@ async def trace_dispatch(checks, *, builder=False, writes=False):
                 monitoring.set_local_events(tool, code, monitoring.events.PY_RETURN)
         for name, run in checks.items():
             counts = dict.fromkeys(dispatch.values(), 0)
+            counts.update(resolved_loop=0, resolved_thread=0)
             if builder or writes:
                 counts.update(native_sql=0, native_rows=0)
             if writes:

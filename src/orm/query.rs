@@ -3,6 +3,11 @@
 //! Each clone shares the model schema and previous operations. Keep validated
 //! inputs for Django only until a caller inspects or extends the query.
 
+mod combined;
+mod subquery;
+
+pub(super) use subquery::Subquery;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -18,10 +23,12 @@ use super::predicate::Filter;
 use super::{sql, writes};
 
 enum Step {
+    Combine(combined::Combined),
     Filter(Filter, bool),
     Annotate(Range<usize>, bool),
     Compare(Comparison),
     Order(Py<PyTuple>),
+    Distinct(Py<PyTuple>),
     Reverse,
     Project(Py<PyTuple>),
     Related(Py<PyTuple>),
@@ -53,7 +60,13 @@ impl Query {
 
     fn push(&self, select: Select, step: Step) -> Option<Self> {
         // Limit work for long programmatic chains. Django can replay the prefix.
-        if self.steps.len() >= 64 {
+        if self.steps.len() >= 64
+            || self.combined().is_some()
+                && !matches!(
+                    step,
+                    Step::Order(_) | Step::Reverse | Step::Project(_) | Step::Slice(..)
+                )
+        {
             return None;
         }
         let mut steps = Vec::with_capacity(self.steps.len() + 1);
@@ -182,9 +195,22 @@ impl Query {
         })
     }
 
+    fn as_subquery(&self, snapshot: Py<PyAny>, membership: bool) -> Option<Subquery> {
+        Subquery::new(self, snapshot, membership)
+    }
+
+    fn combine_queries(
+        &self,
+        py: Python<'_>,
+        operation: &str,
+        others: Vec<Py<Query>>,
+        all: bool,
+    ) -> Option<Self> {
+        self.combine(py, operation, others, all)
+    }
+
     fn with_joins(&self, expanded: &Self) -> Option<Self> {
-        let joins = expanded.schema.joins.as_ref()?;
-        if !joins.extends(&self.schema) {
+        if self.combined().is_some() {
             return None;
         }
         // A new path can expose a column named like an earlier aggregate,
@@ -198,7 +224,7 @@ impl Query {
             return None;
         }
         Some(Self {
-            schema: expanded.schema.clone(),
+            schema: Schema::extend_joins(&self.schema, &expanded.schema)?,
             ..self.clone()
         })
     }
@@ -220,19 +246,6 @@ impl Query {
         if self.select.is_sliced() {
             return Ok(None);
         }
-        let filter = Filter::parse(&self.schema, q_cls, args, kwargs, negate)?;
-        if let Some(filter) = filter {
-            if let Some(joins) = &self.schema.joins
-                && !joins.can_filter(
-                    &self.select,
-                    self.filters().map(|previous| &previous.predicate),
-                    &filter.predicate,
-                )
-            {
-                return Ok(None);
-            }
-            return Ok(self.push(self.select.clone(), Step::Filter(filter, negate)));
-        }
         if !negate
             && args.is_empty()
             && let Some(annotations) = &self.select.annotations
@@ -241,7 +254,47 @@ impl Query {
         {
             return Ok(self.push(self.select.clone(), Step::Compare(test)));
         }
-        Ok(None)
+        let parse = |schema| {
+            Filter::parse_with_annotations(
+                schema,
+                Some(&self.select),
+                q_cls,
+                args,
+                kwargs,
+                negate,
+                self.filters().map(|f| &f.predicate),
+            )
+        };
+        let Some(mut filter) = parse(&self.schema)? else {
+            return Ok(None);
+        };
+        let mut schema = self.schema.clone();
+        if let Some(joins) = &self.schema.joins {
+            let Some(repeated) = joins.filter_paths(&filter.predicate).and_then(|paths| {
+                joins.repeated(&self.select, self.filters().map(|f| &f.predicate), paths)
+            }) else {
+                return Ok(None);
+            };
+            if repeated != 0 {
+                let Some(expanded) = joins.duplicate(&self.schema, repeated) else {
+                    return Ok(None);
+                };
+                schema = expanded;
+                let Some(scoped) = parse(&schema)? else {
+                    return Ok(None);
+                };
+                filter = scoped;
+            }
+        }
+        let mut select = self.select.clone();
+        if filter.has_operands() {
+            select.annotations.get_or_insert_with(Arc::default);
+        }
+        let mut query = self.push(select, Step::Filter(filter, negate));
+        if let Some(query) = query.as_mut() {
+            query.schema = schema;
+        }
+        Ok(query)
     }
 
     fn compare(&self, key: &Bound<'_, PyAny>, tree: &Bound<'_, PyTuple>) -> Option<Self> {
@@ -256,14 +309,26 @@ impl Query {
             Input::Expression(tree),
             self.filters().count(),
         )?;
-        if let Some(joins) = &self.schema.joins
-            && let Right::Expression(expr, _) = &test.value
-        {
-            let paths = joins.path(test.field) | expr.paths;
-            if !joins.can_reuse(&self.select, self.filters().map(|f| &f.predicate), paths) {
-                return None;
+        if let Some(joins) = &self.schema.joins {
+            let paths = joins.path(test.field)
+                | match &test.value {
+                    Right::Expression(expr, _) => expr.paths,
+                    Right::Scalar(_) => 0,
+                };
+            let repeated =
+                joins.repeated(&self.select, self.filters().map(|f| &f.predicate), paths)?;
+            if repeated != 0 {
+                let mut scoped = self.clone();
+                scoped.schema = joins.duplicate(&self.schema, repeated)?;
+                return scoped.compare(key, tree);
             }
-            Arc::make_mut(annotations).comparison_paths |= paths;
+            let annotations = Arc::make_mut(annotations);
+            annotations.comparison_paths |= paths;
+            // Django returns no inner join votes for annotation lookups,
+            // including joins added while resolving F() on the right.
+            if test.field < ALIAS {
+                annotations.comparison_required |= paths;
+            }
         }
         self.push(select, Step::Compare(test))
     }
@@ -313,6 +378,11 @@ impl Query {
             .filter(|t| t.target.is_none())
             .map(|t| (Some(t.kind == Kind::Float), t.lookup))
             .collect();
+        lookups.extend(
+            self.filters()
+                .flat_map(Filter::expression_lookups)
+                .map(|&(floating, lookup)| (Some(floating), lookup)),
+        );
         // Explicit Lookups bypass field lookup registries.
         if let Some(annotations) = &self.select.annotations {
             lookups.extend(
@@ -347,12 +417,22 @@ impl Query {
         self.push(select, Step::Order(keys.clone().unbind()))
     }
 
+    fn distinct(&self, keys: &Bound<'_, PyTuple>) -> Option<Self> {
+        let mut select = self.select.clone();
+        select.distinct(&self.schema, names(keys)?)?;
+        self.push(select, Step::Distinct(keys.clone().unbind()))
+    }
+
+    #[getter]
+    fn distinct_fields(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+        self.select.distinct.as_ref()?;
+        self.steps.iter().rev().find_map(|step| match &**step {
+            Step::Distinct(keys) => Some(keys.clone_ref(py)),
+            _ => None,
+        })
+    }
+
     fn project(&self, columns: &Bound<'_, PyTuple>) -> Option<Self> {
-        if let Some(joins) = &self.schema.joins
-            && !joins.can_project(&self.select)
-        {
-            return None;
-        }
         let mut select = self.select.clone();
         select.project(&self.schema, names(columns)?)?;
         self.push(select, Step::Project(columns.clone().unbind()))
@@ -367,6 +447,7 @@ impl Query {
 
     #[pyo3(signature = (latest=false))]
     fn lookups<'py>(&self, py: Python<'py>, latest: bool) -> PyResult<Bound<'py, PyTuple>> {
+        let logical = |(field, lookup)| (self.schema.lookup_field(field), lookup);
         if let Some(annotations) = &self.select.annotations {
             let start = if latest {
                 self.steps.len().saturating_sub(1)
@@ -392,19 +473,26 @@ impl Query {
                     _ => {}
                 }
             }
-            return PyTuple::new(py, keys);
+            return PyTuple::new(py, keys.into_iter().map(logical));
         }
         if latest {
             return match self.steps.last().map(Arc::as_ref) {
-                Some(Step::Filter(filter, _)) => PyTuple::new(py, filter.lookups().iter().copied()),
+                Some(Step::Filter(filter, _)) => {
+                    PyTuple::new(py, filter.lookups().iter().copied().map(logical))
+                }
                 _ => Ok(PyTuple::empty(py)),
             };
+        }
+        if let Some(combined) = self.combined() {
+            let mut keys = Vec::new();
+            combined.lookups(&mut keys);
+            return PyTuple::new(py, keys.into_iter().map(logical));
         }
         let keys: Vec<_> = self
             .filters()
             .flat_map(|f| f.lookups().iter().copied())
             .collect();
-        PyTuple::new(py, keys)
+        PyTuple::new(py, keys.into_iter().map(logical))
     }
 
     /// Materialize the operation log only when Django takes over.
@@ -413,9 +501,16 @@ impl Query {
         let ops = PyList::empty(py);
         for step in &self.steps {
             match &**step {
+                Step::Combine(combined) => combined.replay(&ops)?,
                 Step::Filter(filter, negate) => {
                     let (args, kwargs) = filter.replay(q_cls)?;
-                    ops.append((if *negate { "exclude" } else { "filter" }, args, kwargs))?;
+                    let operation = match (*negate, filter.has_operands()) {
+                        (false, false) => "filter",
+                        (true, false) => "exclude",
+                        (false, true) => "filter_expression",
+                        (true, true) => "exclude_expression",
+                    };
+                    ops.append((operation, args, kwargs))?;
                 }
                 Step::Annotate(range, select) => {
                     let items = self.select.annotations.as_ref().expect("annotated step");
@@ -446,6 +541,7 @@ impl Query {
                 }
                 Step::Reverse => ops.append(("reverse", PyTuple::empty(py), PyDict::new(py)))?,
                 Step::Order(keys) => ops.append(("order_by", keys.bind(py), PyDict::new(py)))?,
+                Step::Distinct(keys) => ops.append(("distinct", keys.bind(py), PyDict::new(py)))?,
                 Step::Project(names) => ops.append(("values", names.bind(py), PyDict::new(py)))?,
                 Step::Related(names) => {
                     ops.append(("select_related", names.bind(py), PyDict::new(py)))?
@@ -562,6 +658,9 @@ impl Query {
         terminal: Terminal<'_>,
         integers: &Bound<'py, PyTuple>,
     ) -> PyResult<Option<(String, Bound<'py, PyTuple>)>> {
+        if let Some(combined) = self.combined() {
+            return combined.statement(self, terminal, integers);
+        }
         let filters: Vec<_> = self.filters().collect();
         if let Some(annotations) = &self.select.annotations {
             let comparisons: Vec<_> = self.comparisons().collect();
@@ -647,6 +746,7 @@ impl Summary {
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Query>()?;
+    m.add_class::<Subquery>()?;
     m.add_class::<Summary>()?;
     m.add_function(wrap_pyfunction!(_orm_query, m)?)?;
     Ok(())

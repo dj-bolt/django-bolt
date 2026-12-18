@@ -42,7 +42,6 @@ import sys
 import threading
 import time
 from collections.abc import Coroutine
-from copy import copy
 from functools import lru_cache, partial
 from inspect import getattr_static
 from types import BuiltinFunctionType, FunctionType
@@ -78,13 +77,13 @@ from django.db.utils import (
     ProgrammingError,
 )
 
-from . import _core, _orm_intercept, _orm_native, _orm_runtime, _orm_transaction, _orm_writes
+from . import _core, _orm_intercept, _orm_native, _orm_resolved, _orm_runtime, _orm_transaction, _orm_writes
 from ._orm_compiler import SelectCache
 from ._orm_construction import filter_for_read, one_row
-from ._orm_eligibility import can_bind
+from ._orm_eligibility import can_bind, has_empty_predicate, owner_converters
 from ._orm_prefetch import prefetch
 from ._orm_queryset import standard_queryset
-from ._orm_rows import ConvertedRows, RowShape, model_rows, native_rows, standard_iterator
+from ._orm_rows import ConvertedRows, ProjectedRows, RowShape, model_rows, native_rows, standard_iterator
 from ._orm_runtime import close_loop_connections as close_loop_connections
 from ._orm_transaction import atomic as atomic
 from ._orm_transaction import on_commit as on_commit
@@ -2020,19 +2019,33 @@ async def _compiled(pool: _Pool, compiler: Any) -> Any:
     found that after its first connection, or an expression needed the
     database to compile. The thread path gives such an expression a connection.
     """
-    if compiler.query.select_for_update and isinstance(pool, _orm_transaction._TransactionPool):
-        # BEGIN ran on the lease. Expose its state only to this compiler.
-        compiler.connection = copy(compiler.connection)
-        compiler.connection.get_autocommit = lambda: False
-    if not await _prepare(pool, compiler.connection):
+    leased = isinstance(pool, _orm_transaction._TransactionPool)
+    # Django's none() can elide the entire statement. Preserve validation,
+    # including aggregate defaults, without opening a cold pool for it.
+    defer = pool.pg_version is None and compiler.elide_empty and has_empty_predicate(compiler.query)
+    if not defer and not await _prepare(pool, compiler.connection):
         return None
     try:
-        sql, params = pool.select_cache.compile(compiler)
+        native = _orm_resolved.compile_statement(compiler, in_transaction=leased)
+        if native is not None:
+            sql, params = native
+        elif _orm_resolved.enabled() and not leased and _orm_intercept._ordinary_backend(compiler.connection):
+            # A user SQL hook may open a cursor or require a thread-local
+            # adapter. Let the owner compile it once, before dispatch.
+            return None
+        else:
+            if leased:
+                _orm_resolved.expose_transaction(compiler)
+            sql, params = pool.select_cache.compile(compiler)
     except EmptyResultSet:
         return ()
     except SynchronousOnlyOperation:
         return None
-    return (sql, params) if sql else ()
+    if not sql:
+        return ()
+    if defer and not await _prepare(pool, compiler.connection):
+        return None
+    return sql, params
 
 
 async def _all_columns(pool: _Pool, compiler: Any) -> Any:
@@ -2075,6 +2088,10 @@ def _build(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: 
     if queryset._iterable_class is ValuesListIterable and standard_iterator(ValuesListIterable):
         return list(compiler.results_iter((rows,), tuple_expected=True))
     if queryset._iterable_class is ModelIterable:
+        if compiler.query.combinator and len(rows[0]) > compiler.col_count:
+            # Compound ORDER BY expressions can add columns to every
+            # operand. ModelIterable only uses the visible select positions.
+            rows = [row[: compiler.col_count] for row in rows]
         objects = model_rows(queryset, compiler, rows, alias)
         if objects is not None:
             return objects
@@ -2084,6 +2101,10 @@ def _build(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: 
         # compiler still performs all conversions and packs composite keys.
         if query.selected:
             names = list(query.selected)
+            if query.combinator:
+                # ValuesIterable takes the unique selection keys before
+                # the compiler appends hidden columns to the projection.
+                names = names[: compiler.col_count]
         else:
             names = [*query.extra_select, *query.values_select, *query.annotation_select]
         indexes = range(len(names))
@@ -2131,7 +2152,7 @@ async def _prefetch(objects: list, lookups: tuple, *, cursor_open: bool = False)
 
 def _build_native(
     queryset: QuerySet,
-    shape: tuple[str, ...] | type[tuple] | RowShape,
+    shape: tuple[str, ...] | type[tuple] | RowShape | ProjectedRows,
     rows: list,
     database: _Database,
 ) -> list | Coroutine[Any, Any, list]:
@@ -2189,6 +2210,43 @@ async def _native_select(queryset: QuerySet, database: _Database, terminal: str,
     return items
 
 
+def _owner_rows(queryset, compiler, alias, version):
+    """Evaluate a declined SELECT on its owner, retaining the compiled column layout."""
+    db = connections[alias]
+    if not _orm_intercept._caller(db) or not _orm_intercept._can_dispatch(db):
+        queryset._fetch_all()
+        return None
+    # A metadata-only expression can inspect the server version without
+    # opening a second physical connection. Never replace an existing value.
+    if version is not None:
+        vars(db).setdefault("pg_version", version)
+    original = compiler.connection
+    previous_connection = db.connection
+    compiler.connection = db
+    try:
+        # execute_sql() intercepts this compiler just like any other sync
+        # read. A custom projection and its nested SQL run on this thread.
+        rows = [row for batch in compiler.execute_sql() for row in batch]
+        # A prior request can leave an idle autocommit connection on this
+        # worker. It does not determine where the current rows are built.
+        if db.connection is not previous_connection or _orm_runtime._needs_connection(db) or owner_converters(compiler):
+            return _build(queryset, compiler, rows, alias), None
+        return None, rows
+    finally:
+        compiler.connection = original
+
+
+def _owner_build(queryset, compiler, rows, alias, **options):
+    # The query has already run. A converter or model hook that needs a
+    # synchronous connection must use the same rows, even under concurrent writes.
+    original = compiler.connection
+    compiler.connection = connections[alias]
+    try:
+        return _build(queryset, compiler, rows, alias, **options)
+    finally:
+        compiler.connection = original
+
+
 async def _fetch_all(queryset: QuerySet, database: _Database) -> None:
     """Fill the result cache of ``queryset``: ``QuerySet._fetch_all`` with the query on the event loop."""
     if _orm_native.is_plan(queryset):
@@ -2205,19 +2263,25 @@ async def _fetch_all(queryset: QuerySet, database: _Database) -> None:
     rows = await _rows(pool, compiler)
     if rows is None:
         _orm_transaction.allow_fallback()
-        await SyncToAsync(queryset._fetch_all)()
-        return
-    try:
-        items = _build(queryset, compiler, rows, alias)
-    except SynchronousOnlyOperation:
-        # The code that builds a row queried: a ``from_db`` method, a field
-        # converter or a signal receiver. Only a thread can run it. The
-        # thread reads the rows again, and each later read of this model
-        # starts on a thread.
-        _models_on_threads.add(queryset.model)
-        _orm_transaction.allow_fallback()
-        await SyncToAsync(queryset._fetch_all)()
-        return
+        if (
+            type(compiler) is not _orm_intercept.SQLCompiler
+            or compiler.select is not None
+            or pool.wrapped
+            or not _orm_resolved.enabled()
+        ):
+            await SyncToAsync(queryset._fetch_all)()
+            return
+        result = await SyncToAsync(_owner_rows)(queryset, compiler, alias, pool.pg_version)
+        if result is None:
+            return
+        items, rows = result
+    if rows is not None:
+        try:
+            items = _build(queryset, compiler, rows, alias)
+        except SynchronousOnlyOperation:
+            _models_on_threads.add(queryset.model)
+            _orm_transaction.allow_fallback()
+            items = await SyncToAsync(_owner_build)(queryset, compiler, rows, alias)
     # Another task can finish its prefetch while this query waits.
     # Each new set of rows needs its own related objects.
     if queryset._prefetch_related_lookups:
@@ -2412,7 +2476,7 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
                     on_thread = True
             if on_thread:
                 _orm_transaction.allow_fallback()
-                items = await SyncToAsync(_build)(self, compiler, chunk, alias, **options)
+                items = await SyncToAsync(_owner_build)(self, compiler, chunk, alias, **options)
             if self._prefetch_related_lookups:
                 await _prefetch(items, self._prefetch_related_lookups, cursor_open=cursor is not None)
             for item in items:
@@ -2439,7 +2503,7 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
 async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     """``QuerySet.aget``. The lines after the pool are those of ``QuerySet.get``, with the fetch awaited."""
     planned = _orm_native.is_plan(self)
-    if type(self).get is not _django_get or (not planned and (args or kwargs) and self.query.combinator):
+    if type(self).get is not _django_get or ((args or kwargs) and (self._query if planned else self.query).combinator):
         return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
     database = _row_database(self)
     if database is None:
@@ -2634,7 +2698,7 @@ async def _acontains(self: QuerySet, obj: Any) -> bool:
     try:
         if self._fields is not None or self._result_cache is not None:
             return _django_contains(self, obj)
-        if not _orm_native.is_plan(self) and self.query.combinator:
+        if (self._query if _orm_native.is_plan(self) else self.query).combinator:
             return _django_contains(self, obj)
         if obj._meta.concrete_model != self.model._meta.concrete_model or not obj._is_pk_set():
             return _django_contains(self, obj)
@@ -2681,12 +2745,11 @@ def _bulk_key_loaded(queryset: QuerySet, key: str) -> bool:
         return False
     if not field.concrete or field.is_relation:
         return False
-    if (
-        not field.unique
-        and not any(constraint.fields == (key,) for constraint in opts.total_unique_constraints)
-        and (_orm_native.is_plan(queryset) or queryset.query.distinct_fields != (key,))
-    ):
-        return False
+    if not field.unique and not any(constraint.fields == (key,) for constraint in opts.total_unique_constraints):
+        state = _orm_native.pending(queryset)
+        source = state.plan if state is not None else queryset.query
+        if source.distinct_fields != (key,):
+            return False
     if _orm_native.is_plan(queryset):
         return True
     names, deferred = queryset.query.deferred_loading
@@ -2779,6 +2842,11 @@ _stopping_compilers: dict[type, type] = {}
 
 def _stop(self: Any, result_type: Any = None, *args: Any, **kwargs: Any) -> Any:
     """``SQLCompiler.execute_sql`` of a stopping compiler."""
+    # Restore the real PostgreSQL compiler before handing the resolved
+    # query to the renderer. The temporary class only traps execute_sql().
+    base = type(self).__base__
+    if base in _orm_resolved.READ_COMPILERS and _stopping_compilers.get(base) is type(self) and _orm_resolved.enabled():
+        self = base(self.query, self.connection, self.using, elide_empty=self.elide_empty)
     raise _Reached(self, result_type)
 
 
@@ -2816,6 +2884,11 @@ async def _scalar(queryset: QuerySet, database: _Database, *, exists: bool) -> A
         result = await _native_select(queryset, database, "exists" if exists else "count")
         if result is not _MISSING:
             return result
+    if _orm_resolved.enabled() or (database.pool.pg_version is None and has_empty_predicate(queryset)):
+        # For an existing Query let exists()/get_aggregation() resolve
+        # it and compile the complete statement in _compiled(). Splitting
+        # out WHERE for the legacy cache would compile the predicate twice.
+        return _MISSING
     pool, wrapper = database
     alias = pool.alias
     if not await _prepare(pool, wrapper):
@@ -2869,7 +2942,8 @@ async def _aggregation(
     """
     pool, wrapper = database
     alias = pool.alias
-    if not await _prepare(pool, wrapper):
+    defer = pool.pg_version is None and has_empty_predicate(queryset)
+    if not defer and not await _prepare(pool, wrapper):
         return _MISSING
 
     def build() -> Any:
@@ -2882,7 +2956,13 @@ async def _aggregation(
 
     statement = None
     try:
-        if method is _django_aggregate and standard_queryset(queryset) and (args or kwargs):
+        if (
+            method is _django_aggregate
+            and not defer
+            and standard_queryset(queryset)
+            and (args or kwargs)
+            and not _orm_resolved.enabled()
+        ):
             from ._orm_aggregates import compile_summary  # noqa: PLC0415
 
             compiler = queryset.query.get_compiler(using=alias)
@@ -3019,7 +3099,9 @@ def configure() -> None:
         elif not enabled and QuerySet.__dict__[name] is method:
             # Only the method of this module goes away. Another library can have its own method here.
             setattr(QuerySet, name, django_method)
-    _orm_intercept.configure(enabled, writes=getattr(settings, _orm_writes.SETTING, False))
+    writes = getattr(settings, _orm_writes.SETTING, False)
+    _orm_runtime.configure_transactions(enabled and writes)
+    _orm_intercept.configure(enabled, writes=writes)
 
 
 def close_connections() -> None:

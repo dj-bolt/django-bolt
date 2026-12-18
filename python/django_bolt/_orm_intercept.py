@@ -18,8 +18,7 @@ from itertools import islice
 from typing import Any
 
 from asgiref.sync import SyncToAsync, async_to_sync
-from django.core.exceptions import EmptyResultSet
-from django.db import connections
+from django.db import DEFAULT_DB_ALIAS, connections
 from django.db.backends.postgresql.compiler import (
     SQLAggregateCompiler,
     SQLCompiler,
@@ -31,18 +30,30 @@ from django.db.backends.utils import CursorDebugWrapper, CursorWrapper
 from django.db.models.sql.compiler import SQLCompiler as BaseCompiler
 from django.db.models.sql.compiler import SQLInsertCompiler as BaseInsertCompiler
 from django.db.models.sql.constants import CURSOR, MULTI
+from django.db.models.sql.query import Query
 from django.utils.functional import cached_property
 
-from . import _orm_direct, _orm_runtime, _orm_transaction, async_orm, concurrency
-from ._orm_eligibility import can_bind, can_compile
+from . import (
+    _orm_direct,
+    _orm_native,
+    _orm_nested,
+    _orm_postgres,
+    _orm_resolved,
+    _orm_runtime,
+    _orm_transaction,
+    async_orm,
+    concurrency,
+)
+from ._orm_eligibility import can_bind, can_compile, has_empty_predicate
 from ._worker_loop import WorkerLoop
 
 
 class _Call:
-    __slots__ = ("loop",)
+    __slots__ = ("local", "loop")
 
-    def __init__(self, loop: asyncio.AbstractEventLoop | None):
+    def __init__(self, loop: asyncio.AbstractEventLoop | None, *, local=False):
         self.loop = loop
+        self.local = local
 
 
 _call: contextvars.ContextVar[_Call | None] = contextvars.ContextVar("bolt_orm_caller", default=None)
@@ -73,9 +84,24 @@ async def _handoff(self, *args, **kwargs):
             result = await _orm_direct.direct(self.func, args, kwargs, writes=_writes)
             if result is not _orm_direct.MISS:
                 return result
-    if loop is None and _call.get() is None:
-        return await _django_call(self, *args, **kwargs)
-    call = _Call(loop)
+    if loop is None:
+        enclosing = _call.get()
+        if enclosing is None:
+            return await _django_call(self, *args, **kwargs)
+        # A sync helper can re-enter its original async caller via
+        # async_to_sync(). Its thread-sensitive work still belongs to the
+        # outer Django connection. Never move these cursors to a pool.
+        if (
+            async_orm.enabled
+            and self._thread_sensitive
+            and enclosing.loop is _get_running_loop()
+            and _orm_runtime.has_executor()
+        ):
+            call = _Call(enclosing.loop, local=True)
+        else:
+            call = _Call(None)
+    else:
+        call = _Call(loop)
     token = _call.set(call)
     try:
         if owner is not None:
@@ -91,7 +117,22 @@ async def _handoff(self, *args, **kwargs):
         _call.reset(token)
 
 
-def _eligible(db: Any) -> bool:
+def _local_wrapper(db: Any) -> bool:
+    """Check the PostgreSQL wrapper belonging to the current context."""
+    return (
+        type(db).__module__ == async_orm._BACKEND_MODULE
+        and getattr(db.Database, "AsyncClientCursor", None) is not None
+        and type(db.alias) is str
+        and db.alias in connections
+        and db is connections[db.alias]
+    )
+
+
+def _owns_connection(db: Any) -> bool:
+    return _get_running_loop() is None and _local_wrapper(db)
+
+
+def _caller(db: Any) -> bool:
     call = _call.get()
     local = SyncToAsync.threadlocal
     return (
@@ -99,19 +140,50 @@ def _eligible(db: Any) -> bool:
         and call.loop is not None
         and call.loop is getattr(local, "main_event_loop", None)
         and getattr(local, "main_event_loop_pid", None) == os.getpid()
-        and _get_running_loop() is None
-        and type(db).__module__ == async_orm._BACKEND_MODULE
-        and getattr(db.Database, "AsyncClientCursor", None) is not None
-        and db is connections[db.alias]
-        and not db.in_atomic_block
+        and _owns_connection(db)
+    )
+
+
+def _can_dispatch(db: Any) -> bool:
+    return (
+        not db.in_atomic_block
         and not db.needs_rollback
         and (db.connection is None or db.autocommit)
-        and all(wrapper is _orm_runtime._guard_sql for wrapper in db.execute_wrappers)
+        and not db.execute_wrappers
         and concurrency._atomic.get() is None
     )
 
 
-def _ordinary_backend(db):
+_LOOP_FEATURES = frozenset(
+    (
+        "supports_tuple_lookups",
+        "supports_tuple_comparison_against_subquery",
+        "supports_over_clause",
+        "supports_frame_exclusion",
+    )
+)
+_WORKER_FEATURES = frozenset(
+    (
+        # Keep database and DDL policy on its wrapper. Neither policy
+        # changes the SELECTs issued by the migration recorder.
+        "can_rollback_ddl",
+        "supports_foreign_keys",
+        "can_use_chunked_reads",
+        "allows_group_by_selected_pks",
+        "allows_group_by_select_index",
+        "has_select_for_update",
+        "has_select_for_update_nowait",
+        "has_select_for_update_skip_locked",
+        "has_select_for_update_of",
+        "has_select_for_no_key_update",
+        "select_for_update_of_column",
+        "supports_select_for_update_with_limit",
+        "for_update_after_from",
+    )
+)
+
+
+def _ordinary_backend(db, *, worker=False):
     # Each thread has its own backend objects. A feature override can
     # change the SQL, even with the same database alias.
     for part in (db.features, db.ops):
@@ -120,6 +192,21 @@ def _ordinary_backend(db):
                 continue
             default = getattr(type(part), name, None)
             if value is not default and type(default) is not cached_property:
+                if worker and part is db.features and name == _orm_resolved.GROUPING_HOOK:
+                    continue
+                # Batch size is fixed before SQL compilation. IN limits can
+                # run custom code and are isolated by the worker planner.
+                if worker and part is db.ops and name in ("bulk_batch_size", "max_in_list_size"):
+                    continue
+                # Only explicit booleans supported by the renderer can be
+                # copied to a loop connection. Others stay on their owner.
+                if (
+                    part is db.features
+                    and (name in _LOOP_FEATURES or worker and name in _WORKER_FEATURES)
+                    and type(value) is bool
+                    and type(default) is bool
+                ):
+                    continue
                 return False
     return True
 
@@ -129,17 +216,26 @@ def _compile(compiler, pool, wrapper):
     # Only borrow the loop's wrapper for the synchronous part. Restore
     # the thread's wrapper before any await, even on EmptyResultSet.
     original = compiler.connection
+    overrides = vars(original.features)
+    if not _LOOP_FEATURES.isdisjoint(overrides):
+        # Do not change flags on the shared loop wrapper, even temporarily.
+        wrapper = copy(wrapper)
+        wrapper.features = copy(wrapper.features)
+        wrapper.features.connection = wrapper
+        for name in _LOOP_FEATURES:
+            if name in overrides:
+                setattr(wrapper.features, name, overrides[name])
     compiler.connection = wrapper
     try:
+        # _Execution already validated this statement on the caller's
+        # thread. Preserve that compiler's metadata for results_iter().
+        native = _orm_resolved.compile_statement(compiler, checked=True)
+        # A changed adapter or field hook can invalidate a statement after
+        # the caller's query walk. It must not run on the borrowed wrapper.
+        if native is not None or _orm_native.enabled:
+            return native
         if type(compiler) is SQLCompiler:
-            try:
-                return pool.select_cache.compile(compiler)
-            except EmptyResultSet:
-                # A cached predicate can prove the query empty before
-                # Django prepares the columns. Its iterables need them.
-                if compiler.select is None:
-                    compiler.setup_query()
-                raise
+            return pool.select_cache.compile(compiler)
         return compiler.as_sql()
     finally:
         compiler.connection = original
@@ -184,7 +280,7 @@ async def _dispatch(compiler, write, statement, record=None):
     # work. It installs a CurrentThreadExecutor, so check affinity at entry.
     loop = asyncio.get_running_loop()
     call = _call.get()
-    if not async_orm.enabled or call is None or call.loop is not loop:
+    if not async_orm.enabled or call is None or call.local or call.loop is not loop:
         return None, None
     alias = compiler.connection.alias
     database = async_orm._database_on(loop, alias)
@@ -198,10 +294,24 @@ async def _dispatch(compiler, write, statement, record=None):
     token = async_orm._no_slot_wait.set(True)
     compiled = None
     try:
-        if not await async_orm._prepare(pool, wrapper) or pool.pg_version is None:
+        # An empty predicate can elide a complete statement, including a
+        # COUNT from an empty manager. Do not open a cold pool just to find
+        # out. If it survives (e.g. a negation), prepare before dispatch.
+        defer = (
+            pool.pg_version is None
+            and not write
+            and statement is None
+            and compiler.elide_empty
+            and has_empty_predicate(compiler.query)
+        )
+        if not defer and (not await async_orm._prepare(pool, wrapper) or pool.pg_version is None):
             return None, None
         if statement is None:
             compiled = _compile(compiler, pool, wrapper)
+            if compiled is None:
+                # No statement was sent. Compile on the owner and let its
+                # cursor decide whether the finished parameters can travel.
+                return None, _PENDING
             if type(compiler) is SQLInsertCompiler:
                 if len(compiled) != 1:
                     return compiled, _PENDING
@@ -210,6 +320,8 @@ async def _dispatch(compiler, write, statement, record=None):
                 statement = compiled
             if not statement[0]:
                 return compiled, None
+        if defer and (not await async_orm._prepare(pool, wrapper) or pool.pg_version is None):
+            return compiled, None
         if record is not None:
             # Keep capture local to this statement and its calling thread.
             wrapper = copy(wrapper)
@@ -248,7 +360,13 @@ class _Cursor(AbstractContextManager):
             # A custom expression compiled on the thread, or Django
             # produced multiple statements for one insert.
             result = None
-            if self.local is None and _eligible(db) and type(sql) is str and can_bind(params, db.Database):
+            if (
+                self.local is None
+                and _caller(db)
+                and _can_dispatch(db)
+                and type(sql) is str
+                and can_bind(params, db.Database)
+            ):
                 _, result = _run(bridge.compiler, bridge.write, (sql, params))
         if result is None:
             # Declined before send. Use the already compiled statement,
@@ -300,6 +418,12 @@ class _Connection:
     def cursor(self):
         return _Cursor(self)
 
+    def pin(self, execute, sql, params, many, context):
+        # An expression can establish session state while rendering SQL.
+        # Keep the final statement on the cursor owner's physical connection.
+        self.result = None
+        return execute(sql, params, many, context)
+
 
 class _Execution:
     """Give execute_sql a private cursor without replacing Django's cursor factory.
@@ -310,22 +434,65 @@ class _Execution:
 
     __slots__ = ("compiler", "connection")
 
-    def __init__(self, compiler, write):
+    def __init__(self, compiler, write, *, local=False):
         self.compiler = compiler
-        self.connection = _Connection(compiler, write)
+        # A transaction, server-side cursor or execute wrapper owns its
+        # connection. Keep Django's cursor factory and lifetime intact.
+        self.connection = compiler.connection if local else _Connection(compiler, write)
 
     def __getattr__(self, name):
         return getattr(self.compiler, name)
+
+    def _owner_sql(self, *, checked=False, leased=False, extensions=False):
+        compiler = self.compiler
+        db = compiler.connection
+        bridge = self.connection
+        pending = bridge is not db and bridge.result is _PENDING
+        if pending:
+            # Observe only compilation on this worker. Django can open its
+            # first connection here and install further execute wrappers.
+            observer = bridge.pin
+            db.execute_wrappers.append(observer)
+        try:
+            if checked or extensions:
+                compiled = _orm_resolved.compile_statement(
+                    compiler, checked=checked, leased=leased, extensions=extensions, owner=True
+                )
+                if compiled is not None:
+                    return compiled
+            return compiler.as_sql()
+        finally:
+            if pending:
+                # Preserve any wrappers installed by connection_created.
+                for index, wrapper in enumerate(db.execute_wrappers):
+                    if wrapper is observer:
+                        del db.execute_wrappers[index]
+                        break
 
     def as_sql(self):
         # Django asks for the cursor before as_sql() for inserts and
         # afterwards for selects. Both read the result from this bridge.
         compiler = self.compiler
-        if _ordinary_backend(compiler.connection) and can_compile(compiler):
+        connection = compiler.connection
+        local = self.connection is connection
+        custom_in = _orm_resolved.worker_in(connection)
+        worker = local or custom_in or _orm_resolved.worker_grouping(connection)
+        if _ordinary_backend(connection, worker=worker):
+            # A nested lock is visible only after walking the expressions.
+            # Validate it on the owner, even to report an autocommit error.
+            if custom_in or not can_compile(compiler, leased=local):
+                if not custom_in and not local and can_compile(compiler, leased=True):
+                    return self._owner_sql(checked=True, leased=True)
+                return self._owner_sql(extensions=True)
+            if worker:
+                return self._owner_sql(checked=True, leased=local)
             compiled, self.connection.result = _run(compiler, self.connection.write)
             if compiled is not None:
                 return compiled
-        return compiler.as_sql()
+            # Pool preparation or affinity can decline before compilation.
+            # The worker still owns a usable compiler.
+            return self._owner_sql(checked=True)
+        return self._owner_sql()
 
     @property
     def returning_fields(self):
@@ -336,23 +503,41 @@ class _Execution:
         self.compiler.returning_fields = fields
 
 
+def inspect_query(query):
+    # Query.sql_with_params() always asks for the default alias. The
+    # caller owns this wrapper. Don't route or submit statements for it.
+    compiler = query.get_compiler(DEFAULT_DB_ALIAS)
+    if type(compiler) is SQLCompiler and _orm_resolved.enabled() and _local_wrapper(compiler.connection):
+        return _Execution(compiler, False, local=True).as_sql()
+    return compiler.as_sql()
+
+
 def _intercept(original):
     @wraps(original)
     def execute(compiler, *args, **kwargs):
-        if (
-            _call.get() is not None
-            and _eligible(compiler.connection)
-            and compiler.using in (None, compiler.connection.alias)
-        ):
-            kind = type(compiler)
-            write = kind in (SQLInsertCompiler, SQLDeleteCompiler, SQLUpdateCompiler)
-            if (write and _writes) or kind in (SQLCompiler, SQLAggregateCompiler):
-                if original is _execute_sql:
-                    result = args[0] if args else kwargs.get("result_type", MULTI)
-                    chunked = args[1] if len(args) > 1 else kwargs.get("chunked_fetch", False)
-                    if chunked or result == CURSOR or compiler.query.select_for_update:
-                        return original(compiler, *args, **kwargs)
-                compiler = _Execution(compiler, write)
+        kind = type(compiler)
+        write = kind in (SQLInsertCompiler, SQLDeleteCompiler, SQLUpdateCompiler)
+        if (write and _writes) or kind in (SQLCompiler, SQLAggregateCompiler):
+            db = compiler.connection
+            call = _call.get()
+            proxy = db is _orm_postgres.default_connection
+            if proxy and (db := _orm_postgres.default_backend()) is None:
+                return original(compiler, *args, **kwargs)
+            if compiler.using in (None, db.alias):
+                if call is None or proxy:
+                    # A synchronous caller retains its own connection. A
+                    # sync read attempted on a running loop can compile too.
+                    # Django still checks async safety before opening a cursor.
+                    if _orm_resolved.enabled() and (not write or _get_running_loop() is None) and _local_wrapper(db):
+                        compiler = _Execution(compiler, write, local=True)
+                elif _caller(db):
+                    local = call.local or not _can_dispatch(db)
+                    if not local and original is _execute_sql:
+                        result = args[0] if args else kwargs.get("result_type", MULTI)
+                        chunked = args[1] if len(args) > 1 else kwargs.get("chunked_fetch", False)
+                        local = chunked or result == CURSOR or compiler.query.select_for_update
+                    if not local or _orm_resolved.enabled():
+                        compiler = _Execution(compiler, write, local=local)
         return original(compiler, *args, **kwargs)
 
     return execute
@@ -360,6 +545,10 @@ def _intercept(original):
 
 _execute_sql = BaseCompiler.execute_sql
 _hooks = [(SyncToAsync, "__call__", _django_call, _handoff)]
+if _orm_nested.REPLACEMENT is not None:
+    _hooks.append((Query, "as_sql", *_orm_nested.REPLACEMENT))
+if _orm_nested.PARAMETERS is not None:
+    _hooks.append((Query, "sql_with_params", *_orm_nested.PARAMETERS))
 for _cls, _name in (
     (BaseCompiler, "execute_sql"),
     (BaseInsertCompiler, "execute_sql"),

@@ -55,7 +55,7 @@ def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict |
     model = qs.model
     opts = model._meta
     if (
-        not _orm_save._ordinary(model, create_values=kwargs | defaults if defaults else kwargs)
+        not _orm_save._ordinary(model, create_values=kwargs | defaults if defaults else kwargs, resolve_defaults=True)
         or model.__init__ is not _orm_save._init
         or model.__new__ is not object.__new__
         or getattr(model.from_db, "__func__", None) is not Model.from_db.__func__

@@ -19,7 +19,7 @@ from django.db.models.sql.datastructures import BaseTable
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 
-from . import _core
+from . import _core, _orm_nested, _orm_temporal
 from ._orm_eligibility import _COLUMN_HOOKS, _FIELD_HOOKS
 from ._orm_hooks import class_hooks, custom_scalar, django_hooks
 
@@ -106,12 +106,20 @@ _PLAIN = {
     "istartswith": lookups.IStartsWith,
     "iendswith": lookups.IEndsWith,
 }
+_TEMPORAL = {
+    models.DateField: _PLAIN | _orm_temporal.DATE,
+    models.TimeField: _PLAIN | _orm_temporal.TIME,
+    models.DateTimeField: _PLAIN | _orm_temporal.TRANSFORMS,
+}
 _INTEGER = _PLAIN | {
     "exact": lookups.IntegerFieldExact,
     "gt": lookups.IntegerGreaterThan,
     "gte": lookups.IntegerGreaterThanOrEqual,
     "lt": lookups.IntegerLessThan,
     "lte": lookups.IntegerLessThanOrEqual,
+}
+TRANSFORM_LOOKUPS = {
+    name: _INTEGER if cls is models.IntegerField else _TEMPORAL[cls] for name, (_, cls) in _orm_temporal.OUTPUTS.items()
 }
 # An exact comparison with None on a JSON column can mean JSON null.
 # Only Django can interpret the value or a transform path.
@@ -241,6 +249,7 @@ def _lookup_guard(name, cls):
 _LOOKUP_CLASSES = {
     cls: _lookup_guard(name, cls) for name, cls in {*_PLAIN.items(), *_INTEGER.items(), *_RELATED.items()}
 }
+_LOOKUP_CLASSES.update(_orm_temporal.GUARDS)
 
 
 def _registries(cls):
@@ -257,6 +266,38 @@ _REGISTRIES = {cls: tuple(_registries(cls)) for cls in (*_KINDS, *_RELATIONS)}
 
 def _registered(field, name):
     return _core._orm_registered(field, name, _REGISTRIES[type(field)])
+
+
+def _transform_lookup(lookups, pos):
+    """Check the next transform or lookup against the current output field."""
+    index, name = lookups[pos]
+    if pos + 1 >= len(lookups) or lookups[pos + 1][0] != index:
+        return False
+    lookup = lookups[pos + 1][1]
+    # A null RHS can turn an exact lookup into an isnull lookup.
+    if (
+        lookup in ("exact", "iexact")
+        and pos + 2 < len(lookups)
+        and lookups[pos + 2] == (index, "isnull")
+        and not _output_lookup(name, "isnull")
+    ):
+        return False
+    return _output_lookup(name, lookup)
+
+
+def _output_lookup(name, lookup):
+    output, cls = _orm_temporal.OUTPUTS[name]
+    expected = TRANSFORM_LOOKUPS[name].get(lookup)
+    guard = _LOOKUP_CLASSES.get(expected)
+    return (
+        guard is not None
+        and guard.unchanged()
+        and _orm_temporal.delegates(name, lookup)
+        and type(output) is cls
+        and _FILTER_CHECKS[cls].unchanged()
+        and _FIELD_OVERRIDES.isdisjoint(vars(output))
+        and _registered(output, lookup) is expected
+    )
 
 
 def _options(model):
@@ -383,12 +424,14 @@ class Schema:
             model,
             self._table,
             self._fields,
-            _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases))),
+            _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases)), replacement=_orm_nested.REPLACEMENT),
             _FIELD_GUARD,
             tuple((_FILTER_CHECKS[cls], _REGISTRIES[cls]) for _, cls, _, _ in fields),
             _LOOKUP_CLASSES,
         )
-        self._extra = bool(targets) or any(column[3] in ("decimal", "naive_datetime") for _, _, column, _ in fields)
+        self._extra = bool(targets) or any(
+            column[3] in ("decimal", "naive_datetime", "datetime", "date", "time") for _, _, column, _ in fields
+        )
         self.write_checks = (
             _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in bases)) if classes <= WRITE_FIELDS else None
         )
@@ -400,12 +443,13 @@ class Schema:
     def changed_lookups(self, lookups):
         """Return the lookup classes that a newer registration would replace."""
         changed = {}
-        for index, name in lookups:
+        for pos, (index, name) in enumerate(lookups):
             field, cls, _, allowed = self._fields[index]
             if (
                 type(field) is not cls
                 or not _FILTER_CHECKS[cls].unchanged()
                 or _registered(field, name) is not allowed[name]
+                or (name in _orm_temporal.TRANSFORMS and not _transform_lookup(lookups, pos))
             ):
                 changed[field] = allowed
         return changed
@@ -413,12 +457,17 @@ class Schema:
     def _extra_lookups(self, lookups, filtering) -> bool:
         """Keep time zone, decimal and foreign key checks with Django."""
         last = None
-        for key in lookups:
+        for pos, key in enumerate(lookups):
             if key == last:
                 continue
             last = key
             index, name = key
             field, _, column, allowed = self._fields[index]
+            if name in _orm_temporal.TRANSFORMS:
+                if column[3] == "datetime" and not settings.USE_TZ:
+                    return False
+                if not _transform_lookup(lookups, pos):
+                    return False
             if column[3] == "decimal" and (
                 vars(models.fields).get("decimal") is not decimal or vars(decimal).get("Decimal") is not _DECIMAL
             ):
@@ -512,7 +561,9 @@ def _schema(model, use_tz: bool, for_join=False) -> Schema | None:
             allowed = _JSON
         else:
             kind = _KINDS.get(cls)
-            allowed = _INTEGER if kind is not None and issubclass(cls, models.IntegerField) else _PLAIN
+            allowed = (
+                _INTEGER if kind is not None and issubclass(cls, models.IntegerField) else _TEMPORAL.get(cls, _PLAIN)
+            )
         if kind == "datetime" and not use_tz:
             kind = "naive_datetime"
         if kind is None:

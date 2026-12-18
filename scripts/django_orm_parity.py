@@ -6,28 +6,47 @@ Run with the built wheel installed and DJANGO_BOLT_TEST_POSTGRES_DSN set:
     uv run --no-sync python scripts/django_orm_parity.py --native
     uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --transactions --standalone --server-binding --writes
+    uv run --no-sync python scripts/django_orm_parity.py --connections --owned --standalone --compiler --writes --require-native
     uv run --no-sync python scripts/django_orm_parity.py --postgres --standalone --server-binding --writes
     uv run --no-sync python scripts/django_orm_parity.py --extended --server-binding
     uv run --no-sync python scripts/django_orm_parity.py --extra --server-binding --writes
+    uv run --no-sync python scripts/django_orm_parity.py --owned --extra --standalone --compiler --writes --require-native
     uv run --no-sync python scripts/django_orm_parity.py --models --standalone --compiler --server-binding --writes
 
 The --extra selection is independent of the focused and --extended suites.
 Use --models for fields, forms, sessions, database routing, and time zones.
 It also runs some of the focused field and deletion cases in their modules.
+Install Pillow to run Django's optional ImageField cases in this selection.
 Use --postgres for the PostgreSQL suite, SHA functions and generated columns.
 It needs ICU collations and permission to install PostgreSQL extensions.
+Use --connections with --owned and Django's default client binding. These
+tests use the enclosing TestCase transaction to check cursor lifetimes and
+defer constraints while loading serialized data. The server-side cursor tests
+switch between client and server binding within the test itself.
 Both --transactions and --postgres enable compiler checks.
 Use --transactions to dispatch the complete transaction and commit hook
 suites via one sync_to_async call. This preserves Django's transaction state
 across setup, each test body, and cleanup.
 Use --compiler to dispatch whole synchronous test bodies via sync_to_async.
 No QuerySet calls in those tests are rewritten to their async equivalents.
+Use --owned to dispatch the entire suite, including fixtures, in one call.
+This preserves Django's test classes and transactions. The strict check
+accepts successful Rust statements on those same connections in this mode.
 Report compiler calls separately from statements sent to PostgreSQL.
 Use --native to build QuerySets on the loop and require native SELECTs.
 With --native, --compiler evaluates those QuerySets via sync_to_async(list).
 Combine --native and --writes to require PostgreSQL execution of native
 inserts, updates, bulk updates and fast deletes.
 Use --native --disable-native for a negative control. The run must fail.
+Use --require-native with any suite to check every SQL statement sent by
+Bolt during the test methods, including statements that the server rejects.
+With --writes, also reject ORM cursors that bypass interception entirely.
+Use --report PATH to save matched method identities and statement counts.
+The loop_submitted count includes every queue attempt. loop_stale_retries
+counts additional attempts for a read closed before PostgreSQL received it.
+local_completed counts submissions that ran their original SQL successfully.
+When a wrapper repeats that execution, local_repeated_completed records the
+extra successes without increasing the number of ORM submissions.
 Use --writes to exercise the on-loop transaction callbacks.
 Use --standalone to register django_bolt.orm and run the same operations
 on standard asyncio loops without starting a Bolt API or worker.
@@ -35,6 +54,7 @@ on standard asyncio loops without starting a Bolt API or worker.
 The database user needs CREATEDB. Django creates and drops a randomly named
 test database for each run. The tests come from the locked Django sdist.
 The native, transaction and PostgreSQL suites also accept Django 5.2.20 and 6.0.11.
+Use --owned for --extended, --models and --extra on these older releases.
 """
 
 from __future__ import annotations
@@ -47,6 +67,7 @@ import io
 import json
 import multiprocessing
 import os
+import re
 import secrets
 import sys
 import tarfile
@@ -55,12 +76,13 @@ import tomllib
 import urllib.request
 import warnings
 from asyncio.events import _get_running_loop
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial, wraps
 from pathlib import Path
-from types import SimpleNamespace
+from types import FunctionType, SimpleNamespace
+from unittest import TestCase as UnitTestCase
 from unittest import TestSuite, TextTestResult
 from unittest.mock import patch
 
@@ -70,14 +92,17 @@ from django.conf import global_settings, settings
 from django.db import connections
 from django.db.backends.postgresql import compiler
 from django.db.backends.signals import connection_created
+from django.db.backends.utils import CursorWrapper
 from django.db.models import Model, QuerySet
 from django.db.models.manager import BaseManager
+from django.db.models.sql.query import Query
 from django.test import TestCase, override_settings
 from django.test.runner import DiscoverRunner
 from django.test.utils import iter_test_cases
 from django.utils import timezone
 from django.utils.deprecation import RemovedAfterNextVersionWarning, RemovedInNextVersionWarning
 from psycopg.conninfo import conninfo_to_dict
+from sqlparse import lexer, tokens
 
 urlpatterns = []
 SUITES = [f"async.test_async_{name}" for name in ("queryset", "model_methods", "related_managers", "shortcuts")]
@@ -235,10 +260,13 @@ MODELS = "--models" in sys.argv
 WRITES = "--writes" in sys.argv
 STANDALONE = "--standalone" in sys.argv
 POSTGRES = "--postgres" in sys.argv
-ADDITIONAL = EXTRA or MODELS or POSTGRES
-COMPILER = "--compiler" in sys.argv or POSTGRES
+CONTRIB = "--additional" in sys.argv
+ADDITIONAL = EXTRA or MODELS or POSTGRES or CONTRIB
+COMPILER = "--compiler" in sys.argv or POSTGRES or CONTRIB
 NATIVE = "--native" in sys.argv
+OWNED = "--owned" in sys.argv
 TRANSACTIONS = "--transactions" in sys.argv
+CONNECTIONS = "--connections" in sys.argv
 if EXTENDED:
     modules = [
         "queries",
@@ -314,6 +342,9 @@ if EXTENDED:
     ]
     SUITES = [suite for suite in SUITES if suite.split(".")[0] not in modules]
     SUITES.extend(modules)
+    if django.VERSION < (6, 1):
+        # The precision regression case first shipped in Django 6.1.
+        SUITES.remove("model_fields.test_decimalfield.DecimalFieldTests.test_large_integer_precision")
 
 if EXTRA:
     # Separate test database to avoid adding more tables to every fixture
@@ -332,6 +363,7 @@ if EXTRA:
             "robust_transaction": 1,
             "robust_transaction_with_callback_as_partial": 1,
         }.items()
+        if django.VERSION >= (6, 1) or not name.endswith("_with_callback_as_partial")
     }
     SUITES = [
         "constraints.tests.UniqueConstraintTests",
@@ -339,7 +371,7 @@ if EXTRA:
         "db_functions.json",
         "db_functions.math",
         "db_functions.tests",
-        "db_functions.test_uuid",
+        *(["db_functions.test_uuid"] if django.VERSION >= (6, 1) else []),
         "delete.tests.OnDeleteTests",
         "delete_regress.tests.DeleteCascadeTests",
         "delete_regress.tests.ProxyDeleteTest",
@@ -367,13 +399,14 @@ if MODELS:
     field_modules = """
         autofield binaryfield booleanfield charfield datetimefield decimalfield
         durationfield field_flags filefield filepathfield floatfield foreignkey
-        genericipaddressfield integerfield jsonfield manytomanyfield mixins
+        genericipaddressfield imagefield integerfield jsonfield manytomanyfield mixins
         promises slugfield textfield uuid
     """
     text_functions = "chr concat left length lower md5 ord pad repeat replace reverse right strindex substr trim upper"
     ATOMIC_TESTS = {}
     SUITES = [
         "async.test_async_auth",
+        "async.tests.DatabaseConnectionTest",
         "constraints.tests.BaseConstraintTests",
         "constraints.tests.CheckConstraintTests",
         *("db_functions.text.test_" + name for name in text_functions.split()),
@@ -442,6 +475,17 @@ if POSTGRES:
 
 # Each of the methods Bolt replaces must complete a read. Check both
 # calls for cases that also query an empty set, and cache reuse for acount.
+if CONTRIB:
+    if __package__:
+        from . import django_orm_additional as contrib
+    else:
+        import django_orm_additional as contrib
+
+    SUITES = list(contrib.SCOPE)
+    SYNC_TESTS = list(contrib.SYNC_TESTS)
+    ATOMIC_TESTS = {}
+
+
 READS = {
     "test_async_iteration": 1,
     "test_aiterator": 1,
@@ -547,7 +591,7 @@ if POSTGRES:
 
 if NATIVE:
     # Each number counts SELECTs that must use the native compiler and driver.
-    # Zero requires Django's compiler unless all plans are empty.
+    # Zero requires the resolved query compiler unless all plans are empty.
     # None requires an error before SQL.
     native_cases = {
         "async.test_async_queryset.AsyncQuerySetTest": {
@@ -577,9 +621,8 @@ if NATIVE:
         # Each shortcut also reads through a related manager.
         "async.test_async_shortcuts.GetListObjectOr404Test": {"aget_object_or_404": 4, "get_list_or_404": 4},
         "or_lookups.tests.OrLookupsTests": {
-            # Combined QuerySets use Django. A single Q can stay native.
-            "filter_or": 1,
-            "stages": 0,
+            "filter_or": 4,
+            "stages": 2,
             "complex_filter": 1,
             "pk_q": 2,
             "pk_in": 3,
@@ -588,7 +631,15 @@ if NATIVE:
             "q_exclude": 1,
             "empty_in": 1,
         },
-        "xor_lookups.tests.XorLookupsTests": {"filter_negated": 0},
+        "xor_lookups.tests.XorLookupsTests": {
+            "filter": 2,
+            "filter_multiple": 2,
+            "filter_negated": 4,
+            "exclude": 1,
+            "stages": 2,
+            "pk_q": 1,
+            "empty_in": 1,
+        },
         "custom_columns.tests.CustomColumnsTests": {
             "query_all_available_authors": 1,
             "author_querying": 1,
@@ -597,20 +648,20 @@ if NATIVE:
         },
         "custom_pk.tests.BasicCustomPKTests": {"querysets": 6, "querysets_relational": 5},
         "one_to_one.tests.OneToOneTests": {"manager_all": 2},
-        "many_to_many.tests.ManyToManyTests": {"reverse_selects": 7},
+        "many_to_many.tests.ManyToManyTests": {"reverse_selects": 10},
         "queries.tests.Queries1Tests": {
             "negate_field": 2,
             "tickets_4088_4306": 5,  # A local ForeignKey value, then four related lookups.
             "ticket6074": 0,  # Both IN conditions have no values.
             "ticket6154": 2,  # Nested Q objects across joins.
-            "ticket9985": 1,  # Repeated projections, then a subquery.
+            "ticket9985": 2,  # Repeated projections, then a subquery.
         },
         # Django rounds floats in IntegerField comparisons in ticket12239.
         "queries.tests.Queries2Tests": {"ticket4289": 7, "ticket12239": 4},
         "queries.tests.Queries5Tests": {"ticket5261": 5},  # Combinations of empty Q objects.
-        "queries.tests.NullInExcludeTest": {"null_in_exclude_qs": 3},
+        "queries.tests.NullInExcludeTest": {"null_in_exclude_qs": 4},
         "queries.tests.ValuesQuerysetTests": {"flat_values_list": 1, "named_values_list_flat": None},
-        "queries.test_qs_combinators.QuerySetSetOperationTests": {"simple_union": 0},
+        "queries.test_qs_combinators.QuerySetSetOperationTests": {"simple_union": 1},
         "queryset_pickle.tests.PickleabilityTestCase": {
             "datetime_callable_default_all": 1,
             "datetime_callable_default_filter": 1,
@@ -631,10 +682,10 @@ if NATIVE:
             "isnull_textfield": 2,
             "in": 1,
             "in_empty_list": 0,
-            "lookup_int_as_str": 0,
-            "lookup_date_as_str": 0,
-            "chain_date_time_lookups": 0,
-            "exact_sliced_queryset_limit_one": 0,
+            "lookup_int_as_str": 1,
+            "lookup_date_as_str": 1,
+            "chain_date_time_lookups": 4,
+            "exact_sliced_queryset_limit_one": 1,
         },
         # Season has a custom text field. Only the integer columns participate
         # in these comparisons. Each assertion evaluates one projection.
@@ -649,7 +700,7 @@ if NATIVE:
             "annotate_greater_than_or_equal": 1,
             "annotate_greater_than_or_equal_float": 1,
         },
-        "lookup.test_timefield.TimeFieldLookupTests": {"hour_lookups": 0},
+        "lookup.test_timefield.TimeFieldLookupTests": {"hour_lookups": 1},
     }
     projections = native_cases["lookup.tests.LookupTests"]
     if django.VERSION >= (6, 1):
@@ -678,7 +729,7 @@ if NATIVE:
         )
     NATIVE_READS = {f"{cls}.test_{name}": n for cls, methods in native_cases.items() for name, n in methods.items()}
     NATIVE_EMPTY = {
-        "test_empty_in": 1,
+        "or_lookups.tests.OrLookupsTests.test_empty_in": 1,
         "test_in_empty_list": 1,
         "test_ticket6074": 2,
         "test_slicing_can_slice_again_after_slicing": 1,
@@ -703,14 +754,14 @@ if NATIVE:
         ),
     }
     native_sync_cases = {
-        "many_to_many.tests.ManyToManyTests": {"selects": 6},
+        "many_to_many.tests.ManyToManyTests": {"selects": 12},
         "many_to_one.tests.ManyToOneTests": {
-            "selects": 10 if django.VERSION >= (6, 1) else 11,
-            "reverse_selects": 10,
+            "selects": 12 if django.VERSION >= (6, 1) else 13,
+            "reverse_selects": 19,
         },
         # These tests also fetch the related objects used by __str__().
         # Django 6.1 changed how those implicit fetches are constructed.
-        "one_to_one.tests.OneToOneTests": {"manager_get": 18 if django.VERSION >= (6, 1) else 28},
+        "one_to_one.tests.OneToOneTests": {"manager_get": 20 if django.VERSION >= (6, 1) else 30},
         "m2m_through.tests.M2mThroughTests": {
             "get_on_intermediate_model": 1 if django.VERSION >= (6, 1) else 3,
             "filter_on_intermediate_model": 1 if django.VERSION >= (6, 1) else 5,
@@ -780,7 +831,7 @@ if NATIVE:
                     "update": 1,
                     "update_multiple_objects": 1,
                     "update_multiple_fields": 1,
-                    "update_all": 0,
+                    "update_all": 1,
                 },
                 "expressions.tests.ExpressionsNumericTests": {"increment_value": 1, "complex_expressions": 2},
                 "expressions.tests.ExpressionOperatorTests": {
@@ -855,11 +906,11 @@ if NATIVE:
         }.items()
     }
     NATIVE_ROW_BATCHES.update(dict.fromkeys(NATIVE_SCALARS, 0))
-    # Each case also issues one native scalar count().
+    # These tests mix native row batches with scalar counts or replay.
     NATIVE_ROW_BATCHES.update(
         {
-            "many_to_many.tests.ManyToManyTests.test_selects": 5,
-            "many_to_one.tests.ManyToOneTests.test_reverse_selects": 9,
+            "many_to_many.tests.ManyToManyTests.test_selects": 10,
+            "many_to_one.tests.ManyToOneTests.test_reverse_selects": 17,
         }
     )
     NATIVE_WRITE_ONLY = {
@@ -885,6 +936,9 @@ if NATIVE:
 if TRANSACTIONS:
     SUITES = ["transactions", "transaction_hooks"]
 
+if CONNECTIONS:
+    SUITES = ["backends.postgresql.test_server_side_cursors", "serializers.test_data", "serializers.test_natural"]
+
 APPS = sorted({suite.split(".")[0] for suite in SUITES})
 
 
@@ -895,11 +949,12 @@ PINNED_SDISTS = {
 }
 
 
-def upstream_tests(directory):
+def upstream_tests(directory, *, full=False):
     lock = tomllib.loads((Path(__file__).resolve().parents[1] / "uv.lock").read_text())
     package = next(p for p in lock["package"] if p["name"] == "django")
     version = django.get_version()
-    compare_releases = NATIVE or TRANSACTIONS or POSTGRES
+    owned_release = EXTENDED or MODELS or EXTRA or CONNECTIONS or (CONTRIB and django.VERSION >= (6, 0))
+    compare_releases = full or NATIVE or TRANSACTIONS or POSTGRES or (OWNED and owned_release)
     if version == package["version"]:
         url, digest = package["sdist"]["url"], package["sdist"]["hash"]
     elif compare_releases and version in PINNED_SDISTS:
@@ -913,7 +968,10 @@ def upstream_tests(directory):
     if "sha256:" + hashlib.sha256(data).hexdigest() != digest:
         raise RuntimeError("Django source distribution failed verification")
     root = f"django-{version}/tests"
-    prefixes = tuple(f"{root}/{app}/" for app in APPS)
+    # The full suite reads files in docs/_ext and django/ alongside tests/.
+    prefixes = (f"django-{version}/",) if full else tuple(f"{root}/{app}/" for app in APPS)
+    if CONTRIB:
+        prefixes += tuple(f"{root}/{app}/" for app in contrib.SUPPORT_APPS)
     if POSTGRES:
         # Widget and migration tests import helpers from these apps.
         prefixes += tuple(f"{root}/{app}/" for app in ("forms_tests", "migrations", "user_commands"))
@@ -921,7 +979,7 @@ def upstream_tests(directory):
         # select_for_update imports TestRouter without installing its test app.
         prefixes += (f"{root}/multiple_database/",)
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-        members = [m for m in archive if m.name.startswith(prefixes) and m.isfile()]
+        members = [m for m in archive if m.name.startswith(prefixes) and (full or m.isfile())]
         archive.extractall(directory, members=members, filter="data")
     return Path(directory) / root
 
@@ -1054,6 +1112,7 @@ def sync_operations(case, method, *, native=None):
     statements = []
     execute = async_orm._Statement.execute
 
+    @wraps(execute)
     def trace(statement, sql, params=None):
         execute(statement, sql, params)
         statements.append((statement, sql, params))
@@ -1158,6 +1217,11 @@ def sync_operations(case, method, *, native=None):
                 "alias",
                 "select_related",
                 "order_by",
+                "distinct",
+                "reverse",
+                "union",
+                "intersection",
+                "difference",
                 "values",
                 "values_list",
                 "__getitem__",
@@ -1246,13 +1310,474 @@ def monitor_codes(event, codes, record):
         yield
 
 
+class NativeSQL:
+    """Follow each SQL object from a successful compiler return to libpq."""
+
+    writes = ("insert", "update", "bulk_update", "delete")
+    # Exclude only the exact control commands issued by the loop driver.
+    # A SQL verb allowlist can silently drop comments, newlines, and new SQL.
+    control = re.compile(
+        r"BEGIN|COMMIT|ROLLBACK|(?:ROLLBACK TO |RELEASE )?SAVEPOINT bolt_sp_[0-9]+"
+        r'|(?:FETCH FORWARD [0-9]+ FROM|CLOSE) "_bolt_(?:curs|tx)_[0-9]+"'
+    )
+
+    def __init__(self):
+        from django_bolt import _orm_native, _orm_native_writes, _orm_resolved, async_orm  # noqa: PLC0415
+
+        self.declarations = {
+            async_orm._Declare.execute.__code__: "WITH",
+            async_orm._TransactionCursor.declare.__code__: "WITHOUT",
+        }
+        self.producers = {
+            _orm_native.compile_select.__code__: "compiled",
+            _orm_resolved.compile_statement.__code__: "resolved",
+        }
+        for action in self.writes:
+            self.producers[getattr(_orm_native_writes, f"compile_{action}").__code__] = action
+        self.codes = {
+            **self.producers,
+            inspect.unwrap(async_orm._Statement.execute).__code__: "submit",
+            async_orm._Statement.wait.__code__: "complete",
+            async_orm._deliver.__code__: "delivery",
+        }
+        self.stale = getattr(async_orm._Libpq, "STALE", None)
+        self.readers = {async_orm._Pool.fetch.__code__, async_orm._Pool.declare.__code__}
+        self.prepared = {}
+        self.pending = {}
+        self.retryable = {}
+        self.stale_retries = 0
+
+    def reset(self):
+        self.prepared.clear()
+        self.pending.clear()
+        self.retryable.clear()
+
+    def consume(self, sql):
+        match = self.prepared.pop(id(sql), None)
+        return match[1] if match and type(sql) is str else "unmatched"
+
+    def reader(self, statement):
+        # Only these two pool operations retry a read after queuing it.
+        # A new operation, even with the same SQL object, has its own frame.
+        caller = sys._getframe(1)
+        while caller and caller.f_code not in self.readers:
+            caller = caller.f_back
+        return caller if caller and caller.f_locals.get("statement") is statement else None
+
+    def declared_query(self, sql):
+        # Server-side cursors wrap the SELECT before passing it through
+        # the regular statement path. Verify both the envelope and
+        # the original SQL object, without treating arbitrary DECLARE as control.
+        caller = sys._getframe(1)
+        while caller and caller.f_code not in self.declarations:
+            caller = caller.f_back
+        if caller:
+            data = caller.f_locals
+            query = data["sql"]
+            hold = self.declarations[caller.f_code]
+            if sql == f'DECLARE "{data["self"].name}" NO SCROLL CURSOR {hold} HOLD FOR {query}':
+                return query
+        return sql
+
+    def record(self, code, result, frame):
+        event = self.codes[code]
+        if code in self.producers:
+            if result is not None:
+                if event == "resolved" and _get_running_loop() is None:
+                    event = "extension" if frame.get("extensions") else "worker"
+                for item in result if type(result) is list else (result,):
+                    if item and (sql := item[0]):
+                        # Strong references prevent id reuse across statements.
+                        self.prepared[id(sql)] = sql, event
+            return None
+        if event == "delivery":
+            # Rust reports STALE only for a queued statement PostgreSQL
+            # never received. A server error or a lost response cannot
+            # authorize another use of the SQL object.
+            statement = frame["statement"]
+            if self.stale is not None and frame["result"][0] == self.stale:
+                sent = self.pending.pop(id(statement), None)
+                if sent:
+                    _, origin, sql, reader = sent
+                    if reader is not None and not statement.abandoned and not statement.waiter.cancelled():
+                        self.retryable[reader] = sql, origin
+            return None
+        statement = frame["self"]
+        if event == "complete":
+            if sent := self.pending.pop(id(statement), None):
+                return sent[1]
+            return None
+        sql = frame["sql"]
+        if type(sql) is str:
+            if self.control.fullmatch(sql):
+                return None
+            if sql.startswith("DECLARE "):
+                sql = self.declared_query(sql)
+        reader = self.reader(statement)
+        retry = self.retryable.pop(reader, None)
+        if retry and retry[0] is sql:
+            self.stale_retries += 1
+            origin = retry[1]
+        else:
+            origin = self.consume(sql)
+        self.pending[id(statement)] = statement, origin, sql, reader if origin != "unmatched" else None
+        return origin
+
+
+class StatementCoverage:
+    """Trace ORM dispatches, optionally accounting for setup and teardown separately."""
+
+    def __init__(self, *, include_fixtures=False):
+        from django_bolt import _orm_intercept, async_orm  # noqa: PLC0415
+
+        # The full suite also exercises ORM operations outside test methods.
+        # Keep separate producer records so a fixture cannot seed a test hit.
+        self.fixtures = StatementCoverage() if include_fixtures else None
+        self.trace = NativeSQL()
+        self.test = None
+        self.sent = Counter()
+        self.completed = Counter()
+        self.local = Counter()
+        self.local_pending = {}
+        self.local_completed = 0
+        self.local_repeated_completed = 0
+        self.local_rewritten_completed = 0
+        self.independent = 0
+        self.independent_cases = Counter()
+        self.misses = Counter()
+        self.fallbacks = Counter()
+        self.as_sql_callers = Counter()
+        self.as_sql_sites = Counter()
+        self.sql_by_test = defaultdict(Counter)
+        self.compilers = {getattr(compiler, name).as_sql.__code__ for name in compiler.__all__}
+        self.compiler_steps = {
+            compiler.SQLCompiler.setup_query.__code__,
+            compiler.SQLCompiler.get_select.__code__,
+            compiler.SQLCompiler.compile.__code__,
+        }
+        self.executors = {
+            inspect.unwrap(fn).__code__
+            for name in compiler.__all__
+            for method in ("execute_sql", "execute_returning_sql")
+            if (fn := getattr(getattr(compiler, name), method, None)) is not None
+        }
+        self.bridge = _orm_intercept._Execution
+        self.local_executors = {_orm_intercept._Cursor.execute.__code__, _orm_intercept._run.__code__}
+        # Instrumentation can install a shared *args wrapper on many methods.
+        # Observe Django's real arguments and skip its decorators when finding
+        # the caller. An unrelated decorated method must never count as SQL.
+        self.cursor_execute = inspect.unwrap(CursorWrapper.execute).__code__
+        self.cursor_inner = inspect.unwrap(CursorWrapper._execute).__code__
+        self.driver = async_orm._Statement
+
+    def case_id(self):
+        if self.test is not None:
+            return self.test.id()
+        caller = sys._getframe(1)
+        while caller:
+            if caller.f_code.co_name in ("setUp", "setUpClass", "setUpTestData", "tearDown", "tearDownClass"):
+                return f"{caller.f_globals['__name__']}.{caller.f_code.co_qualname}"
+            caller = caller.f_back
+        return "<outside test method>"
+
+    def compiler_owner(self, code, caller):
+        if caller.f_globals.get("__name__", "").startswith("django_bolt."):
+            return caller
+        # Count direct calls even when Bolt only requests empty-result
+        # metadata or a cached template's WHERE clause. Django and application
+        # expressions can legitimately compile their own operands.
+        if code in self.compiler_steps:
+            return None
+        # A hook can embed query.sql_with_params() in a native statement.
+        # Exclude str(query) inspection and independent executions.
+        while caller:
+            parent = caller.f_code
+            if parent in self.trace.producers:
+                return caller
+            if parent is Query.__str__.__code__ or parent in self.executors or parent in self.compilers:
+                break
+            caller = caller.f_back
+        return None
+
+    def cursor_forwarder(self, frame, cursor, sql):
+        code = frame.f_code
+        if code in self.executors or code in self.local_executors:
+            return False
+        if frame.f_globals.get("__name__") == CursorWrapper.__module__:
+            return True
+        # A decorator can delegate to a helper with the same arguments.
+        if frame.f_locals.get("self") is cursor and frame.f_locals.get("sql") is sql:
+            return True
+        # Check the current decorator chain. Instrumentation may be installed
+        # after monitoring starts, and variadic wrappers have no self/sql locals.
+        seen = set()
+        for owner in type(cursor).__mro__:
+            execute = vars(owner).get("execute")
+            while type(execute) is FunctionType and execute.__code__ is not self.cursor_execute and execute not in seen:
+                if code is execute.__code__:
+                    return True
+                seen.add(execute)
+                execute = vars(execute).get("__wrapped__")
+        return False
+
+    def cursor(self, frame):
+        # Count Django's cursor calls separately from actual loop sends.
+        # A bridged compiler may keep a transaction, chunked cursor, or
+        # execute wrapper on its own connection. A synchronous test or a
+        # hook issuing an independent query has no such bridge.
+        # Failed calls have no PY_RETURN event. Never reuse their pending
+        # state if Python recycles a frame before the next test boundary.
+        self.local_pending.pop(id(frame), None)
+        cursor = frame.f_locals["self"]
+        if isinstance(cursor.cursor, self.driver):
+            return
+        sql = frame.f_locals["sql"]
+        caller = frame.f_back
+        while caller and self.cursor_forwarder(caller, cursor, sql):
+            caller = caller.f_back
+        if not caller:
+            return
+        if caller.f_code in self.executors:
+            if type(caller.f_locals["self"]) is not self.bridge:
+                self.independent += 1
+                self.independent_cases[self.case_id(), type(caller.f_locals["self"]).__name__] += 1
+                return
+        elif caller.f_code not in self.local_executors:
+            return
+        origin = self.trace.consume(sql)
+        self.local[origin] += 1
+        if self.test is not None:
+            self.sql_by_test[self.test.id()]["local_submitted"] += 1
+        if origin == "unmatched":
+            self.misses[self.case_id()] += 1
+        else:
+            # Wrappers may replace SQL, block it, or issue their own raw
+            # queries on this same cursor. Match the public execute() call,
+            # without retaining a reference to its frame or the caller stack.
+            self.local_pending[id(frame)] = SimpleNamespace(
+                sql=sql, params=frame.f_locals["params"], cursor=cursor, completed=False, compiled={}
+            )
+
+    def local_call(self, frame):
+        # Stop at the nearest execute(), even if it was a raw call. Walking
+        # further could attribute its SQL to an enclosing ORM operation.
+        while frame and frame.f_code is not self.cursor_execute:
+            frame = frame.f_back
+        return self.local_pending.get(id(frame)) if frame else None
+
+    @staticmethod
+    def forwarded_compiler(call, sql, params):
+        if not call.compiled or sql is call.sql or not issubclass(type(sql), str):
+            return None
+        if compiled := call.compiled.get(id(sql)):
+            return compiled[2]
+
+        def executable(text):
+            # Disregard SQL shown only in a comment and tags inserted between
+            # tokens. Keep token boundaries, quoted identifiers and literals.
+            parts = (
+                value
+                for kind, value in lexer.tokenize(text)
+                if kind not in tokens.Comment and kind not in tokens.Whitespace
+            )
+            return "\0" + "\0".join(parts) + "\0"
+
+        def copied(source):
+            # A wrapper may repackage the bindings. Never call custom
+            # equality or iteration hooks on a parameter or its container.
+            if not all(type(v) is list or type(v) is tuple for v in (params, source)):
+                return False
+            return len(params) == len(source) and all(x is y for x, y in zip(params, source, strict=True))
+
+        forwarded = executable(str.__str__(sql))
+        original = executable(call.sql)
+        for text, values, name in call.compiled.values():
+            text = executable(text)
+            if text not in forwarded:
+                continue
+            # An inspected query may also be a prefix of the original or
+            # use identical SQL with different parameters.
+            if (
+                text == original
+                and params is not call.params
+                and (params is values or copied(values) and not copied(call.params))
+            ):
+                return name
+            if text not in original or text in forwarded.replace(original, "\0", 1):
+                return name
+        return None
+
+    def wrapper_sql(self, frame, *, completed):
+        call = self.local_call(frame)
+        if call is None or call.cursor is not frame.f_locals["self"]:
+            return
+        sql = frame.f_locals["sql"]
+        if completed:
+            if sql is not call.sql:
+                self.local_rewritten_completed += 1
+            elif call.completed:
+                self.local_repeated_completed += 1
+            else:
+                call.completed = True
+                self.local_completed += 1
+        elif name := self.forwarded_compiler(call, sql, frame.f_locals["params"]):
+            self.fallbacks[self.case_id(), "execute_wrapper", name] += 1
+
+    def reset(self):
+        self.test = None
+        self.trace.reset()
+        self.local_pending.clear()
+
+    def start(self, code, offset):
+        active = self if self.test is not None else self.fixtures
+        if code is self.cursor_execute:
+            if active is not None:
+                active.cursor(sys._getframe(1))
+            return
+        if code is self.cursor_inner:
+            if active is not None and active.local_pending:
+                active.wrapper_sql(sys._getframe(1), completed=False)
+            return
+        if code in self.compilers or code in self.compiler_steps:
+            if active is not None:
+                caller = sys._getframe(2)
+                if code in self.compilers:
+                    # Include direct calls in Django's own compiler tests.
+                    # These are observable even if no statement is sent.
+                    name = caller.f_globals.get("__name__", "<unknown>")
+                    origin = f"{name}.{caller.f_code.co_qualname}"
+                    active.as_sql_callers[origin] += 1
+                    active.as_sql_sites[active.case_id(), origin, code.co_qualname] += 1
+                owner = self.compiler_owner(code, caller)
+                if owner is not None:
+                    active.fallbacks[active.case_id(), owner.f_globals["__name__"], owner.f_code.co_name] += 1
+            return
+        case = sys._getframe(1).f_locals["self"]
+        if code is UnitTestCase._callTestMethod.__code__:
+            if self.test is None:
+                if self.fixtures is not None:
+                    self.fixtures.reset()
+                self.test = case
+        elif self.test is case:
+            # Also reached when the test raises instead of returning.
+            self.reset()
+
+    def finish(self, code, offset, result):
+        active = self if self.test is not None else self.fixtures
+        if active is None:
+            return
+        caller = sys._getframe(1)
+        if code is self.cursor_execute:
+            active.local_pending.pop(id(caller), None)
+            return
+        if code is self.cursor_inner:
+            if active.local_pending:
+                active.wrapper_sql(caller, completed=True)
+            return
+        if code in self.compilers:
+            if active.local_pending and (call := active.local_call(caller)):
+                for item in result if type(result) is list else (result,):
+                    if type(item) is tuple and len(item) == 2 and type(sql := item[0]) is str and sql:
+                        call.compiled[id(sql)] = sql, item[1], code.co_qualname
+            return
+        frame = caller.f_locals
+        if code is UnitTestCase._callTestMethod.__code__:
+            if self.test is frame["self"]:
+                self.reset()
+            return
+        origin = active.trace.record(code, result, frame)
+        if origin is None:
+            return
+        if _get_running_loop() is None:
+            raise RuntimeError(f"Driver ran outside the loop in {active.case_id()}")
+        if active.trace.codes[code] == "complete":
+            active.completed[origin] += 1
+        else:
+            active.sent[origin] += 1
+            if active.test is not None:
+                active.sql_by_test[active.test.id()]["loop_submitted"] += 1
+            if origin == "unmatched":
+                active.misses[active.case_id()] += 1
+
+    @contextmanager
+    def monitor(self):
+        # The Django runner is serial but a test body may cross several
+        # threads. Observe the same execution paths for each scope.
+        body = UnitTestCase._callTestMethod.__code__
+        cleanup = UnitTestCase._callTearDown.__code__
+        with (
+            monitor_codes(
+                sys.monitoring.events.PY_START,
+                (body, cleanup, self.cursor_execute, self.cursor_inner, *self.compiler_steps, *self.compilers),
+                self.start,
+            ),
+            monitor_codes(
+                sys.monitoring.events.PY_RETURN,
+                (*self.trace.codes, body, self.cursor_execute, self.cursor_inner, *self.compilers),
+                self.finish,
+            ),
+        ):
+            yield
+
+    def check_routes(self, writes):
+        done = self.completed
+        direct = done.total() - sum(done[key] for key in ("resolved", "worker", "extension", "unmatched"))
+        print(
+            f"Rust SQL matched {done.total() - done['unmatched']}/{done.total()} completed Bolt statements "
+            f"({direct} builder, {done['resolved']} resolved on loop, {done['worker']} resolved on worker, "
+            f"{done['extension']} with worker hooks). "
+            f"{self.sent.total()} submitted, of which {self.trace.stale_retries} followed a pre-send STALE. "
+            f"{self.sent['unmatched']} unmatched. "
+            f"Bolt called Django's SQL compiler {self.fallbacks.total()} times."
+        )
+        print(
+            f"Rust SQL matched {self.local.total() - self.local['unmatched']}/{self.local.total()} "
+            f"Bolt statements at Django cursor entry. {self.local_completed} completed with the original SQL, "
+            f"with {self.local_repeated_completed} additional original SQL executions. "
+            f"{self.local_rewritten_completed} completed with wrapper-rewritten SQL. "
+            f"Observed {self.independent} independent Django ORM cursor calls."
+        )
+        if self.as_sql_callers:
+            print(
+                f"Observed {self.as_sql_callers.total()} Django as_sql() calls from "
+                f"{len(self.as_sql_callers)} callers, including explicit compiler inspection."
+            )
+        if self.misses:
+            raise RuntimeError(f"Missing native SQL for Bolt statements in {self.misses.most_common(20)}")
+        if self.fallbacks:
+            raise RuntimeError(f"Bolt delegated SQL compilation to Django in {self.fallbacks.most_common(20)}")
+        if writes and self.independent:
+            raise RuntimeError(f"ORM statements bypassed interception in {self.independent_cases.most_common(20)}")
+
+    def verify(self, *, owned=False, writes=None):
+        if writes is None:
+            writes = WRITES
+        self.check_routes(writes)
+        if self.fixtures is not None:
+            print("Checking ORM dispatches outside test methods")
+            self.fixtures.check_routes(writes)
+        # A successful fixture cannot stand in for a test body.
+        if self.completed.total() == self.completed["unmatched"] and not (owned and self.local_completed):
+            location = "on the loop or a Django-owned connection" if owned else "on the loop"
+            raise RuntimeError(f"No native statement completed {location}")
+
+
 class CompilerCoverage:
-    """Observe Django's as_sql() calls without changing compiler methods or cache eligibility."""
+    """Observe successful Rust compilations and Django calls separately."""
 
     def __init__(self):
         self.active = None
         self.on_loop = Counter()
         self.off_loop = Counter()
+        self.native_on = Counter()
+        self.native_off = Counter()
+
+    def resolved(self, code, offset, result):
+        if self.active is not None and result is not None:
+            name, loop = self.active
+            calls = self.native_on if _get_running_loop() is loop else self.native_off
+            statement = sys._getframe(1).f_locals["compiler"]
+            calls[name, type(statement)] += 1
 
     def record(self, code, offset):
         active = self.active
@@ -1261,9 +1786,17 @@ class CompilerCoverage:
             calls = self.on_loop if _get_running_loop() is loop else self.off_loop
             calls[name, code] += 1
 
+    @contextmanager
     def monitor(self):
+        from django_bolt import _orm_resolved  # noqa: PLC0415 - stock run must not import Bolt
+
         codes = [getattr(compiler, name).as_sql.__code__ for name in compiler.__all__]
-        return monitor_codes(sys.monitoring.events.PY_START, codes, self.record)
+        resolved = [_orm_resolved.compile_statement.__code__]
+        with (
+            monitor_codes(sys.monitoring.events.PY_START, codes, self.record),
+            monitor_codes(sys.monitoring.events.PY_RETURN, resolved, self.resolved),
+        ):
+            yield
 
     async def run(self, name, body):
         # Cases run serially. Exclude fixtures, native async tests and transaction adapters.
@@ -1278,6 +1811,9 @@ class CompilerCoverage:
         for location, calls in (("on", self.on_loop), ("off", self.off_loop)):
             cases = len({name for name, _ in calls})
             print(f"Sync test bodies made {calls.total()} as_sql() calls {location} the caller loop in {cases} cases")
+        for location, calls in (("on", self.native_on), ("off", self.native_off)):
+            cases = len({name for name, _ in calls})
+            print(f"Rust compiled {calls.total()} resolved statements {location} the caller loop in {cases} cases")
         if POSTGRES:
             for case in (
                 "db_functions.text.test_sha256.SHA256Tests.test_transform",
@@ -1301,6 +1837,9 @@ class CompilerCoverage:
             self.require(
                 "model_fields.test_textfield.TextFieldTests.test_emoji", compiler.SQLInsertCompiler, on_loop=WRITES
             )
+        elif CONTRIB:
+            for case in contrib.SYNC_TESTS:
+                self.require(case, compiler.SQLCompiler)
         elif EXTRA:
             self.require("get_object_or_404.tests.GetObjectOr404Tests.test_get_object_or_404", compiler.SQLCompiler)
         else:
@@ -1328,9 +1867,10 @@ class CompilerCoverage:
 
     def require(self, name, cls, *, on_loop=True):
         calls = self.on_loop if on_loop else self.off_loop
-        if not calls[name, cls.as_sql.__code__]:
+        native = self.native_on if on_loop else self.native_off
+        if not calls[name, cls.as_sql.__code__] and not native[name, cls]:
             location = "on" if on_loop else "off"
-            raise RuntimeError(f"Expected {cls.__name__}.as_sql() {location} the caller loop in {name}")
+            raise RuntimeError(f"Expected {cls.__name__} compilation {location} the caller loop in {name}")
 
 
 async def native_assertions(case, method):
@@ -1370,9 +1910,10 @@ def native_coverage(calls, statements):
     from django_bolt import _orm_expressions, _orm_native, _orm_rows, async_orm  # noqa: PLC0415
 
     loop = asyncio.get_running_loop()
+    trace = NativeSQL()
     codes = {
+        **trace.codes,
         _orm_native._start.__code__: "plan",
-        _orm_native.compile_select.__code__: "compiled",
         _orm_expressions.plan_for.__code__: "annotation",
         async_orm._Pool._execute_on.__code__: "execute",
         async_orm._native_select.__code__: "read",
@@ -1381,15 +1922,6 @@ def native_coverage(calls, statements):
         async_orm._Pool.fetch_cursor.__code__: "cursor",
         compiler.SQLCompiler.as_sql.__code__: "django",
     }
-
-    # Match the SQL object that returned from the native compiler to
-    # the one the driver actually executed. Keep it live until dispatch.
-    prepared = {}
-    if WRITES:
-        from django_bolt import _orm_native_writes  # noqa: PLC0415
-
-        for action in ("insert", "update", "bulk_update", "delete"):
-            codes[getattr(_orm_native_writes, f"compile_{action}").__code__] = action
 
     def record(code, offset, result):
         event = codes[code]
@@ -1401,10 +1933,19 @@ def native_coverage(calls, statements):
             return
         if event == "annotation" and result is None:
             return
-        if event in {"insert", "update", "bulk_update", "delete"}:
-            if result is not None and result[0]:
-                prepared[id(result[0])] = result[0], event
-            return
+        if code in trace.codes:
+            origin = trace.record(code, result, sys._getframe(1).f_locals)
+            if event == "complete" and origin:
+                calls["completed"] += 1
+                if origin in {"unmatched", "extension", "worker"}:
+                    calls["unmatched"] += 1
+                else:
+                    calls["resolved_sql" if origin == "resolved" else "builder_sql"] += 1
+                    if origin in trace.writes:
+                        calls["native_writes"] += 1
+                        calls[origin] += 1
+            if event != "compiled":
+                return
         if event == "execute":
             sql = sys._getframe(1).f_locals["sql"]
             verb = sql.partition(" ")[0].upper()
@@ -1412,11 +1953,7 @@ def native_coverage(calls, statements):
                 return
             statements.append(verb)
             calls["writes"] += 1
-            statement = prepared.pop(id(sql), None)
-            if statement is None:
-                return
-            calls["native_writes"] += 1
-            event = statement[1]
+            return
         if event == "compiled":
             if result is None:
                 return
@@ -1460,10 +1997,10 @@ def native_test(case, method, runner):
         if expected is None:
             case.assertEqual(set(calls), {"plan"}, calls)
         else:
-            # An empty plan can return without SQL. Mixed tests also fetch
-            # rows through Django's compiler on the same loop.
+            # Empty plans need no SQL. Mixed tests can also materialize
+            # a Django Query and use Rust's resolved-query renderer.
             case.assertEqual(calls["compiled"], expected, calls)
-            empty = NATIVE_EMPTY.get(method.__name__, 0)
+            empty = NATIVE_EMPTY.get(case.id(), NATIVE_EMPTY.get(method.__name__, 0))
             case.assertEqual(calls["empty"], empty, calls)
             if method.__name__ in {"test_aiterator", "test_aiterator_prefetch_related"}:
                 # The first FETCH returns all three models.
@@ -1477,7 +2014,7 @@ def native_test(case, method, runner):
                 case.assertEqual(calls["fetch"], 0, calls)
                 case.assertEqual(calls["django"], 0, calls)
             elif not expected:
-                case.assertGreater(calls["django"], 0, calls)
+                case.assertGreater(calls["resolved_sql"], 0, calls)
         if case.id() in NATIVE_ANNOTATIONS:
             case.assertGreater(calls["annotation"], 0, calls)
         if case.id().startswith(
@@ -1504,6 +2041,9 @@ def native_test(case, method, runner):
         # or a different compiler cannot satisfy these expectations.
         writes = WRITE_SQL.get(case.id(), "").split() if WRITES else []
         case.assertEqual(statements, writes, calls)
+        case.assertEqual(calls["unmatched"], 0, calls)
+        case.assertEqual(calls["completed"], calls["builder_sql"] + calls["resolved_sql"], calls)
+        case.assertGreaterEqual(calls["builder_sql"], (expected or 0) + len(writes), calls)
         for verb, count in Counter(writes).items():
             action = "bulk_update" if "bulk_update" in case.id() else verb.lower()
             case.assertEqual(calls[action], count, calls)
@@ -1590,14 +2130,117 @@ def bolt_test(case, method, runner):
     return run
 
 
+class ParityResult(TextTestResult):
+    """Retain test identities even after unittest has emptied the suite."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.running = None
+        self.started = []
+        self.passed = []
+        self.failure_types = []
+        self.fixture_skips = []
+        self.subtest_passes = Counter()
+        self.subtest_skips = Counter()
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.running = test
+        self.started.append(test.id())
+
+    def stopTest(self, test):
+        self.running = None
+        super().stopTest(test)
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed.append(test.id())
+
+    def addExpectedFailure(self, test, err):
+        super().addExpectedFailure(test, err)
+        cls = err[0]
+        self.failure_types.append(f"{test.id()} ({cls.__module__}.{cls.__qualname__})")
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is None:
+            # A successful subtest's ID calls repr() on its parameters,
+            # which can evaluate a QuerySet. Count passes by parent instead.
+            self.subtest_passes[test.id()] += 1
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        if self.running is None:
+            self.fixture_skips.append(test.id())
+        elif test is not self.running:
+            self.subtest_skips[self.running.id()] += 1
+
+
+def skip_id(test):
+    name = test.id()
+    if getattr(test, "test_case", None) is not None:
+        # unittest includes repr() of subtest parameters in the ID. Two
+        # processes cannot share the address of e.g. an EmailMessage.
+        # Preserve the type, other arguments and the full skip reason.
+        return re.sub(r"(?<= object at )0x[0-9a-fA-F]+(?=>)", "<address>", name)
+    return name
+
+
 class ParityRunner(DiscoverRunner):
+    def get_resultclass(self):
+        return ParityResult
+
+    def run_suite(self, suite, **kwargs):
+        # Capture discovery before unittest drops references to completed
+        # cases. A class-level SkipTest can prevent all its methods starting.
+        self.selected = sorted(test.id() for test in iter_test_cases(suite))
+        return super().run_suite(suite, **kwargs)
+
     def suite_result(self, suite, result, **kwargs):
+        skipped = [(skip_id(test), reason) for test, reason in result.skipped]
         self.outcomes = {
             "count": result.testsRun,
-            "skipped": sorted(test.id() for test, _ in result.skipped),
+            "selected": self.selected,
+            "started": sorted(result.started),
+            "passed": sorted(result.passed),
+            "skipped": sorted(name for name, _ in skipped),
+            "skip_reasons": sorted(f"{name} ({reason})" for name, reason in skipped),
             "expected_failures": sorted(test.id() for test, _ in result.expectedFailures),
+            "failure_types": sorted(result.failure_types),
+            "fixture_skips": sorted(result.fixture_skips),
+            "subtest_passes": result.subtest_passes,
+            "subtest_skips": result.subtest_skips,
         }
         return super().suite_result(suite, result, **kwargs)
+
+
+def verify_outcomes(expected, actual):
+    if expected.keys() != actual.keys() or expected["count"] != actual["count"]:
+        raise RuntimeError("Upstream test run counts or outcome fields differ")
+    for status in expected.keys() - {"count"}:
+        stock = Counter(expected[status])
+        bolt = Counter(actual[status])
+        if stock != bolt:
+            raise RuntimeError(f"Upstream {status} differ. Missing {stock - bolt}, additional {bolt - stock}")
+
+    # A skipped subtest prevents unittest from calling addSuccess for its
+    # parent. Neither skipped fixtures nor subtests increment testsRun.
+    started = Counter(expected["started"])
+    skipped = started & Counter(expected["skipped"])
+    partial = started - skipped - Counter(expected["passed"]) - Counter(expected["expected_failures"])
+    if missing := partial - Counter(expected["subtest_skips"]):
+        raise RuntimeError(f"Missing test outcomes for {missing}")
+    print(
+        f"Matched Django outcomes for {expected['count']} tests out of {len(expected['selected'])} discovered. "
+        f"{len(expected['passed'])} passed, {skipped.total()} skipped, "
+        f"{len(expected['expected_failures'])} expected failures, {partial.total()} with skipped subtests."
+    )
+    if expected["subtest_passes"] or expected["subtest_skips"]:
+        print(
+            f"Subtests passed {sum(expected['subtest_passes'].values())}, skipped {sum(expected['subtest_skips'].values())}."
+        )
+    if expected["fixture_skips"]:
+        print("Additional fixture skips", dict(Counter(expected["fixture_skips"])))
 
 
 class TransactionRunner(ParityRunner):
@@ -1606,7 +2249,7 @@ class TransactionRunner(ParityRunner):
     def get_resultclass(self):
         runner = self
 
-        class TransactionResult(TextTestResult):
+        class TransactionResult(ParityResult):
             def startTest(self, test):
                 super().startTest(test)
                 runner.compilation.active = test.id(), runner.loop
@@ -1715,11 +2358,13 @@ class BoltRunner(ParityRunner):
                 apps = [cls.__module__.split(".")[0]]
                 if MODELS and "async" in apps:
                     apps.extend(("django.contrib.sessions", "django.contrib.auth"))
-                if apps[0] in {"m2m_through_regress", "multiple_database", "proxy_models"}:
+                if not CONTRIB and apps[0] in {"m2m_through_regress", "multiple_database", "proxy_models"}:
                     apps.extend(("django.contrib.auth", "django.contrib.contenttypes"))
                 # The upstream base class adds the type handlers during class setup.
                 if "postgres_tests" in apps and any(base.__name__ == "PostgreSQLTestCase" for base in cls.__mro__):
                     apps.append("django.contrib.postgres")
+                if CONTRIB:
+                    apps.extend(contrib.DEPENDENCIES.get(apps[0], ()))
                 if "extra_regress" in apps:
                     apps = None  # Auth fixtures require the full post_migrate signal.
                 bases = (cls,)
@@ -1793,8 +2438,8 @@ class FieldTables:
         return None
 
 
-def baseline(report):
-    configure()
+def baseline(report, args=None):
+    configure(args=args)
     print(f"Django {django.get_version()} baseline", flush=True)
     runner = ParityRunner(interactive=False, verbosity=1)
     if runner.run_tests(SUITES):
@@ -1802,13 +2447,21 @@ def baseline(report):
     report.write_text(json.dumps(runner.outcomes))
 
 
-def configure(*, standalone=False):
-    parser = argparse.ArgumentParser(description=__doc__)
+def parse_args(argv=None):
+    # Suite selection uses the full flag names before importing test apps.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument(
         "--server-binding", action="store_true", help="Use PostgreSQL parameter binding and preparation"
     )
+    parser.add_argument("--require-native", action="store_true", help="Require Rust SQL for all Bolt dispatches")
+    parser.add_argument("--report", type=Path, help="Write verified test identities and SQL counts as JSON")
     parser.add_argument("--writes", action="store_true", help="Also verify opt-in on-loop ORM writes")
     parser.add_argument("--compiler", action="store_true", help="Pass whole sync tests through sync_to_async")
+    parser.add_argument(
+        "--owned",
+        action="store_true",
+        help="Keep Django's test classes and connection ownership with --compiler --writes --require-native",
+    )
     parser.add_argument("--standalone", action="store_true", help="Run django_bolt.orm on standard asyncio loops")
     parser.add_argument(
         "--disable-native", action="store_true", help="Disable native compilation. --native should then fail."
@@ -1818,13 +2471,30 @@ def configure(*, standalone=False):
         "--transactions", action="store_true", help="Run full Django transaction and commit hook tests"
     )
     selection.add_argument("--postgres", action="store_true", help="Run PostgreSQL extensions and generated fields")
+    selection.add_argument(
+        "--connections", action="store_true", help="Run cursor and serializer tests in Django's transactions"
+    )
+    selection.add_argument("--additional", action="store_true", help="Run contrib, form and serializer ORM cases")
     selection.add_argument("--native", action="store_true", help="Require native SELECTs on loop-built QuerySets")
     selection.add_argument("--extended", action="store_true", help="Run complete upstream ORM test modules")
     selection.add_argument(
         "--extra", action="store_true", help="Run additional database functions, validation, deletion and hook cases"
     )
     selection.add_argument("--models", action="store_true", help="Run field, form, routing and time zone suites")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.connections and not args.owned:
+        parser.error("--connections requires --owned to preserve Django's TestCase transactions")
+    if args.owned:
+        if args.transactions or args.native:
+            parser.error("--owned cannot be combined with --transactions or --native")
+        if not (args.compiler and args.writes and args.require_native):
+            parser.error("--owned requires --compiler --writes --require-native")
+    return args
+
+
+def configure(*, standalone=False, args=None):
+    if args is None:
+        args = parse_args()
     params = conninfo_to_dict(os.environ["DJANGO_BOLT_TEST_POSTGRES_DSN"])
     settings.configure(
         SECRET_KEY="orm-parity",
@@ -1875,6 +2545,8 @@ def configure(*, standalone=False):
         settings.PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
         settings.INSTALLED_APPS.append("django.contrib.sites")
         settings.SITE_ID = 1
+    if CONTRIB:
+        contrib.configure(settings)
     settings.DATABASES["other"] = {
         **settings.DATABASES["default"],
         "TEST": {"NAME": f"bolt_other_{secrets.token_hex(8)}"},
@@ -1884,64 +2556,134 @@ def configure(*, standalone=False):
     connections["default"].creation.mark_expected_failures_and_skips()
 
 
-def main(report):
+def sql_totals(coverage):
+    totals = {
+        "loop_submitted": coverage.sent,
+        "loop_stale_retries": coverage.trace.stale_retries,
+        "loop_completed": coverage.completed,
+        "local_submitted": coverage.local,
+        "local_completed": coverage.local_completed,
+        "local_rewritten_completed": coverage.local_rewritten_completed,
+        "independent": coverage.independent,
+        "django_compiler_calls": coverage.fallbacks.total(),
+    }
+    if coverage.local_repeated_completed:
+        totals["local_repeated_completed"] = coverage.local_repeated_completed
+    return totals
+
+
+def compiler_sites(coverage):
+    """Make each call traceable even when the caller is another Django method."""
+    return [
+        {"case": case, "caller": caller, "compiler": compiler, "calls": count}
+        for (case, caller, compiler), count in sorted(coverage.as_sql_sites.items())
+    ]
+
+
+def report_data(outcomes, coverage, flags):
+    data = {
+        "django": django.get_version(),
+        "flags": sorted(flags),
+        "outcomes": outcomes,
+    }
+    if coverage:
+        data["sql"] = sql_totals(coverage)
+        data["sql_by_test"] = dict(coverage.sql_by_test)
+        data["as_sql_callers"] = coverage.as_sql_callers
+        data["as_sql_sites"] = compiler_sites(coverage)
+        if coverage.fixtures is not None:
+            data["fixture_sql"] = sql_totals(coverage.fixtures)
+            data["fixture_as_sql_callers"] = coverage.fixtures.as_sql_callers
+            data["fixture_as_sql_sites"] = compiler_sites(coverage.fixtures)
+    return data
+
+
+def save_report(args, outcomes, coverage):
+    """Record matched outcomes only after behavioral and routing checks pass."""
+    if args.report is None:
+        return
+    data = report_data(outcomes, coverage, (name for name, enabled in vars(args).items() if enabled is True))
+    args.report.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
+def main(report, args=None):
+    if args is None:
+        args = parse_args()
     # Isolate dynamic models and global registrations made by upstream tests.
-    process = multiprocessing.get_context("spawn").Process(target=baseline, args=(report,))
+    process = multiprocessing.get_context("spawn").Process(target=baseline, args=(report, args))
     process.start()
     process.join()
     if process.exitcode:
         return 1
-    configure(standalone=STANDALONE)
-    print("Bolt on-loop ORM" + (" (standalone asyncio)" if STANDALONE else ""), flush=True)
+    configure(standalone=STANDALONE, args=args)
+    label = "Bolt ORM with Django-owned connections" if args.owned else "Bolt on-loop ORM"
+    print(label + (" (standalone asyncio)" if STANDALONE else ""), flush=True)
     with (
         nullcontext()
         if STANDALONE
         else override_settings(BOLT_ASYNC_ORM_ON_LOOP=True, BOLT_ASYNC_ORM_WRITES_ON_LOOP=WRITES)
     ):
-        runner_class = TransactionRunner if TRANSACTIONS else BoltRunner
+        runner_class = TransactionRunner if TRANSACTIONS or args.owned else BoltRunner
         runner = runner_class(interactive=False, verbosity=1)
-        if runner.run_tests(SUITES):
-            return 1
-        expected = json.loads(report.read_text())
-        if runner.outcomes != expected:
-            raise RuntimeError(f"Upstream test outcomes differ: {runner.outcomes} != {expected}")
-        if TRANSACTIONS:
-            runner.verify()
-            return 0
-        if NATIVE:
-            if missing := set(SUITES) - runner.covered:
-                raise RuntimeError(f"Missing upstream native coverage: {missing}")
-            print(
-                f"Verified {runner.native['compiled']} native SELECTs and "
-                f"{runner.native['rows']} native row batches across {len(runner.covered)} cases"
-            )
-            print(
-                f"Verified {runner.native['annotation']} annotation plans. "
-                f"Native SELECTs included {runner.native['JOIN']} with joins, "
-                f"{runner.native['GROUP BY']} with GROUP BY and {runner.native['HAVING']} with HAVING"
-            )
-            if WRITES:
-                print(
-                    f"Verified {runner.native['native_writes']} native statements in {runner.native['writes']} loop writes "
-                    f"({runner.native['insert']} inserts, {runner.native['update']} updates, "
-                    f"{runner.native['bulk_update']} bulk updates, {runner.native['delete']} deletes)"
-                )
-            return 0
-        print("Verified loop reads in", len(runner.covered), "cases")
-        if WRITES:
-            print("Verified loop writes in", len(runner.written), "cases")
-            if missing := WRITE_SQL.keys() - runner.written:
-                raise RuntimeError(f"Missing upstream loop write coverage: {missing}")
-        elif runner.written:
-            raise RuntimeError(f"Unexpected loop writes: {runner.written}")
-        if missing := (READS.keys() | REQUIRED_READS) - runner.covered:
-            raise RuntimeError(f"Missing upstream loop coverage: {missing}")
-        if COMPILER:
-            runner.compilation.verify()
+        coverage = StatementCoverage() if args.require_native else None
+        with coverage.monitor() if coverage else nullcontext():
+            if runner.run_tests(SUITES):
+                return 1
+        if coverage:
+            coverage.verify(owned=args.owned)
+        verify_outcomes(json.loads(report.read_text()), runner.outcomes)
+        verify_routes(args, runner)
+        save_report(args, runner.outcomes, coverage)
     return 0
 
 
+def verify_routes(args, runner):
+    if TRANSACTIONS:
+        runner.verify()
+        return
+    if args.owned:
+        # Stock fixtures decide transaction ownership. Assertions about
+        # specific adapter paths belong to their separate runs below.
+        return
+    if NATIVE:
+        if missing := set(SUITES) - runner.covered:
+            raise RuntimeError(f"Missing upstream native coverage: {missing}")
+        print(
+            f"Verified {runner.native['compiled']} native SELECTs and "
+            f"{runner.native['rows']} native row batches across {len(runner.covered)} cases"
+        )
+        print(
+            f"Verified native SQL for {runner.native['completed']} completed statements "
+            f"({runner.native['builder_sql']} builder, {runner.native['resolved_sql']} resolved, "
+            f"{runner.native['unmatched']} unmatched)"
+        )
+        print(
+            f"Verified {runner.native['annotation']} annotation plans. "
+            f"Native SELECTs included {runner.native['JOIN']} with joins, "
+            f"{runner.native['GROUP BY']} with GROUP BY and {runner.native['HAVING']} with HAVING"
+        )
+        if WRITES:
+            print(
+                f"Verified {runner.native['native_writes']} native statements in {runner.native['writes']} loop writes "
+                f"({runner.native['insert']} inserts, {runner.native['update']} updates, "
+                f"{runner.native['bulk_update']} bulk updates, {runner.native['delete']} deletes)"
+            )
+        return
+    print("Verified loop reads in", len(runner.covered), "cases")
+    if WRITES:
+        print("Verified loop writes in", len(runner.written), "cases")
+        if missing := WRITE_SQL.keys() - runner.written:
+            raise RuntimeError(f"Missing upstream loop write coverage: {missing}")
+    elif runner.written:
+        raise RuntimeError(f"Unexpected loop writes: {runner.written}")
+    if missing := (READS.keys() | REQUIRED_READS) - runner.covered:
+        raise RuntimeError(f"Missing upstream loop coverage: {missing}")
+    if COMPILER:
+        runner.compilation.verify()
+
+
 if __name__ == "__main__":
+    options = parse_args()
     with tempfile.TemporaryDirectory() as directory:
         sys.path.insert(0, str(upstream_tests(directory)))
-        sys.exit(main(Path(directory) / "baseline.json"))
+        sys.exit(main(Path(directory) / "baseline.json", options))

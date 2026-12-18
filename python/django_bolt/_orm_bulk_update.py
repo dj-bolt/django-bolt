@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from django.core.exceptions import EmptyResultSet, FieldDoesNotExist, SynchronousOnlyOperation
+from django.core.exceptions import (
+    EmptyResultSet,
+    FieldDoesNotExist,
+    FieldError,
+    SynchronousOnlyOperation,
+    ValidationError,
+)
 from django.db import NotSupportedError
 from django.db.models import (
     AutoField,
@@ -23,8 +29,9 @@ from django.db.models.functions import Cast
 from django.db.models.lookups import In, IntegerFieldExact
 from django.db.models.sql import UpdateQuery
 
-from . import _orm_native, _orm_native_writes, _orm_schema, _orm_transaction, _orm_writes
-from ._orm_eligibility import can_bind
+from . import _orm_native, _orm_native_writes, _orm_resolved, _orm_schema, _orm_transaction, _orm_writes
+from ._orm_bulk_expressions import _LiteralCase, _LiteralCast, _PreparedIn
+from ._orm_eligibility import can_bind, safe_value
 from ._orm_queryset import standard_queryset
 
 _bulk_update = QuerySet.bulk_update
@@ -44,52 +51,6 @@ def configure(enabled: bool) -> None:
         QuerySet.abulk_update = abulk_update
     elif not enabled and QuerySet.abulk_update is abulk_update:
         QuerySet.abulk_update = _abulk_update
-
-
-class _LiteralCase(Expression):
-    """For ordinary integer keys, render one simple CASE instead of resolving N When trees."""
-
-    def __init__(self, keys: list, values: list, field: Any) -> None:
-        super().__init__(output_field=field)
-        self.keys = keys
-        self.values = values
-
-    def as_sql(self, compiler: Any, connection: Any) -> tuple:
-        field = self.output_field
-        column = connection.ops.quote_name(compiler.query.model._meta.pk.column)
-        parts = [f"CASE {column}"]
-        params = []
-        for key, value in zip(self.keys, self.values, strict=True):
-            params.append(key)
-            # Match Value.as_sql() for both NULL and bound literals.
-            prepared = field.get_db_prep_save(value, connection=connection)
-            if prepared is None:
-                parts.append("WHEN %s THEN NULL")
-            else:
-                parts.append("WHEN %s THEN %s")
-                params.append(prepared)
-        parts.append("ELSE NULL END")
-        return connection.ops.unification_cast_sql(field) % " ".join(parts), params
-
-
-class _LiteralCast(Cast):
-    """The only child is an immutable _LiteralCase with no unresolved expressions."""
-
-    def resolve_expression(self, *args: Any, **kwargs: Any) -> _LiteralCast:
-        # The update query and its compiler both call resolve_expression().
-        # No Col, F or other query-dependent children need cloning here.
-        return self
-
-
-class _PreparedIn(In):
-    """Retain In.process_rhs() deduplication and reuse the CASE's adapted integer keys."""
-
-    def get_prep_lookup(self) -> list:
-        return self.rhs
-
-    def batch_process_rhs(self, compiler: Any, connection: Any, rhs: Any = None) -> tuple:
-        keys = self.rhs if rhs is None else rhs
-        return ["%s"] * len(keys), tuple(keys)
 
 
 def _keys(pk: Any, pks: list, wrapper: Any) -> list | None:
@@ -161,7 +122,8 @@ def _prepare_items(qs: QuerySet, objs: Any, fields: Any, batch_size: int | None)
         return None
     for field in resolved:
         if (
-            not field.concrete
+            not safe_value(field, sql_only=True)
+            or not field.concrete
             or field.many_to_many
             or field.generated
             or field in opts.pk_fields
@@ -171,9 +133,11 @@ def _prepare_items(qs: QuerySet, objs: Any, fields: Any, batch_size: int | None)
             return None
     items = tuple(objs)
     if any(
-        type(obj) is not model or not obj._is_pk_set() or any(f.attname not in vars(obj) for f in resolved)
+        type(obj) is not model
+        or not {"_is_pk_set", "_prepare_related_fields_for_save"}.isdisjoint(vars(obj))
+        or not obj._is_pk_set()
         for obj in items
-    ):
+    ) or not _orm_writes._safe_rows(items, (*opts.pk_fields, *resolved)):
         return None
     for obj in items:
         obj._prepare_related_fields_for_save(operation_name="bulk_update", fields=resolved)
@@ -223,12 +187,18 @@ def _statement(qs: QuerySet, wrapper: Any, items: tuple, fields: list) -> tuple 
             if query.related_updates:
                 return None
             query.clear_select_clause()
-            return query.get_compiler(using=wrapper.alias).as_sql()
+            return _orm_resolved.render(
+                query.get_compiler(using=wrapper.alias), in_transaction=_orm_transaction.active_atomic() is not None
+            )
         filtered = qs.using(wrapper.alias).filter(pk__in=pks)
-        return _orm_writes._update_sql(filtered, wrapper, updates)
+        return _orm_writes._update_sql(
+            filtered, wrapper, updates, bulk=True, in_transaction=_orm_transaction.active_atomic() is not None
+        )
     except EmptyResultSet:
         return "", ()
     except SynchronousOnlyOperation:
+        if _orm_writes._owns_adapters(wrapper):
+            raise
         return None
 
 
@@ -261,14 +231,26 @@ async def abulk_update(self: QuerySet, objs: Any, fields: Any, batch_size: int |
         sql, params = statement
         # A None result is a refused pool slot before send. Never retry on error.
         count = await pool.command(wrapper, sql, params) if sql else 0
-        return await fallback() if count is None else count
+        if count is None:
+            _orm_writes._check_prepared_retry(wrapper)
+            return await fallback()
+        return count
 
-    # Compile every batch before BEGIN. An unsupported later batch must
-    # never send the first part of this update through a second connection.
+    # Validate bindings before BEGIN. If preparation fails, PostgreSQL
+    # still gets to report an earlier error on the same transaction.
     statements = []
+    preparation_error = None
     for offset in range(0, len(items), size):
-        statement = _statement(self, wrapper, items[offset : offset + size], resolved)
+        try:
+            statement = _statement(self, wrapper, items[offset : offset + size], resolved)
+        except (ValueError, TypeError, OverflowError, ValidationError, FieldError) as error:
+            if not statements:
+                raise
+            preparation_error = error
+            break
         if statement is None or not can_bind(statement[1], wrapper.Database):
+            if statement is not None or statements:
+                _orm_writes._check_prepared_retry(wrapper)
             return await fallback()
         if statement[0]:
             statements.append(statement)
@@ -279,9 +261,12 @@ async def abulk_update(self: QuerySet, objs: Any, fields: Any, batch_size: int |
         async with _orm_transaction.write_transaction(pool.alias) as tx:
             entered = True
             total = sum(await tx._batch(statements, rows=False))
+            if preparation_error is not None:
+                raise preparation_error
     except NotSupportedError:
         if entered:
             raise  # Never replay an UPDATE or an uncertain COMMIT.
+        _orm_writes._check_prepared_retry(wrapper)
         return await fallback()
     return total
 

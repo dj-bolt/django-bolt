@@ -1,5 +1,7 @@
 //! Check live Django class dictionaries without binding their descriptors.
 
+mod tree;
+
 use pyo3::exceptions::PyKeyError;
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -15,12 +17,18 @@ struct Hooks {
 }
 
 #[pyclass(frozen, name = "_OrmGuard", module = "django_bolt._core")]
-struct Guard(Vec<Hooks>);
+struct Guard {
+    checks: Vec<Hooks>,
+    // One Django entry point may be intercepted by Bolt itself. Only the
+    // exact captured object and its own replacement are interchangeable.
+    replacement: Option<(Py<PyAny>, Py<PyAny>)>,
+}
 
 #[pymethods]
 impl Guard {
     #[new]
-    fn new(rows: Vec<Input<'_>>) -> PyResult<Self> {
+    #[pyo3(signature = (rows, *, replacement=None))]
+    fn new(rows: Vec<Input<'_>>, replacement: Option<(Py<PyAny>, Py<PyAny>)>) -> PyResult<Self> {
         let mut checks = Vec::with_capacity(rows.len());
         for (attrs, names, present) in rows {
             let absent = names
@@ -33,11 +41,14 @@ impl Guard {
                 present,
             });
         }
-        Ok(Self(checks))
+        Ok(Self {
+            checks,
+            replacement,
+        })
     }
 
     fn unchanged(&self, py: Python<'_>) -> PyResult<bool> {
-        for hooks in &self.0 {
+        for hooks in &self.checks {
             let attrs = hooks.attrs.bind(py);
             for name in &hooks.absent {
                 if attrs.contains(name.bind(py))? {
@@ -47,6 +58,13 @@ impl Guard {
             for (name, expected) in &hooks.present {
                 match attrs.get_item(name.bind(py)) {
                     Ok(value) if value.is(expected.bind(py)) => {}
+                    Ok(value)
+                        if self
+                            .replacement
+                            .as_ref()
+                            .is_some_and(|(original, replacement)| {
+                                expected.is(original) && value.is(replacement.bind(py))
+                            }) => {}
                     Ok(_) => return Ok(false),
                     Err(e) if e.is_instance_of::<PyKeyError>(py) => return Ok(false),
                     Err(e) => return Err(e),
@@ -422,6 +440,7 @@ impl RowGuard {
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_orm_registered, m)?)?;
+    m.add_class::<tree::TreeGuard>()?;
     m.add_class::<SchemaGuard>()?;
     m.add_class::<Guard>()?;
     m.add_class::<RowGuard>()?;
@@ -565,6 +584,16 @@ Field.as_sql = Hook()
 assert not guard.unchanged()
 del Field.as_sql
 assert guard.unchanged()
+
+bridge = Hook()
+wrapped = Guard(((vars(Field), frozenset(), (("get_col", original),)),), replacement=(original, bridge))
+assert wrapped.unchanged()
+Field.get_col = bridge
+assert wrapped.unchanged() and not guard.unchanged()
+Field.get_col = Hook()
+assert not wrapped.unchanged()
+Field.get_col = original
+assert wrapped.unchanged()
 "#,
                 Some(&globals),
                 None,

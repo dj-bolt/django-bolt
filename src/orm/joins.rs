@@ -1,16 +1,21 @@
 //! Compile relation paths once per schema. Each query references a subset
 //! of that graph. Its predicates determine which joins can discard NULLs.
 
+mod aliases;
+mod exclude;
+use aliases::Aliases;
+pub(super) use exclude::Exclusion;
+
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
 use super::annotations::ALIAS;
-use super::plan::{Op, Order, Predicate, Schema, Select, Terminal};
+use super::plan::{Connector, Op, Order, Predicate, Schema, Select, Terminal};
 
 /// A Django relationship. Field numbers are local to their respective tables.
 /// Empty paths are the intermediate tables of many-to-many relationships.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Link {
     pub path: String,
     pub parent: usize,
@@ -25,9 +30,23 @@ pub(super) struct Link {
 #[derive(Debug)]
 struct Table {
     link: Link,
+    alias: String,
+    offset: usize,
     sql: String,
     nullable: bool,
     children: u64,
+}
+
+impl Connector {
+    /// Return the masks Django's JoinPromoter demotes to INNER and
+    /// promotes to OUTER. Positive XOR leaves all child decisions in place.
+    fn join_votes(self, negated: bool, any: u64, all: u64) -> (u64, u64) {
+        match (self, negated) {
+            (Self::And, false) | (Self::Or | Self::Xor, true) => (any, 0),
+            (Self::Or, false) | (Self::And, true) => (any & all, any & !all),
+            (Self::Xor, false) => (0, 0),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -39,6 +58,8 @@ struct JoinState {
 #[derive(Debug)]
 pub(super) struct Joins {
     root: Arc<Schema>,
+    aliases: Option<Box<Aliases>>,
+    selected: Vec<usize>,
     tables: Vec<Table>,
     /// Bit i represents the i-th join. Each column depends on the entire
     /// path to its table except where a forward key can use its local column.
@@ -72,12 +93,24 @@ impl Schema {
         selected: Vec<usize>,
         ordering: Option<Vec<String>>,
     ) -> Option<Self> {
+        Self::from_links(root, links, selected, ordering, None)
+    }
+
+    fn from_links(
+        root: &Arc<Self>,
+        links: Vec<Link>,
+        selected: Vec<usize>,
+        ordering: Option<Vec<String>>,
+        aliases: Option<Box<Aliases>>,
+    ) -> Option<Self> {
         if root.joins.is_some() || links.len() > u64::BITS as usize {
             return None;
         }
         let mut schema = (**root).clone();
         let mut joins = Joins {
             root: root.clone(),
+            aliases,
+            selected,
             tables: Vec::with_capacity(links.len()),
             paths: vec![0; root.fields.len()],
             votes: vec![0; root.fields.len()],
@@ -159,6 +192,7 @@ impl Schema {
                         .names
                         .insert(link.path.clone(), offset + target)
                         .is_some()
+                        && joins.aliases.is_none()
                     {
                         return None;
                     }
@@ -169,6 +203,7 @@ impl Schema {
                         .names
                         .insert(format!("{}__{name}", link.path), offset + index)
                         .is_some()
+                        && joins.aliases.is_none()
                     {
                         return None;
                     }
@@ -198,18 +233,20 @@ impl Schema {
             }
             paths.push(path);
             nullable.push(path_nullable);
-            aliases.push(alias);
+            aliases.push(alias.clone());
             if link.parent != 0 {
                 joins.tables[link.parent - 1].children |= bit;
             }
             joins.tables.push(Table {
                 link,
+                alias,
+                offset,
                 sql,
                 nullable: optional,
                 children: 0,
             });
         }
-        for index in selected {
+        for &index in &joins.selected {
             let table = joins.tables.get(index.checked_sub(1)?)?;
             joins.related |= paths[index];
             let child = &table.link.child;
@@ -316,16 +353,23 @@ impl Joins {
             })
     }
 
-    /// Not every nullable path is still an outer join when a negated test
-    /// is built. A preceding nested Q can temporarily require the same alias.
-    pub fn prepare_guards(&self, expr: &mut Predicate) {
-        if let Predicate::Group { children, .. } = expr
-            && children
-                .iter()
-                .any(|p| matches!(p, Predicate::Group { .. }))
-        {
-            self.apply_votes(expr, false, &mut JoinState::default());
+    /// Django resolves each new filter using the join types left by earlier
+    /// filters. In particular, an INNER join no longer requires a null guard
+    /// for a non-null column. New paths still start with their own nullability.
+    pub fn prepare_guards<'a>(
+        &self,
+        expr: &mut Predicate,
+        select: Option<&Select>,
+        previous: impl Iterator<Item = &'a Predicate>,
+    ) -> Option<()> {
+        let mut state = JoinState::default();
+        if let Some(select) = select {
+            let (used, required) = self.existing(select, previous)?;
+            self.promote(used & !required, &mut state);
+            state.seen = used | required;
         }
+        self.apply_votes(expr, false, &mut state);
+        Some(())
     }
 
     fn promote(&self, mut aliases: u64, state: &mut JoinState) {
@@ -345,9 +389,32 @@ impl Joins {
 
     fn apply_votes(&self, expr: &mut Predicate, negated: bool, state: &mut JoinState) -> u64 {
         match expr {
+            Predicate::Exists(_) => 0,
+            Predicate::Comparison(test) => {
+                let paths = self.path(test.field) | test.rhs_paths();
+                self.promote(paths & !state.seen, state);
+                state.seen |= paths;
+                if test.field >= ALIAS {
+                    return 0;
+                }
+                if negated
+                    && !self.nullable[test.field]
+                    && self.paths[test.field] & state.outer == 0
+                {
+                    test.guard = false;
+                }
+                if negated {
+                    0
+                } else {
+                    self.votes[test.field] | test.rhs_paths()
+                }
+            }
             Predicate::Test {
                 field, op, guard, ..
             } => {
+                if *field >= ALIAS {
+                    return 0;
+                }
                 let path = self.votes[*field];
                 self.promote(path & !state.seen, state);
                 state.seen |= path;
@@ -365,7 +432,7 @@ impl Joins {
             }
             Predicate::Group {
                 negated: invert,
-                or,
+                connector,
                 children,
             } => {
                 let negated = negated ^ *invert;
@@ -376,19 +443,47 @@ impl Joins {
                     any |= vote;
                     all &= vote;
                 }
-                let required = if *or ^ negated { any & all } else { any };
-                self.promote(any & !required, state);
+                let (required, optional) = connector.join_votes(negated, any, all);
+                self.promote(optional, state);
                 state.outer &= !required;
                 required
             }
         }
     }
 
-    /// Return joins used by this expression and joins required on every
-    /// matching branch. OR intersects requirements, AND combines them.
+    /// Nested groups update joins before their parent receives any votes.
+    /// A child AND inside XOR can therefore require an INNER join even
+    /// though the XOR itself passes no votes to its parent.
     fn requirements(&self, expr: &Predicate, negated: bool) -> Option<(u64, u64)> {
+        let mut inner = 0;
+        let (used, votes) = self.collect_votes(expr, negated, &mut inner)?;
+        Some((used, inner | votes))
+    }
+
+    fn collect_votes(
+        &self,
+        expr: &Predicate,
+        negated: bool,
+        inner: &mut u64,
+    ) -> Option<(u64, u64)> {
         match expr {
+            Predicate::Comparison(test) => {
+                let paths = self.path(test.field) | test.rhs_paths();
+                let votes = if negated || test.field >= ALIAS {
+                    0
+                } else {
+                    self.votes[test.field] | test.rhs_paths()
+                };
+                Some((paths, votes))
+            }
+            Predicate::Exists(e) => {
+                let path = self.path(e.outer) | e.nullable.map_or(0, |field| self.path(field));
+                Some((path, 0))
+            }
             Predicate::Test { field, op, .. } => {
+                if *field >= ALIAS {
+                    return Some((0, 0));
+                }
                 let path = *self.paths.get(*field)?;
                 let required = if negated {
                     *op == Op::IsNull
@@ -399,33 +494,28 @@ impl Joins {
             }
             Predicate::Group {
                 negated: invert,
-                or,
+                connector,
                 children,
             } => {
                 let negated = negated ^ invert;
-                let union = or ^ negated;
                 let mut used = 0;
-                let mut required = if union && !children.is_empty() {
-                    u64::MAX
-                } else {
-                    0
-                };
+                let mut any = 0;
+                let mut all = u64::MAX;
                 for child in children {
-                    let (path, needs) = self.requirements(child, negated)?;
+                    let (path, needs) = self.collect_votes(child, negated, inner)?;
                     used |= path;
-                    if union {
-                        required &= needs;
-                    } else {
-                        required |= needs;
-                    }
+                    any |= needs;
+                    all &= needs;
                 }
-                // Negative multi-valued tests need Django's split_exclude().
-                if *invert && used & self.many != 0 {
-                    return None;
-                }
+                let (required, optional) = connector.join_votes(negated, any, all);
+                *inner = (*inner & !optional) | required;
                 Some((used, required))
             }
         }
+    }
+
+    pub fn field_nullable(&self, field: usize) -> bool {
+        self.nullable[field]
     }
 
     pub fn path(&self, field: usize) -> u64 {
@@ -455,50 +545,35 @@ impl Joins {
         paths
     }
 
-    fn projection(&self, select: &Select) -> u64 {
-        select.projection.as_ref().map_or(0, |p| {
-            p.fields
-                .iter()
-                .fold(0, |mask, &index| mask | self.path(index))
-        })
+    pub fn projection(&self, select: &Select) -> u64 {
+        select.retained_joins
+            | select.projection.as_ref().map_or(0, |p| {
+                p.fields
+                    .iter()
+                    .fold(0, |mask, &index| mask | self.path(index))
+            })
     }
 
-    pub fn can_project(&self, select: &Select) -> bool {
-        // Replacing a values() projection can leave a previous multi-valued
-        // join alive, changing the result cardinality.
-        self.many == 0 || self.projection(select) & self.many == 0
+    pub fn includes_related(&self, field: usize) -> bool {
+        self.path(field) & !self.related == 0
     }
 
-    pub fn can_filter<'a>(
+    fn existing<'a>(
         &self,
         select: &Select,
-        prior: impl Iterator<Item = &'a Predicate>,
-        expr: &Predicate,
-    ) -> bool {
-        if self.many == 0 {
-            return true;
+        filters: impl Iterator<Item = &'a Predicate>,
+    ) -> Option<(u64, u64)> {
+        let mut used = self.projection(select) | self.annotations(select);
+        let mut required = select
+            .annotations
+            .as_ref()
+            .map_or(0, |a| a.comparison_required);
+        for expr in filters {
+            let (paths, needs) = self.requirements(expr, false)?;
+            used |= paths;
+            required |= needs;
         }
-        let Some((used, _)) = self.requirements(expr, false) else {
-            return false;
-        };
-        self.can_reuse(select, prior, used)
-    }
-
-    pub fn can_reuse<'a>(
-        &self,
-        select: &Select,
-        mut prior: impl Iterator<Item = &'a Predicate>,
-        used: u64,
-    ) -> bool {
-        // Separate filter() calls on the same multi-valued path allocate
-        // distinct aliases in Django. Only reuse within one predicate.
-        let many = used & self.many;
-        many == 0
-            || (many & (self.projection(select) | self.annotations(select)) == 0
-                && prior.all(|p| {
-                    self.requirements(p, false)
-                        .is_some_and(|(paths, _)| paths & many == 0)
-                }))
+        Some((used, required))
     }
 
     pub fn append(
@@ -509,15 +584,11 @@ impl Joins {
         order: &[Order],
         terminal: Terminal,
     ) -> Option<()> {
-        let mut used = self.projection(select) | self.annotations(select);
-        let mut required = select
-            .annotations
-            .as_ref()
-            .map_or(0, |a| a.comparison_paths);
-        for expr in filters {
-            let (paths, needs) = self.requirements(expr, false)?;
-            used |= paths;
-            required |= needs;
+        let (mut used, required) = self.existing(select, filters.iter().copied())?;
+        if let Some(fields) = &select.distinct {
+            for &field in fields.iter() {
+                used |= self.path(field);
+            }
         }
         if let Terminal::Summary(items) = terminal {
             for index in items.iter().filter_map(|item| item.field) {
@@ -527,11 +598,7 @@ impl Joins {
         // Django resolves filters and annotations while constructing the query.
         // Only the SQL compiler adds select_related() and ordering-only joins.
         // Each mask contains the whole path, so parents precede their children.
-        let related = if select.projection.is_none()
-            && !matches!(
-                terminal,
-                Terminal::Count | Terminal::Exists | Terminal::Summary(_)
-            ) {
+        let related = if select.projection.is_none() && select.keep_columns(terminal) {
             self.related & !used
         } else {
             0

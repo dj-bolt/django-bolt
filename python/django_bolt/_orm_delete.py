@@ -9,7 +9,7 @@ from django.db.models import Model, QuerySet
 from django.db.models.deletion import Collector
 from django.db.models.sql import DeleteQuery, Query
 
-from . import _orm_cascade, _orm_native, _orm_native_writes, _orm_transaction, _orm_writes
+from . import _orm_cascade, _orm_native, _orm_native_writes, _orm_resolved, _orm_transaction, _orm_writes
 from ._orm_eligibility import safe_filters, safe_value
 from ._orm_queryset import standard_queryset
 
@@ -33,7 +33,7 @@ def configure(enabled: bool) -> None:
 
 def _prepare_query(qs: QuerySet) -> bool:
     query = qs.query
-    if not safe_value(query.where):
+    if not safe_value(query.where, leased=_orm_transaction.active_atomic() is not None):
         return False
     # QuerySet.delete() clears these before collecting related objects.
     query.select_for_update = False
@@ -60,7 +60,9 @@ def _delete_sql(qs: QuerySet, instance: Model | None, wrapper: Any) -> tuple[str
             return None
         query = DeleteQuery(qs.model)
         query.add_filter(key, filters[key])
-    return query.get_compiler(using=wrapper.alias).as_sql()
+    return _orm_resolved.render(
+        query.get_compiler(using=wrapper.alias), in_transaction=_orm_transaction.active_atomic() is not None
+    )
 
 
 async def _delete(qs: QuerySet, origin: QuerySet | Model) -> tuple[int, dict[str, int]] | None:
@@ -100,7 +102,7 @@ async def _delete(qs: QuerySet, origin: QuerySet | Model) -> tuple[int, dict[str
 
 def _can_delete(qs: QuerySet) -> bool:
     if (state := _orm_native.pending(qs)) is not None and not state.plan.has_annotations:
-        return not state.plan.is_sliced
+        return state.combinator is None and not state.plan.is_sliced and not state.plan.distinct_fields
     query = qs.query
     return type(query) is Query and not query.combinator and not query.is_sliced and not query.distinct_fields
 

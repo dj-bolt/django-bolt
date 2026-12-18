@@ -1,0 +1,235 @@
+"""Validate Django's built-in date/time transforms and their output fields."""
+
+from __future__ import annotations
+
+import re
+from datetime import timezone as FixedOffset
+from types import FunctionType
+from zoneinfo import ZoneInfo
+
+from django.conf import settings
+from django.db import models
+from django.db.models import expressions
+from django.db.models.functions import datetime as dt
+from django.db.models.sql.query import Query
+from django.utils import regex_helper, timezone
+from django.utils.functional import SimpleLazyObject, empty
+
+from . import _core
+from ._orm_contrib import literal_context
+from ._orm_hooks import class_hooks, constants, django_hooks, original
+
+DATE = {
+    "month": dt.ExtractMonth,
+    "day": dt.ExtractDay,
+    "quarter": dt.ExtractQuarter,
+    "week": dt.ExtractWeek,
+    "week_day": dt.ExtractWeekDay,
+    "iso_week_day": dt.ExtractIsoWeekDay,
+}
+TIME = {"hour": dt.ExtractHour, "minute": dt.ExtractMinute, "second": dt.ExtractSecond}
+CASTS = {"date": dt.TruncDate, "time": dt.TruncTime}
+TRANSFORMS = DATE | TIME | CASTS
+OUTPUTS = {
+    **dict.fromkeys(DATE | TIME, (vars(dt.Extract).get("output_field"), models.IntegerField)),
+    "date": (vars(dt.TruncDate).get("output_field"), models.DateField),
+    "time": (vars(dt.TruncTime).get("output_field"), models.TimeField),
+}
+_METHODS = (
+    "__getattribute__",
+    "__init__",
+    "as_sql",
+    "as_postgresql",
+    "resolve_expression",
+    "copy",
+    "get_source_expressions",
+    "set_source_expressions",
+    "get_bilateral_transforms",
+    "get_tzname",
+    "get_lookup",
+    "get_transform",
+    "get_lookups",
+    "get_class_lookups",
+    "merge_dicts",
+    "get_instance_lookups",
+    "_get_lookup",
+)
+
+
+def _guard(name, cls):
+    base = dt.TruncBase if name in CASTS else dt.Extract
+    extra = {"kind": name} if name in CASTS else {}
+    checks = class_hooks(cls, _METHODS, lookup_name=name, bilateral=False, arity=1, **extra)
+    if checks is None:
+        return None
+    owner = cls if name in CASTS else base
+    return _core._OrmGuard(
+        (
+            *checks,
+            *django_hooks((Query,), ("try_transform",)).values(),
+            *django_hooks((expressions.Col,), ("get_transform",)).values(),
+            constants(vars(cls), ("lhs", "__new__") if cls is owner else ("lhs", "__new__", "output_field")),
+            constants(vars(base), ("lhs", "__new__")),
+            constants(vars(owner), output_field=OUTPUTS[name][0]),
+            constants(vars(dt.TimezoneMixin), ("lhs", "__new__")),
+            constants(vars(models.Transform), ("__new__",), lhs=original(models.Transform, "lhs", property)),
+        )
+    )
+
+
+GUARDS = {cls: _guard(name, cls) for name, cls in TRANSFORMS.items()}
+
+
+def delegates(name, lookup):
+    """A lookup registered on the transform takes precedence over its output field."""
+    cls = TRANSFORMS[name]
+    guard = GUARDS[cls]
+    if guard is None or not guard.unchanged():
+        return False
+    for base in cls.__mro__:
+        attrs = vars(base)
+        if "class_lookups" in attrs and type(attrs["class_lookups"]) is not dict:
+            return False
+    merged = cls.get_class_lookups()
+    return type(merged) is dict and lookup not in merged
+
+
+def timezone_name(explicit=None):
+    """Read the active or explicit time zone without invoking a custom tzinfo."""
+    if vars(dt).get("timezone") is not timezone:
+        return None
+    for name in ("get_current_timezone", "get_current_timezone_name", "_get_timezone_name"):
+        fn = vars(timezone).get(name)
+        if type(fn) is not FunctionType or fn.__globals__ is not vars(timezone) or fn.__name__ != name:
+            return None
+    active = timezone.get_current_timezone() if explicit is None else explicit
+    if type(active) is not ZoneInfo and type(active) is not FixedOffset:
+        return None
+    name = timezone.get_current_timezone_name() if explicit is None else timezone._get_timezone_name(active)
+    return name if type(name) is str and name else None
+
+
+_TEMPORAL_NODES = tuple(
+    cls for cls in vars(dt).values() if type(cls) is type and issubclass(cls, (dt.Extract, dt.TruncBase, dt.Now))
+)
+_RESOLVED = _core._OrmGuard(
+    (
+        *django_hooks(_TEMPORAL_NODES, ("get_tzname", "get_source_expressions", "as_sql", "as_postgresql")).values(),
+        constants(vars(models.Transform), lhs=original(models.Transform, "lhs", property)),
+    )
+)
+
+
+def year_source(node):
+    """Year lookups compare the original column against local year bounds."""
+    if type(node) not in (dt.ExtractYear, dt.ExtractIsoYear) or not _RESOLVED.unchanged():
+        return None
+    data = vars(node)
+    expressions = data.get("source_expressions")
+    if type(expressions) is not list or len(expressions) != 1 or "lhs" in data:
+        return None
+    source = expressions[0]
+    if type(source.output_field) is models.DateTimeField and settings.USE_TZ:
+        # Unlike an extraction, Django uses the active timezone for the
+        # bounds even when the expression carries an explicit tzinfo.
+        if timezone_name() is None:
+            return None
+        for name in ("make_aware", "is_aware"):
+            fn = vars(timezone).get(name)
+            if type(fn) is not FunctionType or fn.__globals__ is not vars(timezone) or fn.__name__ != name:
+                return None
+    return source
+
+
+def _standard_unit_pattern(ops):
+    """Check the PostgreSQL allowlist without forcing Django's lazy regex."""
+    if "_extract_format_re" in vars(ops):
+        return False
+    pattern = vars(type(ops)).get("_extract_format_re")
+    if type(pattern) is SimpleLazyObject:
+        data = object.__getattribute__(pattern, "__dict__")
+        if type(data) is not dict or "fullmatch" in data:
+            return False
+        pattern = data.get("_wrapped")
+        if pattern is empty:
+            setup = data.get("_setupfunc")
+            if (
+                type(setup) is not FunctionType
+                or setup.__globals__ is not vars(regex_helper)
+                or setup.__code__.co_freevars != ("flags", "regex")
+                or setup.__qualname__ != "_lazy_re_compile.<locals>._compile"
+            ):
+                return False
+            flags, unit = setup.__closure__
+            return (
+                type(flags.cell_contents) is int
+                and flags.cell_contents == 0
+                and type(unit.cell_contents) is str
+                and unit.cell_contents == "[A-Z_]+"
+            )
+    return (
+        type(pattern) is re.Pattern
+        and type(pattern.pattern) is str
+        and pattern.pattern == "[A-Z_]+"
+        and pattern.flags == re.UNICODE
+    )
+
+
+def resolved_temporal(node, ops):
+    """Identify stock function units and adapt the timezone parameter at compilation."""
+    cls = type(node)
+    if cls not in _TEMPORAL_NODES or not _RESOLVED.unchanged():
+        return None
+    attrs = vars(node)
+    if not {"as_sql", "as_postgresql", "lhs", "get_tzname"}.isdisjoint(attrs):
+        return None
+    # Now.as_postgresql() overrides the constructor template with a fixed
+    # statement timestamp. Func still calls arg_joiner.join() on the empty list.
+    extra = attrs.get("extra")
+    if type(extra) is not dict or (
+        # Extract and Trunc render the unit and timezone directly. Their
+        # inherited extra options (such as is_dst) do not affect the SQL.
+        extra and (not literal_context(extra) or (cls is dt.Now and type(extra.get("arg_joiner", "")) is not str))
+    ):
+        return None
+    sources = attrs.get("source_expressions")
+    if type(sources) is not list:
+        return None
+    if cls is dt.Now:
+        return ("", False, None) if not sources else None
+    if len(sources) != 1:
+        return None
+    extract = issubclass(cls, dt.Extract)
+    key = "lookup_name" if extract else "kind"
+    unit = attrs.get(key, vars(cls).get(key))
+    if type(unit) is not str or (not unit and not extract):
+        return None
+    if extract:
+        # Only PostgreSQL's stock identifier rule is implemented in Rust.
+        # Never call an application-supplied pattern while checking it.
+        if not _standard_unit_pattern(ops):
+            return None
+        if not unit.isascii():
+            # Django normalizes Unicode before applying the ASCII allowlist.
+            unit = unit.upper()
+    source = type(sources[0].output_field)
+    if source not in (models.DateField, models.TimeField, models.DateTimeField, models.DurationField):
+        return None
+    zone = None
+    explicit = attrs.get("tzinfo")
+    # TruncDate and TruncTime use Django's datetime casts even when their
+    # input is already a date or time, including the result of another cast.
+    if source is models.DateTimeField or cls in (dt.TruncDate, dt.TruncTime):
+        if settings.USE_TZ:
+            name = timezone_name(explicit)
+            if name is None:
+                return None
+            zone = ops._prepare_tzname_delta(name)
+    elif explicit is not None:
+        # A missing unit signals a timezone error. The renderer must first
+        # compile the input expression, which can raise an earlier error.
+        return None, False, None
+    output = type(node.output_field)
+    if not extract and output not in (models.DateField, models.DateTimeField, models.TimeField):
+        return None
+    return unit, output is models.TimeField, zone

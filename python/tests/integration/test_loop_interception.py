@@ -20,6 +20,7 @@ from django.db.backends.postgresql.compiler import (
     SQLUpdateCompiler,
 )
 from django.db.backends.signals import connection_created
+from django.db.backends.utils import CursorWrapper
 from django.db.models.sql.constants import CURSOR
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext, isolate_apps
@@ -115,9 +116,19 @@ def test_sync_transactions_and_execute_wrappers_keep_their_connection(on_loop, s
     assert len(statements) == 1
 
 
-def test_compiler_keeps_open_cursors_and_expression_sql_local(on_loop, statements):
+def test_compiler_keeps_open_cursors_and_expression_sql_local(on_loop, statements, monkeypatch):
     api = BoltAPI()
     compiled = []
+    executed = []
+    execute = CursorWrapper.execute
+
+    def observe(cursor, sql, params=None):
+        # A database execute_wrapper would itself require the local cursor.
+        if compiled and cursor.db.alias == pg.ALIAS:
+            executed.append((threading.get_ident(), tuple(params)))
+        return execute(cursor, sql, params)
+
+    monkeypatch.setattr(CursorWrapper, "execute", observe)
 
     class Probe(models.Expression):
         def as_sql(self, compiler, connection):
@@ -135,9 +146,12 @@ def test_compiler_keeps_open_cursors_and_expression_sql_local(on_loop, statement
             assert len(cursor.fetchall()) == 3
         assert len(list(rows.iterator(chunk_size=1))) == 3
         assert not statements
-        return list(
+        rows = list(
             pg._posts().annotate(value=Probe(output_field=models.IntegerField())).values_list("value", flat=True)
         )
+        # SQL inside the hook can change session state for this exact statement.
+        assert executed == [(threading.get_ident(), (7,))]
+        return rows
 
     @api.get("/cursor")
     async def cursor():
@@ -148,7 +162,7 @@ def test_compiler_keeps_open_cursors_and_expression_sql_local(on_loop, statement
         response = client.get("/cursor")
         assert response.status_code == 200, response.text
     assert compiled == [7]
-    assert len(statements) == 1
+    assert not statements
 
 
 @pytest.mark.parametrize("direct", [True, False])
@@ -223,7 +237,9 @@ def test_cancelled_sync_to_async_call_cannot_reuse_its_loop(on_loop, statements)
 
 @contextmanager
 def trace_compilation():
-    """Observe the real compiler and return path without replacing Django methods."""
+    """Record compilation on either backend, preserving the observed thread."""
+    from django_bolt import _orm_resolved  # noqa: PLC0415
+
     events = []
     methods = (SQLCompiler, SQLAggregateCompiler, SQLInsertCompiler, SQLUpdateCompiler, SQLDeleteCompiler)
     names = {cls.as_sql.__code__: cls.__name__ for cls in methods}
@@ -232,17 +248,28 @@ def trace_compilation():
     def record(code, offset):
         events.append((names[code], threading.get_ident()))
 
+    def resolved(code, offset, result):
+        # A decline is followed by the stock compiler, counted by record().
+        if result is not None:
+            compiler = sys._getframe(1).f_locals["compiler"]
+            events.append((type(compiler).__name__, threading.get_ident()))
+
+    native = _orm_resolved.compile_statement.__code__
     monitor = sys.monitoring
     tool = next(slot for slot in range(6) if monitor.get_tool(slot) is None)
     monitor.use_tool_id(tool, "compiler thread test")
     try:
         monitor.register_callback(tool, monitor.events.PY_START, record)
+        monitor.register_callback(tool, monitor.events.PY_RETURN, resolved)
+        monitor.set_local_events(tool, native, monitor.events.PY_RETURN)
         for code in names:
             monitor.set_local_events(tool, code, monitor.events.PY_START)
         yield events
     finally:
         for code in names:
             monitor.set_local_events(tool, code, 0)
+        monitor.set_local_events(tool, native, 0)
+        monitor.register_callback(tool, monitor.events.PY_RETURN, None)
         monitor.register_callback(tool, monitor.events.PY_START, None)
         monitor.free_tool_id(tool)
 

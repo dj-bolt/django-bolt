@@ -8,11 +8,10 @@ from typing import Any
 from django.db.models import Field, Manager, QuerySet
 from django.db.models.sql.query import Query
 
-# Python adds class metadata even when a subclass defines no methods.
-# Copying a manager can cache __slotnames__ before or after Bolt loads.
-_METADATA = {"__module__", "__doc__", "__annotations__", "__firstlineno__", "__static_attributes__", "__slotnames__"}
-_QUERYSET_API = frozenset(dir(QuerySet)) - _METADATA
-_MANAGER_API = frozenset(dir(Manager)) - _METADATA - {"creation_counter", "auto_created", "use_in_migrations"}
+from ._orm_hooks import CLASS_METADATA
+
+_QUERYSET_API = frozenset(dir(QuerySet)) - CLASS_METADATA
+_MANAGER_API = frozenset(dir(Manager)) - CLASS_METADATA - {"creation_counter", "auto_created", "use_in_migrations"}
 
 
 def _adds_helpers_only(cls: type, parent: type, api: frozenset[str]) -> bool:
@@ -34,7 +33,7 @@ def _adds_helpers_only(cls: type, parent: type, api: frozenset[str]) -> bool:
             # Keep private state, descriptors and Python protocol hooks out.
             if (
                 name.startswith("_")
-                and name not in _METADATA
+                and name not in CLASS_METADATA
                 and (name.startswith("__") or type(value) is not FunctionType)
             ):
                 return False
@@ -68,5 +67,5 @@ def add_local_lookup(query: Query, field: Field, value: Any, lookup: str = "") -
     query._lookup_joins = [alias]
     query.used_aliases.add(alias)
     # Django resolves the lookup, prepares the value and handles NULL.
-    condition = query.build_lookup([lookup] if lookup else [], query._get_col(field, field, alias), value)
+    condition = query.build_lookup(lookup.split("__") if lookup else [], query._get_col(field, field, alias), value)
     query.where.add(condition, "AND")

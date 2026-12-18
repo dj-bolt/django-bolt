@@ -341,7 +341,11 @@ See [Async ORM](../topics/async-orm.md#run-async-reads-on-the-event-loop).
 
 This boolean defaults to `True`. It applies only when you enable loop reads on PostgreSQL.
 On Django 5.2, 6.0 and 6.1, Bolt can build and compile supported queries in Rust.
-These include joins, annotations, grouped aggregates and projections.
+This applies to both QuerySets built on the loop and Django queries built earlier.
+The compiler covers joins, subqueries, compound queries, grouped aggregates, window expressions and PostgreSQL lookups.
+In synchronous code without a calling loop, Rust compiles on the current thread and Django runs the query on its own connection.
+A transaction or a server-side cursor also keeps its original connection.
+Application SQL hooks run on their Django worker.
 If you enable loop writes, Bolt can also compile supported INSERT, UPDATE and DELETE statements.
 Django handles operations outside the supported set.
 Set `BOLT_ASYNC_ORM_NATIVE = False` to keep loop execution with Django's query builder and compiler.

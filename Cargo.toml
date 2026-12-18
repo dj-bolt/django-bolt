@@ -63,6 +63,8 @@ notify = "8"
 # termination: the dev supervisor also stops its worker on SIGTERM and SIGHUP.
 ctrlc = { version = "3", features = ["termination"] }
 libc = "0.2"
+# Inspect available stack for recursive SQL expressions without switching Python's stack.
+stacker = "0.1.25"
 # MCP protocol core (official Rust SDK). Trimmed features: no axum/hyper/reqwest.
 # actix uses `http` 0.2; rmcp uses `http` 1.x — both coexist, the MCP bridge
 # rebuilds requests across the version boundary (crates/bolt-mcp/src/bridge.rs).
@@ -120,6 +122,7 @@ dashmap = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
 libc = { workspace = true }
+stacker = { workspace = true }
 log = { workspace = true }
 notify = { workspace = true }
 once_cell = { workspace = true }

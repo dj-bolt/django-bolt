@@ -96,17 +96,27 @@ pub(super) enum Op {
     IEndsWith,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Connector {
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Clone, Debug)]
 pub(super) enum Predicate {
+    Comparison(Box<super::operand::Operand>),
+    Exists(Box<super::joins::Exclusion>),
     Test {
         field: usize,
+        transform: Option<super::temporal::Transform>,
         op: Op,
         values: Range<usize>,
         guard: bool,
     },
     Group {
         negated: bool,
-        or: bool,
+        connector: Connector,
         children: Vec<Predicate>,
     },
 }
@@ -220,6 +230,8 @@ pub(super) struct Features {
     pub exclude_null_in: bool,
     pub quote_join_aliases: bool,
     pub bind_null_update: bool,
+    pub distinct_first_position: bool,
+    pub propagate_combined_ordering: bool,
     respect_cleared_ordering: bool,
     preserve_group_ordering_in_count: bool,
 }
@@ -231,6 +243,8 @@ impl Features {
                 exclude_null_in: false,
                 quote_join_aliases: false,
                 bind_null_update: false,
+                distinct_first_position: false,
+                propagate_combined_ordering: false,
                 respect_cleared_ordering: false,
                 preserve_group_ordering_in_count: false,
             }),
@@ -238,6 +252,8 @@ impl Features {
                 exclude_null_in: true,
                 quote_join_aliases: true,
                 bind_null_update: true,
+                distinct_first_position: true,
+                propagate_combined_ordering: true,
                 respect_cleared_ordering: true,
                 preserve_group_ordering_in_count: true,
             }),
@@ -357,8 +373,14 @@ pub(super) struct Projection {
 
 #[derive(Default, Clone)]
 pub(super) struct Select {
+    /// values() retains joins requested by earlier projections, even if
+    /// the columns themselves no longer appear in SELECT.
+    pub(super) retained_joins: u64,
     pub(super) annotations: Option<Arc<Annotations>>,
     pub(super) projection: Option<Arc<Projection>>,
+    /// An empty list selects distinct rows. A nonempty list selects the
+    /// first row per set of PostgreSQL DISTINCT ON fields.
+    pub(super) distinct: Option<Arc<[usize]>>,
     ordering: Option<Arc<[Order]>>,
     pub(super) reversed: bool,
     pub(super) low: usize,
@@ -366,14 +388,18 @@ pub(super) struct Select {
 }
 
 impl Select {
+    fn selected_field(&self, schema: &Schema, name: &str) -> Option<usize> {
+        schema.find(name).or_else(|| {
+            let annotations = self.annotations.as_ref()?;
+            let field = annotations.find(name)?;
+            annotations.visible(field).then_some(field)
+        })
+    }
+
     pub fn project(&mut self, schema: &Schema, names: Vec<String>) -> Option<()> {
         let mut fields = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
-            let field = schema.find(name).or_else(|| {
-                let annotations = self.annotations.as_ref()?;
-                let field = annotations.find(name)?;
-                annotations.visible(field).then_some(field)
-            })?;
+            let field = self.selected_field(schema, name)?;
             // Django creates new aliases for duplicate values_list() columns.
             if names[..i].contains(name) {
                 return None;
@@ -382,6 +408,9 @@ impl Select {
         }
         if let Some(annotations) = &mut self.annotations {
             Arc::make_mut(annotations).mask(schema, &fields, self.projection.is_none());
+        }
+        if let Some(joins) = &schema.joins {
+            self.retained_joins |= joins.projection(self);
         }
         self.projection = Some(Arc::new(Projection { names, fields }));
         Some(())
@@ -403,6 +432,34 @@ impl Select {
         Some(())
     }
 
+    pub fn distinct(&mut self, schema: &Schema, names: Vec<String>) -> Option<()> {
+        if self.is_sliced() {
+            return None;
+        }
+        let fields = names
+            .iter()
+            .map(|name| self.selected_field(schema, name))
+            .collect::<Option<Vec<_>>>()?;
+        self.distinct = Some(fields.into());
+        Some(())
+    }
+
+    pub fn distinct_on(&self) -> bool {
+        self.distinct
+            .as_ref()
+            .is_some_and(|fields| !fields.is_empty())
+    }
+
+    pub fn keep_columns(&self, terminal: Terminal) -> bool {
+        // Query.exists() normally selects a constant. A slice still needs
+        // the original distinct rows to apply its offset correctly.
+        match terminal {
+            Terminal::Count | Terminal::Summary(_) => false,
+            Terminal::Exists => self.distinct.is_some() && self.is_sliced(),
+            _ => true,
+        }
+    }
+
     pub fn slice(&mut self, low: usize, high: Option<usize>) -> Option<()> {
         let mut stop = self.high;
         if let Some(high) = high {
@@ -418,6 +475,10 @@ impl Select {
         self.annotations
             .as_ref()
             .is_some_and(|a| a.groups.as_ref().is_some_and(|g| !g.is_empty()))
+    }
+
+    pub fn reset_ordering(&mut self, keep_default: bool) {
+        self.ordering = (!keep_default).then(Arc::default);
     }
 
     pub fn explicit_ordering(&self) -> bool {
@@ -446,21 +507,41 @@ impl Select {
             }
         });
         match terminal {
+            Terminal::Summary(_) if self.distinct_on() => None,
+            Terminal::Summary(_) if self.distinct.is_some() => {
+                Some(if self.is_sliced() { order } else { &[] })
+            }
             Terminal::Summary(_) if self.is_sliced() => None,
             // Django clears local projections in get_aggregation(). A related
             // projection can change the number of rows through its joins.
-            Terminal::Summary(_) if self.projection.is_some() && schema.joins.is_some() => None,
+            Terminal::Summary(_)
+                if self.retained_joins != 0
+                    || schema
+                        .joins
+                        .as_ref()
+                        .is_some_and(|joins| joins.projection(self) != 0) =>
+            {
+                None
+            }
             Terminal::Exists | Terminal::Summary(_) => Some(&[]),
             // For model rows Django clears ordering when group_by is True.
             // A values() projection fixes the group keys, so ordering can add more.
             Terminal::Count
                 if self.projection.is_some()
-                    && self.grouped()
-                    && schema.features.preserve_group_ordering_in_count =>
+                    && schema.features.preserve_group_ordering_in_count
+                    && self
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.groups.as_ref())
+                        .is_some_and(|groups| {
+                            order.iter().any(|key| !groups.contains(&key.field))
+                        }) =>
             {
                 Some(order)
             }
-            Terminal::Count | Terminal::Get if !self.is_sliced() => Some(&[]),
+            Terminal::Count | Terminal::Get if !self.is_sliced() && !self.distinct_on() => {
+                Some(&[])
+            }
             Terminal::Last if self.is_sliced() => None,
             Terminal::First | Terminal::Last if order.is_empty() => {
                 if self.first_from_cache(schema) {

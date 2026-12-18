@@ -16,7 +16,7 @@ from django.db.models.sql import DeleteQuery, Query
 from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
 from django.db.models.sql.where import WhereNode
 
-from . import _orm_native, _orm_native_writes, _orm_transaction
+from . import _orm_native, _orm_native_writes, _orm_resolved, _orm_transaction
 from ._orm_eligibility import can_compile_query, safe_filters
 from ._orm_hooks import standard_q
 from ._orm_queryset import standard_manager, standard_queryset
@@ -144,7 +144,7 @@ def _statement(query: DeleteQuery, using: str) -> tuple:
     """Django's compiler sends no DELETE when its predicate cannot match."""
     compiler = query.get_compiler(using=using)
     try:
-        return compiler.as_sql()
+        return _orm_resolved.render(compiler)
     except EmptyResultSet:
         return "", ()
 

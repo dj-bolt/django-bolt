@@ -1,0 +1,148 @@
+//! Consume the ordinary part of a Query's expression graph in one crossing.
+//! Never invoke a protocol on an unknown object, including its metaclass.
+//! The caller still checks fields, relations, references and nested queries.
+
+use super::Guard;
+use ahash::{AHashMap, AHashSet};
+use pyo3::intern;
+use pyo3::prelude::*;
+use pyo3::sync::critical_section::with_critical_section;
+use pyo3::types::{PyDict, PyFrozenSet, PyList, PySet, PyString, PyTuple, PyType};
+
+// Holding each class makes the address key valid for the guard's lifetime.
+type Rule = (Py<PyType>, Option<Py<Guard>>);
+
+#[pyclass(frozen, name = "_OrmTreeGuard", module = "django_bolt._core")]
+pub(super) struct TreeGuard {
+    rules: AHashMap<usize, Rule>,
+    column: Py<PyType>,
+    hooks: Py<PyFrozenSet>,
+}
+
+#[pymethods]
+impl TreeGuard {
+    #[new]
+    fn new(
+        scalars: Vec<Py<PyType>>,
+        nodes: Vec<(Py<PyType>, Py<Guard>)>,
+        column: Py<PyType>,
+        hooks: Py<PyFrozenSet>,
+    ) -> Self {
+        let mut rules = AHashMap::with_capacity(scalars.len() + nodes.len());
+        for class in scalars {
+            rules.insert(class.as_ptr() as usize, (class, None));
+        }
+        for (class, guard) in nodes {
+            rules.insert(class.as_ptr() as usize, (class, Some(guard)));
+        }
+        Self {
+            rules,
+            column,
+            hooks,
+        }
+    }
+
+    /// Replace the newly queued arguments with just those requiring a
+    /// specialized rule. Keep the traversal order of the Python stack.
+    fn compact<'py>(
+        &self,
+        pending: &Bound<'py, PyList>,
+        start: usize,
+        checked: &Bound<'py, PySet>,
+    ) -> PyResult<bool> {
+        let py = pending.py();
+        let end = pending.len();
+        let mut stack = Vec::with_capacity(end.saturating_sub(start));
+        for i in start..end {
+            stack.push(pending.get_item(i)?);
+        }
+        let mut remaining = Vec::new();
+        let mut visited = AHashSet::new();
+        while let Some(value) = stack.pop() {
+            let kind = value.get_type_ptr() as usize;
+            if let Some((class, guard)) = self.rules.get(&kind) {
+                let Some(guard) = guard else {
+                    // An exact scalar never needs inspection.
+                    continue;
+                };
+                if !visited.insert(value.as_ptr() as usize) {
+                    continue;
+                }
+                if !checked.contains(class.bind(py))? {
+                    if !guard.get().unchanged(py)? {
+                        return Ok(false);
+                    }
+                    checked.add(class.bind(py))?;
+                }
+                let data = value.getattr(intern!(py, "__dict__"))?;
+                let Ok(data) = data.cast_exact::<PyDict>() else {
+                    return Ok(false);
+                };
+                let before = stack.len();
+                if !self.children(data, class.is(&self.column), &mut stack)? {
+                    // A converter, relation or transform needs Python's
+                    // complete rule for this node, including all its children.
+                    stack.truncate(before);
+                    remaining.push(value);
+                }
+            } else if let Ok(items) = value.cast_exact::<PyTuple>() {
+                if !items.is_empty() && visited.insert(value.as_ptr() as usize) {
+                    stack.extend(items.iter());
+                }
+            } else if let Ok(items) = value.cast_exact::<PyList>() {
+                if !items.is_empty() && visited.insert(value.as_ptr() as usize) {
+                    with_critical_section(items, || stack.extend(items.iter()));
+                }
+            } else if let Ok(items) = value.cast_exact::<PyDict>() {
+                if !items.is_empty() && visited.insert(value.as_ptr() as usize) {
+                    with_critical_section(items, || {
+                        stack.extend(items.iter().map(|(k, _)| k));
+                        stack.extend(items.iter().map(|(_, v)| v));
+                    });
+                }
+            } else {
+                remaining.push(value);
+            }
+        }
+        remaining.reverse();
+        pending.set_slice(start, end, PyList::new(py, remaining)?.as_any())?;
+        Ok(true)
+    }
+}
+
+impl TreeGuard {
+    fn children<'py>(
+        &self,
+        data: &Bound<'py, PyDict>,
+        column: bool,
+        stack: &mut Vec<Bound<'py, PyAny>>,
+    ) -> PyResult<bool> {
+        let py = data.py();
+        let mut target = None;
+        let mut output = None;
+        with_critical_section(data, || {
+            for (name, item) in data.iter() {
+                let Ok(name) = name.cast_exact::<PyString>() else {
+                    return Ok(false);
+                };
+                if self.hooks.bind(py).contains(name)? {
+                    return Ok(false);
+                }
+                match name.to_str() {
+                    Ok("_constructor_args" | "identity") => continue,
+                    Ok("convert_value") | Err(_) => return Ok(false),
+                    Ok("bilateral_transforms")
+                        if !item.cast_exact::<PyList>().is_ok_and(|v| v.is_empty()) =>
+                    {
+                        return Ok(false);
+                    }
+                    Ok("target") if column => target = Some(item.as_ptr()),
+                    Ok("output_field") if column => output = Some(item.as_ptr()),
+                    _ => {}
+                }
+                stack.push(item);
+            }
+            Ok(!column || target == output)
+        })
+    }
+}

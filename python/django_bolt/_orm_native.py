@@ -21,10 +21,19 @@ from django.db.models import query as django_query
 from django.db.models.query import ModelIterable
 from django.db.models.sql.query import Query
 
-from . import _core, _orm_aggregates, _orm_expressions, _orm_postgres, _orm_relations, _orm_runtime, _orm_schema
+from . import (
+    _core,
+    _orm_aggregates,
+    _orm_expressions,
+    _orm_postgres,
+    _orm_relations,
+    _orm_runtime,
+    _orm_schema,
+    _orm_subqueries,
+)
 from ._orm_hooks import Q_HOOKS, constants, django_hooks, stock
 from ._orm_queryset import add_local_lookup, standard_queryset
-from ._orm_rows import native_shape, native_supported, related_shape, with_converters
+from ._orm_rows import ProjectedRows, native_shape, native_supported, related_shape, with_converters
 from ._worker_loop import WorkerLoop
 
 SETTING = "BOLT_ASYNC_ORM_NATIVE"
@@ -34,8 +43,13 @@ _init = QuerySet.__init__
 _clone = QuerySet._clone
 _query = vars(QuerySet).get("query")
 _combined = QuerySet._not_support_combined_queries
+_combinator_query = QuerySet._combinator_query
+_union = QuerySet.union
+_intersection = QuerySet.intersection
+_difference = QuerySet.difference
 _filter = QuerySet._filter_or_exclude
 _order_by = QuerySet.order_by
+_distinct = QuerySet.distinct
 _select_related = QuerySet.select_related
 _reverse = QuerySet.reverse
 _values = QuerySet._values
@@ -44,7 +58,17 @@ _getitem = QuerySet.__getitem__
 # Keep these references live. A manager or instrumentation library can
 # replace a method after the server starts.
 _BASE = (
-    *django_hooks((QuerySet,), ("_chain", "filter", "exclude", "_filter_or_exclude_inplace")).values(),
+    *django_hooks(
+        (QuerySet,),
+        (
+            "_chain",
+            "filter",
+            "exclude",
+            "_filter_or_exclude_inplace",
+            "_combinator_query",
+            "_clear_ordering_in_combined_queries",
+        ),
+    ).values(),
     *django_hooks(
         (Query,),
         (
@@ -58,6 +82,7 @@ _BASE = (
             "build_lookup",
             "set_values",
             "add_ordering",
+            "add_distinct_fields",
             "set_limits",
         ),
     ).values(),
@@ -69,17 +94,21 @@ def _unpickle(query):
     return query
 
 
-def _restore_lookups(query, condition, changed, reuse, negated=False):
+def _restore_lookups(query, condition, changed, reuse, negated=False, required=True):
     """Django binds lookup classes when filter() runs. Keep that choice on replay."""
     opts = query.get_meta()
     negated ^= condition.negated
+    required = required and reuse is not None and not condition.negated and condition.connector == Q.AND
     for i, child in enumerate(condition.children):
         if type(child) is Q:
-            _restore_lookups(query, child, changed, reuse, negated)
+            _restore_lookups(query, child, changed, reuse, negated, required)
             continue
         key, value = child
-        suffix, parts, _ = query.solve_lookup_type(key)
+        suffix, parts, expression = query.solve_lookup_type(key)
         lookup = suffix[0] if suffix else "exact"
+        if not parts:
+            condition.children[i] = _orm_expressions.annotation_lookup(expression, lookup, value)
+            continue
         _, field, _, _ = query.names_to_path(parts, opts)
         if field not in changed:
             continue
@@ -90,10 +119,26 @@ def _restore_lookups(query, condition, changed, reuse, negated=False):
         column = query.resolve_ref("__".join(parts), reuse=reuse)
         if field.is_relation:
             column = column.target.get_col(column.alias, field)
+        lhs = column
+        for pos, name in enumerate(suffix):
+            if name not in _orm_schema.TRANSFORM_LOOKUPS:
+                break
+            lhs = classes[name](lhs)
+            classes = _orm_schema.TRANSFORM_LOOKUPS[name]
+            lookup = suffix[pos + 1] if pos + 1 < len(suffix) else "exact"
         if value is None:
-            expression = classes["isnull"](column, True)
+            expression = classes["isnull"](lhs, True)
         else:
-            expression = classes[lookup](column, value)
+            expression = classes[lookup](lhs, value)
+            # An explicit expression bypasses build_filter's join votes. A
+            # required non-null comparison needs every join leading to it.
+            if required and lookup != "isnull" and column.alias != query.base_table:
+                alias = column.alias
+                joins = []
+                while alias != query.base_table:
+                    joins.append(alias)
+                    alias = query.alias_map[alias].parent_alias
+                query.demote_joins(joins)
             nullable = field.null or query.alias_map[column.alias].join_type == "LEFT OUTER JOIN"
             if negated and nullable and lookup != "isnull":
                 if django.VERSION >= (6, 1) and lookup == "in" and None in value:
@@ -115,6 +160,8 @@ class _Pending(NamedTuple):
     schema: _orm_schema.Schema | _orm_relations.RelatedSchema
     plan: _core._OrmQuery
     chained: bool = False
+    combinator: str | None = None
+    subqueries: tuple = ()
 
     def resolve(self, query_class=Query):
         # Replay into one fresh Django query. Each operation starts with its
@@ -123,15 +170,27 @@ class _Pending(NamedTuple):
         if self.plan is self.schema.plan:
             return query
         changed = self.schema.changed_lookups(self.plan.lookups())
+        changed_expressions = self.plan.has_annotations and not _orm_expressions.unchanged(self.plan)
         projected = False
         for operation, args, kwargs in self.plan.steps(Q):
             query.used_aliases.clear()
-            if operation == "slice":
+            if operation == "combine":
+                combinator, include_all, plans = args
+                # Use Django's own version-specific combination rules when a
+                # caller explicitly asks for a Query. Each operand is private.
+                parts = [
+                    QuerySet(self.model, _Pending(self.model, self.schema, p, subqueries=self.subqueries).resolve())
+                    for p in plans
+                ]
+                query = _combinator_query(parts[0], combinator, *parts[1:], all=include_all).query
+            elif operation == "slice":
                 query.set_limits(*args)
             elif operation == "reverse":
                 query.standard_ordering = not query.standard_ordering
             elif operation == "order_by":
                 _apply_ordering(query, args)
+            elif operation == "distinct":
+                query.add_distinct_fields(*args)
             elif operation == "values":
                 query.set_values(args)
                 projected = True
@@ -141,7 +200,9 @@ class _Pending(NamedTuple):
                     args,
                     operation == "annotate",
                     projected,
-                    lambda condition: _restore_lookups(query, condition, changed, None) if changed else None,
+                    lambda condition, query=query: (
+                        _restore_lookups(query, condition, changed, None) if changed else None
+                    ),
                 )
             elif operation == "compare":
                 _orm_expressions.replay_comparison(query, kwargs)
@@ -155,20 +216,24 @@ class _Pending(NamedTuple):
             else:
                 if operation == "expression":
                     kwargs = {key: _orm_expressions.restore(tree) for key, tree in kwargs.items()}
-                if operation == "filter" and not args and len(kwargs) == 1 and not changed:
+                if operation == "filter" and not args and len(kwargs) == 1 and not changed and not query.annotations:
                     # Use the same local lookup as get(). A relation or Q can
                     # require Django's regular join and negation rules.
                     key, value = next(iter(kwargs.items()))
                     name, _, lookup = key.partition("__")
                     opts = self.model._meta
                     field = opts.pk if name == "pk" else opts.get_field(name)
-                    if not field.is_relation and _originals.unchanged():
+                    if not field.is_relation and not self.subqueries and _originals.unchanged():
                         add_local_lookup(query, field, value, lookup)
                         continue
                 # This step already used Django's standard Q semantics. Rebuild
                 # its children directly if an application replaced the constructor.
-                condition = Q.create(children=[*args, *sorted(kwargs.items())], negated=operation == "exclude")
-                if changed:
+                condition = Q.create(
+                    children=[*args, *sorted(kwargs.items())], negated=operation in ("exclude", "exclude_expression")
+                )
+                if operation in ("filter_expression", "exclude_expression"):
+                    _orm_expressions.restore_filter(condition, _orm_expressions.restore_operand)
+                if changed or changed_expressions:
                     _restore_lookups(query, condition, changed, query.used_aliases)
                 query.add_q(condition)
         if self.chained or query_class is not Query:
@@ -220,6 +285,8 @@ def direct(qs, rows):
     state = pending(qs)
     if state is None or not state.schema.accepts(state.plan.lookups()):
         return False
+    if state.subqueries and _orm_subqueries.lookups(state.subqueries) is None:
+        return False
     if state.plan.has_annotations:
         # Django can call a property setter when assigning an annotation.
         return _orm_expressions.unchanged(state.plan) and (
@@ -264,7 +331,7 @@ def _copy(qs, state, plan):
         # An empty plan has no aliases. A chained plan already clears them on replay.
         query = state
     else:
-        query = _Pending(qs.model, state.schema, plan, plan is state.plan)
+        query = _Pending(qs.model, state.schema, plan, plan is state.plan, state.combinator, state.subqueries)
     if type(qs) is QuerySet and plan is not None:
         clone = QuerySet(qs.model, query, qs._db, qs._hints)
     else:
@@ -291,9 +358,144 @@ def _clone_plan(self):
 
 @wraps(_combined)
 def _check_combined(self, operation_name):
-    # A combined query always has a Django Query.
-    if not is_plan(self):
+    if not is_plan(self) or self._query.combinator:
         _combined(self, operation_name)
+
+
+_operator_guard = _core._OrmGuard(
+    (
+        *django_hooks(
+            (QuerySet,), ("_check_operator_queryset", "_merge_sanity_check", "_merge_known_related_objects")
+        ).values(),
+        *django_hooks((Query,), ("combine", "can_filter", "is_empty")).values(),
+    )
+)
+
+
+def _operator_operand(plan):
+    """Rebuild a local WHERE from the frozen inputs, without creating a SQL Query."""
+    clauses = []
+    order = None
+    reverse = False
+    for operation, args, kwargs in plan.steps(Q):
+        if operation in ("filter", "exclude"):
+            clauses.append(Q(*args, _negated=operation == "exclude", **kwargs))
+        elif operation == "order_by":
+            order = args
+        elif operation == "reverse":
+            reverse = not reverse
+        elif operation not in ("values", "distinct"):
+            return None
+    # Query.combine() treats an unfiltered operand as TRUE. Q() alone
+    # disappears from a Q tree, which would give the wrong OR and XOR.
+    condition = Q(*clauses) if plan.lookups() else ~Q(pk__in=())
+    return condition, order, reverse
+
+
+def _operator_rows(qs, other, connector):
+    left = pending(qs)
+    right = pending(other)
+    if (
+        left is None
+        or right is None
+        or left.model is not right.model
+        or left.combinator is not None
+        or right.combinator is not None
+        or left.subqueries
+        or right.subqueries
+        # Query.combine() can allocate or reuse joins differently from Q.
+        or type(left.schema) is not _orm_schema.Schema
+        or left.schema is not right.schema
+        or left.plan.is_sliced
+        or right.plan.is_sliced
+        or left.plan.has_annotations
+        or right.plan.has_annotations
+        or qs._fields != other._fields
+        or left.plan.distinct_fields != right.plan.distinct_fields
+        or not _operator_guard.unchanged()
+    ):
+        return None
+    lhs = _operator_operand(left.plan)
+    rhs = _operator_operand(right.plan)
+    if lhs is None or rhs is None:
+        return None
+    condition = Q(lhs[0], rhs[0], _connector=connector)
+    plan = left.schema.plan.filter(Q, (condition,), {}, False)
+    if plan is None or not left.schema.can_filter(plan.lookups()):
+        return None
+    # Django keeps the left projection and reverse flag. A nonempty
+    # explicit ordering on the right takes precedence over the left.
+    if qs._fields is not None and (plan := plan.project(qs._fields)) is None:
+        return None
+    if (fields := left.plan.distinct_fields) is not None and (plan := plan.distinct(fields)) is None:
+        return None
+    if (order := rhs[1] or lhs[1]) is not None and (plan := plan.order_by(order)) is None:
+        return None
+    if lhs[2] and (plan := plan.reverse()) is None:
+        return None
+    return _copy(qs, left, plan)
+
+
+def _operator(original, connector):
+    @wraps(original)
+    def combine(self, other):
+        if (result := _operator_rows(self, other, connector)) is not None:
+            return result
+        return original(self, other)
+
+    return combine
+
+
+def _combine(qs, combinator, others, include_all=False):
+    # Django checks isinstance(qs, EmptyQuerySet) via qs.query. A pending
+    # plan has no NothingNode. Leave .none(), custom QuerySets and mixed
+    # schemas to the original methods, including their empty-set shortcuts.
+    if not others or type(include_all) is not bool or (state := pending(qs)) is None:
+        return None
+    parts = [state]
+    schema = state.schema
+    for other in others:
+        if (part := pending(other)) is None or part.model is not state.model:
+            return None
+        # A related filter can extend the shared model graph. with_joins()
+        # validates all prior column numbers before reusing the widest graph.
+        if type(part.schema) is _orm_relations.RelatedSchema and (
+            type(schema) is not _orm_relations.RelatedSchema or len(part.schema.tables) > len(schema.tables)
+        ):
+            schema = part.schema
+        parts.append(part)
+    plans = []
+    for part in parts:
+        if part.schema is not schema and (part := _expand(part, schema)) is None:
+            return None
+        plans.append(part.plan)
+    if (plan := plans[0].combine_queries(combinator, plans[1:], include_all)) is None:
+        return None
+    subqueries = tuple(operand for part in parts for operand in part.subqueries)
+    return _copy(qs, state._replace(schema=schema, combinator=combinator, subqueries=subqueries), plan)
+
+
+@wraps(_union)
+def _union_rows(self, *other_qs, all=False):
+    if not other_qs and pending(self) is not None:
+        return self
+    if (result := _combine(self, "union", other_qs, all)) is not None:
+        return result
+    return _union(self, *other_qs, all=all)
+
+
+@wraps(_intersection)
+def _intersection_rows(self, *other_qs):
+    if (result := _combine(self, "intersection", other_qs)) is not None:
+        return result
+    return _intersection(self, *other_qs)
+
+
+@wraps(_difference)
+def _difference_rows(self, *other_qs):
+    if (result := _combine(self, "difference", other_qs)) is not None:
+        return result
+    return _difference(self, *other_qs)
 
 
 def _expand(state, schema):
@@ -301,7 +503,9 @@ def _expand(state, schema):
     if schema is None or schema is state.schema:
         return None
     plan = state.plan.with_joins(schema.plan)
-    return _Pending(state.model, schema, plan) if plan is not None else None
+    if plan is not None:
+        return _Pending(state.model, schema, plan, False, state.combinator, state.subqueries)
+    return None
 
 
 def _filter_plan(state, args, kwargs, negate):
@@ -321,8 +525,16 @@ def _filter_plan(state, args, kwargs, negate):
                 if inputs is not None
                 else state.plan.filter(Q, args, kwargs, negate)
             )
+        if plan is None and (args or negate) and (operands := _orm_expressions.filter_operands(state, args, kwargs)):
+            mapped, fields = operands
+            plan = state.plan.filter(Q, *mapped, negate)
+            if plan is None and (extended := _expand(state, _orm_relations.for_fields(state.schema, fields))):
+                state = extended
+                plan = state.plan.filter(Q, *mapped, negate)
         if plan is None and (normalized := _orm_relations.instance_filter(state.schema, args, kwargs)) is not None:
             plan = state.plan.filter(Q, *normalized, negate)
+        if plan is None:
+            return _orm_subqueries.filter_plan(state, args, kwargs, negate, pending)
     return state, plan
 
 
@@ -372,6 +584,22 @@ def order_rows(self, *field_names):
     if plan is None:
         _apply_ordering(clone.query, field_names)
     return clone
+
+
+@wraps(_distinct)
+def _distinct_rows(self, *field_names):
+    state = pending(self)
+    if state is not None and state.combinator is None and not state.plan.is_sliced:
+        plan = state.plan.distinct(field_names)
+        if (
+            plan is None
+            and (extended := _expand(state, _orm_relations.for_fields(state.schema, field_names))) is not None
+        ):
+            state = extended
+            plan = state.plan.distinct(field_names)
+        if plan is not None:
+            return _copy(self, state, plan)
+    return _distinct(self, *field_names)
 
 
 @wraps(_select_related)
@@ -435,7 +663,7 @@ def _project(self, *fields, **expressions):
                 return _values(self, *fields, **expressions)
         plan = initial.project(fields)
         if plan is None:
-            source = _Pending(self.model, state.schema, initial) if expressions else state
+            source = state._replace(plan=initial, chained=False) if expressions else state
             if (extended := _expand(source, _orm_relations.for_fields(state.schema, fields))) is not None:
                 state = extended
                 plan = state.plan.project(fields)
@@ -492,10 +720,17 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
     lookups = plan.lookups()
     expressions = plan.expression_lookups() if plan.has_annotations else None
     checks = lookups
+    if state.subqueries:
+        nested = _orm_subqueries.lookups(state.subqueries, wrapper)
+        if nested is None:
+            return None
+        checks += nested
     if expressions:
         checks += tuple((0, name) for _, name in expressions)
     adapters = _orm_postgres.integer_adapters(wrapper, checks)
     if adapters is None or not schema.accepts(lookups):
+        return None
+    if state.combinator and not _orm_postgres.supports_combinations(wrapper):
         return None
     if expressions is not None:
         if terminal == "aggregate" or not _orm_expressions.backend_ok(plan, wrapper, expressions):
@@ -508,7 +743,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
         statement = plan.compile(terminal, adapters)
         return (*statement, shape) if statement is not None else None
     if terminal == "aggregate":
-        if plan.is_sliced:
+        if plan.is_sliced and plan.distinct_fields != ():
             return None
         columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
         return plan.compile_summary(columns, adapters) if columns is not None else None
@@ -527,13 +762,18 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
         return None
     if related:
         shape = related_shape(qs, names, schema.children)
-        names = schema.related_names
         if shape is None:
             return None
     else:
         shape = native_shape(qs, names) if names is not None else None
+    # Django's ValuesListIterable exposes extra combined ORDER BY columns.
+    # ValuesIterable takes only the requested keys, even on those same rows.
+    if names is not None and (
+        plan.distinct_fields == () or state.combinator and qs._iterable_class is django_query.ValuesIterable
+    ):
+        shape = ProjectedRows(shape, names, related or ())
     if names is not None and schema.conversions:
-        shape = with_converters(shape, names, schema.conversions)
+        shape = with_converters(shape, schema.related_names if related else names, schema.conversions)
     return *statement, shape
 
 
@@ -541,8 +781,15 @@ _HOOKS = (
     ("__init__", _init, _start),
     ("_clone", _clone, _clone_plan),
     ("_not_support_combined_queries", _combined, _check_combined),
+    ("__and__", QuerySet.__and__, _operator(QuerySet.__and__, Q.AND)),
+    ("__or__", QuerySet.__or__, _operator(QuerySet.__or__, Q.OR)),
+    ("__xor__", QuerySet.__xor__, _operator(QuerySet.__xor__, Q.XOR)),
+    ("union", _union, _union_rows),
+    ("intersection", _intersection, _intersection_rows),
+    ("difference", _difference, _difference_rows),
     ("_filter_or_exclude", _filter, filter_rows),
     ("order_by", _order_by, order_rows),
+    ("distinct", _distinct, _distinct_rows),
     ("select_related", _select_related, _related),
     ("reverse", _reverse, _reverse_rows),
     ("_values", _values, _project),

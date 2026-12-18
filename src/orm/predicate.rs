@@ -1,13 +1,20 @@
 //! Read Django filters without resolving expressions or consuming iterators.
 
-use super::plan::{Kind, Op, Predicate, Schema};
+use super::annotations::{ALIAS, Annotations, Comparison, Input as ComparisonInput, Right};
+use super::expressions::Expression;
+use super::having;
+use super::operand::{Operand, Rhs, Snapshot};
+use super::plan::{Connector, Kind, Op, Predicate, Schema, Select};
+use super::query::Subquery;
+use super::temporal::Transform;
 use super::value::{Scalar, string};
 use ahash::AHashSet;
 use pyo3::exceptions::PyIndexError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
-use pyo3::types::{PyBool, PyDict, PyList, PyRange, PySet, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyRange, PySet, PyString, PyTuple, PyType};
+use std::sync::Arc;
 
 const LOOKUPS: &[(&str, Op)] = &[
     ("exact", Op::Eq),
@@ -41,6 +48,8 @@ fn list_items<'py>(list: &Bound<'py, PyList>) -> impl ExactSizeIterator<Item = B
 }
 
 enum Input {
+    Expression(Arc<Expression>, Py<PyTuple>),
+    Subquery(Py<Subquery>),
     One(Scalar),
     List(Vec<Scalar>),
     Tuple(Vec<Scalar>),
@@ -78,12 +87,25 @@ impl Input {
 
     fn values(&self) -> &[Scalar] {
         match self {
+            Self::Subquery(_) | Self::Expression(..) => &[],
             Self::One(v) => std::slice::from_ref(v),
             Self::List(v) | Self::Tuple(v) => v,
         }
     }
 
     fn replay<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        if let Self::Subquery(operand) = self {
+            return operand.bind(py).get().replay(py);
+        }
+        if let Self::Expression(_, tree) = self {
+            return Ok(Bound::new(
+                py,
+                Snapshot {
+                    tree: tree.clone_ref(py),
+                },
+            )?
+            .into_any());
+        }
         if let Self::One(v) = self {
             return v.python(py);
         }
@@ -107,6 +129,19 @@ struct Leaf {
     op: Op,
 }
 
+#[derive(Default)]
+struct AliasInputs {
+    split: having::Split,
+    operands: bool,
+    fields: u64,
+    lookups: Vec<(bool, &'static str)>,
+}
+
+// Python sequence indices never exceed isize::MAX. Reserve the top
+// indices for PostgreSQL transform parameters external to the user's input.
+const TRUNCATE_SECOND: usize = usize::MAX;
+const CURRENT_ZONE: usize = usize::MAX - 1;
+
 /// A bind points to one original scalar. IN can omit nulls and duplicates.
 /// Keep all the inputs so replay needs no reference to a mutable Python object.
 #[derive(Default)]
@@ -114,40 +149,188 @@ struct Inputs {
     leaves: Vec<Leaf>,
     binds: Vec<(usize, usize)>,
     lookups: Vec<(usize, &'static str)>,
+    aliases: Option<Box<AliasInputs>>,
+    check_join_guards: bool,
 }
 
 impl Inputs {
     fn test(
         &mut self,
         schema: &Schema,
+        annotations: Option<&Annotations>,
         key: String,
         value: &Bound<'_, PyAny>,
         negated: bool,
     ) -> Option<Predicate> {
-        let (field, suffix, owner) = if let Some(joins) = &schema.joins {
-            if let Some(field) = schema.find(&key) {
-                // A related field can have the same name as a lookup.
-                (field, "exact", joins.lookup(&key))
+        let alias = annotations.and_then(|a| {
+            let (field, lookup) = if let Some(field) = a.find(&key) {
+                (field, "exact")
             } else {
                 let (name, suffix) = key.rsplit_once("__")?;
-                (schema.find(name)?, suffix, joins.lookup(name))
-            }
+                (a.find(name)?, suffix)
+            };
+            Some((field, lookup, a.get(field)?))
+        });
+        let (field, suffix, kind, relation, nullable, lookup_field) =
+            if let Some((field, suffix, item)) = alias {
+                let (kind, target) = item.lookup_target(schema)?;
+                self.aliases.get_or_insert_with(Default::default).fields |= 1 << (field - ALIAS);
+                // Django resolves an annotation before building a model
+                // lookup, so negation never adds a column null guard here.
+                (field, suffix, kind, false, false, target)
+            } else {
+                let (field, suffix, owner) = if let Some(joins) = &schema.joins {
+                    if let Some(field) = schema.find(&key) {
+                        // A related field can have the same name as a lookup.
+                        (field, "exact", joins.lookup(&key))
+                    } else {
+                        // Resolve the longest matching column before handling
+                        // a possible cast, extract and lookup on its value.
+                        key.rmatch_indices("__").take(3).find_map(|(end, _)| {
+                            let name = &key[..end];
+                            Some((schema.find(name)?, &key[end + 2..], joins.lookup(name)))
+                        })?
+                    }
+                } else {
+                    let (name, suffix) = key.split_once("__").unwrap_or((&key, "exact"));
+                    (schema.find(name)?, suffix, None)
+                };
+                let attr = &schema.fields[field];
+                let relation = owner.is_some() || attr.name != attr.attname;
+                (
+                    field,
+                    suffix,
+                    attr.kind,
+                    relation,
+                    attr.nullable,
+                    Some(owner.unwrap_or(field)),
+                )
+            };
+        // Only a negated, non-null column reached over a nullable path
+        // depends on the join types established by previous filters.
+        if negated
+            && nullable
+            && schema
+                .joins
+                .as_ref()
+                .is_some_and(|joins| !joins.field_nullable(field))
+        {
+            self.check_join_guards = true;
+        }
+        let (lookup, mut op, kind, transform) =
+            if let Some(&(lookup, op)) = LOOKUPS.iter().find(|(name, _)| *name == suffix) {
+                (lookup, op, kind, None)
+            } else {
+                if relation || field >= ALIAS {
+                    return None;
+                }
+                let (transform, output, suffix) =
+                    Transform::parse(kind, suffix, field, &mut self.lookups)?;
+                let &(lookup, op) = LOOKUPS.iter().find(|(name, _)| *name == suffix)?;
+                (lookup, op, output, Some(transform))
+            };
+        // PostgreSQL casts the column to text for these lookups. Django
+        // leaves their RHS alone, even on an integer or temporal column.
+        let input_kind = if field < ALIAS
+            && !relation
+            && kind != Kind::Other
+            && matches!(
+                op,
+                Op::IExact
+                    | Op::Contains
+                    | Op::IContains
+                    | Op::StartsWith
+                    | Op::IStartsWith
+                    | Op::EndsWith
+                    | Op::IEndsWith
+            ) {
+            Kind::Text
+        } else if field >= ALIAS && kind == Kind::Float && value.is_exact_instance_of::<PyInt>() {
+            Kind::Int8
         } else {
-            let (name, suffix) = key.split_once("__").unwrap_or((&key, "exact"));
-            (schema.find(name)?, suffix, None)
+            kind
         };
-        let attr = &schema.fields[field];
-        let kind = attr.kind;
-        let relation = owner.is_some() || attr.name != attr.attname;
-        let lookup_field = owner.unwrap_or(field);
-        let &(lookup, mut op) = LOOKUPS.iter().find(|(name, _)| *name == suffix)?;
-        let input = Input::read(kind, op, value)?;
+        let Some(input) = Input::read(input_kind, op, value) else {
+            if let Ok(subquery) = value.cast_exact::<Subquery>() {
+                let inner = subquery.get();
+                if transform.is_some()
+                    || field >= ALIAS
+                    || inner.operator != op
+                    || kind == Kind::Other
+                {
+                    return None;
+                }
+                let target = lookup_field?;
+                self.lookups.push((target, lookup));
+                if negated && nullable {
+                    self.lookups.push((target, "isnull"));
+                }
+                let leaf = self.leaves.len();
+                self.leaves.push(Leaf {
+                    key,
+                    input: Input::Subquery(subquery.clone().unbind()),
+                    kind,
+                    op,
+                });
+                let start = self.binds.len();
+                if inner.statement.sql.is_empty() {
+                    // A provably empty RHS behaves like an empty IN list.
+                    return Some(Predicate::Test {
+                        field,
+                        transform: None,
+                        op: Op::In,
+                        values: start..start,
+                        guard: true,
+                    });
+                }
+                self.binds
+                    .extend((0..inner.statement.binds.len()).map(|i| (leaf, i)));
+                return Some(Predicate::Comparison(Box::new(Operand {
+                    field,
+                    operator: if op == Op::In { " IN " } else { " = " },
+                    rhs: Rhs::Subquery(inner.statement.clone()),
+                    values: start..self.binds.len(),
+                    guard: true,
+                })));
+            }
+            if relation || transform.is_some() {
+                return None;
+            }
+            let snapshot = value.cast_exact::<Snapshot>().ok()?;
+            let empty = Annotations::default();
+            let comparison = annotations.unwrap_or(&empty).comparison(
+                schema,
+                &key,
+                ComparisonInput::Expression(snapshot.get().tree.bind(value.py())),
+                0,
+            )?;
+            return self.expression(schema, comparison, op, negated);
+        };
         let leaf = self.leaves.len();
         let start = self.binds.len();
-        self.lookups.push((lookup_field, lookup));
+        if let Some(extract) = transform {
+            if extract.truncate_seconds() {
+                self.binds.push((leaf, TRUNCATE_SECOND));
+            }
+            if extract.zone {
+                self.binds.push((leaf, CURRENT_ZONE));
+            }
+        }
+        let mut check_lookup = |lookup| {
+            if let Some(target) = lookup_field {
+                self.lookups.push((target, lookup));
+            } else {
+                self.aliases
+                    .as_mut()
+                    .unwrap()
+                    .lookups
+                    .push((kind == Kind::Float, lookup));
+            }
+        };
+        check_lookup(lookup);
         match (&input, op) {
             (Input::One(Scalar::Null), Op::Eq | Op::IExact) if !relation || op == Op::Eq => {
-                self.lookups.push((lookup_field, "isnull"));
+                check_lookup("isnull");
                 op = Op::IsNull;
             }
             (Input::One(Scalar::Null), _) => return None,
@@ -169,7 +352,7 @@ impl Inputs {
                 for (i, item) in input.values().iter().enumerate() {
                     if *item == Scalar::Null {
                         // Django 6.1 excludes NULLs when the caller listed None.
-                        if negated && attr.nullable && schema.features.exclude_null_in {
+                        if negated && nullable && schema.features.exclude_null_in {
                             op = Op::InOrNull;
                         }
                         continue;
@@ -202,11 +385,11 @@ impl Inputs {
                 self.binds.extend([(leaf, 0), (leaf, 1)]);
             }
             (_, Op::Eq | Op::Gt | Op::Gte | Op::Lt | Op::Lte) => self.binds.push((leaf, 0)),
-            (_, _) if kind == Kind::Text && !relation => self.binds.push((leaf, 0)),
+            (_, _) if input_kind == Kind::Text && !relation => self.binds.push((leaf, 0)),
             _ => return None,
         }
-        if negated && attr.nullable && !matches!(op, Op::IsNull | Op::IsNotNull) {
-            self.lookups.push((lookup_field, "isnull"));
+        if negated && nullable && !matches!(op, Op::IsNull | Op::IsNotNull) {
+            check_lookup("isnull");
         }
         self.leaves.push(Leaf {
             key,
@@ -216,15 +399,70 @@ impl Inputs {
         });
         Some(Predicate::Test {
             field,
+            transform,
             op,
             values: start..self.binds.len(),
-            guard: true,
+            guard: field < ALIAS,
         })
+    }
+
+    fn expression(
+        &mut self,
+        schema: &Schema,
+        comparison: Comparison,
+        op: Op,
+        negated: bool,
+    ) -> Option<Predicate> {
+        let Comparison {
+            field,
+            key,
+            kind,
+            lookup,
+            ..
+        } = comparison;
+        let aliases = self.aliases.get_or_insert_with(Default::default);
+        aliases.operands = true;
+        let leaf = self.leaves.len();
+        let start = self.binds.len();
+        let (rhs, input) = match comparison.value {
+            Right::Expression(expr, tree) => {
+                self.binds
+                    .extend((0..expr.parameters()).map(|index| (leaf, index)));
+                (Rhs::Expression(expr.clone()), Input::Expression(expr, tree))
+            }
+            Right::Scalar(_) => return None,
+        };
+        let operand = Operand {
+            field,
+            operator: comparison.operator,
+            rhs,
+            values: start..self.binds.len(),
+            guard: field < ALIAS,
+        };
+        if let Some(field) = comparison.target {
+            self.lookups.push((field, lookup));
+            if negated && field == operand.field && schema.fields[field].nullable {
+                self.lookups.push((field, "isnull"));
+            }
+        } else {
+            aliases.lookups.push((kind == Kind::Float, lookup));
+        }
+        if negated && let Some(rhs) = operand.nullable_rhs(schema) {
+            self.lookups.push((rhs, "isnull"));
+        }
+        self.leaves.push(Leaf {
+            key,
+            input,
+            kind,
+            op,
+        });
+        Some(Predicate::Comparison(Box::new(operand)))
     }
 
     fn child(
         &mut self,
         schema: &Schema,
+        annotations: Option<&Annotations>,
         q_cls: &Bound<'_, PyType>,
         node: &Bound<'_, PyAny>,
         negated: bool,
@@ -239,7 +477,7 @@ impl Inputs {
             let Some(key) = string(&name) else {
                 return Ok(None);
             };
-            return Ok(self.test(schema, key.to_owned(), &value, negated));
+            return Ok(self.test(schema, annotations, key.to_owned(), &value, negated));
         }
         // A user can put a Q in its own children. Bound recursion even for cycles.
         if depth >= 32 || !node.is_exact_instance(q_cls) {
@@ -253,9 +491,10 @@ impl Inputs {
         ) else {
             return Ok(None);
         };
-        let or = match string(&connector) {
-            Some("AND") => false,
-            Some("OR") => true,
+        let connector = match string(&connector) {
+            Some("AND") => Connector::And,
+            Some("OR") => Connector::Or,
+            Some("XOR") => Connector::Xor,
             _ => return Ok(None),
         };
         let (Ok(flag), Ok(items)) = (flag.cast_exact::<PyBool>(), items.cast_exact::<PyList>())
@@ -266,14 +505,16 @@ impl Inputs {
         let items = list_items(items);
         let mut children = Vec::with_capacity(items.len());
         for item in items {
-            let Some(child) = self.child(schema, q_cls, &item, negated ^ flag, depth + 1)? else {
+            let Some(child) =
+                self.child(schema, annotations, q_cls, &item, negated ^ flag, depth + 1)?
+            else {
                 return Ok(None);
             };
             children.push(child);
         }
         Ok(Some(Predicate::Group {
             negated: flag,
-            or,
+            connector,
             children,
         }))
     }
@@ -293,6 +534,27 @@ impl Filter {
         kwargs: &Bound<'_, PyDict>,
         negate: bool,
     ) -> PyResult<Option<Self>> {
+        Self::parse_with_annotations(
+            schema,
+            None,
+            q_cls,
+            args,
+            kwargs,
+            negate,
+            std::iter::empty(),
+        )
+    }
+
+    pub(super) fn parse_with_annotations<'a>(
+        schema: &Schema,
+        select: Option<&Select>,
+        q_cls: &Bound<'_, PyType>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: &Bound<'_, PyDict>,
+        negate: bool,
+        previous: impl Iterator<Item = &'a Predicate>,
+    ) -> PyResult<Option<Self>> {
+        let annotations = select.and_then(|select| select.annotations.as_deref());
         if !args.is_exact_instance_of::<PyTuple>() || !kwargs.is_exact_instance_of::<PyDict>() {
             return Ok(None);
         }
@@ -300,7 +562,7 @@ impl Filter {
         let mut inputs = Inputs::default();
         let mut children = Vec::with_capacity(n);
         for arg in args.iter_borrowed() {
-            let Some(child) = inputs.child(schema, q_cls, &arg, negate, 0)? else {
+            let Some(child) = inputs.child(schema, annotations, q_cls, &arg, negate, 0)? else {
                 return Ok(None);
             };
             children.push(child);
@@ -321,24 +583,69 @@ impl Filter {
         };
         pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (key, value) in pairs {
-            let Some(child) = inputs.test(schema, key, &value, negate) else {
+            let Some(child) = inputs.test(schema, annotations, key, &value, negate) else {
                 return Ok(None);
             };
             children.push(child);
         }
         let mut predicate = Predicate::Group {
             negated: negate,
-            or: false,
+            connector: Connector::And,
             children,
         };
         if let Some(joins) = &schema.joins {
-            joins.prepare_guards(&mut predicate);
+            // An aggregate FILTER resolves its Q against the joined rows.
+            // A queryset filter instead splits negated multi-valued lookups.
+            if (select.is_some() && joins.split_exclude(&mut predicate).is_none())
+                || (inputs.check_join_guards
+                    && joins
+                        .prepare_guards(&mut predicate, select, previous)
+                        .is_none())
+            {
+                return Ok(None);
+            }
+        }
+        if let (Some(aliases), Some(annotations)) = (&mut inputs.aliases, annotations) {
+            aliases.split = having::partition(&predicate, annotations);
         }
         Ok(Some(Self {
             predicate,
             positional: args.len(),
             inputs,
         }))
+    }
+
+    pub(super) fn clause(&self, having: bool) -> &Predicate {
+        let Some(inputs) = &self.inputs.aliases else {
+            return if having {
+                &having::OMITTED
+            } else {
+                &self.predicate
+            };
+        };
+        inputs.split.clause(&self.predicate, having)
+    }
+
+    pub(super) fn has_having(&self) -> bool {
+        self.inputs
+            .aliases
+            .as_ref()
+            .is_some_and(|a| !matches!(a.split, having::Split::Where))
+    }
+
+    pub(super) fn alias_fields(&self) -> u64 {
+        self.inputs.aliases.as_ref().map_or(0, |a| a.fields)
+    }
+
+    pub(super) fn has_operands(&self) -> bool {
+        self.inputs.aliases.as_ref().is_some_and(|a| a.operands)
+    }
+
+    pub(super) fn expression_lookups(&self) -> &[(bool, &'static str)] {
+        self.inputs
+            .aliases
+            .as_ref()
+            .map_or(&[], |a| a.lookups.as_slice())
     }
 
     pub(super) fn lookups(&self) -> &[(usize, &'static str)] {
@@ -355,9 +662,22 @@ impl Filter {
             .binds
             .get(index)
             .ok_or_else(|| PyIndexError::new_err("Invalid filter parameter"))?;
-        let leaf = &self.inputs.leaves[leaf];
-        let value = &leaf.input.values()[item];
         let py = integers.py();
+        if item == TRUNCATE_SECOND {
+            return Ok(intern!(py, "second").clone().into_any());
+        }
+        if item == CURRENT_ZONE {
+            // The active zone is supplied by the backend at execution time.
+            return integers.get_item(3);
+        }
+        let leaf = &self.inputs.leaves[leaf];
+        if let Input::Subquery(operand) = &leaf.input {
+            return operand.bind(py).get().bind(item, integers);
+        }
+        if let Input::Expression(expr, _) = &leaf.input {
+            return expr.parameter(item, integers);
+        }
+        let value = &leaf.input.values()[item];
         match value {
             Scalar::Text(s) => {
                 let (prefix, suffix) = match leaf.op {
@@ -412,19 +732,24 @@ fn replay_args<'py>(
     let mut args = Vec::with_capacity(nodes.len());
     for node in nodes {
         args.push(match node {
-            Predicate::Test { .. } => {
+            Predicate::Comparison(_) | Predicate::Test { .. } | Predicate::Exists(_) => {
                 let leaf = leaves.next().expect("each test has one input");
                 (&leaf.key, leaf.input.replay(py)?)
                     .into_pyobject(py)?
                     .into_any()
             }
             Predicate::Group {
-                or,
+                connector,
                 negated,
                 children,
             } => {
                 let kwargs = PyDict::new(py);
-                kwargs.set_item("_connector", if *or { "OR" } else { "AND" })?;
+                let name = match connector {
+                    Connector::And => "AND",
+                    Connector::Or => "OR",
+                    Connector::Xor => "XOR",
+                };
+                kwargs.set_item("_connector", name)?;
                 kwargs.set_item("_negated", *negated)?;
                 q_cls.call(replay_args(q_cls, children, leaves)?, Some(&kwargs))?
             }
@@ -539,7 +864,7 @@ mod tests {
             assert!(matches!(
                 children[0],
                 Predicate::Group {
-                    or: true,
+                    connector: Connector::Or,
                     negated: true,
                     ..
                 }

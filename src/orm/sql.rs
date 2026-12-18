@@ -3,13 +3,23 @@
 use std::fmt::Write;
 use std::ops::Range;
 
-use super::plan::{Aggregate, Op, Order, Predicate, Schema, Select, Terminal};
+use super::annotations::ALIAS;
+use super::plan::{Aggregate, Connector, Op, Order, Predicate, Schema, Select, Terminal};
+use super::temporal::Transform;
 
 #[derive(Debug, Default)]
 pub(super) struct Statement {
     pub sql: String,
-    /// Filter number and parameter number within that filter.
+    /// Filter number and parameter number within that filter. ALIAS
+    /// identifies a parameter from an expanded annotation instead.
     pub binds: Vec<(usize, usize)>,
+}
+
+/// A lookup on an annotation repeats its SQL and parameters at each use.
+pub(super) struct AliasColumn {
+    pub field: usize,
+    pub sql: String,
+    pub params: Range<usize>,
 }
 
 pub(super) enum Clause {
@@ -22,97 +32,154 @@ pub(super) enum Clause {
 struct Conditions<'a> {
     schema: &'a Schema,
     statement: &'a mut Statement,
+    aliases: &'a [AliasColumn],
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_test(
+    statement: &mut Statement,
+    column: &str,
+    nullable: bool,
+    filter: usize,
+    op: Op,
+    values: &Range<usize>,
+    or: bool,
+    negated: bool,
+    transform: Option<Transform>,
+) -> Option<Clause> {
+    let n = values
+        .end
+        .checked_sub(values.start)?
+        .checked_sub(transform.map_or(0, Transform::parameters))?;
+    let expected = match op {
+        Op::IsNull | Op::IsNotNull | Op::True | Op::False => 0,
+        Op::Range => 2,
+        Op::In if n == 0 => return Some(Clause::Constant(false)),
+        Op::InOrNull if n == 0 => {
+            write!(statement.sql, "{column} IS NULL").unwrap();
+            return Some(Clause::Terms(1));
+        }
+        Op::In | Op::InOrNull => n,
+        _ => 1,
+    };
+    if n != expected {
+        return None;
+    }
+
+    // Negated comparisons must include NULL rows. In an OR, scope this
+    // check to the comparison that caused it.
+    let include_null = op == Op::InOrNull;
+    let guard = !include_null && negated && nullable && !matches!(op, Op::IsNull | Op::IsNotNull);
+    let sql = &mut statement.sql;
+    if (guard && or) || (include_null && !or) {
+        sql.push('(');
+    }
+    if op == Op::False {
+        sql.push_str("NOT ");
+    }
+    if matches!(
+        op,
+        Op::IExact | Op::IContains | Op::IStartsWith | Op::IEndsWith
+    ) {
+        sql.push_str("UPPER(");
+    }
+    if let Some(transform) = transform {
+        sql.push_str(&transform.apply(column));
+    } else {
+        sql.push_str(column);
+    }
+    let suffix = match op {
+        Op::Eq => " = %s",
+        Op::Gt => " > %s",
+        Op::Gte => " >= %s",
+        Op::Lt => " < %s",
+        Op::Lte => " <= %s",
+        Op::Range => " BETWEEN %s AND %s",
+        Op::True | Op::False => "",
+        Op::IsNull => " IS NULL",
+        Op::IsNotNull => " IS NOT NULL",
+        Op::StartsWith | Op::EndsWith | Op::Contains => "::text LIKE %s",
+        Op::IExact => "::text) = UPPER(%s)",
+        Op::IStartsWith | Op::IEndsWith | Op::IContains => "::text) LIKE UPPER(%s)",
+        Op::In | Op::InOrNull => {
+            sql.push_str(" IN (%s");
+            for _ in 1..n {
+                sql.push_str(", %s");
+            }
+            ")"
+        }
+    };
+    sql.push_str(suffix);
+    statement.binds.extend(values.clone().map(|i| (filter, i)));
+    if guard || include_null {
+        if include_null {
+            write!(sql, " OR {column} IS NULL").unwrap();
+        } else {
+            write!(sql, " AND {column} IS NOT NULL").unwrap();
+        }
+        if include_null == or {
+            return Some(Clause::Terms(2));
+        }
+        sql.push(')');
+    }
+    Some(Clause::Terms(1))
 }
 
 impl Conditions<'_> {
-    fn test(
-        &mut self,
-        filter: usize,
-        field: usize,
-        op: Op,
-        values: &Range<usize>,
-        or: bool,
-        negated: bool,
-    ) -> Option<Clause> {
-        let column = self.schema.columns.get(field)?;
-        let n = values.end.checked_sub(values.start)?;
-        let expected = match op {
-            Op::IsNull | Op::IsNotNull | Op::True | Op::False => 0,
-            Op::Range => 2,
-            Op::In if n == 0 => return Some(Clause::Constant(false)),
-            Op::InOrNull if n == 0 => {
-                write!(self.statement.sql, "{column} IS NULL").unwrap();
-                return Some(Clause::Terms(1));
-            }
-            Op::In | Op::InOrNull => n,
-            _ => 1,
-        };
-        if n != expected {
-            return None;
-        }
-
-        // Negated comparisons must include NULL rows. In an OR, scope this
-        // check to the comparison that caused it.
-        let include_null = op == Op::InOrNull;
-        let guard = !include_null
-            && negated
-            && self.schema.fields[field].nullable
-            && !matches!(op, Op::IsNull | Op::IsNotNull);
-        let sql = &mut self.statement.sql;
-        if (guard && or) || (include_null && !or) {
-            sql.push('(');
-        }
-        if op == Op::False {
-            sql.push_str("NOT ");
-        }
-        if matches!(
-            op,
-            Op::IExact | Op::IContains | Op::IStartsWith | Op::IEndsWith
-        ) {
-            sql.push_str("UPPER(");
-        }
-        sql.push_str(column);
-        let suffix = match op {
-            Op::Eq => " = %s",
-            Op::Gt => " > %s",
-            Op::Gte => " >= %s",
-            Op::Lt => " < %s",
-            Op::Lte => " <= %s",
-            Op::Range => " BETWEEN %s AND %s",
-            Op::True | Op::False => "",
-            Op::IsNull => " IS NULL",
-            Op::IsNotNull => " IS NOT NULL",
-            Op::StartsWith | Op::EndsWith | Op::Contains => "::text LIKE %s",
-            Op::IExact => "::text) = UPPER(%s)",
-            Op::IStartsWith | Op::IEndsWith | Op::IContains => "::text) LIKE UPPER(%s)",
-            Op::In | Op::InOrNull => {
-                sql.push_str(" IN (%s");
-                for _ in 1..n {
-                    sql.push_str(", %s");
-                }
-                ")"
-            }
-        };
-        sql.push_str(suffix);
-        self.statement
-            .binds
-            .extend(values.clone().map(|i| (filter, i)));
-        if guard || include_null {
-            if include_null {
-                write!(sql, " OR {column} IS NULL").unwrap();
-            } else {
-                write!(sql, " AND {column} IS NOT NULL").unwrap();
-            }
-            if include_null == or {
-                return Some(Clause::Terms(2));
-            }
-            sql.push(')');
-        }
-        Some(Clause::Terms(1))
-    }
-
     fn indexed(filter: usize, children: &[Predicate]) -> impl Iterator<Item = (usize, &Predicate)> {
         children.iter().map(move |child| (filter, child))
+    }
+
+    /// PostgreSQL has no logical XOR. As in Django, count only TRUE
+    /// operands, including when a nullable comparison evaluates to UNKNOWN.
+    /// Odd parity implies at least one TRUE, so the predicates and their
+    /// bindings only need to appear once.
+    fn xor(
+        &mut self,
+        filter: usize,
+        children: &[Predicate],
+        negate: bool,
+        negated: bool,
+    ) -> Option<Clause> {
+        let start = self.statement.sql.len();
+        self.statement.sql.push_str("MOD(");
+        let mut terms = 0;
+        let mut constant = None;
+        for child in children {
+            let before = self.statement.sql.len();
+            if terms != 0 {
+                self.statement.sql.push_str(" + ");
+            }
+            self.statement.sql.push_str("CASE WHEN ");
+            let clause = self.group(
+                std::iter::once((filter, child)),
+                false,
+                false,
+                None,
+                negated ^ negate,
+            )?;
+            match clause {
+                Clause::Terms(_) => {
+                    self.statement.sql.push_str(" THEN 1 ELSE 0 END");
+                    terms += 1;
+                }
+                other => {
+                    self.statement.sql.truncate(before);
+                    if let Clause::Constant(value) = other {
+                        constant = Some(constant.unwrap_or(false) ^ value);
+                    }
+                }
+            }
+        }
+        if terms == 0 {
+            self.statement.sql.truncate(start);
+            return Some(constant.map_or(Clause::Omitted, |v| Clause::Constant(v ^ negate)));
+        }
+        let even = negate ^ constant.unwrap_or(false);
+        self.statement
+            .sql
+            .push_str(if even { ", 2) = 0" } else { ", 2) = 1" });
+        Some(Clause::Terms(1))
     }
 
     fn group<'p>(
@@ -133,25 +200,76 @@ impl Conditions<'_> {
         let negated = negated ^ negate;
         for (filter, child) in children {
             let before = self.statement.sql.len();
+            let before_binds = self.statement.binds.len();
             if terms != 0 {
                 self.statement
                     .sql
                     .push_str(if or { " OR " } else { " AND " });
             }
             let result = match child {
+                Predicate::Comparison(operand) => operand.render(
+                    self.schema,
+                    self.aliases,
+                    self.statement,
+                    filter,
+                    or,
+                    negated,
+                )?,
+                Predicate::Exists(exclusion) => self.schema.joins.as_ref()?.render_exists(
+                    self.schema,
+                    self.statement,
+                    filter,
+                    exclusion,
+                    false,
+                )?,
+                Predicate::Test {
+                    field, op, values, ..
+                } if *field >= ALIAS => {
+                    let column = self.aliases.iter().find(|c| c.field == *field)?;
+                    self.statement
+                        .binds
+                        .extend(column.params.clone().map(|index| (ALIAS, index)));
+                    render_test(
+                        self.statement,
+                        &column.sql,
+                        false,
+                        filter,
+                        *op,
+                        values,
+                        or,
+                        false,
+                        None,
+                    )?
+                }
                 Predicate::Test {
                     field,
+                    transform,
                     op,
                     values,
                     guard,
-                } => self.test(filter, *field, *op, values, or, negated && *guard)?,
+                } => render_test(
+                    self.statement,
+                    self.schema.columns.get(*field)?,
+                    self.schema.fields[*field].nullable,
+                    filter,
+                    *op,
+                    values,
+                    or,
+                    negated && *guard,
+                    *transform,
+                )?,
                 Predicate::Group {
                     negated: invert,
-                    or: connector,
+                    connector: Connector::Xor,
+                    children,
+                } => self.xor(filter, children, *invert, negated)?,
+                Predicate::Group {
+                    negated: invert,
+                    connector,
                     children,
                 } => self.group(
                     Self::indexed(filter, children),
-                    *connector,
+                    *connector == Connector::Or,
                     *invert,
                     Some(or),
                     negated,
@@ -167,6 +285,7 @@ impl Conditions<'_> {
                 }
                 other => {
                     self.statement.sql.truncate(before);
+                    self.statement.binds.truncate(before_binds);
                     if let Clause::Constant(value) = other {
                         constant = Some(value);
                     }
@@ -194,32 +313,114 @@ impl Conditions<'_> {
 }
 
 impl Select {
-    fn columns(&self, schema: &Schema, sql: &mut String, subquery: bool) {
-        match &self.projection {
-            Some(p) if !p.names.is_empty() => {
-                for (i, (name, &field)) in p.names.iter().zip(&p.fields).enumerate() {
+    pub(super) fn select_prefix(&self, schema: &Schema, sql: &mut String) {
+        sql.push_str("SELECT ");
+        if let Some(fields) = &self.distinct {
+            sql.push_str("DISTINCT ");
+            if !fields.is_empty() {
+                sql.push_str("ON (");
+                for (i, &field) in fields.iter().enumerate() {
                     if i != 0 {
                         sql.push_str(", ");
                     }
+                    if let Some(item) = self.annotations.as_ref().and_then(|a| a.get(field)) {
+                        write!(sql, r#""{}""#, item.alias).unwrap();
+                    } else {
+                        sql.push_str(&schema.columns[field]);
+                    }
+                }
+                sql.push_str(") ");
+            }
+        }
+    }
+
+    /// With DISTINCT ON a column reference binds to the first matching
+    /// position, even when several names refer to it. Annotation aliases
+    /// bind to their own position. Django adopted this resolution in 6.1.
+    pub(super) fn order_position(&self, schema: &Schema, key: &Order, index: usize) -> usize {
+        if !schema.features.distinct_first_position || !self.distinct_on() {
+            return index;
+        }
+        let (Some(projection), Some(column)) = (&self.projection, schema.columns.get(key.field))
+        else {
+            return index;
+        };
+        projection
+            .fields
+            .iter()
+            .take(index)
+            .position(|&field| {
+                let source = self
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get(field)?.source.as_ref()?.field)
+                    .unwrap_or(field);
+                schema.columns.get(source) == Some(column)
+            })
+            .unwrap_or(index)
+    }
+
+    /// PostgreSQL requires each ORDER BY expression in a DISTINCT select.
+    /// Django includes these columns in row identity but hides them from users.
+    pub(super) fn extra_order_columns(
+        &self,
+        schema: &Schema,
+        terminal: Terminal,
+        order: &[Order],
+        selected: impl Fn(usize) -> bool,
+    ) -> Vec<usize> {
+        let mut extra = Vec::new();
+        if self.distinct.as_deref() == Some(&[]) {
+            let related = schema
+                .joins
+                .as_ref()
+                .filter(|_| self.projection.is_none() && self.keep_columns(terminal));
+            for key in order {
+                let field = key.field;
+                if !selected(field)
+                    && !(field < schema.columns.len()
+                        && related.is_some_and(|joins| joins.includes_related(field)))
+                    && !extra.contains(&field)
+                {
+                    extra.push(field);
+                }
+            }
+        }
+        extra
+    }
+
+    fn columns(&self, schema: &Schema, sql: &mut String, subquery: bool, exists: bool) {
+        match &self.projection {
+            Some(p) if !p.names.is_empty() => {
+                let mut first = true;
+                for (name, &field) in p.names.iter().zip(&p.fields) {
+                    if exists && name == "a" {
+                        continue;
+                    }
+                    if !first {
+                        sql.push_str(", ");
+                    }
                     write!(sql, r#"{} AS "{name}""#, schema.columns[field]).unwrap();
+                    first = false;
+                }
+                if exists && !first {
+                    sql.push_str(", ");
                 }
             }
             _ if !subquery => {
                 sql.push_str(&schema.all);
-                if self.projection.is_none()
-                    && let Some(joins) = &schema.joins
-                {
-                    sql.push_str(&joins.related_columns);
+                if exists {
+                    sql.push_str(", ");
                 }
             }
-            None => write!(
+            None if self.distinct.is_none() => write!(
                 sql,
                 r#"{} AS "col1""#,
                 schema.columns[schema.pk_order.field]
             )
             .unwrap(),
-            Some(_) => {
-                // values() selects all fields, including inside a sliced count.
+            _ => {
+                // values() and distinct model rows keep every column in a count.
                 for (i, column) in schema.columns[..schema.width()].iter().enumerate() {
                     if i != 0 {
                         sql.push_str(", ");
@@ -236,16 +437,20 @@ impl Select {
             if let Some(p) = &self.projection
                 && !p.names.is_empty()
             {
-                return p.names.iter().position(|name| name == &key.name);
+                return p
+                    .names
+                    .iter()
+                    .position(|name| name == &key.name)
+                    .map(|index| self.order_position(schema, key, index));
             }
-            if terminal != Terminal::Count {
+            if !matches!(terminal, Terminal::Count | Terminal::Summary(_)) {
                 return None;
             }
             // A sliced count adds col1, col2, ... to an unaliased SELECT.
             // Django gives these aliases priority over model field names.
             let suffix = key.name.strip_prefix("col")?;
             let index = suffix.parse::<usize>().ok()?.checked_sub(1)?;
-            let width = if self.projection.is_some() {
+            let width = if self.projection.is_some() || self.distinct.is_some() {
                 schema.width()
             } else {
                 1
@@ -275,7 +480,12 @@ impl Select {
     }
 }
 
-fn summary(schema: &Schema, sql: &mut String, items: &[Aggregate]) {
+fn summary(
+    schema: &Schema,
+    sql: &mut String,
+    items: &[Aggregate],
+    mut inner: Option<&mut Vec<usize>>,
+) {
     for (i, item) in items.iter().enumerate() {
         if i != 0 {
             sql.push_str(", ");
@@ -285,8 +495,23 @@ fn summary(schema: &Schema, sql: &mut String, items: &[Aggregate]) {
         if item.distinct {
             sql.push_str("DISTINCT ");
         }
-        sql.push_str(item.field.map_or("*", |field| &schema.columns[field]));
-        write!(sql, r#") AS "{}""#, item.alias).unwrap();
+        if let Some(fields) = &mut inner {
+            // Django adds each referenced column to the inner SELECT once.
+            // Even a field outside values() affects which rows are distinct.
+            if let Some(field) = item.field {
+                let index = fields.iter().position(|&n| n == field).unwrap_or_else(|| {
+                    fields.push(field);
+                    fields.len() - 1
+                });
+                write!(sql, r#""__col{}""#, index + 1).unwrap();
+            } else {
+                sql.push('*');
+            }
+            sql.push(')');
+        } else {
+            sql.push_str(item.field.map_or("*", |field| &schema.columns[field]));
+            write!(sql, r#") AS "{}""#, item.alias).unwrap();
+        }
     }
 }
 
@@ -297,12 +522,23 @@ pub(super) fn conjunction(
     result: &mut Statement,
     nested: bool,
 ) -> Option<Clause> {
+    annotated_conjunction(schema, filters.iter().copied(), result, nested, &[])
+}
+
+pub(super) fn annotated_conjunction<'p>(
+    schema: &Schema,
+    filters: impl Iterator<Item = &'p Predicate>,
+    result: &mut Statement,
+    nested: bool,
+    aliases: &[AliasColumn],
+) -> Option<Clause> {
     Conditions {
         schema,
         statement: result,
+        aliases,
     }
     .group(
-        filters.iter().copied().enumerate(),
+        filters.enumerate(),
         false,
         false,
         nested.then_some(false),
@@ -360,21 +596,56 @@ pub(super) fn compile(
     if select.high == Some(select.low) {
         return Some(Statement::default());
     }
-    let subquery = terminal == Terminal::Count && sliced;
     let mut result = Statement {
         sql: String::with_capacity(128 + schema.all.len()),
         binds: Vec::new(),
     };
     let sql = &mut result.sql;
-    if subquery {
-        sql.push_str("SELECT COUNT(*) FROM (");
-    }
-    sql.push_str("SELECT ");
+    let mut inner = Vec::new();
+    let subquery = match terminal {
+        Terminal::Count if sliced || select.distinct.is_some() => {
+            sql.push_str("SELECT COUNT(*) FROM (");
+            true
+        }
+        Terminal::Summary(items) if select.distinct.is_some() => {
+            sql.push_str("SELECT ");
+            summary(schema, sql, items, Some(&mut inner));
+            sql.push_str(" FROM (");
+            true
+        }
+        _ => false,
+    };
+    select.select_prefix(schema, sql);
     match terminal {
-        Terminal::Count if !sliced => sql.push_str(r#"COUNT(*) AS "__count""#),
-        Terminal::Exists => sql.push_str(r#"%s AS "a""#),
-        Terminal::Summary(items) => summary(schema, sql, items),
-        _ => select.columns(schema, sql, subquery),
+        Terminal::Count if !subquery => sql.push_str(r#"COUNT(*) AS "__count""#),
+        Terminal::Exists if !select.keep_columns(terminal) => sql.push_str(r#"%s AS "a""#),
+        Terminal::Summary(items) if !subquery => summary(schema, sql, items, None),
+        _ => {
+            select.columns(schema, sql, subquery, terminal == Terminal::Exists);
+            if terminal == Terminal::Exists {
+                sql.push_str(r#"%s AS "a""#);
+            }
+            if select.projection.is_none()
+                && !subquery
+                && let Some(joins) = &schema.joins
+            {
+                sql.push_str(&joins.related_columns);
+            }
+            for (i, &field) in inner.iter().enumerate() {
+                write!(sql, r#", {} AS "__col{}""#, schema.columns[field], i + 1).unwrap();
+            }
+            let selected = |field| {
+                inner.contains(&field)
+                    || match &select.projection {
+                        Some(p) if !p.names.is_empty() => p.fields.contains(&field),
+                        _ => field < schema.width(),
+                    }
+            };
+            for field in select.extra_order_columns(schema, terminal, order, selected) {
+                sql.push_str(", ");
+                sql.push_str(&schema.columns[field]);
+            }
+        }
     }
     write!(sql, " FROM {}", schema.table).unwrap();
     if let Some(joins) = &schema.joins {
@@ -429,6 +700,7 @@ mod tests {
     fn test(field: usize, op: Op, values: Range<usize>) -> Predicate {
         Predicate::Test {
             field,
+            transform: None,
             op,
             values,
             guard: true,
@@ -438,7 +710,7 @@ mod tests {
     fn group(negated: bool, or: bool, children: Vec<Predicate>) -> Predicate {
         Predicate::Group {
             negated,
-            or,
+            connector: if or { Connector::Or } else { Connector::And },
             children,
         }
     }

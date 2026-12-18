@@ -2,15 +2,40 @@
 //! Keep aliases expanded so the same expression can be used outside SELECT.
 
 use super::plan::{Kind, Schema};
+use super::predicate::Filter;
+use super::sql::Statement;
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple};
 use std::sync::Arc;
 
+// Filtered aggregates may be embedded anywhere in an arithmetic expression.
+// Keep bind order without converting PostgreSQL parameters until execution.
+#[derive(Clone)]
+enum Parameter {
+    Literal(Arc<Scalar>),
+    Filter(Arc<Filter>, usize),
+}
+
+impl Eq for Parameter {}
+
+impl PartialEq for Parameter {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Literal(a), Self::Literal(b)) => a == b,
+            (Self::Filter(a, i), Self::Filter(b, j)) => i == j && Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Expression {
     pub sql: String,
-    params: Vec<Arc<Scalar>>,
+    params: Vec<Parameter>,
+    // None for a scalar. An aggregate expression groups by its non-aggregate
+    // operands, which can themselves be expressions.
+    groups: Option<Box<[Arc<Self>]>>,
     pub kind: Option<Kind>,
     pub field: Option<usize>,
     pub paths: u64,
@@ -52,6 +77,7 @@ impl Expression {
             Arc::new(Self {
                 sql: schema.columns[field].clone(),
                 params: vec![],
+                groups: None,
                 kind: Some(kind),
                 field: Some(field),
                 paths: schema.joins.as_ref().map_or(0, |j| j.path(field)),
@@ -75,11 +101,16 @@ impl Expression {
             } else {
                 return None;
             };
-            (Some(kind), "%s", vec![Arc::new(Scalar::read(kind, value)?)])
+            (
+                Some(kind),
+                "%s",
+                vec![Parameter::Literal(Arc::new(Scalar::read(kind, value)?))],
+            )
         };
         Some(Arc::new(Self {
             sql: sql.to_owned(),
             params,
+            groups: None,
             kind,
             field: None,
             paths: 0,
@@ -106,6 +137,7 @@ impl Expression {
         Some(Arc::new(Self {
             sql,
             params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
+            groups: None,
             kind: Some(Kind::Bool),
             field: None,
             paths: lhs.paths | rhs.paths,
@@ -113,8 +145,52 @@ impl Expression {
         }))
     }
 
+    pub fn aggregate(
+        sql: String,
+        kind: Kind,
+        source: Option<&Self>,
+        filter: Option<&(Arc<Filter>, Statement)>,
+    ) -> Arc<Self> {
+        let mut params = source.map_or_else(Vec::new, |s| s.params.clone());
+        if let Some((filter, statement)) = filter {
+            params.extend(
+                statement
+                    .binds
+                    .iter()
+                    .map(|&(_, index)| Parameter::Filter(filter.clone(), index)),
+            );
+        }
+        Arc::new(Self {
+            sql,
+            params,
+            kind: Some(kind),
+            field: None,
+            paths: 0,
+            nodes: 1,
+            groups: Some(Box::default()),
+        })
+    }
+
     pub fn literal_only(&self) -> bool {
-        self.nodes == 1 && self.field.is_none()
+        self.nodes == 1 && self.field.is_none() && self.groups.is_none()
+    }
+
+    pub fn contains_aggregate(&self) -> bool {
+        self.groups.is_some()
+    }
+
+    pub fn group_keys(self: &Arc<Self>) -> &[Arc<Self>] {
+        if self.literal_only() {
+            &[]
+        } else {
+            self.groups
+                .as_deref()
+                .unwrap_or_else(|| std::slice::from_ref(self))
+        }
+    }
+
+    pub fn wrap_rhs(&self) -> bool {
+        self.nodes == 1 && !self.literal_only()
     }
 
     pub fn parse(
@@ -153,6 +229,13 @@ impl Expression {
                 let kind = combined(lhs.kind, op, rhs.kind)?;
                 Some(Arc::new(Self {
                     sql: format!("({} {op} {})", lhs.sql, rhs.sql),
+                    groups: (lhs.contains_aggregate() || rhs.contains_aggregate()).then(|| {
+                        lhs.group_keys()
+                            .iter()
+                            .chain(rhs.group_keys())
+                            .cloned()
+                            .collect()
+                    }),
                     params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
                     kind: Some(kind),
                     field: None,
@@ -164,14 +247,29 @@ impl Expression {
         }
     }
 
+    pub fn parameters(&self) -> usize {
+        self.params.len()
+    }
+
+    pub fn parameter<'py>(
+        &self,
+        index: usize,
+        integers: &Bound<'py, PyTuple>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        match &self.params[index] {
+            // Django Value(int) uses IntegerField, regardless of the LHS.
+            Parameter::Literal(value) => value.bind(Kind::Int4, integers),
+            Parameter::Filter(filter, index) => filter.bind(*index, integers),
+        }
+    }
+
     pub fn bind<'py>(
         &self,
         integers: &Bound<'py, PyTuple>,
         binds: &mut Vec<Bound<'py, PyAny>>,
     ) -> PyResult<()> {
-        for value in &self.params {
-            // Integer literals are Django Value(..., output_field=IntegerField()).
-            binds.push(value.bind(Kind::Int4, integers)?);
+        for index in 0..self.params.len() {
+            binds.push(self.parameter(index, integers)?);
         }
         Ok(())
     }

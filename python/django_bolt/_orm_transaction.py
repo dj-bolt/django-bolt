@@ -18,7 +18,7 @@ from django.db.models.query import MAX_GET_RESULTS
 from django.db.models.sql import Query
 from django.db.transaction import TransactionManagementError
 
-from . import _orm_native, _orm_writes, async_orm
+from . import _orm_native, _orm_runtime, _orm_writes, async_orm
 from ._orm_construction import filter_for_read
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
@@ -201,7 +201,11 @@ class Transaction:
         self._check()
         if (
             not standard_queryset(queryset)
-            or (not _orm_native.is_plan(queryset) and (type(queryset.query) is not Query or queryset.query.combinator))
+            or (
+                queryset._query.combinator
+                if _orm_native.is_plan(queryset)
+                else type(queryset.query) is not Query or queryset.query.combinator
+            )
             or queryset._prefetch_related_lookups
             or queryset._iterable_class.__module__ != async_orm._ITERABLES_MODULE
             or not getattr(queryset, "_cloning_enabled", True)
@@ -259,7 +263,7 @@ class Transaction:
         clone = queryset._chain()
         clone._for_write = True
         database = self._check_database(clone)
-        statement = _orm_writes._update_sql(clone, database.wrapper, fields)
+        statement = _orm_writes._update_sql(clone, database.wrapper, fields, in_transaction=True)
         if statement is None:
             raise NotSupportedError("A transaction cannot update multiple tables in one statement.")
         count = await self.orm_pool.command(database.wrapper, *statement) if statement[0] else 0
@@ -354,12 +358,13 @@ async def atomic(using: str = "default") -> AsyncIterator[Transaction]:
         return
     if not getattr(settings, _orm_writes.SETTING, False):
         raise NotSupportedError(f"async_orm.atomic() requires {_orm_writes.SETTING}.")
-    async with transaction(using) as tx:
-        token = _atomic.set(tx)
-        try:
-            yield tx
-        finally:
-            _atomic.reset(token)
+    with _orm_runtime.guard_transaction():
+        async with transaction(using) as tx:
+            token = _atomic.set(tx)
+            try:
+                yield tx
+            finally:
+                _atomic.reset(token)
 
 
 @asynccontextmanager

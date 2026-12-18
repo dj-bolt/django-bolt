@@ -8,6 +8,8 @@ import os
 import threading
 import weakref
 from collections import deque
+from contextlib import contextmanager
+from functools import wraps
 from types import FunctionType
 from typing import Any
 
@@ -15,13 +17,88 @@ from asgiref import local
 from asgiref.sync import AsyncToSync, SyncToAsync
 from django.core.handlers.asgi import ASGIHandler
 from django.core.signals import request_finished, request_started
-from django.db import connections
-from django.db.backends.signals import connection_created
+from django.db import NotSupportedError, connections
+from django.db.backends.utils import CursorWrapper
 
-from . import _core, concurrency
-from ._orm_hooks import constants
+from . import _core, async_orm, concurrency
+from ._orm_hooks import constants, original
 
 installed = False
+
+
+# A cursor can outlive the request or come from a prewarmed executor.
+# Check it at execution even when a task already holds the Django wrapper.
+_execute = original(CursorWrapper, "_execute_with_wrappers")
+_callproc = original(CursorWrapper, "callproc")
+_guard_lock = threading.Lock()
+_guard_enabled = False
+_leases = 0
+
+
+@wraps(_execute)
+def _execute_with_wrappers(self, sql, params, many, executor):
+    # Bolt also uses CursorWrapper for instrumentation. The inner cursor
+    # distinguishes the leased statement from another PostgreSQL session.
+    if (
+        concurrency._atomic.get() is not None
+        and not isinstance(self.cursor, async_orm._Statement)
+        and self.db.alias in connections
+    ):
+        concurrency._reject_thread_query()
+    return _execute(self, sql, params, many, executor)
+
+
+@wraps(_callproc)
+def _guarded_callproc(self, procname, params=None, kparams=None):
+    if concurrency._atomic.get() is not None and self.db.alias in connections:
+        concurrency._reject_thread_query()
+    return _callproc(self, procname, params, kparams)
+
+
+_CURSOR_HOOKS = (
+    ("_execute_with_wrappers", _execute, _execute_with_wrappers),
+    ("callproc", _callproc, _guarded_callproc),
+)
+
+
+def _set_guard(enabled):
+    methods = vars(CursorWrapper)
+    if enabled:
+        # Check both methods before changing either one.
+        for name, base, guarded in _CURSOR_HOOKS:
+            current = methods.get(name)
+            if current is not base and current is not guarded:
+                return False
+    for name, base, guarded in _CURSOR_HOOKS:
+        if enabled and methods.get(name) is base:
+            setattr(CursorWrapper, name, guarded)
+        elif not enabled and methods.get(name) is guarded:
+            setattr(CursorWrapper, name, base)
+    return True
+
+
+def configure_transactions(enabled):
+    global _guard_enabled
+    with _guard_lock:
+        _guard_enabled = enabled
+        _set_guard(enabled or _leases > 0)
+
+
+@contextmanager
+def guard_transaction():
+    """Keep the worker guard installed if settings change during a lease."""
+    global _leases
+    with _guard_lock:
+        if not _set_guard(True):
+            raise NotSupportedError("async_orm.atomic() requires Django's standard cursor methods.")
+        _leases += 1
+    try:
+        yield
+    finally:
+        with _guard_lock:
+            _leases -= 1
+            if not _guard_enabled and not _leases:
+                _set_guard(False)
 
 
 def _empty_executor_context():
@@ -120,31 +197,14 @@ def affinity(context):
     return _default_affinity if context is None else context._bolt_orm_affinity
 
 
-def _guard_sql(execute, sql, params, many, context):
-    if concurrency._atomic.get() is not None:
-        concurrency._reject_thread_query()
-    return execute(sql, params, many, context)
-
-
 def _needs_connection(db):
     return (
         db.in_atomic_block
         or db.needs_rollback
         or (db.connection is not None and not db.autocommit)
         or db.force_debug_cursor
-        or any(wrapper is not _guard_sql for wrapper in db.execute_wrappers)
+        or bool(db.execute_wrappers)
     )
-
-
-def _guard_connection(sender, connection, **kwargs):
-    """Guard the request's sync wrappers, never the loop's detached connections."""
-    context = SyncToAsync.thread_sensitive_context.get(None)
-    if (
-        getattr(context, "_bolt_django_request", False)
-        and connection in connections.all(initialized_only=True)
-        and _guard_sql not in connection.execute_wrappers
-    ):
-        connection.execute_wrappers.append(_guard_sql)
 
 
 def _request_started(sender, **kwargs):
@@ -161,8 +221,6 @@ def _request_started(sender, **kwargs):
                 return
             context._bolt_orm_affinity = _Affinity()
         context._bolt_django_request = getattr(context, "_bolt_django_request", 0) + 1
-        for connection in wrappers:
-            _guard_connection(sender, connection)
 
 
 def _request_finished(sender, **kwargs):
@@ -173,9 +231,6 @@ def _request_finished(sender, **kwargs):
     if not context._bolt_django_request:
         del context._bolt_django_request
         del context._bolt_orm_affinity
-        for connection in connections.all(initialized_only=True):
-            if _guard_sql in connection.execute_wrappers:
-                connection.execute_wrappers.remove(_guard_sql)
 
 
 def install() -> None:
@@ -184,7 +239,6 @@ def install() -> None:
     concurrency._standalone_orm = True
     request_started.connect(_request_started, sender=ASGIHandler, dispatch_uid="django_bolt.orm.asgi")
     request_finished.connect(_request_finished, sender=ASGIHandler, dispatch_uid="django_bolt.orm.asgi_finished")
-    connection_created.connect(_guard_connection, dispatch_uid="django_bolt.orm.guard")
 
 
 def _make_scheduler(loop: asyncio.AbstractEventLoop):

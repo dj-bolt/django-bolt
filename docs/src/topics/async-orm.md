@@ -223,7 +223,7 @@ async def inventory(request):
 
 The app registers the same ORM implementation used by Bolt workers. It needs no `BoltAPI`, server command, middleware or replacement database backend. Set `BOLT_ASYNC_ORM_ON_LOOP = False` to disable it explicitly. Writes remain on Django’s usual path until you enable [loop writes](#writing-on-the-event-loop). Other backends keep Django’s original execution path.
 
-A standard loop has its own pools per alias. Django opens the physical connections on a thread. A single native I/O thread per process drives PostgreSQL sockets for standard loops and posts completions to the owning loop. For direct async reads, Bolt or Django compiles the query and builds the rows on that loop. The native thread starts on first use. A Bolt worker uses its existing runtime.
+A standard loop has its own pools per alias. Django opens the physical connections on a thread. A single native I/O thread per process drives PostgreSQL sockets for standard loops and posts completions to the owning loop. Direct async reads can compile and build rows on that loop. An application SQL hook or converter that needs a Django connection runs on its owning thread. The native thread starts on first use. A Bolt worker uses its existing runtime.
 
 Use a long-lived ASGI loop to reuse connections. `asyncio.run()` shuts down its pools automatically. If your application manages the event loop manually, call `async_orm.close_loop_connections()` from that loop after requests finish and before closing it. A connection created by synchronous middleware can carry transaction state or tenant settings that are absent from a separate connection. Keep loop reads disabled when you rely on that state. Explicit thread-sensitive contexts outside Django ASGI requests and calls originating from `async_to_sync()` retain thread affinity.
 
@@ -250,7 +250,7 @@ def article_summary():
     return articles.count(), list(counts)
 ```
 
-Call `await article_summary()` from an async view. The helper runs once on a sync thread. For each eligible query, the calling event loop runs Django’s compiler, sends the SQL and receives the rows. The sync thread waits, then Django processes the rows. A custom expression or field can require sync code during compilation. In that case, Django compiles on the sync thread. Bolt can still send the resulting SQL on the loop.
+Call `await article_summary()` from an async view. The helper runs once on a sync thread. For each eligible query, the calling event loop compiles the query in Rust, sends the SQL and receives the rows. The sync thread waits, then Django processes the rows. A custom lookup or field can require synchronous code during compilation. Bolt can run the custom hook on the helper’s thread and compile the surrounding statement in Rust. If the hook needs a custom compiler, Django compiles the query on that thread. Eligible statements can still run on the loop.
 
 If you pass a standard Django method directly, Bolt can avoid the sync thread altogether. For example, `await sync_to_async(Article.objects.get)(pk=1)` can use the same path as `await Article.objects.aget(pk=1)`. This also applies to standard QuerySet methods, generated managers and calls such as `await sync_to_async(list)(articles)`.
 For an index or a slice, you can pass `operator.getitem` and the QuerySet to `sync_to_async`.
@@ -258,8 +258,8 @@ The standard manager can have helper methods if they preserve the behavior of Dj
 
 A cloned QuerySet can reuse annotations after Django caches their built-in value converters.
 Bolt also recognizes ordinary database-generated columns and expression checks such as `Q.check()`.
-Django can compile window frame exclusions and related ordering such as `F("author__name").asc(nulls_last=True)` on the loop.
-For queries that use `django.contrib.postgres`, Django can compile standard array and hstore lookups on the loop.
+Bolt can compile window frame exclusions and related ordering such as `F("author__name").asc(nulls_last=True)` on the loop.
+For queries that use `django.contrib.postgres`, Bolt can compile standard array, range and hstore lookups on the loop.
 This also applies to trigram similarity, `JSONBAgg` and statistical aggregates such as `Corr`.
 Django still converts the rows on the helper's thread.
 Application converters and custom output fields can still require a worker.
@@ -291,7 +291,8 @@ BOLT_ASYNC_ORM_ON_LOOP = True
 
 Keep your existing handlers. Bolt reads the setting when the server starts.
 
-1. Bolt builds and compiles supported queries in Rust. Django compiles other queries.
+1. Bolt can build a query in Rust or compile an existing Django query in Rust. Django handles unsupported queries.
+   When you inspect a supported query with `query.sql_with_params()` or `str(query)`, Bolt renders the SQL locally using Django's default alias.
 2. Bolt sends the statement on a connection of the event loop. The loop serves other requests while PostgreSQL works.
    On a Bolt worker, Rust puts each result on the ready queue of the loop that sent the query.
    The waiting task resumes in its own Python context.
@@ -345,12 +346,14 @@ Each execution binds the current parameters and runs the query in PostgreSQL.
 
 | Operation | What the native compiler supports |
 | --- | --- |
-| Filter rows | Local fields, foreign keys, nested `Q` conditions with AND, OR and NOT, and `exclude()` |
+| Filter rows | Local fields, foreign keys, nested `Q` conditions with AND, OR, XOR and NOT, and `exclude()` |
 | Join tables | Forward and reverse relationships, many-to-many paths, related ordering and nested `select_related()` |
+| Combine results | `union()`, `intersection()`, `difference()` and compatible QuerySet combinations |
+| Use another query | Subqueries, correlated `Exists()` expressions and membership filters |
 | Calculate values | `F()` references, literal `Value()` expressions, arithmetic, `alias()` and `annotate()` |
 | Group rows | `values().annotate()` with supported aggregates, filtered aggregates and filters on grouped values |
 | Compare values | Equality, inequalities, `in`, `range`, `isnull` and common text lookups on supported fields |
-| Select rows | Model instances, `values()`, ordinary, flat or named `values_list()`, ordering, `reverse()` and slices without a step |
+| Select rows | Model instances, `values()`, ordinary, flat or named `values_list()`, `distinct()`, ordering, `reverse()` and slices without a step |
 | Read results | Async iteration, `aiterator()`, single-row reads, `ain_bulk()`, counts, membership and existence checks |
 | Summarize rows | Plain `Avg`, `Count`, `Max`, `Min` and `Sum` calls over local columns of an unsliced QuerySet, including local `values()` and `values_list()` projections without joins or annotations |
 
@@ -367,22 +370,45 @@ Use Django's comparison lookups on integer columns and numeric values.
 Django handles grouped comparisons and filters on the Boolean alias.
 
 For an ordinary `JSONField`, Bolt applies Django's converter in the order of the selected columns.
-Django handles JSON transforms, comparisons with JSON null and custom decoders.
+Rust can render PostgreSQL key and index transforms and comparisons with JSON null. Django runs custom decoders on their owning thread.
 A model can also have a custom scalar field such as a `TextField` subclass.
 If the field only changes how Django converts its values, Bolt can still compile counts and explicit projections of the other columns.
-Django handles reads that use the custom field, including full model reads.
+For a standard column projection, Bolt can still render the SQL while Django calls the custom converter on the owning thread.
 The file and image descriptors still create file objects on first access.
 Bolt can also build instances of models that inherit fields from abstract models, including Django's default `User`.
 Django handles inherited hooks such as a custom `from_db()`.
 For named tuples, Bolt uses Django's row class for the entire result, including streamed results.
 
-Django takes over when you inspect `queryset.query` or add an unsupported operation, such as a window expression.
-Bolt replays the earlier operations into a Django query. You can keep using the original QuerySet.
-Custom fields, lookups, converters and model hooks can also require Django.
-Django can still compile and run many of these queries on the loop.
-A short query that switches compilers can cost more to build.
+### Compile an existing Django query
 
-To compare the two compilers, keep loop reads on and disable the native builder.
+When you inspect `queryset.query` or add an operation outside the native builder,
+Bolt replays the earlier operations into a Django query. You can keep extending it.
+For example, a window annotation can use Django’s expression resolution and still
+use Rust to generate SQL for the window, its ordering and a filter on its result.
+The same compiler handles eligible queries built before entering the loop.
+
+You can use ordinary `TextChoices` and `IntegerChoices` members in filters.
+Bolt keeps the parameter type so psycopg can select the same adapter.
+A lazy translation can run application code when Django converts it to text.
+Bolt keeps that conversion on the Django thread.
+
+The setting also applies to ordinary synchronous ORM calls. In a synchronous view
+with no calling event loop, Rust compiles on the current thread and Django executes
+the query on that thread’s connection. A transaction, an open cursor or an execute
+wrapper can also require the original connection. The cursor and its results stay
+there. Django still owns routing, model hooks and transaction boundaries.
+
+If a SQL hook uses a Django cursor during compilation, Bolt keeps the outer query on that connection.
+This preserves changes the hook makes to the PostgreSQL session.
+Use a Django cursor in the hook. Bolt cannot observe direct calls to the underlying driver.
+A hook can change the query during compilation.
+If a change makes compilation unsafe, Bolt raises `NotSupportedError` instead of running the hook again.
+
+A custom compiler, a replaced Django method or a query that Bolt cannot safely
+render can still use Django's SQL compiler. Bolt decides before sending the SQL.
+Explicit SQL inspection with `str(queryset.query)` continues to use Django.
+
+To compare the two compilers, keep loop reads on and disable native compilation.
 
 ```python title="blog/settings.py"
 BOLT_ASYNC_ORM_NATIVE = False
@@ -394,7 +420,7 @@ Each worker keeps up to 128 SELECT templates per database alias in its regular c
 The explicit transaction pool has a separate limit of 128.
 A template contains SQL around the `WHERE` clause and column metadata.
 Django compiles the filter with fresh values on each call.
-The native builder does not require a template hit.
+Both Rust compilation paths work without a template hit.
 
 For example, `Article.objects.filter(pk__in=ids).aexists()` can reuse a template when the length of `ids` changes.
 Each execution sends the correct number of parameters.
@@ -508,7 +534,9 @@ python python/benchmark/async_orm.py --standalone --trace-dispatch
 python python/benchmark/async_orm.py --standalone --trace-dispatch --full-compiler
 ```
 
-The trace counts calls to asgiref in each direction. It also shows where Django compiles expressions and executes statements.
+The trace counts calls to asgiref in each direction.
+It shows where Bolt and Django compile queries and where they execute statements.
+`resolved_loop` and `resolved_thread` count statements that Rust compiled from existing Django queries.
 The `connection_loop` and `connection_thread` counters record Django's wrapper lookups. A lookup can reuse an open connection.
 
 A hit in the compilation cache can skip `as_sql()` and still compile a new filter. For the interception benchmark and trace, `--full-compiler` disables the native builder and sets the SELECT cache capacity to zero. This leaves the PostgreSQL binding and preparation settings unchanged.
@@ -517,7 +545,11 @@ Run the upstream tests from the Django source distribution that the lockfile spe
 
 ```shell
 python scripts/django_orm_parity.py --native
-python scripts/django_orm_parity.py --native --standalone --compiler --server-binding --writes
+python scripts/django_orm_parity.py --native --standalone --compiler --server-binding --writes --require-native
+python scripts/django_orm_parity.py --extended --standalone --compiler --server-binding --writes --require-native
+python scripts/django_orm_parity.py --additional --standalone --compiler --server-binding --writes --require-native
+python scripts/django_orm_parity.py --connections --owned --standalone --compiler --writes --require-native
+python scripts/django_orm_parity.py --extended --standalone --compiler --writes --owned --require-native --report /tmp/extended.json
 python scripts/django_orm_parity.py --models --standalone --compiler --server-binding --writes
 python scripts/django_orm_parity.py --extended
 python scripts/django_orm_parity.py --extended --server-binding --writes
@@ -532,11 +564,33 @@ It checks the original Django assertions after it loads the rows.
 Add `--writes` to verify the SQL that the driver executes for each write.
 Add `--compiler` to test direct `sync_to_async(list)` calls.
 Use `--models` to compare additional Django model, form, authentication and database routing tests.
+Use `--additional` to cover admin filters, content types, authentication, serializers, formsets and flatpage templates.
+
+Add `--require-native` to check the SQL for each statement Bolt submits during a test.
+The harness matches the SQL object returned by Rust to the one sent to PostgreSQL.
+It reports queries built directly in Rust, queries compiled from Django trees and
+statements involving worker hooks. It also rejects calls from Bolt to Django’s statement
+compiler, even when a query raises before execution. With `--writes`, it rejects
+ORM statements that bypass interception entirely. The check excludes fixture setup,
+raw SQL, transaction control and explicit inspection of a QuerySet’s SQL.
+
+Use `--owned` with `--compiler --writes --require-native` to keep Django's original
+test classes and fixtures. This checks compilation on connections held by the tests,
+including queries inside transactions. Use `--report PATH` to save the matched
+test IDs and statement counts as JSON. Use `--connections` with `--owned` and
+the default client binding to check server-side cursors and serializer constraints.
+
+To compare Django’s complete PostgreSQL discovery, install its test dependencies
+and run `python scripts/django_orm_suite.py --report /tmp/django-suite.json`.
+This runner also checks and reports ORM statements issued during fixture setup
+and teardown separately from the statements in the test methods.
+See the [full suite instructions](https://github.com/dj-bolt/django-bolt/blob/master/docs/ORM.md#compare-full-django-discovery)
+for database and dependency requirements.
 
 Use `--transactions` to run Django's transaction and commit hook tests.
 Use `--postgres` to run Django's PostgreSQL suite, SHA functions and generated column tests.
 The PostgreSQL suite needs ICU collations and permission to install extensions.
-Both commands check where Django compiles SQL.
+Both commands check which thread compiles the SQL.
 
 ```shell
 python scripts/django_orm_parity.py --transactions --standalone --server-binding --writes
@@ -624,7 +678,14 @@ BOLT_ASYNC_ORM_WRITES_ON_LOOP = True
 The following calls can run on an eligible PostgreSQL connection with autocommit enabled.
 Rust can compile a local INSERT, UPDATE or DELETE after Django checks the fields and the write options.
 This includes batched inserts, conflict updates, arithmetic with `F()` and updates with a separate value for each row.
-Django can still compile a statement that uses a join, a custom field or a more complex expression.
+For queries that need Django’s expression resolution, Rust can also compile the resulting query tree.
+You can also use a scalar QuerySet as an insert value.
+Select one column and limit the query to one row, for example `prices.values("amount")[:1]`.
+PostgreSQL evaluates that subquery as part of the insert.
+For single-row inserts, PostgreSQL can also return the values of standard fields with a `db_default`.
+Django 6.0 and later also refresh fields assigned an expression in a single-row insert.
+Django 5.2 keeps the expression on the model until you reload the field.
+Django keeps control of signals, field hooks, transaction boundaries and cursor ownership.
 Set `BOLT_ASYNC_ORM_NATIVE = False` to use Django's compiler for reads and writes.
 
 | Call | Supported operations |
@@ -632,11 +693,11 @@ Set `BOLT_ASYNC_ORM_NATIVE = False` to use Django's compiler for reads and write
 | `acreate()`, `instance.asave()` | Standard, fully loaded single-table models with an automatic integer primary key and ordinary fields. PostgreSQL returns the generated key. Saves support `update_fields` and boolean `force_insert` or `force_update`. |
 | `aupdate()` | A single-table UPDATE. The return value is PostgreSQL’s affected-row count. |
 | `abulk_create()` | One or more batches with standard fields and an automatic integer primary key. A batch may mix explicit and generated keys. Django validates `ignore_conflicts` and `update_conflicts` with their field lists. Ignored conflicts leave generated keys unset. |
-| `abulk_update()` | One or more batches with loaded keys and fields. Bolt can compile SQL CASE expressions for ordinary integer keys, literals and supported `F()` expressions. Django compiles other supported expressions and composite keys. |
+| `abulk_update()` | One or more batches with loaded keys and fields. Bolt can compile SQL CASE expressions for ordinary integer keys, literals and supported `F()` expressions. Django resolves other expressions and composite keys. Rust can compile the resulting update. |
 | `aget_or_create()`, `aupdate_or_create()` | Ordinary single-table models with automatic integer keys, direct field lookups and simple defaults. Updates lock the matching row. A concurrent unique-key conflict rolls back the insert before another lookup. |
 | `QuerySet.adelete()`, `instance.adelete()` | Django fast deletes and direct cascades where the collector can fast-delete all dependent rows. This includes ordinary many-to-many join rows. The result includes counts per model. |
 
-For multiple bulk batches, Bolt compiles the statements before sending the first one. After PostgreSQL confirms the transaction, Bolt sends the statements in order on that connection. Up to 16 statements can be in flight at once, bounded by `DJANGO_BOLT_LOOP_PIPELINE_DEPTH`. A depth of one disables this batching. Query logging and tracing also use sequential execution. An error in a later batch rolls back the earlier writes. Use a database uniqueness constraint on the lookup fields of `aget_or_create()` and `aupdate_or_create()` to prevent concurrent requests from creating duplicates.
+Bolt can prepare multiple bulk statements together when preparation is independent of earlier results. When a hook or returned key depends on an earlier batch, Bolt keeps Django's preparation order. After PostgreSQL confirms the transaction, Bolt sends the statements in order on that connection. Up to 16 statements can be in flight at once, bounded by `DJANGO_BOLT_LOOP_PIPELINE_DEPTH`. A depth of one disables this batching. Query logging and tracing also use sequential execution. An error in a later batch rolls back the earlier writes. Use a database uniqueness constraint on the lookup fields of `aget_or_create()` and `aupdate_or_create()` to prevent concurrent requests from creating duplicates.
 
 Bulk inserts follow the installed Django version when a database trigger suppresses a row. Django 5.2 processes returned keys inside the transaction. Django 6.x can commit a single group of inserts before checking the returned keys. If this check fails, verify the saved rows before retrying.
 
@@ -646,7 +707,17 @@ Models can inherit ordinary fields from abstract base classes for saves and cond
 
 Outside an atomic ORM block, Django runs custom save hooks, signals, complex cascades and arbitrary callable defaults on its sync thread. With loop writes enabled, the compiler hook can still send eligible autocommit INSERT, UPDATE and DELETE statements to the loop. Synchronous transactions stay on their original connection.
 
+If a write hook changes the query into a form Bolt cannot safely compile,
+the operation fails before sending that statement. When an adapter installed on
+one connection prepares a write that the loop cannot accept, Bolt raises
+`NotSupportedError`. Retrying on a different connection could apply a second
+conversion or silently change the values.
+
 ### Atomic ORM blocks
+
+A subquery with `select_for_update()` uses the transaction and connection of the outer statement.
+This also applies when the subquery supplies a value or a filter for a write.
+PostgreSQL keeps the locks until the transaction ends or you roll back the relevant savepoint.
 
 With both settings enabled, use `async_orm.atomic()` to run supported async ORM calls on one PostgreSQL transaction connection. The following example locks the article until the change commits. A second request that tries to lock the same article waits for the first one.
 
@@ -670,7 +741,10 @@ An exception escaping the block rolls back the transaction. A nested `async_orm.
 
 - Keep all queries in the task that opened the block. Child tasks cannot borrow its connection. Route every query to the same database, using `.using(alias)` when needed.
 - Evaluate lazy QuerySets before leaving the block. Inside the block, `aiterator()` fetches a chunk at a time through a server cursor on the leased connection. Small chunks reduce memory and the wait for the first row. Larger chunks reduce round trips for full scans. With `DISABLE_SERVER_SIDE_CURSORS`, the driver buffers the complete result. For early exit, use `contextlib.aclosing()` to release the cursor promptly. Ending the transaction closes remaining cursors. Rolling back a savepoint invalidates the cursors opened inside it.
-- You can evaluate a combined QuerySet from `union()`, `intersection()` or `difference()` on the transaction connection. A method that needs a synchronous ORM thread, for example to run a custom JSON encoder, raises `NotSupportedError` inside this block. Bolt also guards SQL sent through its normal thread-sensitive executor. Independent drivers, custom executors and direct database connections do not participate.
+- You can evaluate a combined QuerySet from `union()`, `intersection()` or `difference()` on the transaction connection. A method that needs a synchronous ORM thread, for example to run a custom JSON encoder, raises `NotSupportedError` inside this block.
+- Bolt blocks SQL through other Django cursors in the same transaction context. This includes held cursors and calls through `asyncio.to_thread()`.
+- Keep Django’s standard cursor methods for atomic ORM blocks. A replacement for `_execute_with_wrappers()` or `callproc()` prevents Bolt from protecting the lease.
+- Independent drivers and executors that do not copy the context cannot join the transaction. Avoid them inside the block.
 - Use [Django’s synchronous transactions](#use-a-transaction) for Django’s own `transaction.on_commit()`, synchronous signals or other operations requiring a Django-managed transaction.
 - Both block types use the [transaction pool](#explicit-transactions). A savepoint uses the same connection as its parent block.
 

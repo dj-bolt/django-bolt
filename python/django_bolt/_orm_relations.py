@@ -6,23 +6,26 @@ the choice of which joins to omit belong to the Rust plan for each query.
 
 from __future__ import annotations
 
-from functools import lru_cache, partial
-from types import FunctionType, MethodType
+from functools import lru_cache
+from types import FunctionType
 from uuid import UUID
 
 from django.conf import settings
 from django.db import models
 from django.db.backends.postgresql.compiler import SQLCompiler
 from django.db.models.base import ModelBase
-from django.db.models.fields import related_lookups
-from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel, OneToOneRel
-from django.db.models.query_utils import DeferredAttribute
+from django.db.models.fields import composite, related_lookups
+from django.db.models.fields.related_descriptors import ForeignKeyDeferredAttribute
+from django.db.models.fields.reverse_related import ForeignObjectRel, ManyToManyRel, ManyToOneRel, OneToOneRel
+from django.db.models.options import Options
+from django.db.models.query_utils import DeferredAttribute, PathInfo
 from django.db.models.sql.datastructures import Join
 from django.db.models.sql.query import Query
 from django.utils import tree
+from django.utils.functional import cached_property
 
 from . import _core, _orm_schema
-from ._orm_hooks import constants, django_hooks, original, stock
+from ._orm_hooks import constants, django_hooks, original, stock, through_accessors
 
 _FORWARD = (models.ForeignKey, models.OneToOneField)
 _REVERSE = (ManyToOneRel, OneToOneRel)
@@ -157,26 +160,9 @@ def _through_fields(field, through, checks):
         type(names) not in (tuple, list) or len(names) != 2 or any(type(name) is not str for name in names)
     ):
         return None
-    if not through.accepts(()):
+    if not through.accepts(()) or (selectors := through_accessors(field, remote)) is None:
         return None
-    forward = vars(field).get("m2m_field_name")
-    reverse = vars(field).get("m2m_reverse_field_name")
-    for accessor, method in (
-        (forward, models.ManyToManyField._get_m2m_attr),
-        (reverse, models.ManyToManyField._get_m2m_reverse_attr),
-    ):
-        if (
-            type(accessor) is not partial
-            or type(accessor.func) is not MethodType
-            or accessor.func.__self__ is not field
-            or accessor.func.__func__ is not method
-            or len(accessor.args) != 2
-            or accessor.args[0] is not remote
-            or type(accessor.args[1]) is not str
-            or accessor.args[1] != "name"
-            or accessor.keywords
-        ):
-            return None
+    forward, reverse = selectors
     try:
         first, second = forward(), reverse()
     except AttributeError:
@@ -455,10 +441,39 @@ _INSTANCE_CHECKS = _core._OrmGuard(
         ),
     )
 )
+# A ForeignKey or OneToOneField can itself be the primary key. Its raw
+# attname is a data descriptor, so even a loaded value goes through __get__.
+_FK_KEY_CHECKS = _core._OrmGuard(
+    (
+        constants(
+            vars(ForeignKeyDeferredAttribute),
+            ("__get__", "__delete__", "__getattribute__", "field"),
+            __set__=original(ForeignKeyDeferredAttribute, "__set__"),
+        ),
+        constants(
+            vars(DeferredAttribute), ("__getattribute__", "field"), __get__=original(DeferredAttribute, "__get__")
+        ),
+    )
+)
 
 
-def _loaded_keys(values, target):
-    model = type(values[0])
+def _loaded_name(field, model):
+    name = object.__getattribute__(field, "__dict__").get("attname")
+    expected = DeferredAttribute
+    if type(field) is models.ForeignKey or type(field) is models.OneToOneField:
+        if not _FK_KEY_CHECKS.unchanged():
+            return None
+        expected = ForeignKeyDeferredAttribute
+    if (
+        type(name) is not str
+        or type(descriptor := vars(model).get(name)) is not expected
+        or vars(descriptor).get("field") is not field
+    ):
+        return None
+    return name
+
+
+def _loaded_keys(values, target, model):
     if (
         type(model) is not ModelBase
         or model.__bases__ != (models.Model,)
@@ -466,19 +481,24 @@ def _loaded_keys(values, target):
         or (opts := _orm_schema._options(model)) is None
     ):
         return None
+    return _loaded_scalars(values, target, model, opts)
+
+
+def _loaded_scalars(values, target, model, opts):
     names = []
-    for field in (opts["pk"], target):
-        name = object.__getattribute__(field, "__dict__").get("attname")
-        if (
-            type(name) is not str
-            or type(descriptor := vars(model).get(name)) is not DeferredAttribute
-            or vars(descriptor).get("field") is not field
-        ):
+    fields = (target,) if target is opts["pk"] else (opts["pk"], target)
+    for field in fields:
+        if (name := _loaded_name(field, model)) is None:
             return None
         names.append(name)
     keys = []
     for value in values:
         if type(value) is not model:
+            # RelatedIn normalizes each item separately. Keep scalar keys in
+            # their original positions for the normal field parser to validate.
+            if value is None or type(value) is int or type(value) is str or type(value) is UUID:
+                keys.append(value)
+                continue
             return None
         data = object.__getattribute__(value, "__dict__")
         if type(data) is not dict or "_meta" in data or not _INSTANCE_OVERRIDES.isdisjoint(data):
@@ -489,6 +509,230 @@ def _loaded_keys(values, target):
                 return None
         keys.append(scalar)
     return keys
+
+
+_ASSIGNMENT_CHECKS = _core._OrmGuard(
+    (
+        *django_hooks((models.Model,), ("prepare_database_save",)).values(),
+        *django_hooks(_REVERSE, ("get_related_field", "field_name", "model")).values(),
+        *django_hooks((Options,), ("get_field", "__getattribute__")).values(),
+    )
+)
+
+
+def _parent_link_target(field, model):
+    """Recognize a child whose local, loaded key is its parent link."""
+    if type(meta := vars(model).get("_meta")) is not Options:
+        return None
+    opts = vars(meta)
+    if (
+        opts.get("model") is not model
+        or opts.get("proxy") is not False
+        or type(parents := opts.get("parents")) is not dict
+        or len(parents) != 1
+        or type(pk := opts.get("pk")) is not models.OneToOneField
+    ):
+        return None
+    parent = next(iter(parents))
+    if (
+        type(parent) is not ModelBase
+        or model.__bases__ != (parent,)
+        or parent.__bases__ != (models.Model,)
+        or parents[parent] is not pk
+        or not _INSTANCE_OVERRIDES.isdisjoint(vars(model))
+        or not _INSTANCE_OVERRIDES.isdisjoint(vars(parent))
+        or "prepare_database_save" in vars(parent)
+        or type(rel := vars(field).get("remote_field")) is not type(field).rel_class
+        or vars(rel).get("model") is not model
+        or type(names := vars(field).get("to_fields")) not in (list, tuple)
+        or len(names) != 1
+        or (names[0] is not None and (type(names[0]) is not str or names[0] != vars(pk).get("name")))
+    ):
+        return None
+    return pk, opts
+
+
+def loaded_assignment(field, value):
+    """Mirror Model.prepare_database_save() only for an already-loaded scalar key."""
+    model = type(value)
+    if (
+        (type(field) is not models.ForeignKey and type(field) is not models.OneToOneField)
+        or type(model) is not ModelBase
+        or not _INSTANCE_CHECKS.unchanged()
+        or not _ASSIGNMENT_CHECKS.unchanged()
+        or not _CHECKS.unchanged()
+        or "prepare_database_save" in vars(model)
+    ):
+        return None
+    if (resolved := _orm_schema._target(field)) is not None:
+        target, options = resolved
+        keys = _loaded_keys((value,), target, model)
+    elif (resolved := _parent_link_target(field, model)) is not None:
+        target, options = resolved
+        keys = _loaded_scalars((value,), target, model, options)
+    else:
+        return None
+    remote = vars(vars(field)["remote_field"])
+    name = remote.get("field_name")
+    columns = options.get("_forward_fields_map")
+    if (
+        options["model"] is not model
+        or "get_related_field" in remote
+        or "get_field" in options
+        or type(name) is not str
+        or type(target_name := vars(target).get("name")) is not str
+        or target_name != name
+        or (columns is not None and (type(columns) is not dict or columns.get(name) is not target))
+        or keys is None
+        or "prepare_database_save" in vars(value)
+    ):
+        return None
+    return keys[0]
+
+
+def _composite_guard():
+    descriptor = composite.CompositeAttribute
+    fields = vars(models.CompositePrimaryKey).get("fields")
+    if type(fields) is not cached_property or not stock("fields", fields.func):
+        return None
+    return _core._OrmGuard(
+        (
+            constants(
+                vars(descriptor),
+                ("__getattr__", "__getattribute__", "field"),
+                __get__=original(descriptor, "__get__"),
+                attnames=original(descriptor, "attnames", property),
+            ),
+            constants(vars(models.CompositePrimaryKey), fields=fields, descriptor_class=descriptor),
+            constants(vars(fields), func=fields.func),
+            *django_hooks((models.ForeignObject, ForeignObjectRel), ("path_infos", "get_path_info")).values(),
+        )
+    )
+
+
+_COMPOSITE_CHECKS = _composite_guard()
+
+
+def _key_field(field):
+    cls = type(field)
+    return cls is models.AutoField or (type(cls) is type and (cls in _orm_schema._KINDS or cls in _FORWARD))
+
+
+def _composite_keys(model, opts, sources, targets, values, many):
+    """Normalize loaded instances without evaluating a composite descriptor."""
+    if _COMPOSITE_CHECKS is None or not _COMPOSITE_CHECKS.unchanged():
+        return None
+    for base in model.__mro__:
+        if base is models.Model:
+            break
+        if type(base) is not ModelBase or not _INSTANCE_OVERRIDES.isdisjoint(vars(base)):
+            return None
+        if base is not model and (
+            type(parent := vars(base).get("_meta")) is not Options or vars(parent).get("abstract") is not True
+        ):
+            return None
+    else:
+        return None
+    pk = opts["pk"]
+    attrs = vars(pk)
+    if (
+        type(descriptor := vars(model).get("pk")) is not composite.CompositeAttribute
+        or vars(descriptor).get("field") is not pk
+        or type(parts := attrs.get("field_names")) is not tuple
+        or not all(type(part) is str for part in parts)
+    ):
+        return None
+    mapping = opts.get("_forward_fields_map")
+    if mapping is None:
+        # Options invalidates the map when applications change. The model
+        # has no concrete parents or private fields, so its local columns
+        # contain every possible PK component, including FK attnames.
+        mapping = {}
+        for field in opts["local_fields"]:
+            if _key_field(field):
+                data = vars(field)
+                for key in ("name", "attname"):
+                    if type(name := data.get(key)) is str:
+                        mapping[name] = field
+    elif type(mapping) is not dict:
+        return None
+    fields = tuple(mapping.get(part) for part in parts)
+    cached = attrs.get("fields", fields)
+    if (
+        type(cached) is not tuple
+        or len(cached) != len(fields)
+        or any(a is not b for a, b in zip(cached, fields, strict=True))
+    ):
+        return None
+    # A reverse ForeignObjectRel points at the whole PK. Django flattens
+    # that target, while a forward relation retains its to_fields order.
+    if len(targets) == 1 and targets[0] is pk:
+        targets = fields
+    if len(sources) != len(targets) or any(a is not b for a, b in zip(sources, targets, strict=True)):
+        return None
+    names = []
+    for field in (*fields, *targets):
+        if (
+            not _key_field(field)
+            or vars(field).get("model") is not model
+            or (name := _loaded_name(field, model)) is None
+        ):
+            return None
+        names.append(name)
+    rows = []
+    for obj in values:
+        data = object.__getattribute__(obj, "__dict__")
+        if type(data) is not dict or "_meta" in data or not _INSTANCE_OVERRIDES.isdisjoint(data):
+            return None
+        # Check every PK component even when the relation refers to a
+        # different unique tuple. Django requires a set PK in both cases.
+        row = tuple(data.get(name) for name in names)
+        if any(type(value) is not int and type(value) is not str and type(value) is not UUID for value in row):
+            return None
+        rows.append(row[len(fields) :])
+    return tuple(rows) if many else rows[0]
+
+
+def loaded_tuple_keys(lhs, rhs, *, many):
+    """Read composite lookup values in the ForeignObject's declared target order."""
+    values = rhs if many else (rhs,)
+    if (
+        type(values) not in (list, tuple)
+        or not values
+        or type(model := type(values[0])) is not ModelBase
+        or not _INSTANCE_CHECKS.unchanged()
+        or not _CHECKS.unchanged()
+        or any(type(item) is not model for item in values)
+    ):
+        return None
+    data = vars(lhs)
+    if (
+        type(data) is not dict
+        or type(field := data.get("output_field")) not in (models.ForeignObject, ForeignObjectRel)
+        or type(paths := vars(field).get("path_infos")) is not list
+        or len(paths) != 1
+        or type(path := paths[0]) is not PathInfo
+        or path.join_field is not field
+        or path.to_opts is not vars(model).get("_meta")
+        or type(sources := data.get("sources")) is not tuple
+        or type(path.target_fields) is not tuple
+        or not sources
+    ):
+        return None
+    opts = _orm_schema._options(model)
+    if opts is None:
+        return None
+    if type(opts["pk"]) is models.CompositePrimaryKey:
+        return _composite_keys(model, opts, sources, path.target_fields, values, many)
+    if type(field) is not models.ForeignObject or len(path.target_fields) != len(sources):
+        return None
+    columns = []
+    for source, target in zip(sources, path.target_fields, strict=True):
+        if source is not target or not _key_field(source) or (keys := _loaded_keys(values, target, model)) is None:
+            return None
+        columns.append(keys)
+    rows = tuple(zip(*columns, strict=True))
+    return rows if many else rows[0]
 
 
 def _instance_target(schema, path):
@@ -516,7 +760,7 @@ def instance_filter(schema, args, kwargs):
             if (
                 type(children) is list
                 and type(attrs.get("connector")) is str
-                and attrs["connector"] in ("AND", "OR")
+                and attrs["connector"] in ("AND", "OR", "XOR")
                 and type(attrs.get("negated")) is bool
             ):
                 items = [prepare(child) for child in children]
@@ -527,13 +771,15 @@ def instance_filter(schema, args, kwargs):
             return node
         key, value = node
         if type(type(value)) is ModelBase:
+            model = type(value)
             path = key.removesuffix("__exact")
             values = (value,)
             many = False
         elif (type(value) is list or type(value) is tuple) and value and key.endswith("__in"):
             path = key.removesuffix("__in")
             values = tuple(value)
-            if not values or type(type(values[0])) is not ModelBase:
+            model = next((type(item) for item in values if type(type(item)) is ModelBase), None)
+            if model is None:
                 return node
             many = True
         else:
@@ -543,13 +789,12 @@ def instance_filter(schema, args, kwargs):
             return node
         if path != key:
             suffix = key[len(path) + 2 :]
-            model = object.__getattribute__(target, "__dict__").get("model")
-            if type(model) is not ModelBase:
+            if object.__getattribute__(target, "__dict__").get("model") is not model:
                 return node
             opts = model._meta
             if suffix in opts._forward_fields_map or suffix in opts.fields_map:
                 return node
-        keys = _loaded_keys(values, target)
+        keys = _loaded_keys(values, target, model)
         if keys is None:
             return node
         return key, keys if many else keys[0]

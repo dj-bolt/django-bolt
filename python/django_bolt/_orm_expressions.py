@@ -27,7 +27,7 @@ from ._orm_aggregates import (
     _attributes,
     _expression_checks,
 )
-from ._orm_hooks import constants, django_hooks, original, stock
+from ._orm_hooks import check_cached, constants, django_hooks, original, stock
 
 if django.VERSION >= (6, 0):
     from django.db.models.aggregates import AggregateFilter
@@ -124,7 +124,7 @@ def _operations(cls):
 
 def _standard_ops(wrapper):
     ops = wrapper.ops
-    return "combine_expression" not in vars(ops) and _operations(type(ops)).unchanged()
+    return "combine_expression" not in vars(ops) and check_cached(_operations, type(ops))
 
 
 def standard(wrapper) -> bool:
@@ -177,6 +177,23 @@ def _scalar(expr, depth):
     if (inputs := _inputs(expr)) is None:
         return None
     data, args = inputs
+    if cls is not F and "identity" in data:
+        # Django hashes expressions while grouping. An unchanged expression
+        # can be reused after compilation. Check its cached identity without
+        # invoking an application's __eq__ or __hash__.
+        identity = data.pop("identity")
+        names = ("value", "output_field") if cls is Value else ("lhs", "connector", "rhs", "output_field")
+        if type(identity) is not tuple or len(identity) != len(names) + 1 or identity[0] is not cls:
+            return None
+        for pair, name in zip(identity[1:], names, strict=True):
+            if (
+                type(pair) is not tuple
+                or len(pair) != 2
+                or type(pair[0]) is not str
+                or pair[0] != name
+                or pair[1] is not data.get(name)
+            ):
+                return None
     if cls is CombinedExpression:
         if (
             len(args) != 3
@@ -445,6 +462,72 @@ def plan_for(state, inputs, select):
     return None
 
 
+def map_filter(args, kwargs, replace):
+    """Copy a standard Q tree, replacing only leaf values. Never mutate callers' Qs."""
+    if type(args) is not tuple or type(kwargs) is not dict or any(type(key) is not str for key in kwargs):
+        return None
+
+    def visit(nodes, depth):
+        result = []
+        for node in nodes:
+            if type(node) is tuple and len(node) == 2 and type(node[0]) is str:
+                result.append((node[0], replace(node[0], node[1])))
+            elif type(node) is Q and depth < 32:
+                data = _attributes(node)
+                if (
+                    data is None
+                    or type(children := data.get("children")) is not list
+                    or type(connector := data.get("connector")) is not str
+                    or type(negated := data.get("negated")) is not bool
+                    or (children := visit(children.copy(), depth + 1)) is None
+                ):
+                    return None
+                clone = object.__new__(Q)
+                vars(clone).update(children=children, connector=connector, negated=negated)
+                result.append(clone)
+            else:
+                return None
+        return tuple(result) if depth == 0 else result
+
+    if (args := visit(args, 0)) is None:
+        return None
+    return args, {key: replace(key, value) for key, value in kwargs.items()}
+
+
+def restore_filter(condition, restore_value):
+    """Undo a snapshot on Django's private replay tree."""
+    for index, child in enumerate(condition.children):
+        if type(child) is Q:
+            restore_filter(child, restore_value)
+        else:
+            key, value = child
+            condition.children[index] = key, restore_value(value)
+
+
+def filter_operands(state, args, kwargs):
+    """Snapshot F() expressions nested under connectors and negation."""
+    if not unchanged(state.plan):
+        return None
+    trees = []
+
+    def snapshot(key, value):
+        if (type(value) is F or type(value) is CombinedExpression) and (tree := _scalar(value, 0)) is not None:
+            trees.append(tree)
+            return _core._OrmOperand(tree)
+        return value
+
+    mapped = map_filter(args, kwargs, snapshot)
+    if mapped is None or not trees:
+        return None
+    return mapped, chain.from_iterable(map(_tree_fields, trees))
+
+
+def restore_operand(value):
+    if type(value) is _core._OrmOperand:
+        return restore(value.tree)
+    return value
+
+
 def comparison_inputs(state, kwargs):
     """Snapshot direct F() comparisons in Q's sorted keyword order."""
     if (
@@ -511,6 +594,14 @@ def replay(query, bindings, select, projected, restore_lookups):
             query.group_by = True
 
 
+def annotation_lookup(lhs, lookup, value):
+    # A registered lookup may have changed since filter() was called.
+    allowed = _orm_schema._INTEGER if isinstance(lhs.output_field, IntegerField) else _orm_schema._PLAIN
+    if value is None:
+        lookup, value = "isnull", True
+    return allowed[lookup](lhs, value)
+
+
 def replay_comparison(query, kwargs):
     key, value = next(iter(kwargs.items()))
     if type(value) is tuple:
@@ -519,10 +610,7 @@ def replay_comparison(query, kwargs):
         alias, lookup = key, "exact"
     else:
         alias, lookup = key.rsplit("__", 1)
-    lhs = query.annotations[alias]
-    # A registered lookup may have changed since filter() was called.
-    allowed = _orm_schema._INTEGER if isinstance(lhs.output_field, IntegerField) else _orm_schema._PLAIN
-    query.add_q(Q(allowed[lookup](lhs, value)))
+    query.add_q(Q(annotation_lookup(query.annotations[alias], lookup, value)))
 
 
 def backend_ok(plan, wrapper, lookups):
@@ -531,7 +619,7 @@ def backend_ok(plan, wrapper, lookups):
     if not plan.has_aggregates:
         return True
     features = wrapper.features
-    return _FEATURES.isdisjoint(vars(features)) and _features(type(features)).unchanged()
+    return _FEATURES.isdisjoint(vars(features)) and check_cached(_features, type(features))
 
 
 def _safe_attributes(model, extras):
@@ -621,11 +709,13 @@ def row_shape(qs, schema, plan):
         related = _orm_rows.related_shape(qs, schema.names, schema.children)
         if related is None or (plan.has_aggregates and any(not table._model._meta.managed for table in schema.tables)):
             return None
-        if schema.conversions:
-            # SQLCompiler selects annotations between the root and its related columns.
-            names += schema.related_names[len(schema.names) :]
     if casts or extras:
         shape = AnnotationRows(shape, casts, schema.names, extras, related)
     elif related is not None:
         shape = related
+    if plan.distinct_fields == ():
+        shape = _orm_rows.ProjectedRows(shape, names, schema.children if related is not None else ())
+    if related is not None and schema.conversions:
+        # SQLCompiler selects annotations between the root and its related columns.
+        names += schema.related_names[len(schema.names) :]
     return _orm_rows.with_converters(shape, names, schema.conversions)

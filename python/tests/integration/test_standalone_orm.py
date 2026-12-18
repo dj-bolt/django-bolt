@@ -112,7 +112,20 @@ if __name__ == "__main__":
     models.Manager().db_manager()
     django.setup()
 
-    from django_bolt import async_orm
+    from django.db.backends.postgresql.compiler import SQLCompiler as PGCompiler
+
+    from django_bolt import _orm_resolved, async_orm
+
+    # Inspect successful native SELECTs as well as Django's as_sql().
+    # Register after setup so the imports cannot affect app registration.
+    resolved = _orm_resolved.compile_statement.__code__
+
+    def observe_native(code, offset, result):
+        if result is not None and type(sys._getframe(1).f_locals["compiler"]) is PGCompiler:
+            compiled.append(threading.get_ident())
+
+    monitor.register_callback(tool, monitor.events.PY_RETURN, observe_native)
+    monitor.set_local_events(tool, resolved, monitor.events.PY_RETURN)
 
     class Products(models.QuerySet):
         def stocked(self):
@@ -376,6 +389,8 @@ if __name__ == "__main__":
             assert all(link.closed for _, link, _ in calls)
     for code in traces:
         monitor.set_local_events(tool, code, 0)
+    monitor.set_local_events(tool, resolved, 0)
+    monitor.register_callback(tool, monitor.events.PY_RETURN, None)
     monitor.register_callback(tool, monitor.events.PY_START, None)
     monitor.free_tool_id(tool)
     if reads and not writes:

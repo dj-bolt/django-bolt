@@ -33,7 +33,7 @@ pub(super) struct Annotation {
     pub source: Option<Arc<Expression>>,
     distinct: bool,
     snapshot: Option<Py<PyTuple>>,
-    pub filter: Option<(Filter, Statement)>,
+    pub filter: Option<(Arc<Filter>, Statement)>,
     kind: Kind,
 }
 
@@ -79,21 +79,23 @@ impl Annotation {
             (None, None, Kind::Int4)
         } else {
             let tree = raw.cast_into_exact::<PyTuple>().ok()?;
-            let expr = if let Some((name, op)) =
-                comparison_operator(string(&tree.get_item(0).ok()?)?)
-            {
-                if function.is_some() || tree.len() != 3 {
-                    return None;
-                }
-                lookup = Some(name);
-                let operand = |i| {
-                    existing
-                        .expression(schema, tree.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?)
+            let expr =
+                if let Some((name, op)) = comparison_operator(string(&tree.get_item(0).ok()?)?) {
+                    if function.is_some() || tree.len() != 3 {
+                        return None;
+                    }
+                    lookup = Some(name);
+                    let operand = |i| {
+                        existing.expression(
+                            schema,
+                            tree.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?,
+                            false,
+                        )
+                    };
+                    Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
+                } else {
+                    existing.expression(schema, &tree, false)?
                 };
-                Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
-            } else {
-                existing.expression(schema, &tree)?
-            };
             let input_kind = expr.kind?;
             let output = match function {
                 Some(f) if !input_kind.supports(f) => return None,
@@ -110,7 +112,7 @@ impl Annotation {
             {
                 return None;
             }
-            Some((filter, statement))
+            Some((Arc::new(filter), statement))
         } else {
             None
         };
@@ -128,6 +130,25 @@ impl Annotation {
 
     pub fn group_key(&self) -> bool {
         self.function.is_none() && self.source.as_ref().is_some_and(|s| !s.literal_only())
+    }
+
+    /// Reuse the source field's lookup registry unless Django created an
+    /// independent output field for the expression (e.g. Count or Avg).
+    pub fn lookup_target(&self, schema: &Schema) -> Option<(Kind, Option<usize>)> {
+        let target = self.source.as_ref().and_then(|source| {
+            (self.function != Some(Function::Count) && source.kind == Some(self.kind))
+                .then_some(source.field)
+                .flatten()
+        });
+        if let Some(index) = target {
+            let field = &schema.fields[index];
+            if field.name != field.attname || self.kind == Kind::Other {
+                return None;
+            }
+        } else if !matches!(self.kind, Kind::Int4 | Kind::Float) {
+            return None;
+        }
+        Some((self.kind, target))
     }
 
     fn converter(&self) -> Option<&'static str> {
@@ -149,13 +170,7 @@ impl Annotation {
         }
     }
 
-    pub fn render<'py>(
-        &self,
-        sql: &mut String,
-        integers: &Bound<'py, PyTuple>,
-        params: &mut Vec<Bound<'py, PyAny>>,
-        selected: bool,
-    ) -> PyResult<()> {
+    fn render_sql(&self, sql: &mut String, selected: bool) {
         if let Some(function) = self.function {
             sql.push_str(function.sql());
             sql.push('(');
@@ -165,14 +180,13 @@ impl Annotation {
         }
         if let Some(source) = &self.source {
             sql.push_str(&source.sql);
-            source.bind(integers, params)?;
         } else {
             sql.push('*');
         }
         if self.function.is_some() {
             sql.push(')');
         }
-        if let Some((filter, statement)) = &self.filter {
+        if let Some((_, statement)) = &self.filter {
             let condition = statement.sql.trim_start_matches(" WHERE ");
             // Resolving a referenced aggregate again marks its WhereNode as a
             // resolved condition, even if it has only one child.
@@ -185,6 +199,21 @@ impl Annotation {
                 sql.push_str(condition);
                 sql.push_str("))");
             }
+        }
+    }
+
+    pub fn render<'py>(
+        &self,
+        sql: &mut String,
+        integers: &Bound<'py, PyTuple>,
+        params: &mut Vec<Bound<'py, PyAny>>,
+        selected: bool,
+    ) -> PyResult<()> {
+        self.render_sql(sql, selected);
+        if let Some(source) = &self.source {
+            source.bind(integers, params)?;
+        }
+        if let Some((filter, statement)) = &self.filter {
             for &(_, value) in &statement.binds {
                 params.push(filter.bind(value, integers)?);
             }
@@ -208,6 +237,7 @@ pub(super) struct Annotations {
     // values() may hide one of these columns without removing a group key.
     pub groups: Option<Vec<usize>>,
     pub comparison_paths: u64,
+    pub comparison_required: u64,
 }
 
 impl Annotations {
@@ -239,7 +269,9 @@ impl Annotations {
 
     fn model_groups(&mut self, schema: &Schema) {
         // Query.group_by=True isn't frozen until set_values() or exists().
-        let mut groups = vec![schema.pk_order.field];
+        // Keep field order until compilation: HAVING can retain a non-PK
+        // column even after exists() or values() removes it from SELECT.
+        let mut groups: Vec<usize> = (0..schema.width()).collect();
         groups.extend(self.items.iter().enumerate().filter_map(|(i, a)| {
             (self.selected & (1 << i) != 0 && a.group_key()).then_some(ALIAS + i)
         }));
@@ -396,12 +428,27 @@ impl Annotations {
         Ok(bindings)
     }
 
-    fn expression(&self, schema: &Schema, tree: &Bound<'_, PyTuple>) -> Option<Arc<Expression>> {
+    fn expression(
+        &self,
+        schema: &Schema,
+        tree: &Bound<'_, PyTuple>,
+        allow_aggregates: bool,
+    ) -> Option<Arc<Expression>> {
         Expression::parse(tree, &|name| {
             if let Some(field) = schema.find(name) {
                 return Expression::column(schema, field);
             }
             let reference = self.get(self.find(name)?)?;
+            if allow_aggregates && reference.function.is_some() {
+                let mut sql = String::new();
+                reference.render_sql(&mut sql, true);
+                return Some(Expression::aggregate(
+                    sql,
+                    reference.kind,
+                    reference.source.as_deref(),
+                    reference.filter.as_ref(),
+                ));
+            }
             if reference.function.is_some() || reference.lookup.is_some() {
                 return None;
             }
@@ -437,24 +484,20 @@ impl Annotations {
             (resolve(name)?, lookup)
         };
         let (lookup, operator) = comparison_operator(lookup)?;
-        let (kind, target, having) = if let Some(item) = self.get(field) {
-            // Use the output field's registry unless Django synthesizes one.
-            let target = item.source.as_ref().and_then(|source| {
-                (item.function != Some(Function::Count) && source.kind == Some(item.kind))
-                    .then_some(source.field)
-                    .flatten()
-            });
-            (item.kind, target, item.function.is_some())
+        let (kind, target, mut having) = if let Some(item) = self.get(field) {
+            let (kind, target) = item.lookup_target(schema)?;
+            (kind, target, item.function.is_some())
         } else {
             // Scalar predicates on ordinary fields go through Filter::parse.
             if !matches!(input, Input::Expression(_)) {
                 return None;
             }
-            (schema.fields.get(field)?.kind, Some(field), false)
+            let attr = schema.fields.get(field)?;
+            if attr.name != attr.attname || attr.kind == Kind::Other {
+                return None;
+            }
+            (attr.kind, Some(field), false)
         };
-        if kind == Kind::Other {
-            return None;
-        }
         let value = match input {
             Input::Scalar(value) => {
                 if value.is_none() || kind == Kind::Bool {
@@ -468,25 +511,14 @@ impl Annotations {
                 Right::Scalar(Scalar::read(value_kind, value)?)
             }
             Input::Expression(tree) => {
-                // Nonaggregate columns in HAVING also affect the grouping.
-                if having {
-                    return None;
-                }
-                let expr = self.expression(schema, tree)?;
+                let expr = self.expression(schema, tree, true)?;
                 if expr.literal_only() || expr.kind.is_none() {
                     return None;
                 }
+                having |= expr.contains_aggregate();
                 Right::Expression(expr, tree.clone().unbind())
             }
         };
-        if let Some(index) = target {
-            let field = &schema.fields[index];
-            if field.name != field.attname {
-                return None;
-            }
-        } else if !matches!(kind, Kind::Int4 | Kind::Float) {
-            return None;
-        }
         Some(Comparison {
             key: key.into(),
             field,

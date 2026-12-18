@@ -235,6 +235,21 @@ def native_supported(queryset: QuerySet, names: tuple[str, ...]) -> bool:
     )
 
 
+class ProjectedRows:
+    """Drop hidden ORDER BY columns before constructing any result objects."""
+
+    __slots__ = ("shape", "width")
+
+    def __init__(self, shape, names, children=()):
+        self.shape = shape
+        self.width = len(names) + sum(len(labels) for _, _, labels in children)
+
+    def project(self, rows):
+        if rows and len(rows[0]) > self.width:
+            return [row[: self.width] for row in rows]
+        return rows
+
+
 class ConvertedRows:
     """Apply Django's JSON semantics before any model, tuple or dictionary sees the row."""
 
@@ -428,13 +443,16 @@ def related_shape(queryset, names, children):
 
 def native_rows(
     queryset: QuerySet,
-    shape: tuple[str, ...] | type[tuple] | RowShape,
+    shape: tuple[str, ...] | type[tuple] | RowShape | ProjectedRows,
     rows: list,
     alias: str,
     *,
     defer_hooks: bool = False,
 ) -> list | None:
     """Build decoded rows. With defer_hooks, return None before running new hooks that can query on a thread."""
+    if type(shape) is ProjectedRows:
+        rows = shape.project(rows)
+        shape = shape.shape
     if type(shape) is type:
         new = tuple.__new__
         return [new(shape, row) for row in rows]

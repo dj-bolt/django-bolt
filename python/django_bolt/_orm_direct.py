@@ -18,7 +18,7 @@ from django.db.models.signals import post_init, pre_init
 from django.db.models.sql import Query
 
 from . import _core, _orm_expressions, _orm_native, async_orm
-from ._orm_eligibility import can_compile_query, safe_filters, safe_value
+from ._orm_eligibility import _filtered_target, can_compile_query, safe_filters, safe_value
 from ._orm_hooks import constants, original
 from ._orm_queryset import standard_manager, standard_queryset
 from ._orm_rows import standard_iterator
@@ -151,7 +151,7 @@ def _plain_row(obj: Model, model: type) -> bool:
     )
 
 
-def _can_build(model: type, related: Any = False, depth: int = 0) -> bool:
+def _can_build(model: type, related: Any = False, depth: int = 0, filtered=None) -> bool:
     """Check constructors and signals for all rows that select_related can build."""
     if not _plain_model(model) or pre_init.has_listeners(model) or post_init.has_listeners(model):
         return False
@@ -162,7 +162,17 @@ def _can_build(model: type, related: Any = False, depth: int = 0) -> bool:
             if field.is_relation and not field.null
         )
     if type(related) is dict:
-        return all(_can_build(model._meta.get_field(name).related_model, child) for name, child in related.items())
+        for name, child in related.items():
+            if filtered and name in filtered:
+                # A filtered alias is assigned as a new model attribute by
+                # RelatedPopulator. Avoid invoking an application's setter.
+                if not _orm_expressions._safe_attributes(model, (name,)):
+                    return False
+                target = _filtered_target(model, name, filtered[name], set())
+            else:
+                target = model._meta.get_field(name).related_model
+            if not _can_build(target, child):
+                return False
     return True
 
 
@@ -217,7 +227,7 @@ def _can_adapt(qs: QuerySet, *, rows: bool = True) -> bool:
     if rows and qs._iterable_class is ModelIterable:
         # Django assigns each extra column to the model. A setter can query.
         return (
-            _can_build(qs.model, query.select_related, query.max_depth)
+            _can_build(qs.model, query.select_related, query.max_depth, query._filtered_relations)
             and (not query.annotations or _orm_expressions._safe_attributes(qs.model, query.annotations))
             and (not query.extra or _orm_expressions._safe_attributes(qs.model, query.extra))
             and _can_prefetch(qs.model, qs._prefetch_related_lookups)

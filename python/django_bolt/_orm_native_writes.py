@@ -6,22 +6,86 @@ The Rust compiler resolves every identifier through a validated model schema.
 
 from __future__ import annotations
 
-from functools import lru_cache
-
 import django
 from django.db import models
 from django.db.backends.postgresql import compiler as pg
 from django.db.models.constants import OnConflict
-from django.db.models.expressions import CombinedExpression
+from django.db.models.expressions import Col, CombinedExpression, OrderBy
+from django.db.models.fields.related_lookups import RelatedIn
+from django.db.models.fields.tuple_lookups import TupleIn
 from django.db.models.functions import Cast
+from django.db.models.lookups import In
 from django.db.models.options import Options
-from django.db.models.sql import DeleteQuery, InsertQuery, UpdateQuery
+from django.db.models.sql import DeleteQuery, InsertQuery, Query, UpdateQuery
 
-from . import _core, _orm_expressions, _orm_native, _orm_postgres, _orm_schema
-from ._orm_eligibility import safe_value
+from . import _core, _orm_contrib, _orm_expressions, _orm_native, _orm_postgres, _orm_schema, _orm_subqueries
+from ._orm_eligibility import _FIELDS, _NODES, _ORDER_INPUTS, _SCALARS, _registered, _standard_sql, safe_value
 from ._orm_hooks import constants, django_hooks
 
 _MISSING = object()
+
+
+class _UnsupportedOperand(Exception):
+    pass
+
+
+def assignment_snapshot(expression):
+    """Keep speculative alias changes out of the caller's QuerySet graph."""
+    try:
+        return _snapshot(expression, {})
+    except (_UnsupportedOperand, RecursionError):
+        return None
+
+
+def _snapshot(value, memo):
+    cls = type(value)
+    if type(cls) is not type or cls in _SCALARS:
+        return value
+    key = id(value)
+    if key in memo:
+        return memo[key]
+    if cls is tuple:
+        return tuple(_snapshot(item, memo) for item in value)
+    if cls is list:
+        items = memo[key] = []
+        items.extend(_snapshot(item, memo) for item in value)
+        return items
+    if cls is dict:
+        mapping = memo[key] = {}
+        mapping.update((name, _snapshot(item, memo)) for name, item in value.items())
+        return mapping
+    if cls is Query:
+        inputs = ("where", "select", "group_by", "annotations", "combined_queries", "order_by")
+    elif cls is models.QuerySet:
+        if _orm_subqueries.scalar_operand(value) is None:
+            raise _UnsupportedOperand
+        inputs = ("_query",)
+    elif cls is models.Q:
+        inputs = ("children",)
+    elif cls in (models.expressions.DatabaseDefault, models.expressions.NegatedExpression):
+        inputs = ("expression",)
+    else:
+        inputs = _ORDER_INPUTS.get(cls) or _orm_contrib.ordering_inputs(value)
+        if not inputs:
+            return value
+    # QuerySet.__getstate__ evaluates the rows. Copy only checked Django
+    # state and follow expression inputs, never a result cache or hints.
+    clone = memo[key] = object.__new__(cls)
+    data = vars(clone)
+    data.update(vars(value))
+    for name in inputs:
+        if name in data:
+            data[name] = _snapshot(data[name], memo)
+    if cls is Query:
+        # Query.clone() only copies the dictionary. bump_prefix() edits
+        # each list in place, including aliases shared with sibling queries.
+        tables = data.get("table_map")
+        if type(tables) is not dict or any(
+            type(name) is not str or type(aliases) is not list for name, aliases in tables.items()
+        ):
+            raise _UnsupportedOperand
+        data["table_map"] = {table: aliases.copy() for table, aliases in tables.items()}
+    return clone
 
 
 def _compiler(query, compiler):
@@ -46,6 +110,7 @@ def _compiler(query, compiler):
                     "quote_name_unless_alias",
                     "quote_name",
                     "pre_sql_setup",
+                    "single_alias",
                     "_as_sql",
                 ),
             ).values(),
@@ -56,9 +121,18 @@ def _compiler(query, compiler):
                     "add_update_values",
                     "add_update_fields",
                     "insert_values",
+                    "chain",
                     "get_compiler",
                     "add_filter",
                     "get_meta",
+                    "clone",
+                    "bump_prefix",
+                    "clear_select_clause",
+                    "clear_ordering",
+                    "set_annotation_mask",
+                    "set_extra_mask",
+                    "resolve_expression",
+                    "change_aliases",
                 ),
             ).values(),
         )
@@ -90,14 +164,120 @@ _OPS = frozenset(
         "returning_columns",
         "on_conflict_suffix_sql",
         "validate_autopk_value",
+        "pk_default_value",
+        "adapt_json_value",
+        "adapt_ipaddressfield_value",
+        "binary_placeholder_sql",
+        "get_binary_placeholder",
         "unification_cast_sql",
     }
 )
 
 
-@lru_cache(maxsize=1)
+_validated_operations = None
+
+
 def _operations(cls):
-    return _core._OrmGuard(tuple(django_hooks((cls,), _OPS).values()))
+    global _validated_operations
+    cached = _validated_operations
+    if cached is not None and cached[0] is cls:
+        return cached[1]
+    guard = _core._OrmGuard(tuple(django_hooks((cls,), _OPS).values()))
+    # Don't cache the absence of a stock method during a temporary override.
+    if guard.unchanged():
+        _validated_operations = cls, guard
+    return guard
+
+
+_RESOLVED_COMPILERS = {
+    pg.SQLInsertCompiler: _INSERT,
+    pg.SQLUpdateCompiler: _UPDATE,
+    pg.SQLDeleteCompiler: _DELETE,
+}
+_ASSIGNMENT_TYPES = (
+    models.Case,
+    models.When,
+    models.ExpressionWrapper,
+    models.Lookup,
+    models.Func,
+    models.expressions.RawSQL,
+    models.Value,
+    models.Subquery,
+    models.Window,
+    models.F,
+    Col,
+    CombinedExpression,
+    OrderBy,
+)
+_RESOLVED_ASSIGNMENTS = _core._OrmGuard(
+    tuple(
+        django_hooks(
+            (cls for cls in _NODES if issubclass(cls, _ASSIGNMENT_TYPES)),
+            ("resolve_expression", "copy", "get_source_expressions", "set_source_expressions", "__repr__", "__str__"),
+        ).values()
+    )
+)
+_RESOLVED_FIELD_HOOKS = _core._OrmGuard(
+    tuple(
+        django_hooks(
+            _FIELDS,
+            (
+                "__repr__",
+                "__str__",
+                "pre_save",
+                "get_db_prep_save",
+                "get_db_prep_value",
+                "get_prep_value",
+                "get_placeholder",
+                "get_placeholder_sql",
+                "to_python",
+                "get_internal_type",
+                "get_col",
+                "cached_col",
+                "db_type",
+                "cast_db_type",
+                "db_type_parameters",
+                "rel_db_type",
+                "has_db_default",
+            ),
+        ).values()
+    )
+)
+
+
+def resolved_supported(compiler):
+    """Preserve the compiler and field hooks of an existing, eligible Django write."""
+    guard = _RESOLVED_COMPILERS.get(type(compiler))
+    connection = compiler.connection
+    if (
+        guard is None
+        or not guard.unchanged()
+        or not _OPS.isdisjoint(vars(connection.ops))
+        or not _operations(type(connection.ops)).unchanged()
+        or not _RESOLVED_FIELD_HOOKS.unchanged()
+    ):
+        return False
+    flags = connection.features
+    if type(compiler) is pg.SQLInsertCompiler:
+        conflict = compiler.query.on_conflict
+        return (
+            _RESOLVED_ASSIGNMENTS.unchanged()
+            and (conflict is None or conflict is OnConflict.IGNORE or conflict is OnConflict.UPDATE)
+            and flags.has_bulk_insert
+            and flags.can_return_columns_from_insert
+            and flags.can_return_rows_from_bulk_insert
+            and flags.supports_default_keyword_in_insert
+            and flags.supports_default_keyword_in_bulk_insert
+        )
+    # Joined writes introduce a new pk__in lookup, even when the original
+    # predicate didn't contain one. A registered replacement must see it.
+    if len(compiler.query.alias_map) > 1:
+        lookup = _registered(compiler.query.model._meta.pk, "in")
+        if (lookup is not In and lookup is not RelatedIn and lookup is not TupleIn) or not _standard_sql(lookup, set()):
+            return False
+    if type(compiler) is pg.SQLDeleteCompiler:
+        return "single_alias" not in vars(compiler) and flags.delete_can_self_reference_subquery
+    return _RESOLVED_ASSIGNMENTS.unchanged() and flags.update_can_self_select
 
 
 def _adapters(schema, plan, wrapper, compiler):
@@ -142,6 +322,7 @@ def _target(qs, wrapper, filters, compiler):
     state = _orm_native.pending(qs)
     if (
         state is None
+        or state.subqueries
         or type(state.schema) is not _orm_schema.Schema
         or not _orm_native.enabled
         or "get_field" in vars(qs.model._meta)

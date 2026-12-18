@@ -2,33 +2,64 @@
 
 from __future__ import annotations
 
-from typing import Any, NamedTuple
+from dataclasses import dataclass
+from typing import Any
 
 import django
-from django.core.exceptions import SynchronousOnlyOperation
+from django.core.exceptions import FieldError, SynchronousOnlyOperation, ValidationError
 from django.db import NotSupportedError
 from django.db.models import QuerySet
 from django.db.models.constants import OnConflict
 from django.db.models.sql import InsertQuery
 from django.utils.functional import partition
 
-from . import _orm_native_writes, _orm_transaction, _orm_writes
+from . import _orm_native_writes, _orm_resolved, _orm_transaction, _orm_writes
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 
 
-class _Group(NamedTuple):
+@dataclass(slots=True)
+class _Group:
     items: list
     explicit: bool
-    compiler: Any
-    statements: list
-    conflict: OnConflict | None
-    last_single: bool
+    columns: list
+    size: int
+    options: dict
     wrapper: Any
+    compiler: Any = None
+    statements: list | None = None
+    error: Exception | None = None
+
+    @property
+    def conflict(self):
+        return self.options.get("on_conflict")
 
     @property
     def returning(self):
         return self.conflict is not OnConflict.IGNORE
+
+    @property
+    def last_single(self):
+        return self.size == 1 or len(self.items) % self.size == 1
+
+    def batches(self):
+        if self.size >= len(self.items):
+            yield self.items
+        else:
+            for start in range(0, len(self.items), self.size):
+                yield self.items[start : start + self.size]
+
+    def compile(self, objects):
+        model = type(self.items[0])
+        statement = _orm_native_writes.compile_insert(model, self.columns, objects, self.wrapper, self.options)
+        if statement is not None:
+            return statement
+        query = InsertQuery(model, **self.options)
+        query.insert_values(self.columns, objects)
+        self.compiler = query.get_compiler(using=self.wrapper.alias)
+        self.compiler.returning_fields = [model._meta.pk] if self.returning else None
+        batch = _orm_resolved.render(self.compiler, in_transaction=_orm_transaction.active_atomic() is not None)
+        return batch[0] if len(batch) == 1 else None
 
 
 def _options(qs: QuerySet, ignore: bool, update: bool, updates: Any, unique: Any) -> dict:
@@ -44,13 +75,14 @@ def _options(qs: QuerySet, ignore: bool, update: bool, updates: Any, unique: Any
 def _compile(
     qs: QuerySet, fields: list, items: list, batch_size: int | None, wrapper: Any, options: dict
 ) -> list[_Group] | None:
+    if not _orm_writes._safe_rows(items, fields, insert=True):
+        return None
     prepared = qs._prepare_for_bulk_create(items)
     if prepared is None:  # Django 5.2 partitions objects in bulk_create().
         implicit, explicit = partition(lambda obj: obj._is_pk_set(), items)
     else:
         explicit, implicit = prepared
     pk = qs.model._meta.pk
-    returning = None if options.get("on_conflict") == OnConflict.IGNORE else [pk]
     groups = []
     for group, has_pk in ((explicit, True), (implicit, False)):
         if not group:
@@ -58,24 +90,28 @@ def _compile(
         columns = fields if has_pk else [f for f in fields if f is not pk]
         limit = max(wrapper.ops.bulk_batch_size(columns, group), 1)
         size = min(batch_size, limit) if batch_size else limit
-        statements = []
-        compiler = None
-        for start in range(0, len(group), size):
-            objects = group if size >= len(group) else group[start : start + size]
-            statement = _orm_native_writes.compile_insert(qs.model, columns, objects, wrapper, options)
+        groups.append(_Group(group, has_pk, columns, size, options, wrapper))
+    if not groups:
+        return None
+    multiple = len(groups) > 1 or groups[0].size < len(items)
+    if multiple and any(getattr(f, "auto_now", False) or getattr(f, "auto_now_add", False) for f in fields):
+        # A timestamp is assigned by pre_save(). Don't touch later objects
+        # until PostgreSQL accepts the preceding batch. All inputs have
+        # already been checked before taking the lease.
+        return groups
+    for group in groups:
+        group.statements = []
+        for objects in group.batches():
+            try:
+                statement = group.compile(objects)
+            except (ValueError, TypeError, OverflowError, ValidationError, FieldError) as error:
+                if group is groups[0] and not group.statements:
+                    raise
+                group.error = error
+                return groups
             if statement is None:
-                query = InsertQuery(qs.model, **options)
-                query.insert_values(columns, objects)
-                compiler = query.get_compiler(using=wrapper.alias)
-                compiler.returning_fields = returning
-                batch = compiler.as_sql()
-                if len(batch) != 1:
-                    return None
-                statement = batch[0]
-            statements.append(statement)
-        groups.append(
-            _Group(group, has_pk, compiler, statements, options.get("on_conflict"), len(objects) == 1, wrapper)
-        )
+                return None
+            group.statements.append(statement)
     return groups
 
 
@@ -116,7 +152,7 @@ async def _insert_batches(alias: str, groups: list[_Group]) -> bool:
     # A later batch can need a synchronous encoder. Check all parameters
     # before taking the lease or sending any of the statements.
     database = groups[0].wrapper.Database
-    if any(not can_bind(params, database) for group in groups for _, params in group.statements):
+    if any(not can_bind(params, database) for group in groups for _, params in group.statements or ()):
         return False
     entered = False
     # Since Django 6.0 a single group commits its batches before it
@@ -127,7 +163,19 @@ async def _insert_batches(alias: str, groups: list[_Group]) -> bool:
             entered = True
             for group in groups:
                 returning = group.returning
-                batches = await tx._batch(group.statements, rows=returning)
+                if group.statements is None:
+                    batches = []
+                    for objects in group.batches():
+                        statement = group.compile(objects)
+                        if statement is None or not can_bind(statement[1], database):
+                            raise NotSupportedError("The INSERT requires synchronous binding.")
+                        batches.extend(await tx._batch([statement], rows=returning))
+                else:
+                    batches = await tx._batch(group.statements, rows=returning) if group.statements else []
+                    # A server error in the prefix must win. Otherwise this
+                    # batch's preparation error rolls back the same lease.
+                    if group.error is not None:
+                        raise group.error
                 rows = _returned(group, batches) if returning else []
                 # Django marks explicit keys saved before attempting the
                 # implicit group, even if that second group rolls back.
@@ -151,7 +199,7 @@ async def abulk_create(
     update_fields: Any = None,
     unique_fields: Any = None,
 ) -> list:
-    """Compile all batches before sending the first INSERT and share one transaction."""
+    """Share one transaction across all batches, keeping Django's preparation order."""
 
     async def fallback() -> list:
         return await _orm_transaction.fallback(
@@ -169,9 +217,13 @@ async def abulk_create(
         not standard_queryset(self)
         or type(self).bulk_create is not _orm_writes._bulk_create
         or type(objs) not in (list, tuple)
+        or type(ignore_conflicts) is not bool
+        or type(update_conflicts) is not bool
         or (batch_size is not None and type(batch_size) is not int)
         or (update_fields is not None and type(update_fields) not in (list, tuple))
         or (unique_fields is not None and type(unique_fields) not in (list, tuple))
+        or (update_fields and any(type(name) is not str for name in update_fields))
+        or (unique_fields and any(type(name) is not str for name in unique_fields))
         or self.model._meta.parents
     ):
         return await fallback()
@@ -198,24 +250,31 @@ async def abulk_create(
     try:
         groups = _compile(self, fields, items, batch_size, wrapper, options)
     except SynchronousOnlyOperation:
+        if _orm_writes._owns_adapters(wrapper):
+            raise
         groups = None
     if not groups:
         return await fallback()
     group = groups[0]
     # Django 5.2 rolls back even a single INSERT if processing the keys fails.
     direct = django.VERSION >= (6, 0) or not group.returning
-    if direct and len(groups) == 1 and len(group.statements) == 1:
+    if direct and len(groups) == 1 and group.size >= len(group.items):
+        assert group.statements is not None
         if group.returning:
             rows = await pool.insert(wrapper, *group.statements[0])
             if rows is None:
+                _orm_writes._check_prepared_retry(wrapper)
                 return await fallback()
         else:
             if await pool.command(wrapper, *group.statements[0]) is None:
+                _orm_writes._check_prepared_retry(wrapper)
                 return await fallback()
             rows = []
         _apply(group, rows, pool.alias)
     elif not await _insert_batches(pool.alias, groups):
         # Binding or acquisition failed before the first INSERT was sent.
+        if group.statements:
+            _orm_writes._check_prepared_retry(wrapper)
         return await fallback()
     return items
 

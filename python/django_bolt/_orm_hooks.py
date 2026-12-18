@@ -2,14 +2,31 @@
 
 from __future__ import annotations
 
-from functools import _lru_cache_wrapper
-from types import FunctionType, MappingProxyType
+from functools import _lru_cache_wrapper, partial
+from types import FunctionType, MappingProxyType, MethodType
 
-from django.db.models import Q, query
+from django.db.models import ManyToManyField, Q, query
 from django.db.models.query_utils import class_or_instance_method
 from django.utils.functional import cached_property
 
 from . import _core
+
+# copyreg can populate __slotnames__ after a guard has run. From Python
+# 3.14, reading __annotations__ can also add two private cache attributes.
+# These keys do not alter field, descriptor or query behavior.
+CLASS_METADATA = frozenset(
+    (
+        "__module__",
+        "__doc__",
+        "__qualname__",
+        "__firstlineno__",
+        "__static_attributes__",
+        "__slotnames__",
+        "__annotations__",
+        "__annotate_func__",
+        "__annotations_cache__",
+    )
+)
 
 
 def _native(method):
@@ -28,7 +45,17 @@ def stock(name, value):
     elif name == "get_lookups" and type(value) is class_or_instance_method:
         value = value.instance_method
     elif (
-        name in ("cached_col", "cache_name", "accessor_name", "unique", "path_infos", "reverse_path_infos", "name")
+        name
+        in (
+            "cached_col",
+            "cache_name",
+            "accessor_name",
+            "unique",
+            "path_infos",
+            "reverse_path_infos",
+            "name",
+            "single_alias",
+        )
         and type(value) is cached_property
     ):
         value = value.func
@@ -46,6 +73,20 @@ def django_hooks(classes, names):
         absent = frozenset(names).difference(name for name, _ in present)
         checks[base] = (attrs, absent, present)
     return checks
+
+
+def check_cached(factory, /, *classes):
+    """Keep a temporary backend override from disabling a renderer permanently.
+
+    Each factory holds a single guard. An override already installed on the
+    first call can produce None or a guard that expects a method to be absent.
+    Rebuild after a failed check and revalidate every hit.
+    """
+    guard = factory(*classes)
+    if guard is not None and guard.unchanged():
+        return True
+    factory.cache_clear()
+    return False
 
 
 def class_hooks(cls, names, **defaults):
@@ -85,6 +126,29 @@ def constants(mapping, missing=(), **values):
     if type(mapping) is dict:
         mapping = MappingProxyType(mapping)
     return mapping, frozenset(missing), tuple(values.items())
+
+
+def through_accessors(field, remote):
+    """Verify the two partials Django installs to select a many-to-many link's keys."""
+    forward = vars(field).get("m2m_field_name")
+    reverse = vars(field).get("m2m_reverse_field_name")
+    for accessor, method in (
+        (forward, ManyToManyField._get_m2m_attr),
+        (reverse, ManyToManyField._get_m2m_reverse_attr),
+    ):
+        if (
+            type(accessor) is not partial
+            or type(accessor.func) is not MethodType
+            or accessor.func.__self__ is not field
+            or accessor.func.__func__ is not method
+            or len(accessor.args) != 2
+            or accessor.args[0] is not remote
+            or type(accessor.args[1]) is not str
+            or accessor.args[1] != "name"
+            or accessor.keywords
+        ):
+            return None
+    return forward, reverse
 
 
 # A field subclass can customize its value conversion without changing how

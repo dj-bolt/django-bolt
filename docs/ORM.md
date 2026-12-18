@@ -1,4 +1,4 @@
-# Maintain the PostgreSQL query builder
+# Maintain the PostgreSQL query builder and compiler
 
 Django owns the public `QuerySet`, database routing, field behavior, transactions and exception types.
 Bolt can replace query construction, compilation and row processing for supported reads and writes.
@@ -15,7 +15,9 @@ Each stage can defer to Django. The [user guide](src/topics/async-orm.md#build-a
 | Resolve expressions | `_orm_expressions.py`, `src/orm/expressions.rs`, `annotations.rs`, `annotated_sql.rs` | Resolve field references, aliases, output types, groups, aggregate filters and HAVING. |
 | Compile a write | `_orm_native_writes.py`, `src/orm/writes.rs` | Reuse the predicate compiler. Keep Django's field preparation, conflict rules, routing and transaction boundaries. |
 | Compile a terminal operation | `src/orm/query.rs`, `sql.rs`, `_orm_postgres.py` | Check the actual backend. Return SQL, separate bound values and a description of the result. |
-| Check Django SQL | `_orm_eligibility.py`, `_orm_contrib.py` | Check the resolved query and live hooks. Let Django compile eligible SQL on the caller loop. |
+| Validate a Django query | `_orm_eligibility.py`, `_orm_contrib.py` | Check the resolved query, fields, backend and live hooks before it crosses a thread boundary. |
+| Compile a Django query | `_orm_resolved.py`, `src/orm/resolved.rs`, `src/orm/resolved/` | Emit PostgreSQL and the column metadata that Django uses to hydrate a result. Preserve aliases and related selections. |
+| Invoke application code | `_orm_intercept.py`, `_orm_extensions.py`, `_orm_write_extensions.py` | Check the enclosing statement before calling custom SQL hooks. Run the hooks on the Django worker that owns the compiler. |
 | Execute the statement | `async_orm.py`, `_orm_transaction.py` | Use the existing pool or the transaction's connection. Preserve logging, cancellation and cursor ownership. |
 | Build results | `_orm_rows.py`, `src/orm/rows.rs` | Use decoded values. Preserve Django's model state, row class, result cache and prefetch behavior. |
 
@@ -23,7 +25,49 @@ A QuerySet branch shares immutable steps with its parent. Its filter values belo
 The process can retain up to 128 model schemas. Eviction leaves existing plans valid.
 A separate cache holds up to 128 relation graphs. Each graph can include up to 64 joins.
 Check the live field and relation hooks after a cache hit.
-A plan can have up to 64 operations. Django handles a longer chain.
+A plan can have up to 64 operations. A longer chain can continue as a Django query.
+
+### Choose a compiler
+
+`_orm_native.compile_select()` accepts plans built while the event loop was running.
+It emits SQL directly from the plan. Inspecting `queryset.query` replays the plan into
+a Django `Query`. The same representation can arrive from a manager or a synchronous helper.
+`_orm_resolved.compile_statement()` compiles that tree in Rust, including nested queries.
+It leaves field conversion, public ORM methods and model construction hooks with Django.
+
+Use `_orm_subqueries.scalar_operand()` to check QuerySet operands in an INSERT or an ordering expression.
+The check accepts a stored query or a validated plan. Only the real expression can materialize the plan.
+A successful check in an expression does not authorize the same object as a bound literal.
+Detach the query's per-table alias lists before resolving a scalar assignment.
+Django can rename an alias even if a different field later prevents the write.
+
+The resolved compiler returns SQL and parameters, or a list of pairs for inserts.
+A return value of `None` declines the query before execution. An empty result uses
+Django's `EmptyResultSet` rules. An application error must reach the caller once.
+Do not catch an adapter exception and attempt the statement again.
+
+Enabling native compilation also intercepts ordinary synchronous ORM calls.
+Without an async caller, Rust compiles on the thread that owns the Django connection.
+A sync transaction, open cursor or execute wrapper also keeps that connection.
+For eligible autocommit statements from a sync helper called via `sync_to_async`,
+the worker can pass the finished SQL and bindable parameters to the caller’s loop.
+Custom compilers and unsupported hooks keep Django's normal implementation.
+A worker hook can include a nested query in a SQL fragment. During that callback,
+`_orm_nested.py` routes the nested statement through the same native compiler.
+For ordinary PostgreSQL queries, `query.sql_with_params()` and `str(query)` use
+the local renderer with the default alias, as Django requires. They do not dispatch
+the SQL. A compiler given `django.db.connection` retains the proxy on the current thread.
+When a PostgreSQL feature needs the server version, the owning synchronous compiler can
+use Django's temporary connection. A preview or an event loop cannot open one. Explicit calls to a Django compiler's `as_sql()` retain their own implementation.
+
+If a hook runs SQL through a Django cursor, execute the outer statement on that connection.
+A temporary execute wrapper records cursor use during compilation. It cannot observe direct calls to the underlying driver.
+Remove only that wrapper. A connection signal can add another one before compilation returns.
+
+Django hashes selected expressions to find their positions in an ordered result.
+A lazy text parameter can run application code during hashing.
+Use a new expression tree for each compiler in a differential test.
+A shallow query clone shares cached expression identities and can hide the first call.
 
 The Django compiler can reuse a separate cache of SELECT templates.
 PostgreSQL can also prepare a statement on a physical connection.
@@ -41,6 +85,20 @@ Django selects the root columns first, then the annotations, then the related co
 Build the selected objects and set the relation caches before you expose the result.
 If a hook changes during I/O, give Django the fetched rows.
 A loop transaction cannot transfer its connection to a synchronous hook.
+A subquery can lock rows even when the outer statement has no lock.
+Propagate the connection state through each nested SELECT. Refuse locks on a borrowed wrapper.
+On a Django connection, check autocommit. On a loop lease, the driver has already sent BEGIN.
+After a write hook has run, a change that makes the statement unsafe to render
+must fail before dispatch. Replaying the write could invoke the hook twice.
+A SELECT hook can add an ordering expression. Check new expression classes on the worker before rendering the new clause.
+If the hook changes the query in an unsupported way, raise `NotSupportedError` before sending the statement.
+If a connection-local adapter produces parameters the driver cannot accept,
+raise `NotSupportedError` before moving the prepared write to another connection.
+
+A loop transaction uses a separate PostgreSQL session. Check Django cursors at execution, including cursors opened before the lease.
+A matching Django wrapper or database alias cannot establish that two operations use the same session.
+Bolt passes its own `_Statement` through Django's cursor wrapper for instrumentation.
+Keep this path available while rejecting a second session from the same transaction context.
 
 Check optional PostgreSQL classes only after the application imports them.
 An import can register new lookups on core Django fields.
@@ -72,35 +130,106 @@ Never use a timing observation to change the SQL, parameter binding or result.
 
 ## Check a new Django release
 
-Unknown Django series use Django's compiler. Compare the upstream implementation before adding a series to `Features::for_django`.
+Unknown Django series use Django's compiler. Compare the upstream implementation before enabling a new series in `Features::for_django` and `_orm_resolved.enabled()`.
 Keep version differences in that feature map where possible. For example, Django 6.1 changed how negated membership handles a nullable column.
 
 Run the upstream tests with the matching Django installation and a disposable PostgreSQL server.
 The harness checks the source archive against `uv.lock` or the pinned release hashes in `scripts/django_orm_parity.py`.
 The `--native`, `--transactions` and `--postgres` selections also support Django 5.2.20 and 6.0.11.
+Use `--owned` with `--models`, `--extended`, `--extra` or `--connections` on those releases.
+The `--owned --additional` selection also works on Django 6.0.11.
+Install Pillow to include the optional ImageField tests.
 Use PostgreSQL 17 for `--postgres` on Django 5.2.20. Two upstream index tests can raise `KeyError: 'type'` on PostgreSQL 18 before Bolt loads.
 Review each expected query count when Django changes a test.
 
 ```bash
 python scripts/django_orm_parity.py --native
-python scripts/django_orm_parity.py --native --standalone --compiler --server-binding --writes
+python scripts/django_orm_parity.py --native --standalone --compiler --server-binding --writes --require-native
 python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --models
-python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --extended
+python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --extended --require-native
+python scripts/django_orm_parity.py --standalone --compiler --writes --owned --additional --require-native
+python scripts/django_orm_parity.py --standalone --compiler --writes --owned --connections --require-native
+python scripts/django_orm_parity.py --standalone --compiler --writes --owned --extended --require-native --report /tmp/extended.json
 python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --extra
 python scripts/django_orm_parity.py --transactions --standalone --server-binding --writes
-python scripts/django_orm_parity.py --postgres --standalone --server-binding --writes
+python scripts/django_orm_parity.py --postgres --standalone --server-binding --writes --require-native
+python scripts/django_orm_combinations.py /tmp/orm-client.json --require-native
+python scripts/django_orm_combinations.py /tmp/orm-server.json --require-native --server-binding
 ```
 
 The native suite checks successful compilation, execution and row processing.
-For writes, it matches the SQL of the native compiler to the statement that the driver executes.
-As a negative control, add `--disable-native` to a `--native` command. The coverage checks must fail.
-The broader suites compare Django's test outcomes and count operations on the loop.
-A query can run on the loop even when Django compiles it.
+Every upstream suite compares individual passing, skipped and expected-failure test IDs.
+Use `--require-native` to track the SQL object from a successful Rust compilation.
+On the loop, the monitor observes driver submission and completion.
+On a Django connection, it checks the SQL at cursor entry, before execute wrappers.
+The report separates original completions (`local_completed`) from wrapper rewrites (`local_rewritten_completed`).
+Wrappers can forward a statement more than once. The report counts extra completions in `local_repeated_completed` when present.
+A rewrite or a blocked call cannot satisfy the native completion check.
+The check fails on an unmatched submission, even for an expected database error.
+`loop_submitted` counts queue attempts. `loop_stale_retries` counts attempts after a connection closed before a send.
+Only the same read operation can resubmit its original SQL after this signal.
+It also fails if a wrapper forwards SQL it just compiled with Django.
+The monitor detects calls from Bolt to Django's statement compiler, including on a worker or before a send.
+This covers nested statements, direct calls to Django for column metadata
+and use of Django's predicate compiler with a cached SQL template.
+With `--writes`, an ORM cursor that bypasses Bolt also fails this check.
+Statement counts exclude fixture SQL, transaction control, raw cursor calls and
+explicit inspection such as `str(qs.query)`. The `as_sql_callers` table separately
+records every call to Django’s statement `as_sql()` methods by immediate caller.
+It includes Django tests that instantiate compilers directly and never submit the SQL.
+The `as_sql_sites` list records the test ID, caller, compiler method and number of calls.
+The original runner stores the corresponding fixture data in `fixture_as_sql_callers` and `fixture_as_sql_sites`.
+Use `--disable-native` with `--require-native` as a negative control.
+
+Run the same selection with `--owned` to keep Django's test classes, fixtures,
+transactions and cursor lifetimes intact. It requires `--compiler --writes --require-native`.
+It accepts native statements on the owning connection even if no query reaches the loop.
+The transaction suite already preserves its fixtures. The `--native` suite specifically
+checks construction on the loop. Neither suite accepts `--owned`.
+The `--connections` selection uses `--owned` with default client binding. It exercises
+Django's server-side cursor lifetimes and serializer constraint checks.
+Use `--report PATH` to record the matched test IDs and SQL counts after all gates pass.
+The `sql_by_test` mapping counts queue and cursor entries per method. It omits
+methods without an ORM submission, including tests that only inspect the SQL.
+Many suites overlap. Count distinct test IDs when combining results.
+
+The combinations script compares iteration, count, existence and explicit query
+replay in separate stock and Bolt processes. Its strict mode also checks loop
+placement and the expected number of statements per query.
 The transaction suite runs setup, each test and cleanup on one Django thread.
 It counts autocommit statements on the loop and checks that active transactions keep their connection.
 The PostgreSQL suite needs ICU collations and permission to install extensions, including `pgcrypto`.
-It checks that Django compiles selected array, hstore, trigram and aggregate queries on the caller loop.
+It checks where selected array, hstore, trigram and aggregate queries compile.
 Run the local differential tests on each supported Django series and on free-threaded Python.
+
+### Compare full Django discovery
+
+`scripts/django_orm_suite.py` runs the pinned distribution's `tests/runtests.py`
+twice in separate processes using two fresh databases per run. It enables
+`django_bolt.orm` and writes only for the second run. Django retains its original
+test methods, test classes, fixtures, skips and per-backend expected failures.
+The runner also compares skip reasons, expected exception types and subtest counts.
+The runner checks the test bodies and separately checks ORM queries made during
+setup and teardown. The JSON keys `sql` and `fixture_sql` contain those counts.
+Successful fixture statements cannot satisfy the test body check. The observation
+window is the parent process's `run_suite()`. It excludes test database creation
+and removal, SQL inspection and child processes launched by a test.
+Django's regular TestCase transactions keep their own cursors, so this run
+measures compilation coverage. Use the loop suites to check scheduling separately.
+
+Use a disposable PostgreSQL server with permission to create databases and install
+extensions. Install a matching Django pin, the Bolt wheel, GNU gettext and the
+dependencies in Django's `tests/requirements/py3.txt` and `postgres.txt`.
+Large schemas may need `max_locks_per_transaction = 512` on PostgreSQL 17.
+Set `DJANGO_BOLT_TEST_POSTGRES_DSN` and run the following command.
+
+```bash
+python scripts/django_orm_suite.py --report /tmp/django-suite.json
+```
+
+For a smaller reproduction, append one or more dotted Django test labels.
+
+## Measure performance
 
 For performance measurements, build release wheels with the same compiler settings.
 Compare fresh QuerySets, end-to-end reads and changing query shapes. Trace a separate run to verify which stages execute.
