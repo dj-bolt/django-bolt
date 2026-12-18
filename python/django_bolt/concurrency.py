@@ -716,8 +716,12 @@ def _check_connection_pools() -> None:
         # The vendor covers backends on top of PostgreSQL, such as PostGIS.
         if not pool_options or connections[alias].vendor != "postgresql":
             continue
-        # The `pool` extra installs psycopg_pool. Only a pooled PostgreSQL database needs it.
-        from psycopg_pool import ConnectionPool  # noqa: PLC0415
+        # The `pool` extra installs psycopg_pool. Only Django's own pool needs it:
+        # another backend (django-vpg) reuses the option for its own pool.
+        try:
+            from psycopg_pool import ConnectionPool  # noqa: PLC0415
+        except ImportError:
+            continue
 
         if not hasattr(ConnectionPool, "drain"):
             logger.warning(
