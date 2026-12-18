@@ -720,7 +720,9 @@ def _check_connection_pools() -> None:
         # another backend (django-vpg) reuses the option for its own pool.
         try:
             from psycopg_pool import ConnectionPool  # noqa: PLC0415
-        except ImportError:
+        except ModuleNotFoundError as exc:
+            if exc.name != "psycopg_pool":
+                raise
             continue
 
         if not hasattr(ConnectionPool, "drain"):
