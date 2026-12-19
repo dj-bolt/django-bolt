@@ -55,7 +55,7 @@ use bolt_core::validation::{
 use std::future::Future;
 use std::pin::Pin;
 
-use crate::error_formatter::{Formatted, format_error_response, format_without_await, render_args};
+use crate::error_formatter::{Formatted, format_error_response, render_args};
 use crate::response_body::AttachedBytes;
 
 /// Result of the unified dispatch block.
@@ -1007,13 +1007,14 @@ enum RustAnswer {
 }
 
 impl RustAnswer {
-    /// Read the parts of `answer`. With an error formatter, the middleware gets
-    /// the formatted response, as the client would without middleware.
+    /// Read the parts of `answer`. This runs only for an answer that a
+    /// middleware chain delivers.
     ///
-    /// An async formatter that can suspend does not run here: this function
-    /// cannot wait for it. The innermost layer of the middleware chain awaits
-    /// that formatter. For that layer, the answer is the wire and the
-    /// arguments of the error renderer.
+    /// With an error formatter, the innermost layer of the chain formats the
+    /// answer, so that the formatter gets the request of the chain: the answer
+    /// is the wire and the arguments of the error renderer. An async formatter
+    /// that can suspend must run there anyway, because this function cannot
+    /// wait for it.
     #[expect(
         clippy::result_large_err,
         reason = "the error is the response to send; the path is cold"
@@ -1024,14 +1025,10 @@ impl RustAnswer {
         state: &Arc<AppState>,
     ) -> Result<Self, HttpResponse> {
         let mut unformatted = None;
-        let answer = if state.error_renderer_awaits {
+        if state.error_renderer.is_some() {
+            // Keep the error info for the renderer, which the chain calls.
             unformatted = answer.extensions_mut().remove::<error::ErrorInfo>();
-            answer
-        } else if state.error_renderer.is_some() {
-            format_without_await(answer, req, state)
-        } else {
-            answer
-        };
+        }
         let status = answer.status().as_u16();
         let (content_type, headers) = answer_headers(answer.headers());
         // The body of a response that Rust builds is in memory.
