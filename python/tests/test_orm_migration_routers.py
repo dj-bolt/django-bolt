@@ -61,7 +61,9 @@ def test_mapping_key_is_not_compared(migration, key):
 
         __eq__ = bomb
 
-    vars(migration)[Strange()] = 42
+    # A shared key table can compare Strange with a route name left by
+    # an earlier Schema instance before the eligibility check runs.
+    migration.__dict__ = {Strange(): 42}
     assert has_routers()
 
 

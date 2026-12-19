@@ -12,7 +12,7 @@ import django
 from asgiref.sync import sync_to_async
 from django.core.exceptions import EmptyResultSet, SynchronousOnlyOperation
 from django.db import DatabaseError, connections
-from django.db.models import F, Field, ForeignKey, JSONField, Model, OneToOneField, QuerySet, Value
+from django.db.models import F, Field, ForeignKey, JSONField, Manager, Model, OneToOneField, QuerySet, Value
 from django.db.models.base import ModelBase
 from django.db.models.expressions import BaseExpression, Col, DatabaseDefault
 from django.db.models.fields import NOT_PROVIDED, return_None
@@ -23,6 +23,7 @@ from django.utils.timezone import now
 
 from . import (
     _core,
+    _orm_direct,
     _orm_hooks,
     _orm_native_writes,
     _orm_resolved,
@@ -165,6 +166,22 @@ def configure(enabled: bool) -> None:
     _orm_hooks.configure_method(QuerySet, "acreate", _acreate, acreate, enabled=enabled)
 
 
+@lru_cache(maxsize=1)
+def _save_query_hooks():
+    """Cache the live class checks for Model._do_update() and Model._do_insert()."""
+    if not _orm_direct._manager_proxies(Manager, "using", "_insert"):
+        return None
+    manager = _orm_hooks.class_hooks(Manager, ("get_queryset",), using=Manager.using, _insert=Manager._insert)
+    if manager is None:
+        return None
+    methods = {name: _orm_hooks.original(QuerySet, name) for name in ("using", "filter", "_update", "_insert")}
+    return _core._OrmGuard((*manager, _orm_hooks.constants(QuerySet, **methods)))
+
+
+def _save_queries(model: type[Model]) -> bool:
+    return _orm_hooks.check_cached(_save_query_hooks) and standard_manager(model._base_manager)
+
+
 def _ordinary(model: type[Model], *, create_values: dict | None = None, resolve_defaults=False) -> bool:
     """Check descriptors before accessing attributes or constructing a new model."""
     # Abstract parents can contribute ordinary fields. Keep custom hooks,
@@ -228,7 +245,7 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None, resolve_
         and not opts.parents
         and not opts.select_on_save
         and not opts.private_fields
-        and standard_manager(model._base_manager)
+        and _save_queries(model)
         and model.__getattribute__ is object.__getattribute__
         and model.__setattr__ is object.__setattr__
         and all(getattr(model, name) is original for name, original in _SAVE_HOOKS.items())
@@ -270,6 +287,8 @@ async def _insert(obj: Model, fields: list, pool: Any, wrapper: Any = None, *, r
     """Insert once. False means the pool never sent a statement."""
     if wrapper is None:
         # An upsert or a zero-row UPDATE can run hooks before the INSERT.
+        if not _save_queries(type(obj)):
+            return False
         wrapper = connections[pool.alias]
     compiler = None
     try:

@@ -21,7 +21,15 @@ _aget_or_create = QuerySet.aget_or_create
 _aupdate_or_create = QuerySet.aupdate_or_create
 _methods = {
     name: original(QuerySet, name)
-    for name in ("get", "create", "get_or_create", "update_or_create", "select_for_update")
+    for name in (
+        "get",
+        "create",
+        "get_or_create",
+        "update_or_create",
+        "_extract_model_params",
+        "using",
+        "select_for_update",
+    )
 }
 _standard_methods = _core._OrmGuard(
     (
@@ -120,8 +128,10 @@ class _Unavailable(Exception):  # noqa: N818 - no write or application save hook
 
 
 @sync_to_async
-def _create(qs: QuerySet, params: dict) -> Model:
+def _create(qs: QuerySet, params: dict | None, defaults: dict | None, kwargs: dict) -> Model:
     """Complete Django's missing-row branch without repeating its lookup."""
+    if params is None:
+        params = qs._extract_model_params(defaults, **kwargs)
     with transaction.atomic(using=qs.db):
         return qs.create(**dict(resolve_callables(params)))
 
@@ -129,8 +139,7 @@ def _create(qs: QuerySet, params: dict) -> Model:
 async def _get_or_create(
     qs: QuerySet, kwargs: dict, defaults: dict | None, tx: Any = None, updates: dict | None = None
 ) -> tuple[Model, bool]:
-    # Routing and opening a connection can install hooks after eligibility.
-    if not _standard_lookup() or not _can_save(qs.model, kwargs, defaults, updates):
+    if not _can_save(qs.model, kwargs, defaults, updates):
         raise _Unavailable
 
     async def get() -> Model:
@@ -142,7 +151,9 @@ async def _get_or_create(
         return await get(), False
     except qs.model.DoesNotExist:
         pass
-    params = qs._extract_model_params(defaults, **kwargs)
+    # The lookup can install an application hook. In that case, let Django
+    # extract the parameters on the same worker that will perform the insert.
+    params = qs._extract_model_params(defaults, **kwargs) if _standard_methods() else None
     # Just the insert is atomic in get_or_create(). update_or_create() also
     # holds a lock across both lookups and the update in an outer transaction.
     scope = tx.savepoint() if tx is not None else _orm_transaction.write_transaction(qs.db)
@@ -151,8 +162,11 @@ async def _get_or_create(
         async with scope as lease:
             entered = True
             # Check again after the lookup and lease, before calling factories or model hooks.
-            if _can_save(qs.model, None, params, None) and _orm_save._ordinary(
-                qs.model, create_values=params, resolve_defaults=True
+            if (
+                params is not None
+                and _standard_methods()
+                and _can_save(qs.model, None, params, None)
+                and _orm_save._ordinary(qs.model, create_values=params, resolve_defaults=True)
             ):
                 obj = qs.model(**dict(resolve_callables(params)))
                 obj._prepare_related_fields_for_save(operation_name="save")
@@ -168,7 +182,7 @@ async def _get_or_create(
             if tx is not None:
                 # Django must acquire its own lock after the private transaction ends.
                 raise _Unavailable
-        return await _orm_transaction.fallback(_create, qs, params), True
+        return await _orm_transaction.fallback(_create, qs, params, defaults, kwargs), True
     except NotSupportedError as error:
         if not entered and tx is None:
             raise _Unavailable from error
@@ -186,7 +200,8 @@ async def _get_or_create(
 async def aget_or_create(self: QuerySet, defaults: dict | None = None, **kwargs: Any) -> tuple[Model, bool]:
     if vars(QuerySet).get("aget") is async_orm._aget and _eligible(self, kwargs, defaults, None):
         db = await _orm_writes._writer(self)
-        if db is not None:
+        # A connection receiver can replace using() while acquiring the pool.
+        if db is not None and _standard_lookup():
             try:
                 return await _get_or_create(self.using(db.pool.alias), kwargs, defaults)
             except _Unavailable:
@@ -198,7 +213,7 @@ aget_or_create.alters_data = True
 
 
 async def _update(tx: Any, qs: QuerySet, obj: Model, defaults: dict | None) -> None:
-    if not _can_save(qs.model, None, None, defaults) or not _orm_save._ordinary(qs.model):
+    if not _standard_lookup() or not _can_save(qs.model, None, None, defaults) or not _orm_save._ordinary(qs.model):
         raise _Unavailable
     defaults = defaults or {}
     for name, value in resolve_callables(defaults):
@@ -229,6 +244,9 @@ async def aupdate_or_create(
             try:
                 async with _orm_transaction.write_transaction(db.pool.alias) as tx:
                     entered = True
+                    # Check before calling either clone method, including after BEGIN.
+                    if not _standard_lookup():
+                        raise _Unavailable
                     qs = self.using(db.pool.alias).select_for_update()
                     obj, created = await _get_or_create(qs, kwargs, initial, tx, defaults)
                     if not created:

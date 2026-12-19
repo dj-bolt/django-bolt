@@ -217,10 +217,21 @@ def _can_prefetch(root: type, lookups: tuple) -> bool:
     return True
 
 
+# Both reverse FK and M2M managers extract keys through this static method.
+_relation_values = vars(ForeignObject).get("get_instance_value_for_fields")
 _related_hooks = _core._OrmGuard(
     (
         *django_hooks((ForeignKey,), ("is_cached", "set_cached_value", "cache_name")).values(),
         *django_hooks((ForwardManyToOneDescriptor,), ("__set__", "__getattribute__", "field")).values(),
+        *django_hooks((Options,), ("get_ancestor_link",)).values(),
+        constants(ForeignKey, ("get_instance_value_for_fields",)),
+        constants(
+            ForeignObject,
+            get_instance_value_for_fields=_relation_values
+            if type(_relation_values) is staticmethod
+            and stock("get_instance_value_for_fields", _relation_values.__func__)
+            else None,
+        ),
         constants(vars(related_descriptors), router=router),
     )
 ).unchanged

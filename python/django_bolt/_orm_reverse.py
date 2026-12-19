@@ -6,9 +6,8 @@ from inspect import getattr_static
 
 from asgiref.sync import sync_to_async
 from django.db import NotSupportedError
-from django.db.models import ForeignKey, ForeignObject, Model, QuerySet
+from django.db.models import ForeignKey, Model, QuerySet
 from django.db.models.fields.related_descriptors import ForwardManyToOneDescriptor
-from django.db.models.options import Options
 
 from . import (
     _core,
@@ -21,7 +20,7 @@ from . import (
     _orm_transaction,
     _orm_writes,
 )
-from ._orm_hooks import constants, django_hooks, original, stock
+from ._orm_hooks import constants, django_hooks, original
 
 _METHODS = ("add", "set", "_check_fk_val", "_remove_prefetched_objects")
 _NULLABLE = ("remove", "clear", "_clear")
@@ -33,21 +32,12 @@ _FIELD = (
     "set_cached_value",
     "delete_cached_value",
 )
-_values = vars(ForeignObject).get("get_instance_value_for_fields")
 _CHECKS = _core._OrmGuard(
     (
         *django_hooks((QuerySet,), ("all", "values_list", "update")).values(),
         *django_hooks((ForeignKey,), _FIELD).values(),
-        *django_hooks((Options,), ("get_ancestor_link",)).values(),
         *django_hooks((Model,), ("_prepare_related_fields_for_save", "_is_pk_set", "get_deferred_fields")).values(),
         constants(QuerySet, aupdate=_orm_writes.aupdate),
-        constants(ForeignKey, ("get_instance_value_for_fields",)),
-        constants(
-            ForeignObject,
-            get_instance_value_for_fields=_values
-            if type(_values) is staticmethod and stock("get_instance_value_for_fields", _values.__func__)
-            else None,
-        ),
         constants(vars(Model), __eq__=original(Model, "__eq__"), __hash__=original(Model, "__hash__")),
     )
 ).unchanged
