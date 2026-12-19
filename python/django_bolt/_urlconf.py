@@ -11,16 +11,18 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from django.conf import settings
+from django.conf.urls.i18n import i18n_patterns
 from django.core.exceptions import ImproperlyConfigured
 from django.http import Http404
-from django.urls import URLResolver, get_resolver, include, path
+from django.urls import URLResolver, get_resolver, include, path, register_converter
 from django.urls.converters import StringConverter
 from django.urls.resolvers import LocalePrefixPattern, RegexPattern, RoutePattern
 from django.utils.functional import Promise
+from django.utils.translation import get_language_from_path
 
 if TYPE_CHECKING:
     from django_bolt.api import BoltAPI
@@ -40,6 +42,66 @@ _ROUTE_PARAMETER = re.compile(r"<(?:(?P<converter>[^>:]+):)?(?P<parameter>[^>]+)
 _PARAM_RE = re.compile(r"\{([^}:]+)(?::([^}]+))?\}")
 
 
+# The converter of the slash-less language root. It accepts only the codes that
+# Django's language-prefix resolution accepts.
+_LANGUAGE_CONVERTER = "bolt_language"
+
+
+class _LanguageConverter:
+    # The shape of Django's ``language_code_prefix_re``. The methods below
+    # decide which codes are supported.
+    regex = r"\w+(?:[@-]\w+){0,2}"
+
+    def to_python(self, value: str) -> str:
+        if not get_language_from_path(f"/{value}/"):
+            raise ValueError(value)
+        return value
+
+    def to_url(self, value: str) -> str:
+        if not get_language_from_path(f"/{value}/"):
+            raise ValueError(value)
+        return value
+
+
+_converter_registered = False
+
+
+def _register_language_converter() -> None:
+    """Register the converter once. Django rejects a second registration."""
+    global _converter_registered
+    if not _converter_registered:
+        register_converter(_LanguageConverter, _LANGUAGE_CONVERTER)
+        _converter_registered = True
+
+
+def _language_prefix() -> str | None:
+    """Read and validate ``BOLT_LANGUAGE_PREFIX``."""
+    prefix = getattr(settings, "BOLT_LANGUAGE_PREFIX", None)
+    if prefix is None:
+        return None
+    if not isinstance(prefix, str) or not prefix.isidentifier():
+        raise ImproperlyConfigured(
+            "BOLT_LANGUAGE_PREFIX must be unset or the name of a Bolt path parameter, "
+            f"a valid Python identifier, got {prefix!r}."
+        )
+    if not settings.USE_I18N:
+        raise ImproperlyConfigured("BOLT_LANGUAGE_PREFIX needs USE_I18N=True.")
+    return prefix
+
+
+def _is_localized(route: str, prefix: str) -> bool:
+    """Return whether the Django ``route`` starts with the ``<prefix>`` segment."""
+    first, _, _rest = route.partition("/")
+    return first == f"<{prefix}>"
+
+
+def _strip_language_prefix(route: str, prefix: str) -> str:
+    """Remove the leading ``<prefix>`` segment from the Django ``route``."""
+    rest = route.removeprefix(f"<{prefix}>")
+    # Remove the separator only: a second slash is part of the mounted path.
+    return rest[1:] if rest.startswith("/") else rest
+
+
 def _to_django_route(bolt_path: str) -> str:
     """Convert a Bolt path to a Django route: ``/files/{p:path}`` -> ``files/<path:p>``."""
 
@@ -52,6 +114,11 @@ def _to_django_route(bolt_path: str) -> str:
 
 def _reverse_only_view(*args, **kwargs):
     raise Http404("reverse-only Bolt route")
+
+
+def _language_root_view(*args, **kwargs):
+    # A distinct view: the URL helpers correct the slash only on a language root.
+    raise Http404("reverse-only Bolt language root")
 
 
 def _iter_named_routes(api, *, by_mount: bool):
@@ -73,17 +140,14 @@ def _iter_named_routes(api, *, by_mount: bool):
         yield namespaces, name, _to_django_route(full_path), bool(meta.get("name_explicit"))
 
 
-def build_urlpatterns(api, *, by_mount: bool = False) -> list:
-    """Build reverse-only ``urlpatterns`` from a (merged) BoltAPI.
+def _group_patterns(api, *, by_mount: bool) -> tuple[dict[tuple[str, ...], list], list, bool]:
+    """Group the reverse-only patterns by namespace.
 
-    Flat routes reverse by their bare name; routes whose API set a ``namespace``
-    are grouped under it and reverse as ``namespace:name``, like a Django
-    ``include`` with an ``app_name``. With ``by_mount``, as for ``api.urls``,
-    the routes of ``api`` itself are flat, because the include gives the
-    namespace of ``api``. A route that ``api`` copied with ``mount()`` goes
-    under the namespace of each API that it came through. Identical targets (e.g. several methods on
-    one path) are deduped, an explicit name wins over a derived one, and two
-    explicit names mapping to different paths are a configuration error.
+    Returns the groups, the localized patterns of the root namespace, and
+    whether any route is localized. The localized patterns of a namespace join
+    the include of that namespace, so one namespace has one resolver: Django
+    keeps one resolver per instance namespace. The root namespace has no
+    include, so its localized patterns go in the root ``i18n_patterns()``.
     """
     # (namespaces, name) -> (route, explicit). Resolve priority/collisions here.
     chosen: dict[tuple[tuple[str, ...], str], tuple[str, bool]] = {}
@@ -103,9 +167,119 @@ def build_urlpatterns(api, *, by_mount: bool = False) -> list:
             chosen[key] = (route, True)
 
     groups: dict[tuple[str, ...], list] = {}
+    localized_groups: dict[tuple[str, ...], list] = {}
+    prefix = _language_prefix()
+    if prefix is not None:
+        _register_language_converter()
     for (namespaces, name), (route, _explicit) in chosen.items():
-        groups.setdefault(namespaces, []).append(path(route, _reverse_only_view, name=name))
-    return _nest(groups)
+        localized = prefix is not None and _is_localized(route, prefix)
+        if not localized:
+            groups.setdefault(namespaces, []).append(path(route, _reverse_only_view, name=name))
+            continue
+        stripped = _strip_language_prefix(route, prefix)
+        view = _language_root_view if stripped == "" else _reverse_only_view
+        localized_groups.setdefault(namespaces, []).append(path(stripped, view, name=name))
+        if stripped == "" and route == f"<{prefix}>":
+            # The i18n root only matches "/en/". Add the real "/en" pattern, so
+            # resolve() and is_valid_path() agree with the served URL. The
+            # pattern needs the language keyword, so reverse() without it
+            # still picks the i18n pattern. Both patterns are in one resolver,
+            # so the twin does not hide the i18n pattern from reverse().
+            # A root registered with a trailing slash (trailing_slash="keep")
+            # serves "/en/" only, so it gets no twin.
+            twin = path(f"<{_LANGUAGE_CONVERTER}:{prefix}>", _language_root_view, name=name)
+            groups.setdefault(namespaces, []).append(twin)
+    for namespaces, patterns in localized_groups.items():
+        if namespaces:
+            # include() refuses i18n_patterns() at the top level of its module,
+            # so wrap it in an empty resolver. The namespace stays one resolver.
+            localized = URLResolver(RoutePattern(""), i18n_patterns(*patterns, prefix_default_language=True))
+            groups.setdefault(namespaces, []).append(localized)
+    return groups, localized_groups.get((), []), bool(localized_groups)
+
+
+def _assemble(groups: dict[tuple[str, ...], list], root_localized: list, localized: bool) -> list:
+    """Return the flat groups with the language-prefixed patterns."""
+    urlpatterns = _nest(groups)
+    if root_localized:
+        urlpatterns.extend(i18n_patterns(*root_localized, prefix_default_language=True))
+    elif localized:
+        # LocaleMiddleware reads the language of the path only when it finds
+        # i18n_patterns() at the top level of the root URLconf. The patterns of
+        # a namespace are inside its include, so add the language prefix here.
+        urlpatterns.extend(i18n_patterns(prefix_default_language=True))
+    return urlpatterns
+
+
+def build_urlpatterns(api, *, by_mount: bool = False) -> list:
+    """Build reverse-only ``urlpatterns`` from a (merged) BoltAPI.
+
+    Flat routes reverse by their bare name; routes whose API set a ``namespace``
+    are grouped under it and reverse as ``namespace:name``, like a Django
+    ``include`` with an ``app_name``. With ``by_mount``, as for ``api.urls``,
+    the routes of ``api`` itself are flat, because the include gives the
+    namespace of ``api``. A route that ``api`` copied with ``mount()`` goes
+    under the namespace of each API that it came through. Identical targets (e.g. several methods on
+    one path) are deduped, an explicit name wins over a derived one, and two
+    explicit names mapping to different paths are a configuration error.
+    """
+    return _assemble(*_group_patterns(api, by_mount=by_mount))
+
+
+def _docs_probe(apis, *, strip_prefix: str = "") -> Any:
+    """Return an API with only the OpenAPI routes of the URLconf, or None.
+
+    The first API with an OpenAPI config decides, as in ``runbolt``: a disabled
+    config keeps the docs routes out of the project. The routes register on a
+    probe, because ``merge_apis()`` can return the served API itself, and its
+    docs routes register one time only. The probe gives the paths: the served
+    API registers its own docs, with the schema of its own routes.
+
+    ``strip_prefix`` is the prefix of the include of ``django_bolt.urls`` in
+    ``ROOT_URLCONF``. The served docs path has that prefix, and the include adds
+    it again, so remove it before the patterns are mirrored inside the include.
+    """
+    from .api import BoltAPI  # noqa: PLC0415 - api imports this module, so the import runs here
+
+    for _api_path, api in apis:
+        if api._openapi_config:
+            if not api._openapi_config.enabled:
+                return None
+            config = api._openapi_config
+            outer = "/" + strip_prefix.strip("/")
+            if strip_prefix:
+                if config.path != outer and not config.path.startswith(f"{outer}/"):
+                    # The API serves outside the include, so its docs cannot mirror inside it.
+                    return None
+                config = replace(config, path=config.path[len(outer) :] or "/")
+            probe = BoltAPI(openapi_config=config, trailing_slash=api.trailing_slash)
+            probe._register_openapi_routes()
+            return probe
+    return None
+
+
+def _openapi_patterns(api) -> list:
+    """Mirror the registered OpenAPI routes as flat, unnamed patterns.
+
+    Docs routes are absolute paths (``_skip_prefix``), so they stay outside
+    ``i18n_patterns()``. Their handler names repeat (every UI plugin handler is
+    ``ui_handler``), so the patterns are mirrored by path, not by name.
+    """
+    config = getattr(api, "_openapi_config", None)
+    if config is None or not config.enabled:
+        return []
+    prefix = config.path.rstrip("/")
+    patterns: list = []
+    seen: set[str] = set()
+    for _method, full_path, _handler_id, _fn in api._routes:
+        if prefix and full_path != prefix and not full_path.startswith(f"{prefix}/"):
+            continue
+        route = _to_django_route(full_path)
+        if route in seen:
+            continue
+        seen.add(route)
+        patterns.append(path(route, _reverse_only_view))
+    return patterns
 
 
 def _nest(groups: dict[tuple[str, ...], list]) -> list:
@@ -140,6 +314,63 @@ class ApiURLConf:
         return f"<ApiURLConf of {self.api!r}>"
 
 
+class _RootPatterns(Sequence):
+    """The root resolvers, as a sequence.
+
+    ``include()`` refuses a list that has ``i18n_patterns()`` at its top
+    level. A project that includes these patterns instead of splicing them
+    gets them nested, which ``django_bolt.E002`` reports. The sequence keeps
+    that configuration readable, so the check can report it.
+    """
+
+    __slots__ = ("_patterns",)
+
+    def __init__(self, patterns: list[Any]) -> None:
+        self._patterns = patterns
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._patterns[index]
+
+    def __len__(self) -> int:
+        return len(self._patterns)
+
+
+class _LazyPatterns(Sequence):
+    """Patterns that load on first use.
+
+    The root URLconf splices these while it imports. It is not complete then,
+    so they must not walk it yet: the patterns depend on its ``api.urls``
+    mounts. Django reads them after the import. ``owner`` is the URLconf that
+    the patterns belong to, for the walk of the root URLconf.
+    """
+
+    __slots__ = ("_load", "_owner", "_patterns")
+
+    def __init__(self, load: Callable[[], list[Any]], owner: ReverseOnlyURLConf | None = None) -> None:
+        self._load = load
+        self._owner = owner
+        self._patterns: list[Any] | None = None
+
+    def _resolved(self) -> list[Any]:
+        if self._patterns is None:
+            self._patterns = list(self._load())
+        return self._patterns
+
+    def __getitem__(self, index: Any) -> Any:
+        return self._resolved()[index]
+
+    def __iter__(self) -> Iterator[Any]:
+        # The iteration of Sequence stops at an IndexError, so it would hide one from the loader.
+        yield from self._resolved()
+
+    def __len__(self) -> int:
+        return len(self._resolved())
+
+    def __repr__(self) -> str:
+        state = "loaded" if self._patterns is not None else "lazy"
+        return f"<{type(self).__name__} ({state})>"
+
+
 class ReverseOnlyURLConf(Sequence):
     """The URLconf in ``django_bolt.urls``: the names of the APIs that no ``api.urls`` mounts.
 
@@ -147,36 +378,145 @@ class ReverseOnlyURLConf(Sequence):
     Thus a URLconf can copy that list or join it to another list. Django reads
     the patterns of this object after it imports the whole URLconf, so the
     URLconf can mount an API with ``api.urls`` before or after the include.
+    With ``BOLT_LANGUAGE_PREFIX``, ``root_urlpatterns()`` exposes the patterns
+    themselves, so that ``i18n_patterns()`` is at the root of the URLconf.
 
     The object is its own list of patterns. Django reads a ``urlpatterns``
     attribute with a default, and that would hide an ``AttributeError`` of
     autodiscovery as a URLconf with no patterns.
     """
 
-    __slots__ = ("_apis", "_command", "_patterns")
+    __slots__ = ("_apis", "_command", "_discovered", "_patterns", "_root", "_served", "_walk")
 
     def __init__(self, command: Callable[[], Command]) -> None:
         # runbolt's Command finds and merges the APIs. runbolt imports this module, so the class is an argument.
         self._command = command
         self._apis: list[tuple[str, BoltAPI]] | None = None
+        self._discovered: list[tuple[str, BoltAPI]] | None = None
         self._patterns: list[Any] | None = None
+        self._root: tuple[dict[tuple[str, ...], list], list[Any], bool] | None = None
+        self._served: list[tuple[str, BoltAPI]] | None = None
+        self._walk: _Walk | None = None
 
     def apis(self) -> list[tuple[str, BoltAPI]]:
         """Return the APIs that ``runbolt`` finds and that no ``api.urls`` of ``ROOT_URLCONF`` mounts."""
         if self._apis is None:
-            mounted = {id(api) for api, _chain in _walk_root().mounts}
-            self._apis = [(label, api) for label, api in self._command().autodiscover_apis() if id(api) not in mounted]
+            discovered = self._command().autodiscover_apis()
+            self._walk = _walk_root()
+            mounted = {id(api) for api, _chain in self._walk.mounts}
+            self._apis = [(label, api) for label, api in discovered if id(api) not in mounted]
+            self._discovered = discovered
         return self._apis
+
+    def served(self) -> list[tuple[str, BoltAPI]]:
+        """Return the APIs that ``runbolt`` serves, in its order.
+
+        ``runbolt`` selects the docs configuration from this list, so the
+        reverse-only docs routes must follow the same selection.
+        """
+        if self._served is None:
+            self.apis()
+            try:
+                self._served = served_apis(self._discovered or [])
+            except ImproperlyConfigured:
+                # Django alone accepts a prefix that Bolt cannot serve, and the
+                # URLconf must still load for it. runbolt refuses the prefix later.
+                self._served = self._discovered or []
+        return self._served
+
+    def has_localized_routes(self) -> bool:
+        """Whether an API has a named route that starts with the language parameter.
+
+        It reads the APIs before the URLconf moves them, so an API that
+        ``api.urls`` mounts counts too, also one that autodiscovery does not
+        find: ``django_bolt.E001`` concerns the root i18n configuration.
+
+        Raises:
+            ImproperlyConfigured: ``BOLT_LANGUAGE_PREFIX`` is invalid.
+        """
+        prefix = _language_prefix()
+        if prefix is None:
+            return False
+        self.apis()
+        apis = [api for _label, api in self._discovered or []]
+        apis.extend(api for api, _chain in (self._walk.mounts if self._walk is not None else ()))
+        return any(
+            _is_localized(route, prefix)
+            for api in apis
+            for _namespaces, _name, route, _explicit in _iter_named_routes(api, by_mount=False)
+        )
+
+    def include_prefixes(self) -> dict[str, str] | None:
+        """Return the prefix of each include of this URLconf in ``ROOT_URLCONF``.
+
+        None means that the URLconf is included at the root only, or not at
+        all. A prefix that Bolt cannot serve is left out, as in ``served()``.
+        """
+        try:
+            return _reverse_only_prefixes(_walk_root())
+        except ImproperlyConfigured:
+            return None
 
     def forget(self) -> None:
         """Forget the APIs and the patterns. They depend on ``ROOT_URLCONF``."""
         self._apis = None
+        self._discovered = None
         self._patterns = None
+        self._root = None
+        self._served = None
+        self._walk = None
+
+    def root_urlpatterns(self) -> list[Any]:
+        """Return the patterns to splice into the root URLconf.
+
+        The flat patterns come first, then ``i18n_patterns()``, so Django finds
+        the language prefix at the top level. Both load after the root URLconf
+        is imported. The language resolver stays also when no route is
+        localized: the routes load later, so this module cannot know it at the
+        splice, and ``django_bolt.E002`` treats its empty form as no language
+        pattern.
+        """
+        flat = _LazyPatterns(self._flat_patterns, self)
+        localized = _LazyPatterns(lambda: self._root_parts()[1])
+        return _RootPatterns(
+            [
+                path("", include(flat)),
+                URLResolver(LocalePrefixPattern(prefix_default_language=True), localized),
+            ]
+        )
+
+    def _flat_patterns(self) -> list[Any]:
+        groups, _root_localized, _localized = self._root_parts()
+        return [*_nest(groups), *self._docs_patterns()]
+
+    def _docs_patterns(self) -> list[Any]:
+        """Mirror the docs routes of the first served API that has an OpenAPI config."""
+        docs_api = _docs_probe(self.served(), strip_prefix=self._reverse_only_prefix())
+        return [] if docs_api is None else _openapi_patterns(docs_api)
+
+    def _reverse_only_prefix(self) -> str:
+        """The first prefix of this include in ``ROOT_URLCONF``: the patterns are inside it."""
+        if self._walk is None:
+            return ""
+        try:
+            prefixes = _reverse_only_prefixes(self._walk)
+        except ImproperlyConfigured:
+            # runbolt refuses the prefix, and served() keeps the paths of the APIs.
+            return ""
+        return next(iter(prefixes), "") if prefixes else ""
+
+    def _root_parts(self) -> tuple[dict[tuple[str, ...], list], list[Any], bool]:
+        if self._root is None:
+            apis = self.apis()
+            if apis:
+                self._root = _group_patterns(self._command().merge_apis(apis), by_mount=False)
+            else:
+                self._root = ({}, [], False)
+        return self._root
 
     def _load(self) -> list[Any]:
         if self._patterns is None:
-            apis = self.apis()
-            self._patterns = build_urlpatterns(self._command().merge_apis(apis)) if apis else []
+            self._patterns = [*_assemble(*self._root_parts()), *self._docs_patterns()]
         return self._patterns
 
     def __getitem__(self, index: Any) -> Any:
@@ -277,6 +617,14 @@ def _collect(patterns: Any, parents: tuple[URLResolver, ...], walk: _Walk) -> No
             if walk.reverse_only is None:
                 walk.reverse_only = module
             walk.reverse_only_chains.append(chain)
+        elif isinstance(module, _LazyPatterns):
+            # The patterns load after the root URLconf is imported, and they
+            # would walk it again. They mount nothing themselves.
+            if module._owner is not None:
+                if walk.reverse_only is None:
+                    walk.reverse_only = module._owner
+                walk.reverse_only_chains.append(chain)
+            continue
         else:
             _collect(entry.url_patterns, chain, walk)
 

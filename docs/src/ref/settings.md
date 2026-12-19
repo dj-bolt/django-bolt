@@ -48,6 +48,16 @@ An entry that does not import, or that is not a `BoltAPI`, stops startup with `C
 Without the setting, `runbolt` looks in the `api.py` and `bolt_api.py` modules of the project and of each installed app.
 See [Routing](../topics/routing.md).
 
+### BOLT_LANGUAGE_PREFIX
+
+Default: not set. Type: `str`, the name of a path parameter.
+
+The name of the Bolt path parameter that starts a localized route, for example `"lang"` for `/{lang}/items`.
+When it is set, `django_bolt.urls` registers each localized route in Django's `i18n_patterns()`, and the other routes stay flat.
+Django's `reverse()`, `translate_url()` and `LocaleMiddleware` then work with the language-prefixed paths that Bolt serves.
+This setting needs `USE_I18N = True`.
+See [Routing](../topics/routing.md#language-prefixed-routes).
+
 ## Request limits
 
 ### BOLT_MAX_UPLOAD_SIZE

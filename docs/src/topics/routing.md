@@ -492,7 +492,46 @@ The prefix rules of `api.urls` apply, but Bolt ignores the keyword arguments of 
 Under a prefix that Bolt cannot serve, such as `re_path(r"^api/", ...)`, Django alone gives the same names and paths as before. Only `runbolt` and the test clients refuse it.
 When `ROOT_URLCONF` changes, for example with `override_settings` in a test, `django_bolt.urls` reads the new URLconf.
 
-`django_bolt.urls.urlpatterns` is a list with one include. Thus a URLconf can copy it with `[*urlpatterns]` or join it to a list with `+`.
+`django_bolt.urls.urlpatterns` is a list with one include. Thus a URLconf can copy it with `[*urlpatterns]` or join it to a list with `+`. With `BOLT_LANGUAGE_PREFIX`, it is a sequence of patterns, so unpack it as the next section shows.
+
+### Language-prefixed routes
+
+If each localized route starts with a language segment, for example `/{lang}/items`, set `BOLT_LANGUAGE_PREFIX` to the name of that path parameter:
+
+```python
+# settings.py
+BOLT_LANGUAGE_PREFIX = "lang"
+```
+
+`django_bolt.urls` then removes the first segment from each route that starts with `{lang}`, and it registers the route in Django's `i18n_patterns()` with `prefix_default_language=True`. The other routes stay unchanged. Django's `reverse()`, `translate_url()` and `LocaleMiddleware` then see the language-prefixed structure that Bolt serves. This setting needs `USE_I18N = True`.
+
+Django allows `i18n_patterns()` only in the root URLconf. Thus add the patterns at the root with `urlpatterns = [*django_bolt.urls.urlpatterns, ...]` instead of `include()`. With this setting, `django_bolt.urls.urlpatterns` has the flat patterns and `i18n_patterns()` at its top level. Unpacking it puts the language prefix at the root, where Django's `LocaleMiddleware` and system checks find it. The patterns load after the root URLconf is imported, so the splice can read the `api.urls` mounts of that same URLconf. A project that mounts an API with `api.urls` must also splice these patterns at the root, because `LocaleMiddleware` does not look inside an include.
+
+Use `reverse()` from `django_bolt.urls` to get the URL that Bolt serves:
+
+```python
+from django_bolt.urls import reverse
+
+reverse("items")  # "/en/items" when English is active
+reverse("item-detail", item_id=42)  # unfolded kwargs
+```
+
+`django_bolt.urls.reverse()` has the signature of `django.urls.reverse()`. Every other keyword argument becomes a route keyword argument: `reverse("item-detail", item_id=42)` is `reverse("item-detail", kwargs={"item_id": 42})`.
+
+The trailing slash follows `BoltAPI(trailing_slash=...)` for every route, because the URLconf mirrors the registered path. The bare language root is special: `i18n_patterns()` always reverses it with a slash, so `reverse()` removes that slash when Bolt serves the slash-less root. A root registered with a trailing slash (`"keep"`) or normalized by `"append"` keeps it. `reverse_lazy()` and `translate_url()` are also exported from `django_bolt.urls`, with the same root correction.
+
+The URLconf also contains the slash-less root when Bolt serves it, so `resolve("/en")` and `is_valid_path("/en")` agree with the served URL. The converter accepts only the language codes that Django resolves.
+
+`translate_url()` also handles the bare root, which Django's version cannot resolve:
+
+```python
+from django_bolt.urls import translate_url
+
+translate_url("/en/items", "es")  # "/es/items"
+translate_url("/en", "es")        # "/es" - django.urls.translate_url returns "/en"
+```
+
+`prefix_default_language=False` is not supported, because Bolt routes always contain the language segment. A system check reports it as `django_bolt.E001` when a Bolt route is localized. Another check reports `django_bolt.E002` when the language patterns are below the root URLconf, for example inside `include()`, because `LocaleMiddleware` would not read the language of the path. A warning, `django_bolt.W001`, reports a URLconf that includes `django_bolt.urls` more than once: the docs paths mirror under each prefix, but Bolt serves the docs under the first one only.
 
 ## Describe a route in the OpenAPI document
 

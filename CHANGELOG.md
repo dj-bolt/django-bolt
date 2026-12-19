@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Language-prefixed Bolt routes** - Set `BOLT_LANGUAGE_PREFIX` to the name of the Bolt path parameter that starts a localized route, for example `"lang"` for `/{lang}/items`. `django_bolt.urls` then removes the segment and registers each localized route in `i18n_patterns()`, and it keeps the other routes flat. `django.urls.reverse()`, `translate_url()` and `LocaleMiddleware` then work with the language-prefixed structure that Bolt serves. Django allows `i18n_patterns()` only in the root URLconf, so add the patterns at the root with `urlpatterns = [*django_bolt.urls.urlpatterns, ...]`, not with `include()`. The URLconf also contains the slash-less language root, so `resolve()` and `is_valid_path()` accept `/en` as Bolt serves it. The system check `django_bolt.E001` rejects `prefix_default_language=False` when a Bolt route is localized, because Bolt routes always contain the language segment. `django_bolt.E002` reports a root URLconf that hides the patterns, because `LocaleMiddleware` would not read the language of the path. `django_bolt.urls.reverse()` accepts route kwargs directly (`reverse("item-detail", item_id=...)`), and it removes the trailing slash that `i18n_patterns()` adds to the language root when Bolt serves the slash-less root. `reverse_lazy()` and `translate_url()` are also exported from `django_bolt.urls`, with the same correction. The trailing slash of the other routes comes from `BoltAPI(trailing_slash=...)`. Without `BOLT_LANGUAGE_PREFIX`, the patterns and the behavior do not change. See [Routing](docs/src/topics/routing.md#language-prefixed-routes).
+
+### Fixed
+
+- **`django_bolt.urls` mirrors the OpenAPI docs routes** - `is_valid_path()` was false for `/docs` and the other documentation paths, because the reverse-only URLconf did not contain them. It now adds each docs path as a flat pattern outside `i18n_patterns()`. The paths come from `_openapi_config.path`, so a custom docs path works. A disabled OpenAPI config adds no pattern.
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.
