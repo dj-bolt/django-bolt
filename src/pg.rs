@@ -29,7 +29,11 @@ mod bind;
 use once_cell::race::OnceBox;
 use pyo3::exceptions::{PyMemoryError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::sync::critical_section::with_critical_section;
+use pyo3::types::{
+    PyBool, PyByteArray, PyByteArrayMethods, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString,
+    PyTuple,
+};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -320,7 +324,8 @@ struct Query {
 struct Binding {
     types: Vec<u32>,
     formats: Vec<c_int>,
-    values: Vec<Option<Vec<u8>>>,
+    values: Vec<u8>,
+    offsets: Vec<usize>,
     lengths: Vec<c_int>,
     name: Option<CString>,
     prepare: bool,
@@ -348,9 +353,13 @@ impl Query {
         }
         let n = b.types.len() as c_int;
         let values: Vec<*const c_char> = b
-            .values
+            .offsets
             .iter()
-            .map(|value| value.as_ref().map_or(null(), |v| v.as_ptr().cast()))
+            .map(|&offset| {
+                b.values
+                    .get(offset)
+                    .map_or(null(), |v| std::ptr::from_ref(v).cast())
+            })
             .collect();
         // SAFETY: query_bound checks the count, lengths, and formats, and terminates
         // each text value. All arrays and strings stay live for the duration of send.
@@ -1136,35 +1145,72 @@ impl LibpqConnection {
         token: Bound<'_, PyAny>,
         types: Vec<u32>,
         formats: Vec<c_int>,
-        mut values: Vec<Option<Vec<u8>>>,
+        values: &Bound<'_, PyAny>,
         plan: (u64, bool, u64),
     ) -> PyResult<bool> {
         let (id, prepare, evict) = plan;
-        if types.len() > u16::MAX as usize
-            || types.len() != formats.len()
-            || formats.len() != values.len()
+        // psycopg returns a list or the empty tuple. For custom containers
+        // preserve PyO3's sequence checks and copy each item during iteration.
+        let custom;
+        let values = if values.is_exact_instance_of::<PyList>()
+            || values.is_exact_instance_of::<PyTuple>()
         {
-            return Err(PyValueError::new_err("invalid PostgreSQL parameter count"));
+            values
+        } else {
+            custom = values
+                .extract::<Vec<Option<Vec<u8>>>>()?
+                .into_pyobject(values.py())?;
+            &custom
+        };
+        let invalid_count = || PyValueError::new_err("invalid PostgreSQL parameter count");
+        let count = types.len();
+        if count > u16::MAX as usize || count != formats.len() || count != values.len()? {
+            return Err(invalid_count());
         }
-        let mut lengths = Vec::with_capacity(values.len());
-        for (value, &format) in values.iter_mut().zip(&formats) {
+        // Copy the driver's buffers into one vector, including a terminator
+        // for every value. Empty binary values must have an address distinct
+        // from SQL NULL. Only integer offsets cross the task boundary.
+        let mut bytes = Vec::with_capacity(count * 8);
+        let mut lengths = Vec::with_capacity(count);
+        let mut offsets = Vec::with_capacity(count);
+        for (i, item) in values.try_iter()?.enumerate() {
+            let value = item?;
+            let format = *formats.get(i).ok_or_else(invalid_count)?;
             if !matches!(format, 0 | 1) {
                 return Err(PyValueError::new_err("invalid PostgreSQL parameter format"));
             }
-            let Some(value) = value else {
+            if value.is_none() {
                 lengths.push(0);
+                // This offset is outside every buffer. get() maps it to a null pointer.
+                offsets.push(usize::MAX);
                 continue;
-            };
+            }
+            let start = bytes.len();
+            if let Ok(buf) = value.cast::<PyBytes>() {
+                bytes.extend_from_slice(buf.as_bytes());
+            } else if let Ok(buf) = value.cast::<PyByteArray>() {
+                with_critical_section(buf, || {
+                    // SAFETY: the bytearray is locked and no Python API is
+                    // called until after the Rust-owned copy is complete.
+                    bytes.extend_from_slice(unsafe { buf.as_bytes() });
+                });
+            } else {
+                // Custom adapters can return other sequences of unsigned bytes.
+                bytes.extend_from_slice(&value.extract::<Vec<u8>>()?);
+            }
+            let copied = &bytes[start..];
             lengths.push(
-                c_int::try_from(value.len())
+                c_int::try_from(copied.len())
                     .map_err(|_| PyValueError::new_err("PostgreSQL parameter too large"))?,
             );
-            if format == 0 {
-                if value.contains(&0) {
-                    return Err(PyValueError::new_err("a text parameter cannot contain NUL"));
-                }
-                value.push(0);
+            if format == 0 && copied.contains(&0) {
+                return Err(PyValueError::new_err("a text parameter cannot contain NUL"));
             }
+            offsets.push(start);
+            bytes.push(0);
+        }
+        if lengths.len() != count {
+            return Err(invalid_count());
         }
         // An execution of a named statement sends only its name and parameters.
         let sql = if id != 0 && !prepare {
@@ -1176,7 +1222,8 @@ impl LibpqConnection {
         let binding = Binding {
             types,
             formats,
-            values,
+            values: bytes,
+            offsets,
             lengths,
             prepare,
             name: (id != 0).then(|| CString::new(format!("_bolt_{id}")).unwrap()),

@@ -598,3 +598,32 @@ def test_unsupported_join_materializes_only_the_branch_that_needs_it(on_loop, op
         return {"ok": True}
 
     check(api)
+
+
+def test_rejected_and_unsupported_children_share_only_existing_lookups(on_loop, monkeypatch):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        posts = BlogPost.objects.using(pg.ALIAS)
+        source = posts.filter(title__in=["Loops", "Pools"])
+        with pytest.raises(FieldError):
+            source.filter(author__unknown="Ada")
+        child = source.filter(author__name__regex="^Ada$")
+        child.query.where.children[0].rhs[:] = ["Lanes"]
+        child.query.add_q(Q(title="Absent"))
+        assert [row.title async for row in source] == ["Lanes"]
+        assert not await child.aexists()
+
+        source = posts.filter(title="Loops")
+        child = source.filter(author__name__regex="^Ada$")
+        lookup = child.query.where.children[0]
+        # Both branches already exist when this hook is installed.
+        with monkeypatch.context() as patch:
+            patch.setattr(lookup, "clone", lambda: Exact(lookup.lhs, "Pools"), raising=False)
+            assert source.query.get_compiler(using=pg.ALIAS).as_sql()[1] == ("Loops",)
+        lookup.rhs = "Lanes"
+        assert [row.title async for row in source] == ["Lanes"]
+        return {"ok": True}
+
+    check(api)

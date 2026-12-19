@@ -97,7 +97,8 @@ def standard(cls, module, names, hooks, *, package=_PREFIX):
             return False
         checks = django_hooks((cls,), (*hooks, "__dict__"))
         properties = []
-        for base, (attrs, absent, present) in checks.items():
+        for base, (source, absent, present) in checks.items():
+            attrs = vars(base) if source is base else source
             for name in absent.intersection(attrs):
                 item = attrs[name]
                 if not _original(base, name, item, package):
@@ -106,7 +107,7 @@ def standard(cls, module, names, hooks, *, package=_PREFIX):
                     properties.append(constants(vars(item), func=item.func))
                 present += ((name, item),)
                 absent = absent.difference((name,))
-            checks[base] = attrs, absent, present
+            checks[base] = source, absent, present
         _GUARDS[key] = guard = _core._OrmGuard((*checks.values(), *properties))
     return guard.unchanged()
 

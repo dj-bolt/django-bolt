@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copyreg
 import functools
 from inspect import Signature, getattr_static, iscoroutinefunction, signature
 from operator import getitem
@@ -10,10 +11,15 @@ from typing import Any, NamedTuple
 
 from django.core.exceptions import FieldDoesNotExist
 from django.db import DEFAULT_DB_ALIAS, connections, router
-from django.db.models import ForeignKey, ForeignObject, Manager, Model, QuerySet, prefetch_related_objects
+from django.db.models import ForeignKey, ForeignObject, Manager, Model, QuerySet, options, prefetch_related_objects
 from django.db.models.base import ModelBase, ModelState
 from django.db.models.fields import related_descriptors
-from django.db.models.fields.related_descriptors import ForwardManyToOneDescriptor, ReverseManyToOneDescriptor
+from django.db.models.fields.related_descriptors import (
+    ForwardManyToOneDescriptor,
+    ManyToManyDescriptor,
+    ReverseManyToOneDescriptor,
+)
+from django.db.models.options import Options
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
 from django.db.models.sql import Query
@@ -22,8 +28,16 @@ from django.db.utils import ConnectionRouter
 from django.utils.functional import cached_property
 
 from . import _core, _orm_expressions, _orm_native, _orm_relations, _orm_root, _orm_rows, _orm_schema, async_orm
-from ._orm_eligibility import _filtered_target, _reverse_related_model, can_compile_query, safe_filters, safe_value
-from ._orm_hooks import constants, django_hooks, original
+from ._orm_eligibility import (
+    _filtered_target,
+    _many_target,
+    _reverse_related_model,
+    can_compile_query,
+    ordinary_options,
+    safe_filters,
+    safe_value,
+)
+from ._orm_hooks import constants, django_hooks, original, stock
 from ._orm_queryset import has_routers, standard_manager, standard_queryset
 from ._orm_rows import standard_iterator
 
@@ -214,6 +228,15 @@ _related_hooks = _core._OrmGuard(
 
 
 _manager_state = ("__getattribute__", "__getattr__", "_db", "_hints", "model", "field", "instance", "core_filters")
+_many_state = (
+    "through",
+    "related_val",
+    "source_field_name",
+    "target_field_name",
+    "source_field",
+    "target_field",
+    "prefetch_cache_name",
+)
 _manager_hooks = _core._OrmGuard(
     (
         *django_hooks((Manager, AltersData), (*_manager_state, "get_queryset")).values(),
@@ -231,8 +254,45 @@ _manager_hooks = _core._OrmGuard(
 ).unchanged
 
 
-def _reverse_manager(manager: Manager) -> bool:
-    """Check the generated reverse FK manager before running Django's get_queryset()."""
+_traverse = vars(related_descriptors).get("_traverse_ancestors")
+_many_hooks = _core._OrmGuard(
+    (
+        *django_hooks((Manager, AltersData), _many_state).values(),
+        *django_hooks((QuerySet,), ("_next_is_sticky",)).values(),
+        constants(vars(related_descriptors), Manager=Manager),
+        constants(vars(related_descriptors), _traverse_ancestors=_traverse)
+        if stock("_traverse_ancestors", _traverse)
+        else constants(vars(related_descriptors), ("_traverse_ancestors",)),
+    )
+).unchanged
+
+
+def _many_manager(manager: Manager, data: dict, parent: Model) -> bool:
+    """Check the generated many-to-many manager before Django probes its prefetch cache."""
+    cls = type(manager)
+    if (
+        not _many_hooks()
+        or not _orm_rows._model_guard.unchanged()
+        or any(name in vars(cls) for name in _many_state)
+        or getattr_static(manager, "get_prefetch_cache", None) is not original(cls, "get_prefetch_cache")
+        or type(parent).__bases__ != (Model,)
+        or "_meta" in vars(parent)
+        or not ordinary_options(vars(type(parent)).get("_meta"))
+        or type(cache := vars(parent).get("_prefetched_objects_cache", {})) is not dict
+        or any(type(key) is not str for key in cache)
+        or type(name := data.get("prefetch_cache_name")) is not str
+        or type(descriptor := vars(type(parent)).get(name)) is not ManyToManyDescriptor
+        or vars(descriptor).get("related_manager_cls") is not cls
+        or _many_target(vars(descriptor).get("field")) is None
+        or type(next(iter(data["core_filters"]))) is not str
+        or not safe_value(next(iter(data["core_filters"].values())))
+    ):
+        return False
+    return name not in cache or type(cache[name]) is QuerySet and standard_queryset(cache[name])
+
+
+def _related_manager(manager: Manager, *, many=False) -> bool:
+    """Check Django's generated manager before running its get_queryset()."""
     cls = type(manager)
     if (
         type(cls) is not type
@@ -258,16 +318,26 @@ def _reverse_manager(manager: Manager) -> bool:
     parent = data.get("instance")
     if (
         not _plain_model(type(parent))
-        or type(field := data.get("field")) is not ForeignKey
         or type(model := data.get("model")) is not ModelBase
-        or vars(field).get("model") is not model
-        or type(name := vars(field).get("name")) is not str
         or type(filters := data.get("core_filters")) is not dict
         or len(filters) != 1
-        or next(iter(filters)) is not name
-        or next(iter(filters.values())) is not parent
         or type(hints := data.get("_hints")) is not dict
         or hints
+        or type(state := vars(parent).get("_state")) is not ModelState
+        or type(alias := vars(state).get("db")) is not str
+        or ((db := data.get("_db")) is not None and (type(db) is not str or db != alias))
+        or not _postgres(alias)
+    ):
+        return False
+    if "field" not in data:
+        return _many_manager(manager, data, parent)
+    if (
+        many
+        or type(field := data.get("field")) is not ForeignKey
+        or vars(field).get("model") is not model
+        or type(name := vars(field).get("name")) is not str
+        or next(iter(filters)) is not name
+        or next(iter(filters.values())) is not parent
         or "_prefetched_objects_cache" in vars(parent)
         or _orm_relations.loaded_assignment(field, parent) is None
         or not (target := _orm_schema._target(field))
@@ -275,10 +345,6 @@ def _reverse_manager(manager: Manager) -> bool:
         or type(keys := vars(field).get("foreign_related_fields")) is not tuple
         or len(keys) != 1
         or keys[0] is not target[0]
-        or type(state := vars(parent).get("_state")) is not ModelState
-        or type(alias := vars(state).get("db")) is not str
-        or ((db := data.get("_db")) is not None and (type(db) is not str or db != alias))
-        or not _postgres(alias)
     ):
         return False
     # Only the original class cached on Django's descriptor may enter the loop.
@@ -289,6 +355,107 @@ def _reverse_manager(manager: Manager) -> bool:
         and vars(descriptor).get("field") is field
         and vars(descriptor).get("related_manager_cls") is cls
     )
+
+
+_copy_hooks = ("__copy__", "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__")
+_through_hooks = _core._OrmGuard(
+    (
+        *django_hooks(
+            (Manager,), (*_copy_hooks, "db_manager", "__init__", "__setattr__", "_set_creation_counter")
+        ).values(),
+        *django_hooks((ForeignKey,), ("null", "db_constraint")).values(),
+        constants(ModelBase, _base_manager=original(ModelBase, "_base_manager", property)),
+        constants(Options, base_manager=original(Options, "base_manager", cached_property)),
+        constants(vars(options), Manager=Manager),
+    )
+).unchanged
+
+
+def _through_manager(model: type) -> bool:
+    """Django can create the default base manager lazily. Never instantiate an application's manager."""
+    if (
+        not _through_hooks()
+        or type(model) is not ModelBase
+        or model.__bases__ != (Model,)
+        or getattr_static(model, "mro", None) is not type.mro
+        or not ordinary_options(opts := vars(model).get("_meta"))
+        or vars(opts).get("model") is not model
+        or vars(opts).get("base_manager_name") is not None
+        or Manager in copyreg.dispatch_table
+        or type(new := getattr_static(Manager, "__new__", None)) is not staticmethod
+        or not stock("__new__", new.__func__)
+        or getattr_static(Manager, "_queryset_class", None) is not QuerySet
+        or type(proxy := getattr_static(Manager, "filter", None)) is not FunctionType
+        or proxy.__code__ is not _proxy
+        or getattr(proxy, "__wrapped__", None) is not original(QuerySet, "filter")
+    ):
+        return False
+    return "base_manager" not in vars(opts) or (
+        type(base := vars(opts)["base_manager"]) is Manager
+        and vars(base).get("model") is model
+        and getattr_static(base, "_queryset_class", None) is QuerySet
+        and not any(name in vars(base) for name in _copy_hooks)
+        and standard_manager(base)
+    )
+
+
+def _many_terminal(manager: Manager, method: FunctionType) -> QuerySet | None:
+    """Django's generated count/exists can use the through model's base manager, unlike acount/aexists."""
+    cls = type(manager)
+    name = method.__name__
+    if (
+        not _related_manager(manager, many=True)
+        or method is not original(cls, name)
+        or getattr_static(manager, name, None) is not method
+        or getattr_static(manager, "constrained_target", None) is not original(cls, "constrained_target", property)
+    ):
+        return None
+    if (cached := manager.get_prefetch_cache()) is not None:
+        # On a cache hit Django goes through the ordinary Manager proxy.
+        proxy = getattr_static(Manager, name, None)
+        if (
+            type(proxy) is FunctionType
+            and (adapter := _adapters.get(proxy)) is not None
+            and adapter.owner is Manager
+            and adapter.sync is _methods.get(name)
+        ):
+            return cached
+        return None
+    if (columns := _through_columns(manager)) is None:
+        return None
+    schema, left, right = columns
+    if not schema.can_filter(((left, "exact"), (right, "isnull")) if manager.target_field.null else ((left, "exact"),)):
+        return None
+    return manager.constrained_target
+
+
+def _through_columns(manager):
+    """Check the manager's source snapshot and both live through-table foreign keys."""
+    data = vars(manager)
+    if (
+        not _through_manager(model := data.get("through"))
+        or getattr_static(connections[manager.instance._state.db].features, "supports_foreign_keys", None) is not True
+        or type(target := data.get("target_field")) is not ForeignKey
+        or getattr_static(target, "db_constraint", None) is not True
+        or type(getattr_static(target, "null", None)) is not bool
+        or type(source := data.get("source_field")) is not ForeignKey
+        or type(source_name := data.get("source_field_name")) is not str
+        or source_name is not vars(source).get("name")
+        or type(target_name := data.get("target_field_name")) is not str
+        or target_name is not vars(target).get("name")
+        or type(keys := data.get("related_val")) is not tuple
+        or len(keys) != 1
+        or (value := _orm_relations.loaded_assignment(source, manager.instance)) is None
+        or type(value) is not type(keys[0])
+        or value != keys[0]
+        or not (schema := _orm_schema.schema_for(model))
+        or not schema.resolves_fields()
+        or not schema.accepts(())
+        or (left := _orm_relations._column(schema, source)) is None
+        or (right := _orm_relations._column(schema, target)) is None
+    ):
+        return None
+    return schema, left, right
 
 
 def _many_filter(qs: QuerySet, name: str, value, owner) -> bool:
@@ -379,6 +546,17 @@ def _reverse_filter(qs: QuerySet, pending) -> bool:
         if item is field:
             return name == column[0] and schema.can_filter(((index, "exact"),))
     return False
+
+
+def _key_lookup(model, name, lookup):
+    """contains() and in_bulk() add their own lookup after direct dispatch."""
+    if type(name) is not str or not (schema := _orm_schema.schema_for(model)) or not schema.resolves_fields():
+        return False
+    if name == "pk":
+        index = _orm_relations._column(schema, schema._pk)
+    else:
+        index = next((i for i, (_, _, column, _) in enumerate(schema._fields) if name in column[:2]), None)
+    return index is not None and schema.can_filter(((index, lookup),))
 
 
 def _source(qs: QuerySet, *, related: bool = False) -> bool:
@@ -588,6 +766,17 @@ async def _explain(qs: QuerySet, /, **options: Any) -> Any:
     return "\n".join(compiler.explain_query())
 
 
+def many_write(func):
+    """Only Django's generated relation methods use this adapter on a transaction lease."""
+    return (
+        type(func) is MethodType
+        and type(method := func.__func__) is FunctionType
+        and method.__globals__ is vars(related_descriptors)
+        and method.__name__ in ("add", "remove", "clear", "set")
+        and method.__qualname__.startswith("create_forward_many_to_many_manager.<locals>.ManyRelatedManager.")
+    )
+
+
 async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
     """Return MISS before execution when Django must run the original sync call."""
     if type(func) is functools.partial:
@@ -629,6 +818,29 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
     if type(func) is MethodType and type(func.__func__) is FunctionType:
         adapter = _adapters.get(func.__func__)
         receiver = func.__self__
+        if adapter is None and writes and many_write(func):
+            from . import _orm_many, _orm_transaction  # noqa: PLC0415
+
+            if await _orm_many.write(receiver, func.__func__, args, kwargs):
+                return None
+            _orm_transaction.allow_fallback()
+            return MISS
+        if (
+            adapter is None
+            and not args
+            and not kwargs
+            and (method := func.__func__).__globals__ is vars(related_descriptors)
+            and method.__name__ in ("count", "exists")
+            and (sync := _methods.get(method.__name__)) is original(QuerySet, method.__name__)
+            and (adapter := _adapters.get(sync)) is not None
+        ):
+            receiver = _many_terminal(receiver, method)
+            if receiver is None:
+                return MISS
+            # A prefetched relation can still have a deferred filter.
+            # Neither count nor exists should apply it to cached rows.
+            if type(cached := receiver._result_cache) is list:
+                return len(cached) if method.__name__ == "count" else bool(cached)
     elif type(func) is FunctionType and args and (adapter := _adapters.get(func)) is not None:
         receiver, args = args[0], args[1:]
     else:
@@ -652,9 +864,10 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
         except TypeError:
             return MISS
         del values["self"]
+    related = simple or name in ("get", "contains", "in_bulk", "aggregate", "earliest", "latest")
     if adapter.owner is Manager:
         if not (standard_manager(receiver) and type(receiver).get_queryset is _get_queryset) and not (
-            simple and _reverse_manager(receiver)
+            related and _related_manager(receiver)
         ):
             return MISS
         receiver = receiver.get_queryset()
@@ -673,7 +886,7 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
         if not _plain_row(receiver, model):
             return MISS
     else:
-        if _methods.get(name) is not adapter.sync or not _source(receiver, related=simple):
+        if _methods.get(name) is not adapter.sync or not _source(receiver, related=related):
             return MISS
         if name in ("get", "first", "last", "earliest", "latest") and not _standard_evaluation():
             return MISS
@@ -701,7 +914,14 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
         objects = values.pop("objs")
         if type(objects) not in (tuple, list) or not all(_plain_row(obj, receiver.model) for obj in objects):
             return MISS
-    elif name == "contains" and not _plain_row(values.pop("obj"), receiver.model):
+    elif name == "contains":
+        if not _plain_row(values.pop("obj"), receiver.model) or not _key_lookup(receiver.model, "pk", "exact"):
+            return MISS
+    elif (
+        name == "in_bulk"
+        and values.get("id_list") is not None
+        and not _key_lookup(receiver.model, values.get("field_name", "pk"), "in")
+    ):
         return MISS
     if values and not safe_value(values):
         return MISS

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import pytest
 from django.core.exceptions import EmptyResultSet
-from django.db import connections, models
+from django.db import models
 from django.db.models.sql.query import Query
 from django.db.transaction import TransactionManagementError
 
 from django_bolt import _orm_native, _orm_nested, _orm_resolved
 
 from . import test_orm_resolved_functions as functions
+from .orm_connections import local_connections
 from .test_orm_differential import Item
 
 postgres = functions.postgres
@@ -27,7 +28,7 @@ def inspected(postgres, monkeypatch):
             compiled.append((compiler.using, compiler.connection, result))
         return result
 
-    monkeypatch.setattr(connections._connections, "default", postgres, raising=False)
+    monkeypatch.setitem(local_connections, "default", postgres)
     monkeypatch.setattr(Query, "sql_with_params", _orm_nested.PARAMETERS[1])
     monkeypatch.setattr(_orm_resolved, "compile_statement", observe)
     return compiled
@@ -67,7 +68,7 @@ def test_sql_with_params_uses_default_alias_without_dispatch(inspected, postgres
 async def test_inspect_on_current_loop(inspected, postgres, monkeypatch):
     # Install and restore the async wrapper in the task that owns it.
     with monkeypatch.context() as scoped:
-        scoped.setattr(connections._connections, "default", postgres, raising=False)
+        scoped.setitem(local_connections, "default", postgres)
         _check_pair(postgres, inspected)
 
 

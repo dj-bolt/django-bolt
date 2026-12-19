@@ -342,7 +342,9 @@ On Django 5.2, 6.0 and 6.1, Bolt can build this query in Rust before Django crea
 Each new QuerySet keeps its own plan. You can apply different slices to the same filters.
 Bolt shares column metadata for up to 128 model schemas per process.
 Two separate caches hold up to 128 sets of relation paths and 128 sets of field class checks.
-Bolt checks the current hooks and field instances on every use.
+Bolt checks each field instance on every use. On CPython 3.12–3.14 with the GIL,
+it can use class dictionary notifications to detect changes to Django's methods.
+If notifications are unavailable, Bolt checks the methods directly.
 Each execution binds the current parameters and runs the query in PostgreSQL.
 
 | Operation | What the native compiler supports |
@@ -394,8 +396,8 @@ project, order or call a method such as `acount()` or `afirst()`. The new
 operation leaves the parent and its result cache alone.
 
 If you created a QuerySet before entering the loop, Bolt can read its
-current filters, ordering, limits and `select_related()` paths directly. This works for single-row reads
-such as `aget()` and `afirst()`, as well as `acount()`, `aexists()` and
+current filters, ordering, limits, `distinct()` fields and `select_related()`
+paths directly. This works for single-row reads such as `aget()` and `afirst()`, as well as `acount()`, `aexists()` and
 supported aggregates. You can also select local columns with `values()` or
 `values_list()`. Each call gets a fresh plan, so changes to the query and its
 parameters are visible on the next call. Django’s result cache rules still apply.
@@ -403,6 +405,12 @@ parameters are visible on the next call. Django’s result cache rules still app
 With writes enabled, Bolt follows Django’s routing order for updates, bulk updates and deletes.
 An update preserves its target if opening a new connection runs a receiver that changes
 the original QuerySet. More complex queries can use the resolved compiler.
+
+A cascading delete can also stay on the loop. For example, deleting an
+author can collect the author's posts and delete their comments on one
+PostgreSQL connection. Bolt uses Django's collector to order the deletes.
+Deeper cascades, custom deletion handlers and signal receivers can require
+Django's worker thread.
 
 You can use ordinary `TextChoices` and `IntegerChoices` members in filters.
 Bolt keeps the parameter type so psycopg can select the same adapter.
@@ -438,6 +446,12 @@ Each worker keeps up to 128 SELECT templates per database alias in its regular c
 The explicit transaction pool has a separate limit of 128.
 A template contains SQL around the `WHERE` clause and column metadata.
 Django compiles the filter with fresh values on each call.
+A compilation template saves work while generating SQL in Python.
+PostgreSQL's prepared statements are separate. They let one connection reuse
+a statement after receiving the same SQL and parameter types several times.
+Changing the number of values in an `IN` list can require new SQL on the server
+even when Bolt reuses its compilation template. Neither cache stores rows.
+
 Both Rust compilation paths work without a template hit.
 When a QuerySet already contains a Django query, Rust checks its live fields and expressions
 and rebuilds the SQL and column metadata. A warm template can be faster for repeated queries of this kind.
@@ -722,7 +736,9 @@ For queries that need Django’s expression resolution, Rust can also compile th
 You can also use a scalar QuerySet as an insert value.
 Select one column and limit the query to one row, for example `prices.values("amount")[:1]`.
 PostgreSQL evaluates that subquery as part of the insert.
-For single-row inserts, PostgreSQL can also return the values of standard fields with a `db_default`.
+PostgreSQL can return standard fields with a `db_default` for single-row and bulk inserts.
+A batch can mix database defaults and explicit overrides. With `ignore_conflicts=True`,
+Django leaves database-generated values unset on the input objects.
 Django 6.0 and later also refresh fields assigned an expression in a single-row insert.
 Django 5.2 keeps the expression on the model until you reload the field.
 Standard `JSONField` inserts support nested data, SQL nulls and `dict` or `list` defaults.
@@ -737,8 +753,9 @@ Set `BOLT_ASYNC_ORM_NATIVE = False` to use Django's compiler for reads and write
 | `aupdate()` | A single-table UPDATE. The return value is PostgreSQL’s affected-row count. |
 | `abulk_create()` | One or more batches with standard fields and an automatic integer primary key. A batch may mix explicit and generated keys. Django validates `ignore_conflicts` and `update_conflicts` with their field lists. Ignored conflicts leave generated keys unset. |
 | `abulk_update()` | One or more batches with loaded keys and fields. Bolt can compile SQL CASE expressions for ordinary integer keys, literals and supported `F()` expressions. Django resolves other expressions and composite keys. Rust can compile the resulting update. |
-| `aget_or_create()`, `aupdate_or_create()` | Ordinary single-table models with automatic integer keys, direct field lookups and simple defaults. Updates lock the matching row. A concurrent unique-key conflict rolls back the insert before another lookup. |
-| `QuerySet.adelete()`, `instance.adelete()` | Django fast deletes and direct cascades where the collector can fast-delete all dependent rows. This includes ordinary many-to-many join rows. The result includes counts per model. |
+| `aget_or_create()`, `aupdate_or_create()` | Ordinary single-table models with automatic integer keys, direct field lookups and simple defaults. New rows receive the same `db_default` values as `acreate()`. Updates lock the matching row. A concurrent unique-key conflict rolls back the insert before another lookup. |
+| `QuerySet.adelete()`, `instance.adelete()` | Django fast deletes and cascades with up to one level of collected children. Further dependents must qualify for Django’s fast delete. The result includes counts per model. |
+| `aadd()`, `aremove()`, `aclear()`, `aset()` | Ordinary many-to-many managers with a join table generated by Django. Bolt can add and remove links in either direction in a single transaction. A custom through model, database router or `m2m_changed` receiver can require a worker. |
 
 Bolt can prepare multiple bulk statements together when preparation is independent of earlier results. When a hook or returned key depends on an earlier batch, Bolt keeps Django's preparation order. After PostgreSQL confirms the transaction, Bolt sends the statements in order on that connection. Up to 16 statements can be in flight at once, bounded by `DJANGO_BOLT_LOOP_PIPELINE_DEPTH`. A depth of one disables this batching. Query logging and tracing also use sequential execution. An error in a later batch rolls back the earlier writes. Use a database uniqueness constraint on the lookup fields of `aget_or_create()` and `aupdate_or_create()` to prevent concurrent requests from creating duplicates.
 

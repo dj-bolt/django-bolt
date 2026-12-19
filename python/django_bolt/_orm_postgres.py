@@ -171,7 +171,7 @@ def _backend(cls):
         owner = new.__func__.__globals__.get("__name__")
         if type(owner) is not str or not owner.startswith("psycopg."):
             return None
-        constructors.append(constants(vars(adapter), ("__init__",), __new__=new))
+        constructors.append(constants(adapter, ("__init__",), __new__=new))
         field = prefix + "IntegerField"
         expected[field] = expected["Positive" + field] = adapter
         for name in (field, "Positive" + field, prefix + "AutoField"):
@@ -190,10 +190,10 @@ def _backend(cls):
         (
             *django_hooks((ops,), _OPERATIONS).values(),
             *django_hooks((cls, ops, features), ("__getattribute__",)).values(),
-            constants(vars(cls), ("ops", "features"), Database=database, operators=operators, vendor=vendor),
-            constants(vars(ops), ("integer_field_ranges",), compiler_module=compiler, integerfield_type_map=mapping),
-            constants(vars(ops.__base__), integer_field_ranges=ranges),
-            constants(vars(features), _FEATURES, **_PG_FEATURES),
+            constants(cls, ("ops", "features"), Database=database, operators=operators, vendor=vendor),
+            constants(ops, ("integer_field_ranges",), compiler_module=compiler, integerfield_type_map=mapping),
+            constants(ops.__base__, integer_field_ranges=ranges),
+            constants(features, _FEATURES, **_PG_FEATURES),
             constants(vars(features.__base__), **_FEATURES),
             constants(vars(database), types=types),
             constants(vars(types), numeric=numeric),

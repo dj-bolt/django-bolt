@@ -61,18 +61,24 @@ def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict |
         or type(opts.pk) not in (AutoField, BigAutoField, SmallAutoField)
         or opts.pk.has_default()
         or len(opts.concrete_fields) < 2
-        or list(opts.db_returning_fields) != [opts.pk]
-        or any(f.generated or f.has_db_default() or "pre_save" in vars(f) for f in opts.concrete_fields)
+        or any(
+            f.generated
+            or "pre_save" in vars(f)
+            or (f.has_db_default() and (f.primary_key or len(opts.db_returning_fields) == 1))
+            for f in opts.concrete_fields
+        )
     ):
         return False
     return _can_save(model, kwargs, defaults, updates)
 
 
 def _can_save(model: type[Model], kwargs: dict | None, defaults: dict | None, updates: dict | None) -> bool:
-    """Recheck mutable inputs and receivers without repeating the model and queryset checks."""
+    """Recheck mutable inputs, receivers and default factories after routing and awaits."""
     for signal in (pre_init, post_init, pre_save, post_save):
         if signal.receivers and signal.has_listeners(model):
             return False
+    if _orm_save._insert_returning(model) is None:
+        return False
     opts = model._meta
     for values in (kwargs, defaults, updates if updates is not defaults else None):
         if values is None:
@@ -135,8 +141,9 @@ async def _get_or_create(
             ):
                 obj = qs.model(**dict(resolve_callables(params)))
                 obj._prepare_related_fields_for_save(operation_name="save")
-                fields = _orm_writes._insert_fields(qs, [obj])
-                if not fields or not await _orm_save._insert(obj, fields, lease.orm_pool):
+                db_defaults = len(qs.model._meta.db_returning_fields) > 1
+                fields = _orm_writes._insert_fields(qs, [obj], allow_db_defaults=db_defaults)
+                if not fields or not await _orm_save._insert(obj, fields, lease.orm_pool, resolved=db_defaults):
                     raise NotSupportedError("The insert requires Django's synchronous save path.")
                 obj._state.adding = False
                 obj._state.db = qs.db

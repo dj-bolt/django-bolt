@@ -28,6 +28,8 @@ _MEMBERS = (*_MAPS, "model", "where", "alias_cols", "used_aliases")
 # Query.clone() and Query.chain() can add two explicit defaults.
 _ALLOWED = frozenset((*_MEMBERS, "_annotation_select_cache", "filter_is_sticky"))
 _FILTERED = _ALLOWED | {
+    "distinct",
+    "distinct_fields",
     "select_related",
     "base_table",
     "_lookup_joins",
@@ -80,7 +82,7 @@ _STATE = (
 _ACCESS = ("__getattribute__", "__getattr__", "__setattr__", "__new__")
 QUERYSET_HOOKS = (
     *django_hooks((QuerySet,), _ACCESS).values(),
-    *(constants(vars(base), _STATE) for base in QuerySet.__mro__[:-1]),
+    *(constants(base, _STATE) for base in QuerySet.__mro__[:-1]),
 )
 
 # The Query constructor builds the root predicate. A custom initializer
@@ -93,12 +95,12 @@ INIT_HOOKS = (
     *django_hooks((Query, WhereNode), _ACCESS).values(),
     constants(vars(tree), Node=tree.Node),
     constants(
-        vars(tree.Node),
+        tree.Node,
         _PREDICATE,
         create=_node_create,
         __init__=original(tree.Node, "__init__"),
     ),
-    constants(vars(WhereNode), (*_PREDICATE, "create", "__init__"), default="AND"),
+    constants(WhereNode, (*_PREDICATE, "create", "__init__"), default="AND"),
 )
 
 # Both fresh plans and resumed queries skip Query.chain(), which may
@@ -107,8 +109,8 @@ CHAIN_HOOKS = (
     *INIT_HOOKS,
     *django_hooks((WhereNode,), ("clone",)).values(),
     *django_hooks((Query,), ("can_filter", "clear_ordering")).values(),
-    *(constants(vars(base), ("_setup_query",)) for base in Query.__mro__[:-1]),
-    constants(vars(Query), is_sliced=original(Query, "is_sliced", property)),
+    *(constants(base, ("_setup_query",)) for base in Query.__mro__[:-1]),
+    constants(Query, is_sliced=original(Query, "is_sliced", property)),
 )
 
 # Check the methods an operation skips only when constructing that
@@ -135,8 +137,8 @@ _FILTER = (
 )
 _TREE = ("add", "__bool__", "__len__", "negate")
 _TREE_HOOKS = (
-    constants(vars(WhereNode), _TREE),
-    constants(vars(tree.Node), **{name: original(tree.Node, name) for name in _TREE}),
+    constants(WhereNode, _TREE),
+    constants(tree.Node, **{name: original(tree.Node, name) for name in _TREE}),
 )
 standard_filter = _core._OrmGuard(
     (*Q_CONSTRUCTION_HOOKS, *django_hooks((Query,), _FILTER).values(), *_TREE_HOOKS)
@@ -158,7 +160,7 @@ standard_order = _core._OrmGuard(tuple(django_hooks((Query,), ("names_to_path", 
 _FIRST = _core._OrmGuard(
     (
         *django_hooks((QuerySet,), ("_check_ordering_first_last_queryset_aggregation",)).values(),
-        constants(vars(QuerySet), ordered=original(QuerySet, "ordered", property)),
+        constants(QuerySet, ordered=original(QuerySet, "ordered", property)),
         *django_hooks((Query,), ("names_to_path", "get_meta")).values(),
     )
 )
@@ -213,9 +215,9 @@ _SINGLE_FILTER = _core._OrmGuard(
         *_TREE_HOOKS,
         constants(vars(queryset_module), PROHIBITED_FILTER_KWARGS=_BLOCKED),
         constants(vars(sql_query), JoinPromoter=JoinPromoter, Counter=Counter, AND="AND"),
-        constants(vars(BaseTable), join_type=None),
-        constants(vars(QuerySet), ("_query",)),
-        constants(vars(Query), ("where", "alias_map", "used_aliases")),
+        constants(BaseTable, join_type=None),
+        constants(QuerySet, ("_query",)),
+        constants(Query, ("where", "alias_map", "used_aliases")),
         *django_hooks((BaseTable, QuerySet), ("__getattribute__", "__getattr__")).values(),
         *django_hooks(
             (JoinPromoter,),
@@ -271,9 +273,9 @@ def single_filter(qs, pair):
 BASE_TABLE = original(Query, "base_table", cached_property)
 QUERY_HOOKS = (
     *CHAIN_HOOKS,
-    *(constants(vars(base), _MEMBERS) for base in Query.__mro__[1:-1]),
+    *(constants(base, _MEMBERS) for base in Query.__mro__[1:-1]),
     constants(
-        vars(Query),
+        Query,
         _MEMBERS,
         compiler="SQLCompiler",
         base_table_class=BaseTable,

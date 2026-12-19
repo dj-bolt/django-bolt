@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from django.contrib.contenttypes.fields import GenericRelation
 from django.contrib.contenttypes.models import ContentType
-from django.db import connections, models, router
+from django.db import models, router
 from django.db.backends.postgresql.base import DatabaseWrapper
 from django.db.models import F, FilteredRelation, Q, Value
 from django.db.models.functions import Greatest
@@ -19,12 +19,14 @@ from django_bolt import _orm_native
 from django_bolt._orm_eligibility import can_compile
 from django_bolt._orm_resolved import compile_statement
 
+from .orm_connections import local_connections
+
 
 @pytest.fixture
 def tables(monkeypatch):
     db = DatabaseWrapper({"OPTIONS": {}}, alias="default")
     monkeypatch.setattr(_orm_native, "enabled", True)
-    monkeypatch.setattr(connections._connections, "default", db, raising=False)
+    monkeypatch.setitem(local_connections, "default", db)
     monkeypatch.setattr(router, "routers", [])
     monkeypatch.setattr(ContentType.objects, "_cache", {})
     with isolate_apps("tests"):

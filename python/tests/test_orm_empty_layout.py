@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import pytest
 from django.core.exceptions import EmptyResultSet
-from django.db import connections, models
+from django.db import models
 from django.db.backends.postgresql.base import DatabaseWrapper
 from django.db.models.functions import RowNumber
 from django.db.models.sql.query import Query
 
 from django_bolt import _orm_native, _orm_nested, _orm_resolved
 
+from .orm_connections import local_connections
 from .test_orm_differential import Item
 
 
@@ -96,7 +97,7 @@ def test_empty_select_retains_django_hook_order(postgres, kind):
 
 
 def test_hook_embeds_default_query_only_on_its_own_connection(postgres, monkeypatch):
-    monkeypatch.setattr(connections._connections, "default", postgres, raising=False)
+    monkeypatch.setitem(local_connections, "default", postgres)
     monkeypatch.setattr(Query, "sql_with_params", _orm_nested.PARAMETERS[1])
     events = []
 

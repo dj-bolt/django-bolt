@@ -206,11 +206,7 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None, resolve_
             return False
         if type(attrs.get(field.attname)) is not cls.descriptor_class or not safe_value(field, sql_only=True):
             return False
-        if (
-            not resolve_defaults
-            and vars(field).get("db_default", NOT_PROVIDED) is not NOT_PROVIDED
-            and not _ordinary_db_default(field)
-        ):
+        if vars(field).get("db_default", NOT_PROVIDED) is not NOT_PROVIDED and not _ordinary_db_default(field):
             return False
         if create_values is not None and field.attname in create_values:
             value = create_values[field.attname]
@@ -241,6 +237,18 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None, resolve_
     )
 
 
+def _ordinary_returning(model, fields) -> bool:
+    """Check every column before a write needs its converters on the loop."""
+    if not _COLUMN_CONVERTERS.unchanged() or not _orm_native_writes._RETURNING.unchanged():
+        return False
+    for field in fields:
+        cls = type(field)
+        guard = _orm_schema._FILTER_CHECKS.get(cls)
+        if guard is None or not guard.unchanged() or not _orm_schema._ordinary(field, cls, model._meta.db_table, model):
+            return False
+    return True
+
+
 def _compile_resolved_insert(compiler, obj: Model, *, in_transaction: bool):
     """Check every operand before pre_save or expression resolution can run."""
     if not can_compile(compiler, leased=in_transaction) or not _orm_native_writes.resolved_supported(compiler):
@@ -252,17 +260,8 @@ def _compile_resolved_insert(compiler, obj: Model, *, in_transaction: bool):
             value = field.pre_save(obj, add=True)
             if hasattr(value, "resolve_expression") and field not in compiler.returning_fields:
                 compiler.returning_fields.append(field)
-    if not _COLUMN_CONVERTERS.unchanged():
+    if not _ordinary_returning(type(obj), compiler.returning_fields):
         return None
-    for field in compiler.returning_fields:
-        cls = type(field)
-        guard = _orm_schema._FILTER_CHECKS.get(cls)
-        if (
-            guard is None
-            or not guard.unchanged()
-            or not _orm_schema._ordinary(field, cls, obj._meta.db_table, type(obj))
-        ):
-            return None
     # A decline must leave application hooks to Django on its own thread.
     return _orm_resolved.compile_statement(compiler, checked=True, in_transaction=in_transaction)
 
@@ -299,10 +298,7 @@ async def _insert(obj: Model, fields: list, pool: Any, wrapper: Any = None, *, r
         _orm_writes._check_prepared_retry(wrapper)
         return False
     if rows and compiler is not None and len(compiler.returning_fields) > 1:
-        columns = [field.get_col(obj._meta.db_table) for field in compiler.returning_fields]
-        converters = compiler.get_converters(columns)
-        if converters:
-            rows = compiler.apply_converters(rows, converters)
+        rows = _orm_native_writes.returning_rows(type(obj), wrapper, rows, compiler)
         values = next(iter(rows))
         if django.VERSION >= (6, 0):
             obj._assign_returned_values(values, compiler.returning_fields)
@@ -315,6 +311,37 @@ async def _insert(obj: Model, fields: list, pool: Any, wrapper: Any = None, *, r
     return True
 
 
+def _default_layout(opts, returning) -> bool:
+    """PostgreSQL returns keys and database defaults in concrete field order."""
+    expected = [
+        field
+        for field in opts.concrete_fields
+        if field is opts.pk or vars(field).get("db_default", NOT_PROVIDED) is not NOT_PROVIDED
+    ]
+    return len(expected) == len(returning) and all(
+        field is actual for field, actual in zip(expected, returning, strict=True)
+    )
+
+
+def _insert_returning(model) -> list | None:
+    """Validate the key or complete set of server defaults before preparing an insert."""
+    opts = model._meta
+    returning = opts.db_returning_fields
+    if type(returning) is not list or not returning:
+        return None
+    if len(returning) == 1:
+        return returning if returning[0] is opts.pk else None
+    if (
+        not _orm_resolved.enabled()
+        or not _orm_native_writes._INSERT.unchanged()
+        or not _default_layout(opts, returning)
+        or not _ordinary_returning(model, returning)
+        or any(not _ordinary_db_default(field) for field in returning if field is not opts.pk)
+    ):
+        return None
+    return returning
+
+
 def _save_plan(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool, update_fields: Any):
     """Read concrete fields and determine how Django will save the current primary key."""
     opts = obj._meta
@@ -322,16 +349,8 @@ def _save_plan(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool,
     if type(returning) is not list:
         return None
     db_defaults = len(returning) > 1
-    if db_defaults:
-        expected = [
-            field
-            for field in opts.concrete_fields
-            if field is opts.pk or vars(field).get("db_default", NOT_PROVIDED) is not NOT_PROVIDED
-        ]
-        if len(expected) != len(returning) or any(
-            field is not actual for field, actual in zip(expected, returning, strict=True)
-        ):
-            return None
+    if db_defaults and not _default_layout(opts, returning):
+        return None
     fields = _orm_writes._insert_fields(qs, [obj], allow_db_defaults=db_defaults)
     if not fields or any(name in vars(obj) for name in _SAVE_HOOKS):
         return None

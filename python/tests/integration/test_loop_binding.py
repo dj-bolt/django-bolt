@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from contextlib import contextmanager
 from datetime import date
@@ -156,6 +157,51 @@ def test_cursor_selected_by_connection_receiver_keeps_its_parameter_hook(on_loop
             assert response.status_code == 200, response.text
             assert response.json() == {"rows": [[7]]}
             assert calls == [(4,)]
+    finally:
+        connection_created.disconnect(install)
+
+
+@pytest.mark.parametrize("on_loop", [{"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+@pytest.mark.parametrize("view", [False, True])
+def test_binary_parameters_keep_the_bytes_each_adapter_returned(on_loop, monkeypatch, view):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    api = BoltAPI()
+    scratch = bytearray(3)
+    dumped = []
+
+    class Reusing(psycopg.adapt.Dumper):
+        oid = 17  # bytea
+        format = psycopg.pq.Format.BINARY
+
+        def dump(self, obj):
+            if not obj:
+                return b""
+            dumped.append(obj)
+            scratch[:] = obj
+            return memoryview(scratch) if view else scratch
+
+    def install(connection, **kwargs):
+        if connection.alias == pg.ALIAS:
+            connection.connection.adapters.register_dumper(bytes, Reusing)
+
+    @api.get("/buffers")
+    async def buffers():
+        async def read(i):
+            value = bytes([0, i, 255])
+            sql = "SELECT %s::bytea, %s::bytea, %s::bytea, %s::text, %s::text"
+            params = (value, b"", None, "", None)
+            assert await async_orm.fetch(pg.ALIAS, sql, params) == [params]
+
+        await asyncio.gather(*(read(i) for i in range(32)))
+        assert sorted(dumped) == [bytes([0, i, 255]) for i in range(32)]
+        return {"count": len(dumped)}
+
+    connection_created.connect(install)
+    try:
+        with TestClient(api) as client:
+            response = client.get("/buffers")
+            assert response.status_code == 200, response.text
+            assert response.json() == {"count": 32}
     finally:
         connection_created.disconnect(install)
 

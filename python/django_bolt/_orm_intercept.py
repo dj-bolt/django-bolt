@@ -67,7 +67,11 @@ async def _handoff(self, *args, **kwargs):
     # Check affinity before asgiref changes threads. In particular an
     # async_to_sync caller owns its connection, even in autocommit.
     loop = None
-    if async_orm.enabled and self._thread_sensitive and concurrency._atomic.get() is None:
+    if (
+        async_orm.enabled
+        and self._thread_sensitive
+        and (concurrency._atomic.get() is None or _writes and _orm_direct.many_write(self.func))
+    ):
         loop = async_orm._loop_for_reads(check_affinity=False)
     owner = None
     if loop is not None:

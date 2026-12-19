@@ -187,7 +187,7 @@ _QUERY_GUARDS = {
                     "as_postgresql",
                 ),
             ).values(),
-            constants(vars(Join), identity=original(Join, "identity", property)),
+            constants(Join, identity=original(Join, "identity", property)),
             constants(
                 vars(BaseTable), ("table_name", "table_alias"), identity=original(BaseTable, "identity", property)
             ),
@@ -195,7 +195,7 @@ _QUERY_GUARDS = {
             # built-in class once, independently of the projection width.
             *django_hooks(_FIELDS, ("column",)).values(),
             constants(
-                vars(Query),
+                Query,
                 ("table_map", "alias_map", "alias_refcount"),
                 base_table_class=BaseTable,
                 join_class=Join,
@@ -303,8 +303,8 @@ def _constructor(owner):
 
 
 _COLUMN_CONSTRUCTION = (
-    constants(vars(expressions.Col), ("__new__",)),
-    constants(vars(expressions.Expression), __new__=_constructor(expressions.Expression)),
+    constants(expressions.Col, ("__new__",)),
+    constants(expressions.Expression, __new__=_constructor(expressions.Expression)),
 )
 
 # WhereNode may traverse the operands to split HAVING before the renderer
@@ -413,8 +413,8 @@ _STANDARD_COMPILER = _core._OrmGuard(
         *django_hooks((expressions.Ref,), ("__init__", "resolve_expression", "as_sql", "as_postgresql")).values(),
         *django_hooks((lookups.Lookup, expressions.Ref), ("get_source_expressions", "replace_expressions")).values(),
         *django_hooks((WhereNode,), ("leaves", "replace_expressions", "split_having_qualify")).values(),
-        constants(vars(WhereNode), ("__init__",)),
-        constants(vars(tree.Node), __init__=original(tree.Node, "__init__")),
+        constants(WhereNode, ("__init__",)),
+        constants(tree.Node, __init__=original(tree.Node, "__init__")),
         *django_hooks(
             (functions.Random, functions.Cast), ("__init__", "resolve_expression", "as_sql", "as_postgresql")
         ).values(),
@@ -461,7 +461,7 @@ _OPTIONS_METHODS = frozenset(
 _OPTIONS = _core._OrmGuard(
     (
         *django_hooks((Options,), _OPTIONS_METHODS).values(),
-        constants(vars(Options), _forward_fields_map=original(Options, "_forward_fields_map", cached_property)),
+        constants(Options, _forward_fields_map=original(Options, "_forward_fields_map", cached_property)),
     )
 )
 
@@ -705,7 +705,7 @@ def _field(field, path=(), *, sql_only=False, metadata=False, metadata_target=Fa
 _ORDER_BY = (
     constants(vars(sql_compiler), PositionRef=PositionRef),
     constants(
-        vars(expressions.OrderBy),
+        expressions.OrderBy,
         ("expression", "descending", "nulls_first", "nulls_last"),
         __new__=_constructor(expressions.OrderBy),
         template=vars(expressions.OrderBy).get("template")
@@ -766,7 +766,7 @@ def _order_path(key):
 
 _EXTRA_HOOKS = _core._OrmGuard(
     (
-        constants(vars(Query), extra_tables=()),
+        constants(Query, extra_tables=()),
         *django_hooks(
             (expressions.RawSQL, expressions.Ref, PositionRef),
             ("__init__", "resolve_expression", "as_sql", "as_postgresql"),

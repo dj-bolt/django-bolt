@@ -364,6 +364,15 @@ impl Query {
         Ok(self.push(select, Step::Annotate(range, visible)))
     }
 
+    /// Django shares existing lookup objects with the next filtered clone.
+    /// A comparison can add a predicate without an indexed field lookup.
+    #[getter]
+    fn has_predicates(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(&**step, Step::Filter(_, _) | Step::Compare(_)))
+    }
+
     #[getter]
     fn has_annotations(&self) -> bool {
         self.select.annotations.is_some()

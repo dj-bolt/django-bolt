@@ -19,6 +19,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db import connections
 from django.db.models import Q, QuerySet, sql
 from django.db.models import query as django_query
+from django.db.models.expressions import Col
 from django.db.models.query import ModelIterable
 from django.db.models.sql import query as sql_query
 from django.db.models.sql.query import Query
@@ -49,6 +50,7 @@ _clone = QuerySet._clone
 _query = vars(QuerySet).get("query")
 _combined = QuerySet._not_support_combined_queries
 _combinator_query = QuerySet._combinator_query
+_combine_query = vars(Query).get("combine")
 _clear_combined = vars(QuerySet).get("_clear_ordering_in_combined_queries")
 _union = QuerySet.union
 _intersection = QuerySet.intersection
@@ -97,11 +99,11 @@ _QUERY_METHODS = django_hooks(
 _ReplayQuery = type("_ReplayQuery", (Query,), dict(_QUERY_METHODS[Query][2], base_table=_orm_root.BASE_TABLE))
 _WHERE_CONSTRUCTOR = (
     constants(vars(sql_query), WhereNode=WhereNode),
-    constants(vars(WhereNode), ("__init__", "__new__")),
+    constants(WhereNode, ("__init__", "__new__")),
 )
 _stock_where = _core._OrmGuard(_WHERE_CONSTRUCTOR).unchanged
 _stock_construction = _core._OrmGuard(
-    (*_QUERY_METHODS.values(), constants(vars(Query), base_table=_orm_root.BASE_TABLE), *_WHERE_CONSTRUCTOR)
+    (*_QUERY_METHODS.values(), constants(Query, base_table=_orm_root.BASE_TABLE), *_WHERE_CONSTRUCTOR)
 ).unchanged
 
 
@@ -228,8 +230,144 @@ class _CombinedOperand(NamedTuple):
         _clear_ordering_in_combined_queries = _clear_combined
 
 
+def _copy_where(where):
+    """Copy the original WHERE structure without running newly installed clone hooks."""
+    children = [_copy_where(child) if type(child) is WhereNode else child for child in where.children]
+    return _orm_root.CREATE_WHERE(children, where.connector, where.negated)
+
+
+def _lookup_state(where):
+    """Track only the leaves shared by WhereNode.clone(), never its mutable structure."""
+    checks = []
+    pending = [where]
+    while pending:
+        node = pending.pop()
+        if type(node) is WhereNode:
+            pending.extend(node.children)
+            continue
+        data = vars(node)
+        if type(lhs := data.get("lhs")) is not Col or type(data.get("bilateral_transforms")) is not list:
+            return None
+        rhs = data.get("rhs")
+        values = tuple(rhs) if type(rhs) is list or type(rhs) is tuple else (rhs,)
+        if any(
+            type(type(value)) is not type or type(value) not in (bool, int, float, str, bytes, type(None))
+            for value in values
+        ):
+            return None
+        checks.append((node, type(node), data.copy(), lhs, vars(lhs).copy(), values))
+    return checks
+
+
+def _same_lookup_state(checks):
+    if checks is None:
+        return False
+    for lookup, cls, attrs, lhs, column, values in checks:
+        if type(lookup) is not cls or type(lhs) is not Col:
+            return False
+        for obj, original in ((lookup, attrs), (lhs, column)):
+            current = object.__getattribute__(obj, "__dict__")
+            if type(current) is not dict or any(
+                type(name) is not str
+                or name not in original
+                and (name not in ("contains_aggregate", "contains_over_clause") or value is not False)
+                for name, value in current.items()
+            ):
+                return False
+            if any(current.get(name, _Sharing) is not value for name, value in original.items()):
+                return False
+        if attrs.get("bilateral_transforms"):
+            return False
+        rhs = attrs.get("rhs")
+        if type(rhs) is list and (
+            len(rhs) != len(values) or any(a is not b for a, b in zip(rhs, values, strict=False))
+        ):
+            return False
+    return True
+
+
+class _Sharing:
+    """Django shares set operands until clone(), and lookup instances after it."""
+
+    __slots__ = ("cloned", "connector", "parts", "resolved")
+
+    def __init__(self, parts=(), *, cloned=False, connector=None):
+        self.connector = connector
+        self.parts = parts
+        self.cloned = cloned
+        self.resolved = {}
+
+    def exposed(self):
+        # A caller may have edited any query or lookup that escaped.
+        if self.resolved and (None in self.resolved or not _same_lookup_state(self.resolved[WhereNode][1])):
+            return True
+        if not self.parts:
+            return False
+        if len(self.parts) == 1:
+            return self.parts[0].sharing.exposed()
+        return any(part.sharing.exposed() for part in self.parts)
+
+    @property
+    def current(self):
+        return self.resolved[None][0]
+
+    def local(self, state):
+        return (
+            not state.combinator
+            and self.connector is None
+            and not state.subqueries
+            and not state.plan.has_annotations
+            and type(state.schema) is _orm_schema.Schema
+        )
+
+    def bind_where(self, query, *, public=False):
+        # Keep the first set of lookups across concurrent or reentrant
+        # inspection. Query structure belongs to each branch separately.
+        shared = self.resolved.get(WhereNode)
+        if shared is None:
+            snapshot = (_copy_where(query.where), None if public else _lookup_state(query.where))
+            shared = self.resolved.setdefault(WhereNode, snapshot)
+            if shared is snapshot:
+                return
+        query.where = _copy_where(shared[0])
+
+    def branch(self, state):
+        """Give a child its own WHERE, sharing only Django's existing lookups."""
+        if self.cloned and not state.combinator:
+            (source,) = self.parts
+            return source.sharing.branch(source)
+        if not self.local(state):
+            return self.operand(state)
+        query = state.resolve(_ReplayQuery if _stock_where() else _where_replay_query())
+        self.bind_where(query)
+        return query
+
+    def operand(self, state):
+        if self.cloned and not state.combinator:
+            (source,) = self.parts
+            return source.sharing.operand(source)
+        if None not in self.resolved:
+            state.resolve()
+        original = self.resolved[None][1]
+        return self.branch(state) if original is None else original.clone()
+
+    def publish(self, query, original):
+        # Publish the pair together. Concurrent or reentrant readers must
+        # observe the same Django query and the same original lookup tree.
+        return self.resolved.setdefault(None, (query, original))[0]
+
+
+def _share(qs):
+    source = qs._query
+    if source.sharing is None:
+        qs._query = source = _Pending(
+            source.model, source.schema, source.plan, source.chained, source.combinator, source.subqueries, _Sharing()
+        )
+    return source
+
+
 class _Pending(NamedTuple):
-    """A read-only snapshot. Resolving it gives the caller a private Django query."""
+    """Immutable operations, with an optional reference to shared operands."""
 
     model: type
     schema: _orm_schema.Schema | _orm_relations.RelatedSchema
@@ -237,22 +375,62 @@ class _Pending(NamedTuple):
     chained: bool = False
     combinator: str | None = None
     subqueries: tuple = ()
+    sharing: _Sharing | None = None
 
     def resolve(self, query_class=Query):
         # Replay into one fresh Django query. Each operation starts with its
         # own aliases, as it would after Query.chain().
-        if query_class is Query and not _stock_construction():
+        sharing = self.sharing
+        if query_class is Query and (sharing is not None or not _stock_construction()):
+            if sharing is not None:
+                if None in sharing.resolved:
+                    return sharing.current
+                if sharing.cloned and not self.combinator:
+                    # A plain all() clone can share immutable plan metadata
+                    # with its siblings. Each one still gets its own Query.
+                    (source,) = sharing.parts
+                    query = source.sharing.branch(source)
+                    query.used_aliases.clear()
+                    query.__class__ = Query
+                    return query
             replay = _ReplayQuery if _stock_where() else _where_replay_query()
             query = self.resolve(replay)
+            if sharing is not None:
+                if sharing.local(self):
+                    sharing.bind_where(query, public=True)
+                    original = None
+                else:
+                    original = query.clone()
             pending = [query]
             while pending:
                 part = pending.pop()
-                if type(part) is replay:
+                if isinstance(part, _ReplayQuery):
                     part.__class__ = Query
                     pending.extend(part.combined_queries)
+            if sharing is not None:
+                if self.combinator and sharing.parts and not sharing.cloned:
+                    # Django 6.1 clones the right operands to clear ordering.
+                    # Older versions and the left operand keep the actual Query.
+                    query.combined_queries = tuple(
+                        state.sharing.current if not i or django.VERSION < (6, 1) else operand
+                        for i, (state, operand) in enumerate(zip(sharing.parts, query.combined_queries, strict=True))
+                    )
+                return sharing.publish(query, original)
             return query
         replaying = query_class is not Query and issubclass(query_class, _ReplayQuery)
-        if replaying:
+        prefix = ()
+        if replaying and sharing is not None and sharing.parts and not self.combinator:
+            source = sharing.parts[0]
+            query = source.sharing.branch(source)
+            query.used_aliases.clear()
+            if sharing.connector is not None:
+                # Query.combine() owns the right operand's alias changes.
+                right = sharing.parts[1]
+                _combine_query(query, right.sharing.operand(right), sharing.connector)
+                return query
+            # The parent already resolved its predicates and annotations.
+            prefix = source.plan.steps(Q)
+        elif replaying:
             query = object.__new__(query_class)
             query_class.__init__(query, self.model)
         else:
@@ -261,20 +439,27 @@ class _Pending(NamedTuple):
             return query
         changed = self.schema.changed_lookups(self.plan.lookups())
         changed_expressions = self.plan.has_annotations and not _orm_expressions.unchanged(self.plan)
+        steps = self.plan.steps(Q)
         projected = False
-        for operation, args, kwargs in self.plan.steps(Q):
+        if prefix:
+            projected = any(operation == "values" for operation, _, _ in prefix)
+            steps = steps[len(prefix) :]
+        for operation, args, kwargs in steps:
             query.used_aliases.clear()
             _clear_base_table(query)
             if operation == "combine":
                 combinator, include_all, plans = args
                 # Use Django's own version-specific combination rules when a
                 # caller explicitly asks for a Query. Each operand is private.
-                parts = [
-                    _CombinedOperand(
-                        _Pending(self.model, self.schema, p, subqueries=self.subqueries).resolve(query_class)
-                    )
-                    for p in plans
-                ]
+                if sharing is not None:
+                    parts = [_CombinedOperand(part.sharing.operand(part)) for part in sharing.parts]
+                else:
+                    parts = [
+                        _CombinedOperand(
+                            _Pending(self.model, self.schema, p, subqueries=self.subqueries).resolve(query_class)
+                        )
+                        for p in plans
+                    ]
                 query = _combinator_query(parts[0], combinator, *parts[1:], all=include_all).query
             elif operation == "slice":
                 query.set_limits(*args)
@@ -335,7 +520,12 @@ class _Pending(NamedTuple):
         return query
 
     def __deepcopy__(self, memo):
-        return self.resolve()
+        if self.sharing is not None and not self.combinator:
+            query = self.sharing.branch(self)
+            query.__class__ = Query
+            return query
+        query = self.resolve()
+        return query if self.sharing is None else query.clone()
 
     def __reduce__(self):
         return _unpickle, (self.resolve(),)
@@ -360,7 +550,7 @@ def _empty(model, schema):
 # initial WhereNode. A replacement can attach predicates immediately.
 _constructor = _core._OrmGuard(
     (
-        constants(vars(QuerySet), query=_resolve),
+        constants(QuerySet, query=_resolve),
         constants(vars(django_query), sql=sql),
         constants(vars(sql), Query=Query),
         *_orm_root.QUERYSET_HOOKS,
@@ -413,6 +603,7 @@ def pending(qs):
     if (
         (type(qs) is QuerySet or standard_queryset(qs))
         and type(current := qs._query) is _Pending
+        and (current.sharing is None or not current.sharing.exposed())
         and _active.unchanged()
         and current.model is qs.model
         and not qs._sticky_filter
@@ -496,18 +687,43 @@ def _branch(qs):
     return state if state is not None and state.schema.resolves_fields() else None
 
 
-def _copy(qs, state, plan):
-    # Match QuerySet._clone for a read without sticky filters.
+def _copy(qs, state, plan, sharing=None):
+    # Query.chain() shares preexisting Lookup objects. The parent may have a
+    # smaller schema than the child after a new join or a subquery.
+    if (
+        sharing is None
+        and state.sharing is None
+        and state.plan is not state.schema.plan
+        and type(parent := qs._query) is _Pending
+        and (parent.sharing is not None or parent.plan.has_predicates)
+    ):
+        parent = _share(qs)
+        if plan is None:
+            state = parent
+        else:
+            sharing = _Sharing((parent,))
     if plan is None:
-        # Materialize just the child. Its private query is already a fresh
-        # copy, so no Query.chain() or change to the parent is necessary.
-        query = state.resolve()
+        # Shared operands need a real clone. A standalone replay already
+        # gives this child a fresh private query.
+        if state.sharing is None:
+            query = state.resolve()
+        elif state.combinator:
+            query = state.resolve().chain()
+        else:
+            query = state.sharing.branch(state)
+            query.__class__ = Query
         query.used_aliases.clear()
-    elif plan is state.plan and (state.chained or plan is state.schema.plan):
+    elif (
+        plan is state.plan
+        and (state.chained or plan is state.schema.plan)
+        and (state.sharing is None or (state.sharing.cloned and not state.combinator))
+    ):
         # An empty plan has no aliases. A chained plan already clears them on replay.
         query = state
     else:
-        query = _Pending(qs.model, state.schema, plan, plan is state.plan, state.combinator, state.subqueries)
+        if sharing is None and state.sharing is not None:
+            sharing = _Sharing(state.sharing.parts, cloned=True) if state.combinator else _Sharing((state,))
+        query = _Pending(qs.model, state.schema, plan, plan is state.plan, state.combinator, state.subqueries, sharing)
     if type(qs) is QuerySet and plan is not None:
         clone = QuerySet(qs.model, query, qs._db, qs._hints)
     else:
@@ -528,6 +744,9 @@ def _copy(qs, state, plan):
 def _clone_plan(self):
     state = pending(self)
     if state is not None:
+        if not state.combinator and state.plan is not state.schema.plan and not state.chained:
+            source = _share(self)
+            return _copy(self, source, source.plan, _Sharing((source,), cloned=True))
         return _copy(self, state, state.plan)
     return _clone(self)
 
@@ -609,7 +828,8 @@ def _operator_rows(qs, other, connector):
         return None
     if lhs[2] and (plan := plan.reverse()) is None:
         return None
-    return _copy(qs, left, plan)
+    sources = _share(qs), _share(other)
+    return _copy(qs, left, plan, _Sharing(sources, connector=connector))
 
 
 def _operator(original, connector):
@@ -642,13 +862,19 @@ def _combine(qs, combinator, others, include_all=False):
         parts.append(part)
     plans = []
     for part in parts:
+        if part.sharing is not None and part.sharing.cloned and not part.combinator:
+            return None
         if part.schema is not schema and (part := _expand(part, schema)) is None:
             return None
         plans.append(part.plan)
     if (plan := plans[0].combine_queries(combinator, plans[1:], include_all)) is None:
         return None
     subqueries = tuple(operand for part in parts for operand in part.subqueries)
-    return _copy(qs, state._replace(schema=schema, combinator=combinator, subqueries=subqueries), plan)
+    # Link only successful set operations. Never change the cached empty
+    # plan, even when the same queryset appears more than once.
+    sources = tuple(_share(operand) for operand in (qs, *others))
+    state = state._replace(schema=schema, combinator=combinator, subqueries=subqueries)
+    return _copy(qs, state, plan, _Sharing(sources))
 
 
 @wraps(_union)
@@ -1047,7 +1273,7 @@ _HOOKS = (
 _ACTIVE = (
     *_BASE,
     *Q_HOOKS,
-    constants(vars(QuerySet), ("__new__",), query=_resolve, **{name: native for name, _, native in _HOOKS}),
+    constants(QuerySet, ("__new__",), query=_resolve, **{name: native for name, _, native in _HOOKS}),
 )
 # Concrete roots already check QUERY_HOOKS in untouched().
 _root_active = _core._OrmGuard(_ACTIVE)

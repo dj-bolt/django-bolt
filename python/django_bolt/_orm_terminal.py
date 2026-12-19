@@ -163,6 +163,18 @@ def lower(qs, terminal):
         or type(standard := data.get("standard_ordering", True)) is not bool
     ):
         return None
+    sliced = low != 0 or high is not None
+    # None means ordinary rows. An empty tuple means DISTINCT.
+    distinct = None
+    if ("distinct" in data or "distinct_fields" in data) and (
+        terminal == "write"
+        or data.get("distinct") is not True
+        or type(distinct := data.get("distinct_fields", ())) is not tuple
+        or any(type(key) is not str for key in distinct)
+        # A sliced DISTINCT may require a subquery to hide sort columns.
+        or (sliced and not distinct and terminal in ("count", "aggregate"))
+    ):
+        return None
     fields = None
     if (selection := data.get("select_related", False)) is not False and (
         terminal == "write" or qs._fields is not None or (fields := _selection(selection)) is None
@@ -172,14 +184,13 @@ def lower(qs, terminal):
     if (
         not children
         and qs._fields is None
-        and (
-            terminal == "write" or (fields is None and not order and default and standard and not low and high is None)
-        )
+        and distinct is None
+        and (terminal == "write" or (fields is None and not order and default and standard and not sliced))
     ):
         return None
-    # exists() clears the select clause. Django also discards
-    # select_related on both the inner and outer aggregate queries.
-    if terminal in ("count", "exists", "aggregate"):
+    # Aggregation discards select_related on both queries. An existence
+    # test keeps the original columns only to slice distinct rows.
+    if terminal in ("count", "aggregate") or (terminal == "exists" and (distinct is None or not sliced)):
         fields = None
     if (
         (base := _orm_schema.schema_for(qs.model)) is None
@@ -193,9 +204,36 @@ def lower(qs, terminal):
         schema = _orm_relations.select_related(base, fields)
         if schema is None or not schema.resolves_fields():
             return None
-    if (qs._fields is None and schema.conversions) or not schema.accepts(()):
+    ordered = order or base._ordering or terminal in ("first", "last", "earliest", "latest")
+    if ordered and not _ORDER_HOOKS.unchanged():
         return None
     plan = schema.plan
+    if order or not default:
+        for key in order:
+            if type(key) is not str:
+                return None
+        # Resolve the ordering against the same graph as a fresh query.
+        # A concrete query with existing joins may reuse a different alias.
+        if (plan := plan.order_by(order)) is None:
+            if terminal == "write" or len(data["alias_map"]) > 1:
+                return None
+            graph = _orm_relations.for_fields(schema, order, order=True)
+            if (
+                type(graph) is not _orm_relations.RelatedSchema
+                or graph is schema
+                or not graph.resolves_fields()
+                or (plan := graph.plan.order_by(order)) is None
+            ):
+                return None
+            schema = graph
+    if (qs._fields is None and schema.conversions) or not schema.accepts(()):
+        return None
+    # DISTINCT ON can request joins before ORDER BY. Let Django
+    # assign aliases if several related paths are also selected.
+    if distinct is not None and (
+        (distinct and fields is not None and len(schema.tables) > 2) or (plan := plan.distinct(distinct)) is None
+    ):
+        return None
     if fields is not None and (plan := plan.select_related(fields)) is None:
         return None
     if children:
@@ -204,26 +242,17 @@ def lower(qs, terminal):
         plan = plan.filter_resolved(Q, base._checks, children, _orm_schema.TERMINAL_COMPARISONS, base._targets)
         if plan is None:
             return None
-    ordered = order or base._ordering or terminal in ("first", "last", "earliest", "latest")
-    if ordered and not _ORDER_HOOKS.unchanged():
-        return None
     if qs._fields is not None:
-        if not _orm_projection.matches(qs, data, schema, ordered):
+        if not _orm_projection.matches(qs, data, base, ordered):
             return None
         if (plan := plan.project(qs._fields)) is None:
             return None
-    elif ordered and (
-        not _ordered_columns(base) or (fields is not None and not all(_ordered_columns(t) for t in schema.tables[1:]))
-    ):
+    elif ordered and not _ordered_columns(base):
         return None
-    if order or not default:
-        for key in order:
-            if type(key) is not str:
-                return None
-        if (plan := plan.order_by(order)) is None:
-            return None
+    if ordered and schema is not base and not all(_ordered_columns(table) for table in schema.tables[1:]):
+        return None
     if not standard and (plan := plan.reverse()) is None:
         return None
-    if (low or high is not None) and (plan := plan.slice(low, high)) is None:
+    if sliced and (plan := plan.slice(low, high)) is None:
         return None
     return schema, plan

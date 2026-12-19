@@ -2,6 +2,8 @@
 
 mod conditions;
 mod tree;
+#[cfg(not(Py_GIL_DISABLED))]
+mod watch;
 
 use pyo3::exceptions::PyKeyError;
 use pyo3::intern;
@@ -13,9 +15,11 @@ use pyo3::types::{
 };
 
 type Entries = Vec<(Py<PyString>, Py<PyAny>)>;
-type Input<'py> = (Py<PyMappingProxy>, Bound<'py, PyFrozenSet>, Entries);
+type Input<'py> = (Bound<'py, PyAny>, Bound<'py, PyFrozenSet>, Entries);
 
 struct Hooks {
+    #[cfg(not(Py_GIL_DISABLED))]
+    owner: Option<Py<PyType>>,
     attrs: Py<PyMappingProxy>,
     absent: Vec<Py<PyString>>,
     present: Entries,
@@ -24,6 +28,8 @@ struct Hooks {
 #[pyclass(frozen, name = "_OrmGuard", module = "django_bolt._core")]
 struct Guard {
     checks: Vec<Hooks>,
+    #[cfg(not(Py_GIL_DISABLED))]
+    classes: pyo3::sync::PyOnceLock<watch::Classes>,
     // One Django entry point may be intercepted by Bolt itself. Only the
     // exact captured object and its own replacement are interchangeable.
     replacement: Option<(Py<PyAny>, Py<PyAny>)>,
@@ -35,12 +41,23 @@ impl Guard {
     #[pyo3(signature = (rows, *, replacement=None))]
     fn new(rows: Vec<Input<'_>>, replacement: Option<(Py<PyAny>, Py<PyAny>)>) -> PyResult<Self> {
         let mut checks = Vec::with_capacity(rows.len());
-        for (attrs, names, present) in rows {
+        for (source, names, present) in rows {
+            // Only an exact type has an unambiguous class dictionary.
+            // A custom metaclass can implement __dict__ itself.
+            let owner = source.cast_exact::<PyType>().ok();
+            let attrs = match owner {
+                Some(class) => class.getattr(intern!(source.py(), "__dict__"))?,
+                None => source.clone(),
+            }
+            .cast_into_exact::<PyMappingProxy>()?
+            .unbind();
             let absent = names
                 .iter()
                 .map(|key| key.cast_into::<PyString>().map(Bound::unbind))
                 .collect::<Result<_, _>>()?;
             checks.push(Hooks {
+                #[cfg(not(Py_GIL_DISABLED))]
+                owner: owner.map(|class| class.clone().unbind()),
                 attrs,
                 absent,
                 present,
@@ -48,32 +65,66 @@ impl Guard {
         }
         Ok(Self {
             checks,
+            #[cfg(not(Py_GIL_DISABLED))]
+            classes: pyo3::sync::PyOnceLock::new(),
             replacement,
         })
     }
 
     fn unchanged(&self, py: Python<'_>) -> PyResult<bool> {
-        for hooks in &self.checks {
-            let attrs = hooks.attrs.bind(py);
-            for name in &hooks.absent {
-                if attrs.contains(name.bind(py))? {
-                    return Ok(false);
+        #[cfg(not(Py_GIL_DISABLED))]
+        if let Some(classes) = watch::Classes::get(py, &self.classes, &self.checks)? {
+            let writes = classes.writes();
+            let epoch = classes.epoch();
+            if classes.valid(epoch) {
+                for index in classes.live() {
+                    if !self.check(py, &self.checks[index])? {
+                        return Ok(false);
+                    }
                 }
+                // A live mapping lookup can itself run application code.
+                return Ok(writes == classes.writes());
             }
-            for (name, expected) in &hooks.present {
-                match attrs.get_item(name.bind(py)) {
-                    Ok(value) if value.is(expected.bind(py)) => {}
-                    Ok(value)
-                        if self
-                            .replacement
-                            .as_ref()
-                            .is_some_and(|(original, replacement)| {
-                                expected.is(original) && value.is(replacement.bind(py))
-                            }) => {}
-                    Ok(_) => return Ok(false),
-                    Err(e) if e.is_instance_of::<PyKeyError>(py) => return Ok(false),
-                    Err(e) => return Err(e),
-                }
+            if !self.check_all(py)? {
+                return Ok(false);
+            }
+            classes.remember(py, epoch);
+            return Ok(writes == classes.writes());
+        }
+        self.check_all(py)
+    }
+}
+
+impl Guard {
+    fn check_all(&self, py: Python<'_>) -> PyResult<bool> {
+        for row in &self.checks {
+            if !self.check(py, row)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn check(&self, py: Python<'_>, hooks: &Hooks) -> PyResult<bool> {
+        let attrs = hooks.attrs.bind(py);
+        for name in &hooks.absent {
+            if attrs.contains(name.bind(py))? {
+                return Ok(false);
+            }
+        }
+        for (name, expected) in &hooks.present {
+            match attrs.get_item(name.bind(py)) {
+                Ok(value) if value.is(expected.bind(py)) => {}
+                Ok(value)
+                    if self
+                        .replacement
+                        .as_ref()
+                        .is_some_and(|(original, replacement)| {
+                            expected.is(original) && value.is(replacement.bind(py))
+                        }) => {}
+                Ok(_) => return Ok(false),
+                Err(e) if e.is_instance_of::<PyKeyError>(py) => return Ok(false),
+                Err(e) => return Err(e),
             }
         }
         Ok(true)
@@ -813,6 +864,8 @@ impl RowGuard {
 }
 
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(not(Py_GIL_DISABLED))]
+    m.add_function(wrap_pyfunction!(watch::_orm_watch_classes, m)?)?;
     m.add_function(wrap_pyfunction!(_orm_registered, m)?)?;
     m.add_class::<tree::TreeGuard>()?;
     m.add_class::<ModelGuard>()?;

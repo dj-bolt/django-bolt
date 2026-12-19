@@ -79,7 +79,7 @@ def django_hooks(classes, names):
         attrs = vars(base)
         present = tuple((name, attrs[name]) for name in names if name in attrs and stock(name, attrs[name]))
         absent = frozenset(names).difference(name for name, _ in present)
-        checks[base] = (attrs, absent, present)
+        checks[base] = (base if type(base) is type else attrs, absent, present)
     return checks
 
 
@@ -103,7 +103,8 @@ def class_hooks(cls, names, **defaults):
     for base in cls.__mro__[:-1]:
         if not defaults:
             break
-        attrs, absent, present = checks[base]
+        source, absent, present = checks[base]
+        attrs = vars(base) if source is base else source
         for name in tuple(defaults):
             if (value := attrs.get(name, _UNSUPPORTED)) is _UNSUPPORTED:
                 continue
@@ -111,7 +112,7 @@ def class_hooks(cls, names, **defaults):
             if type(value) is not type(expected) or value != expected:
                 return None
             present += ((name, value),)
-        checks[base] = attrs, absent.union(defaults), present
+        checks[base] = source, absent.union(defaults), present
     return None if defaults else tuple(checks.values())
 
 
@@ -145,7 +146,11 @@ def configure_method(owner, name, previous, replacement, *, enabled):
 
 
 def constants(mapping, missing=(), **values):
-    # The same native identity test also detects in-place edits to dictionaries.
+    """Check type namespaces and live mappings without binding descriptors."""
+    if type(mapping) is not type and type(mapping) is not MappingProxyType and type(mapping) is not dict:
+        # Preserve custom metaclasses' choice of __dict__. Never observe
+        # a different class dictionary from the one used by the guard.
+        mapping = vars(mapping)
     if type(mapping) is dict:
         mapping = MappingProxyType(mapping)
     return mapping, frozenset(missing), tuple(values.items())
@@ -202,7 +207,7 @@ def custom_scalar(field, cls, standard):
 # can change the predicate before Django resolves its first lookup.
 Q_HOOKS = (
     constants(vars(query), Q=Q),
-    constants(vars(Q), ("__new__",), __init__=original(Q, "__init__"), __invert__=original(Q, "__invert__")),
+    constants(Q, ("__new__",), __init__=original(Q, "__init__"), __invert__=original(Q, "__invert__")),
 )
 
 
@@ -224,14 +229,14 @@ def _connectors():
 _Q_CLASSMETHODS = ("create", "_check_connector")
 Q_CONSTRUCTION_HOOKS = (
     constants(
-        vars(Q),
+        Q,
         ("copy", "negate", "children", "connector", "negated", "__getattribute__", "__getattr__", "__setattr__"),
         default="AND",
         connectors=_connectors(),
     ),
-    constants(vars(Q), **{name: original(Q, name, classmethod) for name in _Q_CLASSMETHODS})
+    constants(Q, **{name: original(Q, name, classmethod) for name in _Q_CLASSMETHODS})
     if VERSION >= (6, 1)
-    else constants(vars(Q), _Q_CLASSMETHODS),
-    constants(vars(tree.Node), copy=original(tree.Node, "__copy__")),
+    else constants(Q, _Q_CLASSMETHODS),
+    constants(tree.Node, copy=original(tree.Node, "__copy__")),
 )
 standard_q = _core._OrmGuard((*Q_HOOKS, *Q_CONSTRUCTION_HOOKS)).unchanged

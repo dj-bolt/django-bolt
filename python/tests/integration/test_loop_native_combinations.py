@@ -6,7 +6,7 @@ import django
 import pytest
 from django.core.exceptions import FieldError
 from django.db import NotSupportedError, ProgrammingError
-from django.db.models import F
+from django.db.models import F, Q
 from django.db.models.functions import Length
 from django.test import override_settings
 
@@ -279,6 +279,49 @@ def test_union_exists_clears_ordering_joins_from_sliced_operands(on_loop):
         with django_calls() as calls:
             assert await ordered().aexists() == expected
             assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("resolve_first", [False, True])
+def test_combination_observes_operand_edits_until_cloned(on_loop, resolve_first):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        names = Author.objects.using(pg.ALIAS).values_list("name", flat=True)
+        left = names.filter(name__in=["Ada", "Bob"])
+        right = names.filter(name="Cy")
+        combined = left.union(right)
+        ordered = combined.order_by("name")
+        if resolve_first:
+            assert combined.query.combinator == "union"
+        left.query.add_q(Q(name="Ada"))
+        right.query.add_q(Q(name="Bob"))
+        # Django 6.1 clones the right operand to remove its ordering.
+        expected = ["Ada", "Cy"] if django.VERSION >= (6, 1) else ["Ada"]
+        assert sorted([name async for name in combined]) == expected
+        assert [name async for name in ordered] == ["Ada", "Bob", "Cy"]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_combination_clones_still_share_lookup_values(on_loop):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        names = Author.objects.using(pg.ALIAS).values_list("name", flat=True)
+        left = names.filter(name="Ada")
+        right = names.filter(name="Bob")
+        combined = left.union(right)
+        ordered = combined.order_by("name")
+        left.query.where.children[0].rhs = "Cy"
+        right.query.where.children[0].rhs = "Ada"
+        assert [name async for name in ordered] == ["Ada", "Cy"]
+        assert sorted([name async for name in combined]) == ["Ada", "Cy"]
         return {"ok": True}
 
     check(api)

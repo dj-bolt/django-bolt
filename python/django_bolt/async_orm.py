@@ -77,7 +77,7 @@ from django.db.utils import (
     ProgrammingError,
 )
 
-from . import _core, _orm_intercept, _orm_native, _orm_resolved, _orm_runtime, _orm_transaction, _orm_writes
+from . import _core, _orm_intercept, _orm_native, _orm_resolved, _orm_runtime, _orm_transaction, _orm_watch, _orm_writes
 from ._orm_compiler import SelectCache
 from ._orm_construction import can_fold_clone, filter_for_read, one_row
 from ._orm_eligibility import can_bind, has_empty_predicate, owner_converters
@@ -3237,6 +3237,8 @@ def configure() -> None:
     writes = getattr(settings, _orm_writes.SETTING, False)
     _orm_runtime.configure_transactions(enabled and writes)
     _orm_intercept.configure(enabled, writes=writes)
+    if _orm_native.enabled:
+        _orm_watch.enable()
 
 
 def close_connections() -> None:

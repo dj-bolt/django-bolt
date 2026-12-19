@@ -44,14 +44,14 @@ def _uses(cls, name, original):
 
 
 _iterator_checks = {
-    cls: _core._OrmGuard((constants(vars(cls), __iter__=original(cls, "__iter__")),)).unchanged
+    cls: _core._OrmGuard((constants(cls, __iter__=original(cls, "__iter__")),)).unchanged
     for cls in (ModelIterable, ValuesIterable, ValuesListIterable, FlatValuesListIterable, NamedValuesListIterable)
 }
 _row_factory = vars(query).get("create_namedtuple_class")
 _fetch_one = getattr(models, "FETCH_ONE", None)
 _fetch_raise = getattr(models, "FETCH_RAISE", None)
 _db_property = original(QuerySet, "db", property)
-_standard_db = _core._OrmGuard((constants(vars(QuerySet), db=_db_property),)).unchanged
+_standard_db = _core._OrmGuard((constants(QuerySet, db=_db_property),)).unchanged
 _get_related_selections = original(SQLCompiler, "get_related_selections")
 _from_db = original(Model, "from_db", classmethod)
 _model_hooks = frozenset({"__init__", "__new__", "__setattr__", "__getattribute__", "__dict__", "_state", "from_db"})
@@ -67,7 +67,7 @@ def _state_checks():
     for name, cls in descriptors:
         descriptor = attrs.get(name)
         members[name] = descriptor if type(descriptor) is cls else object()
-        yield constants(vars(cls), ("__set__", "__delete__"), __get__=original(cls, "__get__"))
+        yield constants(cls, ("__set__", "__delete__"), __get__=original(cls, "__get__"))
     yield constants(attrs, ("__init__", "__new__", "__setattr__", "__getattribute__"), **members)
 
 
@@ -81,7 +81,7 @@ _model_guard = _core._OrmGuard(
         ),
         constants(vars(model_base), ModelState=ModelState),
         *_state_checks(),
-        constants(vars(DeferredAttribute), ("__set__", "__delete__", "__getattribute__", "field")),
+        constants(DeferredAttribute, ("__set__", "__delete__", "__getattribute__", "field")),
     )
 )
 _file_guard = _core._OrmGuard(
@@ -97,7 +97,7 @@ _fk_guard = _core._OrmGuard(
     (
         *django_hooks((models.ForeignKey, models.OneToOneField), ("is_cached", "__getattribute__")).values(),
         constants(
-            vars(ForeignKeyDeferredAttribute),
+            ForeignKeyDeferredAttribute,
             ("__getattribute__", "field"),
             __set__=original(ForeignKeyDeferredAttribute, "__set__"),
         ),
@@ -148,11 +148,11 @@ def _named_checks():
             ),
             constants(vars(utils), create_namedtuple_class=_row_factory, namedtuple=namedtuple),
             constants(vars(_row_factory), __wrapped__=wrapped),
-            constants(vars(NamedValuesListIterable), ("__init__", "__new__")),
+            constants(NamedValuesListIterable, ("__init__", "__new__")),
             constants(
                 vars(ValuesListIterable), ("__init__", "__new__"), __iter__=original(ValuesListIterable, "__iter__")
             ),
-            constants(vars(BaseIterable), ("__new__",), __init__=original(BaseIterable, "__init__")),
+            constants(BaseIterable, ("__new__",), __init__=original(BaseIterable, "__init__")),
         )
     )
 
@@ -324,7 +324,7 @@ _related_guard = _core._OrmGuard(
             else None,
         ),
         constants(
-            vars(RelatedPopulator),
+            RelatedPopulator,
             __init__=original(RelatedPopulator, "__init__"),
             populate=original(RelatedPopulator, "populate"),
         ),

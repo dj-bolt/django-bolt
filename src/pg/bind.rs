@@ -3,7 +3,6 @@
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString, PyTuple};
-use std::io::Write;
 
 /// psycopg consumes a pair of bytes at each percent, including inside a quoted string.
 fn markers(sql: &str) -> impl Iterator<Item = (usize, Option<u8>)> + '_ {
@@ -88,13 +87,25 @@ pub(super) fn server(sql: &str) -> Option<(Vec<u8>, usize)> {
     let mut rendered = Vec::with_capacity(sql.len());
     let mut start = 0;
     let mut index = 0;
+    // Keep the decimal digits of the previous marker. Incrementing them
+    // in place avoids a formatting call and repeated division per bind.
+    let mut digits = [b'0'; usize::MAX.ilog10() as usize + 1];
+    let mut first = digits.len() - 1;
     for (offset, marker) in markers(sql) {
         rendered.extend_from_slice(&sql.as_bytes()[start..offset]);
         match marker {
             Some(b'%') => rendered.push(b'%'),
             Some(b's') => {
                 index += 1;
-                write!(rendered, "${index}").unwrap();
+                let mut pos = digits.len() - 1;
+                while digits[pos] == b'9' {
+                    digits[pos] = b'0';
+                    pos -= 1;
+                }
+                digits[pos] += 1;
+                first = first.min(pos);
+                rendered.push(b'$');
+                rendered.extend_from_slice(&digits[first..]);
             }
             _ => return None,
         }
@@ -128,6 +139,16 @@ mod tests {
             assert!(positional(&sql, count));
             assert!(server(&format!("{prefix}%雪%s")).is_none());
             assert!(!positional(&format!("{prefix}%雪%s"), 1));
+        }
+    }
+
+    #[test]
+    fn positional_numbers_cross_decimal_boundaries() {
+        let sql = "%s,".repeat(65_536);
+        let (layout, count) = server(&sql).unwrap();
+        assert_eq!(count, 65_536);
+        for (i, marker) in layout[..layout.len() - 1].split(|b| *b == b',').enumerate() {
+            assert_eq!(marker, format!("${}", i + 1).as_bytes());
         }
     }
 

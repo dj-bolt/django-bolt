@@ -13,7 +13,7 @@ from django.db.models.constants import OnConflict
 from django.db.models.sql import InsertQuery
 from django.utils.functional import partition
 
-from . import _orm_native_writes, _orm_resolved, _orm_transaction, _orm_writes
+from . import _orm_native_writes, _orm_resolved, _orm_save, _orm_transaction, _orm_writes
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
 
@@ -26,6 +26,7 @@ class _Group:
     size: int
     options: dict
     wrapper: Any
+    returning_fields: list | None = None
     compiler: Any = None
     statements: list | None = None
     error: Exception | None = None
@@ -51,15 +52,28 @@ class _Group:
 
     def compile(self, objects):
         model = type(self.items[0])
-        statement = _orm_native_writes.compile_insert(model, self.columns, objects, self.wrapper, self.options)
-        if statement is not None:
-            return statement
+        if self.returning_fields is None:
+            statement = _orm_native_writes.compile_insert(model, self.columns, objects, self.wrapper, self.options)
+            if statement is not None:
+                return statement
         query = InsertQuery(model, **self.options)
         query.insert_values(self.columns, objects)
         self.compiler = query.get_compiler(using=self.wrapper.alias)
-        self.compiler.returning_fields = [model._meta.pk] if self.returning else None
-        batch = _orm_resolved.render(self.compiler, in_transaction=_orm_transaction.active_atomic() is not None)
-        return batch[0] if len(batch) == 1 else None
+        self.compiler.returning_fields = (self.returning_fields or [model._meta.pk]) if self.returning else None
+        leased = _orm_transaction.active_atomic() is not None
+        if self.returning_fields is not None:
+            # A batch may mix DEFAULT, explicit overrides, and SQL expressions.
+            batch = _orm_resolved.compile_statement(self.compiler, in_transaction=leased)
+        else:
+            batch = _orm_resolved.render(self.compiler, in_transaction=leased)
+        return batch[0] if batch and len(batch) == 1 else None
+
+
+def _fields(qs: QuerySet, items: list) -> list | None:
+    returning = _orm_save._insert_returning(qs.model)
+    if returning is None:
+        return None
+    return _orm_writes._insert_fields(qs, items, keep_pk=True, allow_db_defaults=len(returning) > 1)
 
 
 def _options(qs: QuerySet, ignore: bool, update: bool, updates: Any, unique: Any) -> dict:
@@ -83,6 +97,8 @@ def _compile(
     else:
         explicit, implicit = prepared
     pk = qs.model._meta.pk
+    returning = qs.model._meta.db_returning_fields
+    returning_fields = list(returning) if len(returning) > 1 else None
     groups = []
     for group, has_pk in ((explicit, True), (implicit, False)):
         if not group:
@@ -90,7 +106,7 @@ def _compile(
         columns = fields if has_pk else [f for f in fields if f is not pk]
         limit = max(wrapper.ops.bulk_batch_size(columns, group), 1)
         size = min(batch_size, limit) if batch_size else limit
-        groups.append(_Group(group, has_pk, columns, size, options, wrapper))
+        groups.append(_Group(group, has_pk, columns, size, options, wrapper, returning_fields))
     if not groups:
         return None
     multiple = len(groups) > 1 or groups[0].size < len(items)
@@ -124,9 +140,16 @@ def _apply(group: _Group, rows: list, alias: str) -> None:
             assert len(rows) == len(group.items)
         rows = _orm_native_writes.returning_rows(type(group.items[0]), group.wrapper, rows, compiler)
         assign_key = not group.explicit or django.VERSION >= (6, 1)
-        for obj, (key,) in zip(group.items, rows, strict=False):
-            if assign_key:
-                obj.pk = key
+        for obj, values in zip(group.items, rows, strict=False):
+            if group.returning_fields is not None:
+                # Django 6.1 also refreshes an explicit key after ON CONFLICT.
+                for field, value in zip(group.returning_fields, values, strict=False):
+                    if assign_key or field is not obj._meta.pk:
+                        setattr(obj, field.attname, value)
+            else:
+                (key,) = values
+                if assign_key:
+                    obj.pk = key
             if not group.explicit:
                 obj._state.adding = False
                 obj._state.db = alias
@@ -161,6 +184,15 @@ async def _insert_batches(qs: QuerySet, alias: str, groups: list[_Group]) -> boo
     try:
         async with _orm_transaction.write_transaction(alias) as tx:
             entered = True
+            # Connection receivers can replace input hooks or converters after
+            # a batch was compiled. Deferred batches check these before each INSERT.
+            first = groups[0]
+            if (
+                first.returning_fields is not None
+                and first.statements is not None
+                and (not _orm_writes._safe_backend(first.wrapper) or not _fields(qs, first.items))
+            ):
+                return False
             for group in groups:
                 returning = group.returning
                 if group.statements is None:
@@ -169,7 +201,7 @@ async def _insert_batches(qs: QuerySet, alias: str, groups: list[_Group]) -> boo
                         # Opening a lease or awaiting an earlier batch can change save hooks.
                         if (
                             not _orm_writes._safe_backend(group.wrapper)
-                            or not _orm_writes._insert_fields(qs, objects, keep_pk=True)
+                            or not _fields(qs, objects)
                             or not _orm_writes._safe_rows(objects, group.columns, insert=True)
                         ):
                             if group is groups[0] and index == 0:
@@ -245,7 +277,7 @@ async def abulk_create(
         options = {}
         if ignore_conflicts or update_conflicts or unique_fields or update_fields:
             options = _options(self, ignore_conflicts, update_conflicts, update_fields, unique_fields)
-        fields = _orm_writes._insert_fields(self, items, keep_pk=True)
+        fields = _fields(self, items)
     except SynchronousOnlyOperation:
         return await fallback()
     if not fields:
@@ -254,7 +286,7 @@ async def abulk_create(
     if db is None:
         return await fallback()
     if recheck:
-        fields = _orm_writes._insert_fields(self, items, keep_pk=True)
+        fields = _fields(self, items)
         if not fields:
             return await fallback()
     pool, wrapper = db

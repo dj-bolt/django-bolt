@@ -5,6 +5,7 @@ from __future__ import annotations
 import django
 import pytest
 from django.core.exceptions import FieldError
+from django.db.backends.postgresql.compiler import SQLCompiler
 from django.db.models import Count, F, Min, Sum
 
 from django_bolt import BoltAPI
@@ -124,6 +125,64 @@ def test_distinct_on_preserves_winners_and_django_validation(on_loop):
             with pytest.raises(TypeError, match="distinct"):
                 await pg._posts().distinct("title").aupdate(title="updated")
         assert await pg._posts().acount() == 3
+        return {"ok": True}
+
+    check(api)
+
+
+def test_prebuilt_distinct_fields_follow_current_order_and_sql_hooks(on_loop, monkeypatch):
+    posts = pg._posts().filter(pk__gt=0)
+    ordered = posts.order_by("author__name", "-title")
+    winners = ordered.select_related("author").distinct("author__name")
+    query = winners.query
+    page = ordered.select_related("author").distinct()[1:3]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert (await ordered.afirst()).title == "Loops"
+        assert (await winners.aget(author__name="Ada")).title == "Loops"
+        assert await winners.acount() == 2
+        assert (await page.afirst()).author.name == "Ada"
+        assert await page.aexists()
+        # This compiler still selects distinct rows, but no longer picks
+        # just the first row per author.
+        with monkeypatch.context() as patch:
+            patch.setattr(SQLCompiler, "get_distinct", lambda _self: ([], []))
+            with pytest.raises(pg.BlogPost.MultipleObjectsReturned):
+                await winners.aget(author__name="Ada")
+        query.order_by = ("author__name", "title")
+        assert (await winners.aget(author__name="Ada")).title == "Lanes"
+        query.distinct_fields = ("missing",)
+        with pytest.raises(FieldError):
+            await winners.acount()
+        assert winners.query is query
+        assert ordered._result_cache is winners._result_cache is page._result_cache is None
+        return {"ok": True}
+
+    check(api)
+
+
+def test_prebuilt_related_order_and_distinct_projections_keep_hidden_columns_private(on_loop):
+    tagged = pg._posts().order_by("tags__name", "title")
+    per_tag = tagged.distinct("tags__name")
+    visible = tagged.values("published").distinct()
+    flags = pg._posts().values("published").order_by("published").distinct()
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert (await tagged.afirst()).title == "Loops"
+        assert (await per_tag.afirst()).title == "Loops"
+        assert await per_tag.acount() == 2
+        assert await visible.afirst() == {"published": True}
+        assert await visible[2:3].afirst() == {"published": False}
+        # An unsliced count or aggregate drops the ordering joins.
+        assert await visible.acount() == 2
+        assert await flags.aaggregate(n=Count("*")) == {"n": 2}
+        assert await flags[1:2].aexists()
+        assert not await flags[2:3].aexists()
+        assert tagged._result_cache is per_tag._result_cache is visible._result_cache is flags._result_cache is None
         return {"ok": True}
 
     check(api)

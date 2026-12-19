@@ -323,8 +323,12 @@ def _adapters(schema, plan, wrapper, compiler, *, checked=False):
 
 
 def returning_rows(model, wrapper, rows, compiler):
-    """Check only the one AutoField returned, after awaiting the INSERT."""
+    """Apply converters in RETURNING order, retaining the single-key fast path."""
     opts = model._meta
+    if compiler is not None and len(compiler.returning_fields) > 1:
+        columns = [field.get_col(opts.db_table) for field in compiler.returning_fields]
+        converters = compiler.get_converters(columns)
+        return compiler.apply_converters(rows, converters) if converters else rows
     column = opts.pk.get_col(opts.db_table)
     if compiler is None and _RETURNING.unchanged():
         # Keep both sets of converters live, including changes made in flight.

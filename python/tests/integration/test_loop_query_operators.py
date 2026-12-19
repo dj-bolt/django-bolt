@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 
 import pytest
-from django.db.models import Q
+from django.db.models import F, Q
 from django.db.models.sql.query import Query
 
 from django_bolt import BoltAPI
@@ -82,6 +82,118 @@ def test_query_operators_preserve_join_scope_errors_and_hooks(on_loop, monkeypat
             patch.setattr(Query, "combine", custom_combine)
             with pytest.raises(RuntimeError, match="custom query combination"):
                 operator.or_(Author.objects.filter(name="Ada"), Author.objects.filter(name="Bob"))
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [
+        ("filter", ["Cy"]),
+        ("and", ["Cy"]),
+        ("or", ["Bob", "Cy"]),
+        ("xor", ["Bob"]),
+    ],
+)
+def test_existing_predicates_stay_shared_across_new_branches(on_loop, operation, expected):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        names = Author.objects.using(pg.ALIAS).values_list("name", flat=True)
+        left = names.filter(name="Ada")
+        right = names.filter(name__in=["Bob", "Cy"])
+        if operation == "filter":
+            branch = left.filter(pk__gt=0)
+        elif operation == "and":
+            branch = left & right
+        elif operation == "or":
+            branch = left | right
+        else:
+            branch = left ^ right
+        ordered = branch.order_by("name")
+        clone = left.all()
+        # Django clones the WHERE node but shares its existing lookups.
+        left.query.where.children[0].rhs = "Cy"
+        left.query.add_q(Q(name="Absent"))
+        assert [name async for name in clone] == ["Cy"]
+        assert [name async for name in ordered] == expected
+        assert sorted([name async for name in branch]) == expected
+        return {"ok": True}
+
+    check(api)
+
+
+def test_boolean_query_keeps_the_combine_hook_used_at_construction(on_loop, monkeypatch):
+    api = BoltAPI()
+    original = Query.combine
+
+    def restrict(query, other, connector):
+        original(query, other, connector)
+        query.add_q(Q(name="Ada"))
+
+    def names():
+        authors = Author.objects.using(pg.ALIAS).values_list("name", flat=True)
+        return (authors.filter(name="Ada") | authors.filter(name="Bob")).order_by("name")
+
+    @api.get("/read")
+    async def read():
+        previous = names()
+        with monkeypatch.context() as patch:
+            patch.setattr(Query, "combine", restrict)
+            assert [name async for name in previous] == ["Ada", "Bob"]
+            assert previous.query.get_compiler(using=pg.ALIAS).as_sql()[1] == ("Ada", "Bob")
+            current = names()
+            assert [name async for name in current] == ["Ada"]
+        assert [name async for name in names()] == ["Ada", "Bob"]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_derived_queries_reuse_lookups_but_not_later_predicates(on_loop):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        names = Author.objects.using(pg.ALIAS)
+        for derive in (
+            lambda qs: qs.order_by("name"),
+            lambda qs: qs.reverse(),
+            lambda qs: qs.distinct(),
+            lambda qs: qs[:1],
+            lambda qs: qs.annotate(copy=F("name")),
+            lambda qs: qs.alias(copy=F("name")),
+            lambda qs: qs.filter(name__regex="^[AC]"),
+            lambda qs: qs.filter(pk__in=names.values("pk")),
+        ):
+            source = names.filter(name="Ada")
+            branch = derive(source)
+            source.query.where.children[0].rhs = "Cy"
+            source.query.add_q(Q(name="Absent"))
+            assert [item.name async for item in branch] == ["Cy"]
+        source = names.filter(name="Ada")
+        projected = source.values_list("name", flat=True)
+        source.query.where.children[0].rhs = "Cy"
+        assert [item async for item in projected] == ["Cy"]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_new_join_reuses_existing_lookups_after_schema_expansion(on_loop):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        source = BlogPost.objects.using(pg.ALIAS).filter(title="Lanes")
+        selected = source.select_related("author")
+        names = source.values_list("author__name", flat=True)
+        source.query.where.children[0].rhs = "Pools"
+        source.query.add_q(Q(title="Absent"))
+        assert [post.author.name async for post in selected] == ["Bob"]
+        assert [item async for item in names] == ["Bob"]
         return {"ok": True}
 
     check(api)

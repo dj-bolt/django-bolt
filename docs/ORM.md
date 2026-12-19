@@ -30,8 +30,27 @@ A separate cache holds up to 128 relation graphs. Each graph can include up to 6
 Check the live field and relation hooks after a cache hit.
 Tables in a relation graph share checks for common field classes. A third cache
 retains up to 128 sets of Django class dictionaries and expected method identities.
-Each execution compares the live methods against those identities and checks the
-individual fields, lookup registrations, foreign keys and model metadata.
+Each execution checks individual fields, lookup registrations, foreign keys and model metadata.
+
+On GIL builds of CPython 3.12–3.14, enabling the native ORM can register one
+dictionary watcher for the interpreter. Subscribe to already loaded Django
+and psycopg classes at startup, after installing the QuerySet methods.
+CPython picks the recipients before each write. Registering in the middle
+of an error callback could miss a change.
+
+Rust can reuse successful hook checks on these classes while their
+dictionaries remain unchanged. A 1 KiB bit set tracks dictionaries that
+have received a write. After a change, inspect that class directly for
+the rest of the process. A hash collision only adds a direct check. This
+keeps a frequently changed attribute such as `Field.creation_counter`
+from invalidating every class on every join. A separate counter detects
+edits during the live checks themselves.
+
+Always inspect modules, instance dictionaries, late arrivals and mappings
+with nonstandard keys. Keep the original checks when no watcher slot is
+available or the runtime lacks the API. CPython delivers notifications
+before a write, so free-threaded builds always check dictionaries directly.
+
 A plan can have up to 64 operations. A longer chain can continue as a Django query.
 
 ### Choose a compiler
@@ -57,6 +76,13 @@ text patterns, ranges, null tests and membership tests joined by AND.
 preserves ordering, limits and repeated predicates. The caller can share and
 mutate a lookup between calls, so the plan belongs to one execution. Iterating
 the original QuerySet still preserves its compiler metadata and result cache.
+
+Django can share a query between a set operation and its operands. A clone can
+share individual lookup objects even after its WHERE tree is copied. Retain
+the shared lookup objects when a branch first exposes its query. A local
+branch needs only a copy of the WHERE tree. For a set operation keep the
+original and public query together and follow the installed Django version
+when deciding which operands lose their ordering.
 
 A private clone can also lower `select_related()` by reading its current path
 tree and validating the join graph. Existing joins can influence alias selection,
@@ -131,7 +157,24 @@ Keep it with the pool for that operation only.
 Never store a request's wrapper in the shared pool or the query plan.
 A worker that runs a custom decoder needs its own wrapper.
 
-Resolve adapter and field rules before you send SQL. Apply converters in the final column order.
+Resolve adapter and field rules before you send SQL. For server-side binding,
+copy each adapted parameter into a shared Rust buffer before queueing the
+statement. Store offsets until libpq needs pointers. Keep SQL NULL distinct
+from a value of length zero and reject embedded NUL bytes in text parameters.
+
+For many-to-many changes, verify the generated manager and both through-table
+foreign keys before using Django’s target IDs, conflict plan and removal
+filters. Keep the read, removal and additions of a set operation in the same
+transaction. A late hook can make a later step unsafe. After a write starts,
+roll back the operation instead of starting over on a worker.
+
+For a cascading delete, use the collector's batches and ordering. A related
+model that Django must collect can have dependents eligible for fast deletion.
+Read its keys on the same lease as the root, recheck the deletion plan and
+pass those rows to Django's CASCADE handler. Prepare all statements before
+writing. Once a write starts, propagate an error so the lease rolls back.
+
+Apply converters in the final column order.
 Django selects the root columns first, then the annotations, then the related columns.
 Build the selected objects and set the relation caches before you expose the result.
 If a hook changes during I/O, give Django the fetched rows.

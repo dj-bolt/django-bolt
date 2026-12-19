@@ -22,7 +22,7 @@ _MISSING = object()
 _ROUTING = _core._OrmGuard(
     (
         *django_hooks((ConnectionRouter,), ("db_for_read", "db_for_write")).values(),
-        constants(vars(ConnectionRouter), routers=original(ConnectionRouter, "routers", cached_property)),
+        constants(ConnectionRouter, routers=original(ConnectionRouter, "routers", cached_property)),
     )
 )
 

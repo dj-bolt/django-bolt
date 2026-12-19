@@ -17,13 +17,15 @@ from django.test.utils import isolate_apps
 from django_bolt import _orm_native, _orm_nested, _orm_resolved
 from django_bolt._orm_eligibility import can_compile
 
+from .orm_connections import local_connections
+
 
 @pytest.fixture
 def owner(monkeypatch):
     postgres = DatabaseWrapper({"OPTIONS": {}}, alias="default")
     monkeypatch.setattr(_orm_native, "enabled", True)
     monkeypatch.setattr(Query, "sql_with_params", _orm_nested.PARAMETERS[1])
-    monkeypatch.setattr(connections._connections, "default", postgres, raising=False)
+    monkeypatch.setitem(local_connections, "default", postgres)
     monkeypatch.setattr(router, "routers", [])
     manager = ContentType.objects
     calls = []
@@ -145,7 +147,7 @@ def test_exists_parameter_container_is_forwarded_through_wrappers(owner, empty):
 def test_uninitialized_manager_index_and_two_database_aliases(owner, monkeypatch):
     other = DatabaseWrapper({"OPTIONS": {}}, alias="other")
     monkeypatch.setitem(connections.settings, "other", {"ENGINE": "django.db.backends.postgresql"})
-    monkeypatch.setattr(connections._connections, "other", other, raising=False)
+    monkeypatch.setitem(local_connections, "other", other)
     query = owner.folder.objects.using("other").filter(entries__visible=True).query
     monkeypatch.delitem(vars(ContentType._meta), "managers_map", raising=False)
     compiler = query.clone().get_compiler("other")
