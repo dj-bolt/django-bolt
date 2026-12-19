@@ -91,6 +91,7 @@ dev = [
     "coverage>=7.10.4", # [tool.coverage.run] patch = ["fork"] needs 7.10.4
     "pydantic>=2",
     "pyyaml>=5.2",
+    "pillow>=12", # Django's ImageField and image serializer tests on PostgreSQL
     "maturin>=1.9.6",
     "django==6.1.4",
     "ruff>=0.8",

@@ -417,6 +417,35 @@ jobs:
           artifacts: wheels-linux-x86_64-*
           wheel-pattern: ${{ fromJSON(needs.python-versions.outputs.wheel-patterns-json)[matrix.python-version] }}
 
+      - name: Run Django's upstream async ORM tests with and without Bolt
+        run: |
+          args=()
+          if [[ "${{ matrix.python-version }}" == "${{ needs.python-versions.outputs.oldest-version }}" ]]; then
+            args+=(--extended)
+            parity=(uv run --no-sync python scripts/django_orm_parity.py --standalone --compiler --writes --require-native)
+            for suite in native models extra extended additional postgres transactions; do
+              "${parity[@]}" "--$suite" --server-binding --report "$RUNNER_TEMP/$suite-loop.json"
+            done
+            # Keep stock TestCase transactions and client-side binding in the second pass.
+            for suite in models extra extended additional postgres connections; do
+              "${parity[@]}" "--$suite" --owned --report "$RUNNER_TEMP/$suite-owned.json"
+            done
+            # Exercise Django's original runner, including fixture SQL.
+            uv run --no-sync python scripts/django_orm_suite.py --report "$RUNNER_TEMP/orm-suite.json" \
+              async.test_async_queryset flatpages_tests.test_templatetags \
+              migrations.test_commands.MigrateTests.test_sqlmigrate_for_non_transactional_databases \
+              schema.tests.SchemaTests.test_alter_auto_field_quoted_db_column \
+              schema.tests.SchemaTests.test_alter_primary_key_quoted_db_table
+            uv run --no-sync python scripts/django_orm_combinations.py \
+              "$RUNNER_TEMP/orm.json" --server-binding --require-native
+          fi
+          uv run --no-sync python scripts/django_orm_parity.py "${args[@]}"
+          uv run --no-sync python scripts/django_orm_parity.py "${args[@]}" --server-binding --writes
+          uv run --no-sync python scripts/django_orm_parity.py --standalone --server-binding --writes
+          uv run --no-sync python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --require-native
+          uv run --no-sync python scripts/django_orm_parity.py --native
+          uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding
+
       # Each test starts its own server on a free port, and each PostgreSQL
       # test makes its own database, so the tests run in parallel.
       - name: Run server integration tests
