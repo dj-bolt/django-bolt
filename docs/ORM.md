@@ -77,12 +77,30 @@ map when adding a filter. Recheck the live query after a pool wait. Keep
 cloning or executing the parent cannot change its representation.
 
 For a filtered, projected, ordered or sliced QuerySet, `_orm_terminal.lower()` reads the
-live query when Django would evaluate a clone. It recognizes local comparisons,
-text patterns, ranges, null tests and membership tests joined by AND.
+live query. It recognizes comparisons, text patterns, ranges, null tests and
+membership tests joined by AND.
 `_orm_projection` checks each selected column, alias and iterator. The plan
 preserves ordering, limits and repeated predicates. The caller can share and
-mutate a lookup between calls, so the plan belongs to one execution. Iterating
-the original QuerySet still preserves its compiler metadata and result cache.
+mutate a lookup between calls, so the plan belongs to one execution.
+
+Public iteration can use the same plan if the compiler would keep all the
+existing aliases. Preserve the base table and the lookup properties that
+Django populates on its shared expressions. An ordering by a foreign key
+can create a new alias even when its final reference count is zero. Use the
+resolved compiler when the ordering or selection can change the alias map.
+An evaluated parent still serves its cached rows on iteration. A fresh
+`aget()` or `aaggregate()` reads the current predicates on its own plan.
+
+For a concrete join, bind each predicate to its original alias and keep the
+joins in the order Django introduced them. Even an unselected inner join can
+exclude rows when a foreign key has no database constraint. If a new filter
+could reuse a trimmed alias, let Django resolve the join first.
+
+Follow `SQLCompiler.find_ordering_name()` when expanding a related model's
+`Meta.ordering`. With `Author.Meta.ordering = ["pk"]`, `order_by("author")`
+orders by the joined author's primary key. An explicit `order_by("author__pk")`
+can use the local foreign key. Keep those columns separate when determining
+which joins, grouping columns and hidden `DISTINCT` columns are required.
 
 Django can share a query between a set operation and its operands. A clone can
 share individual lookup objects even after its WHERE tree is copied. Retain
@@ -91,10 +109,15 @@ branch needs only a copy of the WHERE tree. For a set operation keep the
 original and public query together and follow the installed Django version
 when deciding which operands lose their ordering.
 
-A private clone can also lower `select_related()` by reading its current path
-tree and validating the join graph. Existing joins can influence alias selection,
-so those queries keep the resolved compiler. Follow Django when a scalar
-operation discards the related selection.
+Build ordinary non-null forward inner joins in the order of Django's existing
+aliases, then add any paths required by `select_related()`. The selected columns
+follow model field order, which can differ from the join order. Check each
+alias, parent, field pair and live ON clause. Rust verifies the predicates
+still require every active join. Removing a predicate can leave an inner
+join that excludes rows with missing targets. Preserve it through the
+resolved compiler. Let Django resolve new paths against previously trimmed
+aliases. A scalar operation can discard the related selection while keeping
+the joins used for filtering.
 
 A single-row read with a database router clones the predicates before asking for the
 database. Django copies the WHERE node and can share individual lookups with the parent.
@@ -156,7 +179,9 @@ A lazy text parameter can run application code during hashing.
 Use a new expression tree for each compiler in a differential test.
 A shallow query clone shares cached expression identities and can hide the first call.
 
-The Django compiler can reuse a separate cache of SELECT templates.
+The Django compiler can reuse a separate cache of SELECT templates. An ON
+clause in a template depends on the current backend and the types of the
+joining fields. Recheck those hooks before storing or reusing a joined template.
 PostgreSQL can also prepare a statement on a physical connection.
 The native compiler needs neither cache. None of these caches store query results.
 

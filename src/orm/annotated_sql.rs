@@ -367,7 +367,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
             let position = self
                 .columns
                 .iter()
-                .position(|col| col.aliased && col.name == key.name)
+                .position(|col| col.aliased && Some(col.name) == key.name.as_deref())
                 .map(|index| select.order_position(self.schema, key, index));
             if seen.contains(&(key.field, position)) {
                 continue;
@@ -470,7 +470,7 @@ pub(super) fn compile<'py>(
     if order.iter().any(|key| {
         annotations.get(key.field).is_some_and(|a| {
             a.function.is_none() && a.source.as_ref().is_some_and(|s| s.literal_only())
-        }) && !columns.iter().any(|c| c.name == key.name)
+        }) && !columns.iter().any(|c| Some(c.name) == key.name.as_deref())
     }) {
         // Django adds an explicit type cast to an unselected ordered Value.
         return Ok(None);

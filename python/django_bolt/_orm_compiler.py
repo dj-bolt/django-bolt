@@ -16,6 +16,9 @@ from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 
+from . import _orm_postgres, _orm_relations
+from ._orm_eligibility import _FIELD_HOOKS
+
 _LIMIT = 128
 _AS_SQL = SQLCompiler.as_sql
 
@@ -44,6 +47,13 @@ def _relation(field: Any) -> tuple | None:
     target = field.related_model
     columns = _columns(target._meta)
     if columns is None:
+        return None
+    # A live field override can change a PostgreSQL cast or add an ON restriction.
+    if (
+        not _FIELD_HOOKS.isdisjoint(vars(rel))
+        or not _FIELD_HOOKS.isdisjoint(vars(rel.target_field))
+        or (field is not rel and ("get_extra_restriction" in vars(field) or "get_joining_fields" in vars(field)))
+    ):
         return None
     return field, target, target._meta.db_table, columns, rel.null, rel.target_field.column
 
@@ -104,12 +114,13 @@ def _owner(query: Query, alias: str) -> type | None:
     return join.join_field.related_model if type(join) is Join else None
 
 
-def _shape(query: Query, *, skip_annotations: bool = False) -> tuple | None:
+def _shape(compiler: SQLCompiler, *, skip_annotations: bool = False) -> tuple | None:
     """Return a stable SELECT shape or defer to Django's full compiler.
 
     Predicates are compiled afresh. Joins must have no variable ON
     expressions. An annotation caller must validate its own grouping.
     """
+    query = compiler.query
     if (
         type(query) is not Query
         or query.model is None
@@ -182,6 +193,14 @@ def _shape(query: Query, *, skip_annotations: bool = False) -> tuple | None:
             if field is None or field.is_relation or not field.concrete:
                 return None
     except FieldDoesNotExist:
+        return None
+    # The template contains the ON clause. Recheck the current wrapper
+    # before reusing it or caching SQL produced by an application hook.
+    if (joins or related) and (
+        not _orm_relations._CHECKS.unchanged()
+        or _orm_postgres.integer_adapters(compiler.connection, ()) is None
+        or not _orm_postgres.supports_joins(compiler.connection)
+    ):
         return None
     if skip_annotations or (query.default_cols and query.selected is None and not query.select):
         projection = None
@@ -281,7 +300,7 @@ class SelectCache:
         query = compiler.query
         if query.is_sliced or not _standard(compiler):
             return None
-        shape = _shape(query)
+        shape = _shape(compiler)
         if shape is None:
             return None
         try:
@@ -320,7 +339,7 @@ class SelectCache:
             from ._orm_aggregates import compile_annotations  # noqa: PLC0415
 
             return compile_annotations(self, compiler)
-        key = _shape(query)
+        key = _shape(compiler)
         if key is None:
             return compiler.as_sql()
         where = query.where

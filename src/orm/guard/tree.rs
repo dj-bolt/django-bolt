@@ -59,6 +59,7 @@ impl TreeGuard {
         pending: &Bound<'py, PyList>,
         start: usize,
         checked: &Bound<'py, PySet>,
+        converter_ok: &Bound<'py, PyAny>,
     ) -> PyResult<bool> {
         let py = pending.py();
         let end = pending.len();
@@ -89,7 +90,7 @@ impl TreeGuard {
                     return Ok(false);
                 };
                 let before = stack.len();
-                if !self.children(data, class, *function, &mut stack)? {
+                if !self.children(data, class, *function, &mut stack, converter_ok)? {
                     // A converter, relation or transform needs Python's
                     // complete rule for this node, including all its children.
                     stack.truncate(before);
@@ -139,6 +140,7 @@ impl TreeGuard {
         class: &Py<PyType>,
         function: bool,
         stack: &mut Vec<Bound<'py, PyAny>>,
+        converter_ok: &Bound<'py, PyAny>,
     ) -> PyResult<bool> {
         let py = data.py();
         let column = class.is(&self.column);
@@ -146,7 +148,8 @@ impl TreeGuard {
         let mut target = None;
         let mut output = None;
         let mut plain_function = !function;
-        with_critical_section(data, || {
+        let mut converter = None;
+        let ordinary = with_critical_section(data, || -> PyResult<bool> {
             for (name, item) in data.iter() {
                 let Ok(name) = name.cast_exact::<PyString>() else {
                     return Ok(false);
@@ -173,6 +176,14 @@ impl TreeGuard {
                     // Python verifies their loaded keys without reading descriptors.
                     Ok("lhs") if item.is_exact_instance(self.column_pairs.bind(py)) => {
                         return Ok(false);
+                    }
+                    // Django caches conversion on shared annotations after the
+                    // first evaluation. Validate the cached function itself
+                    // without sending its entire expression back to Python.
+                    // Join uses _join_parts() and has no converter exception.
+                    Ok("convert_value") if !join => {
+                        converter = Some(item);
+                        continue;
                     }
                     Ok("convert_value") | Err(_) => return Ok(false),
                     Ok("bilateral_transforms")
@@ -201,6 +212,11 @@ impl TreeGuard {
                 stack.push(item);
             }
             Ok(plain_function && (!column || target == output))
-        })
+        })?;
+        // Never call Python while iterating an instance dictionary.
+        if ordinary && let Some(value) = converter {
+            return converter_ok.call1((value,))?.is_truthy();
+        }
+        Ok(ordinary)
     }
 }

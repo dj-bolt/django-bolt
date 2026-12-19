@@ -218,7 +218,9 @@ impl Schema {
 
 #[derive(Clone, Debug)]
 pub(super) struct Order {
-    pub(super) name: String,
+    // Only an explicit key can refer to an alias in the outer SELECT.
+    // Related Meta.ordering resolves columns on the joined table.
+    pub(super) name: Option<String>,
     pub(super) field: usize,
     pub(super) descending: bool,
 }
@@ -319,7 +321,7 @@ impl Schema {
             all: columns.join(", "),
             columns,
             pk_order: Order {
-                name: "pk".into(),
+                name: Some("pk".into()),
                 field: pk,
                 descending: false,
             },
@@ -356,7 +358,7 @@ impl Schema {
                     return None;
                 }
                 Some(Order {
-                    name: name.into(),
+                    name: Some(name.into()),
                     field,
                     descending,
                 })

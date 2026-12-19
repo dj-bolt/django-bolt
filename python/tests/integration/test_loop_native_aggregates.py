@@ -9,8 +9,9 @@ import pytest
 from django.core.exceptions import FieldError
 from django.db import connections, models
 from django.db.models import Avg, Count, Max, Min, Q, Sum, Value
+from django.db.models.sql.subqueries import AggregateQuery
 
-from django_bolt import BoltAPI
+from django_bolt import BoltAPI, async_orm
 from tests.test_models import BlogPost
 
 from . import test_async_orm_on_loop_postgres as pg
@@ -79,6 +80,70 @@ def expressions():
 
 def typed(result):
     return [(key, type(value), value) for key, value in result.items()]
+
+
+def test_count_honors_a_converter_installed_during_fetch(on_loop, samples, monkeypatch):
+    fetch = async_orm._Pool.fetch
+    seen = []
+
+    def convert(value, expression, connection):
+        assert type(expression) is Count and expression.is_summary
+        assert connection.alias == pg.ALIAS
+        seen.append(value)
+        return value + 10
+
+    async def install_converter(pool, wrapper, sql, params):
+        rows = await fetch(pool, wrapper, sql, params)
+        assert "COUNT(*)" in sql
+        monkeypatch.setattr(Count.output_field, "from_db_value", convert, raising=False)
+        return rows
+
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            n = await Sample.objects.using(pg.ALIAS).acount()
+        assert n == 15
+        assert seen == [5]
+        assert not calls, calls
+        return {"ok": True}
+
+    monkeypatch.setattr(async_orm._Pool, "fetch", install_converter)
+    check(api)
+
+
+def test_outer_compiler_can_filter_the_inner_queryset(on_loop, samples, monkeypatch):
+    source = Sample.objects.using(pg.ALIAS)
+    distinct = source.values("score").distinct()
+    assert distinct.count() == 4
+    calls = []
+    original = AggregateQuery.get_compiler
+
+    def only_high_scores(self, *args, **kwargs):
+        if self.model is Sample:
+            calls.append(self.inner_query.model)
+            self.inner_query.add_q(Q(score__gt=5))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(AggregateQuery, "get_compiler", only_high_scores)
+    assert distinct.count() == 2
+    assert distinct.aggregate(n=Count("score")) == {"n": 2}
+    calls.clear()
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert await distinct.acount() == 2
+        assert await distinct.aaggregate(n=Count("score")) == {"n": 2}
+        rows = Sample.objects.using(pg.ALIAS)
+        assert await rows.order_by("pk")[:3].acount() == 2
+        assert await rows.values("score").annotate(n=Count("pk")).acount() == 2
+        assert await rows.acount() == 5
+        assert calls == [Sample] * 4
+        return {"ok": True}
+
+    check(api)
 
 
 def test_native_aggregates_preserve_alias_order_types_and_sql(on_loop, samples, loop_selects):

@@ -52,16 +52,41 @@ fn literal<'py>(name: &str, rhs: Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>>
     }
 }
 
+/// A concrete Col belongs to the table which supplied its cached field.
+/// Read its dictionary without hashing arbitrary application keys.
+fn column<'py>(attrs: &Bound<'py, PyDict>) -> Option<(Bound<'py, PyString>, Bound<'py, PyAny>)> {
+    with_critical_section(attrs, || {
+        let mut field = None;
+        let mut alias = None;
+        let mut output = None;
+        for (name, value) in attrs.iter() {
+            match name.cast_exact::<PyString>().ok()?.to_str().ok()? {
+                "alias" => alias = value.cast_into_exact::<PyString>().ok(),
+                "target" => field = Some(value),
+                "output_field" => output = Some(value),
+                "contains_aggregate" | "contains_over_clause"
+                    if !value.is(PyBool::new(attrs.py(), false)) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let field = field?;
+        output?.is(&field).then_some((alias?, field))
+    })
+}
+
 impl SchemaGuard {
     pub(in crate::orm) fn conditions<'py>(
         &self,
         children: &Bound<'py, PyList>,
         classes: &Bound<'py, PyDict>,
         targets: &Bound<'py, PyDict>,
+        joins: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Option<Bound<'py, PyTuple>>> {
         let py = children.py();
         let dict = intern!(py, "__dict__");
-        let cols = self.columns.bind(py);
         let col_type = self.models.get().fields.get().col.bind(py);
         let children = children.to_tuple();
         let mut pairs = Vec::with_capacity(children.len());
@@ -96,30 +121,44 @@ impl SchemaGuard {
             let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
                 return Ok(None);
             };
-            let Some(field) = attrs.get_item(intern!(py, "target"))? else {
+            let Some((alias, field)) = column(attrs) else {
                 return Ok(None);
             };
-            let Some(i) = self.position(&field) else {
-                return Ok(None);
-            };
-            let row = cols.get_borrowed_item(i)?.cast_exact::<PyTuple>()?;
-            let allowed = row.get_borrowed_item(3)?.cast_exact::<PyDict>()?;
-            if !matches(&allowed, &name, &class)?
-                || !matches(attrs, intern!(py, "alias"), self.table.bind(py))?
-                || !matches(attrs, intern!(py, "output_field"), &field)?
-            {
-                return Ok(None);
-            }
-            for key in [
-                intern!(py, "contains_aggregate"),
-                intern!(py, "contains_over_clause"),
-            ] {
-                if attrs
-                    .get_item(key)?
-                    .is_some_and(|v| !v.is(PyBool::new(py, false)))
-                {
+            // Alias bindings come only from the checked graph for this read.
+            // A name shared by two tables must use the lookup rules, column
+            // index and FK targets of the exact table Django resolved.
+            let binding;
+            let path;
+            let (guard, prefix, targets) = if alias.is(self.table.bind(py)) {
+                (self, "", targets.as_borrowed())
+            } else {
+                let Some(joins) = joins else { return Ok(None) };
+                let Some(info) = joins.get_item(&alias)? else {
+                    return Ok(None);
+                };
+                binding = info.cast_into_exact::<PyTuple>()?;
+                let guard = binding.get_borrowed_item(1)?.cast::<SchemaGuard>()?.get();
+                if !alias.is(guard.table.bind(py)) {
                     return Ok(None);
                 }
+                path = binding.get_borrowed_item(0)?.cast_exact::<PyString>()?;
+                (
+                    guard,
+                    path.to_str()?,
+                    binding.get_borrowed_item(2)?.cast_exact::<PyDict>()?,
+                )
+            };
+            let Some(i) = guard.position(&field) else {
+                return Ok(None);
+            };
+            let row = guard
+                .columns
+                .bind(py)
+                .get_borrowed_item(i)?
+                .cast_exact::<PyTuple>()?;
+            let allowed = row.get_borrowed_item(3)?.cast_exact::<PyDict>()?;
+            if !matches(&allowed, &name, &class)? {
+                return Ok(None);
             }
             let attrs = field.getattr(dict)?;
             let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
@@ -150,7 +189,7 @@ impl SchemaGuard {
             let column = row.get_borrowed_item(2)?.cast_exact::<PyTuple>()?;
             let key = column.get_borrowed_item(1)?.cast_exact::<PyString>()?;
             let key = key.to_str()?;
-            pairs.push((format!("{key}__{op}"), value));
+            pairs.push((format!("{prefix}{key}__{op}"), value));
         }
         // Positional pairs keep the order, even for repeated tests of the same column.
         Ok(Some(PyTuple::new(py, pairs)?))

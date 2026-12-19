@@ -92,3 +92,31 @@ def test_cycle_does_not_hide_unsupported_set_members(postgres, container):
     assert can_compile(compiler)
     recursive.insert(0, container([Token()]))
     assert not can_compile(compiler)
+
+
+@pytest.mark.parametrize("expression", [models.F("rank") + 1, models.Count("uid"), fn.Lower("label")])
+def test_shared_annotation_rechecks_cached_converter(postgres, expression):
+    query = Item.objects.values("live").annotate(result=expression).order_by().query
+    selected = query.annotations["result"]
+    selected.get_db_converters(postgres)
+    check(query, postgres)
+    sibling = query.clone()
+    check(sibling, postgres)
+
+    # A caller can replace a converter after the original query was evaluated.
+    selected.convert_value = unexpected
+    for source in (query, sibling):
+        assert compile_statement(source.get_compiler(connection=postgres)) is None
+
+
+@pytest.mark.parametrize("hook", ["as_postgresql", "get_source_expressions", "convert_value"])
+def test_cached_grouped_expression_still_checks_nested_values(postgres, hook):
+    query = Item.objects.values("live").annotate(total=models.Sum(models.F("rank") + 1)).order_by().query
+    aggregate = query.annotations["total"]
+    aggregate.get_db_converters(postgres)
+    arithmetic = aggregate.source_expressions[0]
+    arithmetic.get_db_converters(postgres)
+    check(query, postgres)
+
+    setattr(arithmetic.rhs, hook, unexpected)
+    assert compile_statement(query.get_compiler(connection=postgres)) is None

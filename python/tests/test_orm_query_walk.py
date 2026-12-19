@@ -113,6 +113,19 @@ def test_repeated_and_cyclic_containers_do_not_hide_deferred_values(eligible):
     assert not eligible(query)
 
 
+@pytest.mark.parametrize("index", [0, 1])
+def test_combined_reads_recheck_each_live_operand(eligible, index):
+    left = Item.objects.filter(rank__in=[1, 2]).order_by().values("pk")
+    right = Item.objects.filter(rank__in=[3, 4]).order_by().values("pk")
+    query = left.union(right).order_by("pk").query
+    assert eligible(query)
+    rhs = query.combined_queries[index].where.children[0].rhs
+    rhs.append(object())
+    assert not eligible(query)
+    rhs.pop()
+    assert eligible(query)
+
+
 class LowercaseField(models.CharField):
     def from_db_value(self, value, expression, connection):
         raise AssertionError("ran the result converter during compilation")

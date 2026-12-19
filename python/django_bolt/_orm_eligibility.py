@@ -116,7 +116,8 @@ _SCALAR_FIELDS = _core._OrmScalarFields(
     _FIELD_HOOKS.isdisjoint,
     _COLUMN_HOOKS.isdisjoint,
 )
-_COMPILER_HOOKS = _hooks(_COMPILERS.values())
+_COMPILER_CLASSES = _COMPILERS.values()
+_COMPILER_HOOKS = _hooks(_COMPILER_CLASSES)
 _PRE_SAVE = {cls: cls.pre_save for cls in _FIELDS}
 _PREPARE_DEFAULTS = VERSION < (6, 1)
 _LOOKUP_HOOKS = frozenset({"get_lookup", "_get_lookup", "get_lookups", "get_class_lookups", "get_instance_lookups"})
@@ -164,6 +165,14 @@ _QUERY_METHODS = frozenset(
         "join_parent_model",
     )
 )
+# PostgreSQL compares the types of both columns when it prepares a JOIN.
+# Reuse the column guards for late joins from ordering and select_related().
+_COLUMN_TYPE_HOOKS = tuple(
+    django_hooks(
+        _FIELDS,
+        ("column", "get_internal_type", "db_type", "db_type_parameters", "rel_db_type", "cast_db_type"),
+    ).values()
+)
 _QUERY_GUARDS = {
     cls: _core._OrmGuard(
         (
@@ -193,7 +202,7 @@ _QUERY_GUARDS = {
             ),
             # Even an implicit SELECT can read Field.column. Recheck each
             # built-in class once, independently of the projection width.
-            *django_hooks(_FIELDS, ("column",)).values(),
+            *_COLUMN_TYPE_HOOKS,
             constants(
                 Query,
                 ("table_map", "alias_map", "alias_refcount"),
@@ -226,11 +235,13 @@ def _django_converter(value):
     if type(noop) is staticmethod and value is noop.__func__:
         return True
     factory = attrs.get("convert_value")
-    return (
-        type(factory) is cached_property
-        and _native(factory.func) is not None
-        and any(value.__code__ is code for code in factory.func.__code__.co_consts)
-    )
+    if type(factory) is cached_property and _native(factory.func) is not None:
+        # Generated numeric converters use a code object from this factory.
+        actual = value.__code__
+        for candidate in factory.func.__code__.co_consts:
+            if actual is candidate:
+                return True
+    return False
 
 
 def owner_converters(compiler):
@@ -954,7 +965,7 @@ def _ordering(
     """Django expands related models' default ordering during compilation."""
     if type(keys) not in (list, tuple):
         return False
-    if not keys or (id(model), id(keys), id(query)) in seen:
+    if not keys or (marker := (id(model), id(keys), id(query))) in seen:
         return True
     # Even a plain string or Meta.ordering becomes an OrderBy during
     # compilation. A replacement can change the generated SQL.
@@ -962,7 +973,7 @@ def _ordering(
         if not _ORDER_HOOKS.unchanged():
             return False
         seen.add(_ORDER_HOOKS)
-    seen.add((id(model), id(keys), id(query)))
+    seen.add(marker)
     for key in keys:
         if type(key) is str:
             name = key.removeprefix("-")
@@ -2413,6 +2424,7 @@ def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, o
         or not _standard_sql(expressions.Col, seen)
     ):
         return False
+    start = len(pending)
     data = vars(query)
     if (
         type(data) is not dict
@@ -2458,8 +2470,12 @@ def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, o
             and type(query.alias_map) is dict
             and len(query.alias_map) == 1
             and type(ordering) in (tuple, list)
-            and all(type(term) is str for term in ordering)
         )
+        if projected:
+            for term in ordering:
+                if type(term) is not str:
+                    projected = False
+                    break
         relations = data.get("_filtered_relations")
         if type(relations) is dict and relations and standard_q() and _FILTERED_HOOKS.unchanged():
             resolved_filters = sql_only and _resolved_filters(query, relations, ordering, pending, seen)
@@ -2591,7 +2607,8 @@ def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, o
     if "convert_value" in inputs and not _django_converter(inputs.pop("convert_value")):
         return False
     pending.extend(inputs.values())
-    return True
+    # Keep Python's specialized field, relation and conversion checks.
+    return _TREE_GUARD.compact(pending, start, seen, _django_converter)
 
 
 def _driver_number(cls, database) -> bool:
@@ -2783,8 +2800,16 @@ def safe_value(
             return False
         if worker_keys:
             key_query = value
-    pending = [value]
-    seen = set()
+    # A resolved SELECT is already a Query. Start with its own rule
+    # and reserve the generic walk for operands returned by the guard.
+    if outer_select is not None and database is None:
+        pending = []
+        seen = {id(value)}
+        if not _query(value, pending, seen, sql_only, leased=leased, worker_keys=value is key_query, outer_select=True):
+            return False
+    else:
+        pending = [value]
+        seen = set()
     while pending:
         value = pending.pop()
         cls = type(value)
@@ -2837,7 +2862,6 @@ def safe_value(
             if type(query) is Query:
                 pending.append(query)
         elif cls in _COMPILERS:
-            start = len(pending)
             if not _query(
                 value,
                 pending,
@@ -2848,10 +2872,6 @@ def safe_value(
                 worker_keys=value is key_query,
                 outer_select=value is outer_select,
             ):
-                return False
-            # The common nodes use the same checks for SQL and full reads.
-            # Field, relation and conversion checks still run in this walk.
-            if not _TREE_GUARD.compact(pending, start, seen):
                 return False
         elif bulk and cls in _orm_bulk_expressions.KINDS:
             data = vars(value)
@@ -2987,7 +3007,7 @@ def can_compile_query(query: Query, *, sql_only=False, leased=False, worker_keys
 def can_compile(compiler: Any, *, leased=False, worker_keys=False, worker_field=None) -> bool:
     """Django compilers only. A custom compiler can change execution semantics."""
     cls = type(compiler)
-    if type(cls) is not type or cls not in _COMPILERS.values():
+    if type(cls) is not type or cls not in _COMPILER_CLASSES:
         return False
     data = vars(compiler)
     if type(data) is not dict or not _COMPILER_HOOKS.isdisjoint(data):

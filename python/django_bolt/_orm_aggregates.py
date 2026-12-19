@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from copy import deepcopy
+from functools import lru_cache
 from itertools import chain
 from typing import Any
 
 import django
 from django.core.exceptions import EmptyResultSet, FullResultSet
 from django.db import models
+from django.db.backends.postgresql.compiler import SQLAggregateCompiler
 from django.db.models import (
     Aggregate,
     Avg,
@@ -23,15 +26,18 @@ from django.db.models import (
     Min,
     OneToOneField,
     Sum,
+    aggregates,
 )
 from django.db.models.expressions import BaseExpression, Col, Star
 from django.db.models.sql import query as sql_query
+from django.db.models.sql import subqueries
 from django.db.models.sql.query import Query
+from django.db.models.sql.subqueries import AggregateQuery
 from django.utils.functional import cached_property
 
 from . import _core
 from ._orm_compiler import SelectCache, SQLCompiler, _shape, _standard, _with_predicate
-from ._orm_eligibility import _FIELD_HOOKS
+from ._orm_eligibility import _COLUMN_CONSTRUCTION, _FIELD_HOOKS, _constructor
 from ._orm_hooks import constants, django_hooks, original, stock
 from ._orm_schema import _FILTER_CHECKS, _KINDS, _native_fields, _options, _ordinary
 
@@ -168,13 +174,36 @@ def _summary_checks(aggregates=_AGGREGATES):
 
 
 _AGGREGATE_CHECKS = _summary_checks()
-_SUMMARY_HOOKS = _core._OrmGuard((*_expression_checks(), *_AGGREGATE_CHECKS))
+# Query.get_aggregation() wraps slices, DISTINCT and grouped results in an
+# AggregateQuery. A hook on the outer query can change the inner predicates.
+_OUTER_CHECKS = (
+    constants(vars(subqueries), AggregateQuery=AggregateQuery),
+    constants(AggregateQuery, ("annotation_select", "inner_query"), compiler="SQLAggregateCompiler"),
+    constants(Query, annotation_select=original(Query, "annotation_select", property)),
+    constants(SQLAggregateCompiler, ("execute_sql",)),
+    *django_hooks(
+        (AggregateQuery,),
+        ("__new__", "__init__", "__getattribute__", "__setattr__", "clear_ordering", "clear_limits", "get_compiler"),
+    ).values(),
+    *django_hooks(
+        (SQLAggregateCompiler,),
+        ("__init__", "as_sql", "compile", "apply_converters", "get_converters", "has_composite_fields"),
+    ).values(),
+)
+standard_aggregation = _core._OrmGuard(_OUTER_CHECKS).unchanged
+_SUMMARY_HOOKS = _core._OrmGuard((*_expression_checks(), *_AGGREGATE_CHECKS, *_OUTER_CHECKS))
 _COUNT_HOOKS = _core._OrmGuard(
     (
         *_expression_checks(),
         *_summary_checks((Count,)),
-        *django_hooks((Count, Star), ("__init__",)).values(),
+        *_OUTER_CHECKS,
+        *_COLUMN_CONSTRUCTION,
+        constants(Func, ("__reduce__", "__reduce_ex__"), __new__=_constructor(Func)),
+        *(constants(owner, ("__new__", "__reduce__", "__reduce_ex__")) for owner in (Count, Aggregate, Star)),
+        constants(Count, arity=1, allows_composite_expressions=True),
+        *django_hooks((Count, Star), ("__init__", "_parse_expressions")).values(),
         constants(vars(sql_query), Count=Count),
+        constants(vars(aggregates), Star=Star),
     )
 )
 
@@ -186,6 +215,57 @@ def standard_count():
         and type(_COUNT_OUTPUT) is IntegerField
         and _FIELD_HOOKS.isdisjoint(vars(_COUNT_OUTPUT))
     )
+
+
+_COUNT_CONVERTERS = _core._OrmGuard(
+    (
+        *_expression_checks(),
+        *django_hooks((Count,), ("get_db_converters", "__getattribute__", "__getattr__")).values(),
+        constants(Count, ("convert_value", "_convert_value_noop"), output_field=_COUNT_OUTPUT),
+        *(
+            constants(owner, ("convert_value", "_convert_value_noop", "output_field"))
+            for owner in Count.__mro__[1:-1]
+            if owner is not BaseExpression
+        ),
+    )
+)
+_CONVERTER_ATTRS = frozenset(("get_db_converters", "get_internal_type", "from_db_value"))
+
+
+@lru_cache(maxsize=1)
+def count_state(operations):
+    """Keep only the value state of the guarded, model-free COUNT(*) expression."""
+    count = Count("*").resolve_expression(summarize=True)
+    (star,) = vars(count).pop("source_expressions")
+    guard = _core._OrmGuard(tuple(django_hooks((operations,), ("get_db_converters", "__getattribute__")).values()))
+    return operations, guard, (vars(count), vars(star))
+
+
+def count_result(state, rows, wrapper):
+    if not rows:
+        return 0
+    value = rows[0][0]
+    operations, guard, template = state
+    if (
+        _COUNT_CONVERTERS.unchanged()
+        and type(_COUNT_OUTPUT) is IntegerField
+        and _CONVERTER_ATTRS.isdisjoint(vars(_COUNT_OUTPUT))
+        and type(wrapper.ops) is operations
+        and "get_db_converters" not in vars(wrapper.ops)
+        and guard.unchanged()
+    ):
+        return value
+    # A replacement installed during I/O must see a private expression.
+    # Avoid calling a new constructor, resolver, or copy hook after dispatch.
+    attrs, source = deepcopy(template)
+    star = object.__new__(Star)
+    object.__getattribute__(star, "__dict__").update(source)
+    count = object.__new__(Count)
+    object.__getattribute__(count, "__dict__").update(attrs, source_expressions=[star])
+    converters = wrapper.ops.get_db_converters(count) + count.get_db_converters(wrapper)
+    for converter in converters:
+        value = converter(value, count, wrapper)
+    return value
 
 
 def _attributes(expr):
@@ -385,7 +465,7 @@ def compile_annotations(cache: SelectCache, compiler: SQLCompiler) -> tuple[str,
     """Reuse SQL and column positions, keeping the current aggregate expressions for converters."""
     query = compiler.query
     annotations = _annotations(query)
-    if annotations is None or (shape := _shape(query, skip_annotations=True)) is None:
+    if annotations is None or (shape := _shape(compiler, skip_annotations=True)) is None:
         return compiler.as_sql()
     try:
         predicate = compiler.compile(query.where) if query.where else ("", ())
@@ -439,7 +519,7 @@ def compile_summary(
         or query.select_related
         or len(query.alias_map) > 1
         or not _standard(compiler)
-        or (shape := _shape(query)) is None
+        or (shape := _shape(compiler)) is None
     ):
         return None
     columns = native_summary(query.model, args, kwargs)

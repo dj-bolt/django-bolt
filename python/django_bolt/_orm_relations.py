@@ -378,6 +378,19 @@ def _build(base, paths, selection, ordering, order_terms=()):
     return RelatedSchema(graph, plan, selection, ordering) if plan is not None else None
 
 
+def existing(base, paths, fields):
+    """Bind preexisting paths before any joins added by select_related()."""
+    selection = () if fields is None else fields or None
+    schema = _build(base, paths, selection, None)
+    if (
+        type(schema) is not RelatedSchema
+        or schema.paths[: len(paths)] != paths
+        or len({table._table for table in schema.tables}) != len(schema.tables)
+    ):
+        return None
+    return schema
+
+
 def select_related(schema, fields):
     base, paths, previous, ordering = _parts(schema)
     if not fields:

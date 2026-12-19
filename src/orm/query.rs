@@ -258,6 +258,7 @@ impl Query {
 
     /// Reuse the builder for concrete Django lookups in their original order.
     /// Read and validate the whole AND before parsing it as one filter step.
+    #[pyo3(signature = (q_cls, guard, children, classes, targets, joins=None))]
     fn filter_resolved<'py>(
         &self,
         q_cls: &Bound<'py, PyType>,
@@ -265,11 +266,23 @@ impl Query {
         children: &Bound<'py, PyList>,
         classes: &Bound<'py, PyDict>,
         targets: &Bound<'py, PyDict>,
+        joins: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Option<Self>> {
-        let Some(args) = guard.conditions(children, classes, targets)? else {
+        let Some(args) = guard.conditions(children, classes, targets, joins)? else {
             return Ok(None);
         };
-        self.filter(q_cls, &args, &PyDict::new(children.py()), false)
+        let result = self.filter(q_cls, &args, &PyDict::new(children.py()), false)?;
+        if let (Some(plan), Some(aliases)) = (&result, joins) {
+            // Never drop a live inner join, even if a lookup has since been
+            // removed or its target can be trimmed to the parent column.
+            let (Some(graph), Some(filter)) = (&plan.schema.joins, plan.filters().last()) else {
+                return Ok(None);
+            };
+            if !graph.covers_existing(&filter.predicate, aliases.len()) {
+                return Ok(None);
+            }
+        }
+        Ok(result)
     }
 
     fn filter(

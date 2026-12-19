@@ -52,6 +52,41 @@ def test_private_read_sees_changes_to_a_shared_predicate(on_loop, loop_selects):
     check(api)
 
 
+@pytest.mark.parametrize("projected", [False, True])
+def test_private_reads_preserve_an_evaluated_parent(on_loop, projected):
+    source = Author.objects.using(pg.ALIAS).filter(name="Ada").order_by("pk")
+    if projected:
+        source = source.values("pk", "name")
+    query = source.query
+    lookup = query.where.children[0]
+    bob = Author.objects.using(pg.ALIAS).get(name="Bob")
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        (ada,) = [row async for row in source]
+        cache = source._result_cache
+        lookup.rhs = "Bob"
+        expected = {"pk": bob.pk, "name": "Bob"} if projected else bob
+        assert await source.aget(pk=bob.pk) == expected
+        assert await source.alast() == expected
+        assert await source.aearliest("pk") == expected
+        assert await source.alatest("pk") == expected
+        assert await source.aaggregate(n=Count("pk"), last=Max("name")) == {"n": 1, "last": "Bob"}
+        lookup.rhs = "missing"
+        with pytest.raises(Author.DoesNotExist):
+            await source.aget()
+        assert await source.alast() is None
+        assert await source.afirst() is ada
+        assert [row async for row in source] == [ada]
+        assert await source.acount() == 1 and await source.aexists()
+        assert await source.aaggregate(n=Count("pk"), last=Max("name")) == {"n": 0, "last": None}
+        assert source.query is query and source._result_cache is cache
+        return {"ok": True}
+
+    check(api)
+
+
 def test_filtered_terminal_order_limits_and_cardinality(on_loop):
     people = Author.objects.using(pg.ALIAS).filter(pk__gt=0).order_by("-name")
     groups = Tag.objects.using(pg.ALIAS).filter(pk__gte=0)

@@ -8,8 +8,9 @@ from django.db.backends.postgresql.base import DatabaseWrapper
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum
 from django.db.models.expressions import BaseExpression, Col, Star
 from django.db.models.sql.query import Query
+from django.db.models.sql.subqueries import AggregateQuery
 
-from django_bolt._orm_aggregates import compile_summary, native_summary
+from django_bolt._orm_aggregates import compile_summary, native_summary, standard_count
 from django_bolt._orm_compiler import SelectCache
 from tests.test_models import BlogPost, Release, Tag
 
@@ -135,6 +136,15 @@ def test_recheck_class_hooks_without_binding_descriptors(monkeypatch, owner, met
 def test_recheck_the_shared_count_output_field(monkeypatch):
     assert native_summary(Tag, (), {"total": Count("*")})
     monkeypatch.setitem(vars(Count.output_field), "from_db_value", Hook())
+    assert native_summary(Tag, (), {"total": Count("*")}) is None
+
+
+@pytest.mark.parametrize("name", ["__init__", "get_compiler", "annotation_select", "clear_limits", "clear_ordering"])
+def test_outer_query_overrides_decline_without_binding_descriptors(monkeypatch, name):
+    assert standard_count()
+    assert native_summary(Tag, (), {"total": Count("*")})
+    monkeypatch.setattr(AggregateQuery, name, Hook())
+    assert not standard_count()
     assert native_summary(Tag, (), {"total": Count("*")}) is None
 
 

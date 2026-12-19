@@ -402,6 +402,13 @@ supported aggregates. You can also select local columns with `values()` or
 `values_list()`. Each call gets a fresh plan, so changes to the query and its
 parameters are visible on the next call. Django’s result cache rules still apply.
 
+You can also iterate over a filtered QuerySet or one of its slices. For
+example, a filter on `author__name` can reuse an existing inner join whether
+or not you select the author with `select_related("author")`. Bolt reads the
+current filter values and checks the joining fields before each execution.
+An evaluated QuerySet returns its cached rows on a second iteration. Use
+`.all()` to get a new QuerySet when you want fresh results.
+
 With writes enabled, Bolt follows Django’s routing order for updates, bulk updates and deletes.
 An update preserves its target if opening a new connection runs a receiver that changes
 the original QuerySet. More complex queries can use the resolved compiler.
@@ -667,6 +674,19 @@ to compare with Django compilation and the same loop driver.
 python python/benchmark/async_orm_http.py --workload mixed --concurrency 32 --no-access-log --prebuilt
 python python/benchmark/async_orm_http.py --workload mixed --concurrency 32 --no-access-log --prebuilt --no-native
 python python/benchmark/async_orm_http.py --workload ranked --concurrency 32 --no-access-log --prebuilt
+```
+
+Use `--prebuilt-filters` to construct a filtered QuerySet per key at startup.
+It implies `--prebuilt`. Each request still fetches fresh rows. The `joined`
+workload fetches an item and its group. The other four workloads use the
+first five of eight item batches. `ranked` fetches the highest rank, `sliced`
+reads three rows in descending ID order after skipping the first, `grouped`
+returns the count and maximum rank, and `annotated` returns an ID and score.
+The client verifies every response against the seeded data.
+
+```shell
+python python/benchmark/async_orm_http.py --workload joined --prebuilt-filters --concurrency 32 --no-access-log
+python python/benchmark/async_orm_http.py --workload joined --prebuilt-filters --concurrency 32 --no-access-log --django
 ```
 
 On Linux, compare one Bolt process with two. Keep the total limit at four database connections.

@@ -14,6 +14,8 @@ Use --asgi for a Django ASGI application on Uvicorn. With --django the worker
 does not import Bolt. To reuse connections in this control, add --django-pool 4.
 Use --workload reads to compare regular Django with registering django_bolt.orm.
 Use --prebuilt to extend an unevaluated Django QuerySet created before startup.
+Use --prebuilt-filters to prepare a fully filtered queryset for each key with
+--workload joined, ranked, sliced, grouped or annotated. This implies --prebuilt.
 With --workload ranked, read the highest-ranked item in each group as of a
 fixed ID cutoff. Add --prebuilt to prepare the filter and ordering at startup.
 Use --server-binding to bind parameters on PostgreSQL. Set --prepare-threshold
@@ -61,6 +63,7 @@ HOST = "127.0.0.1"
 ROWS = 128
 MIX = ("group", "joined", "annotated", "group", "grouped", "joined", "group", "increment")
 MIXES = {"mixed": MIX, "reads": (*MIX[:-1], "group")}
+FILTERED_READS = ("joined", "annotated", "grouped", "ranked", "sliced")
 urlpatterns = []
 
 
@@ -153,6 +156,52 @@ def serve_asgi(port, routes):
     uvicorn.run(
         get_asgi_application(), host=HOST, port=port, loop="asyncio", http="h11", lifespan="off", access_log=False
     )
+
+
+def filtered_handler(model, workload):
+    """Build each key's concrete Django query before the server starts."""
+    from django.db.models import Count, F, Max  # noqa: PLC0415
+    from django.db.models.sql.query import Query  # noqa: PLC0415
+
+    def prepare(pk):
+        if workload == "joined":
+            return model.objects.filter(group__name=f"group-{pk}").select_related("group")
+        # The same five-batch snapshot as the ranked workload.
+        selected = model.objects.filter(group_id=pk, pk__lte=5 * ROWS)
+        if workload == "sliced":
+            return selected.order_by("-pk")
+        if workload == "ranked":
+            return selected.order_by("-rank")
+        if workload == "grouped":
+            return selected.values("group_id").annotate(size=Count("id"), highest=Max("rank"))
+        if workload == "annotated":
+            return selected.annotate(score=F("rank") + 1).values("id", "score")
+        raise ValueError(workload)
+
+    sources = {pk: prepare(pk) for pk in range(1, ROWS + 1)}
+    for source in sources.values():
+        if type(query := source.query) is not Query or not query.where.children or source._result_cache is not None:
+            raise RuntimeError("Expected an unevaluated, filtered Django QuerySet")
+
+    async def sliced(pk: int):
+        selected = sources[pk].all()[1:4]
+        return {"rows": [{"id": row.pk, "group_id": row.group_id, "rank": row.rank} async for row in selected]}
+
+    async def joined(pk: int):
+        row = await sources[pk].aget(pk=pk)
+        return {"id": row.pk, "name": row.group.name, "rank": row.rank}
+
+    async def ranked(pk: int):
+        row = await sources[pk].afirst()
+        return {"id": row.pk, "group_id": row.group_id, "rank": row.rank}
+
+    async def grouped(pk: int):
+        return await sources[pk].aget()
+
+    async def annotated(pk: int):
+        return await sources[pk].aget(pk=pk + 2 * ROWS)
+
+    return {"sliced": sliced, "joined": joined, "ranked": ranked, "grouped": grouped, "annotated": annotated}[workload]
 
 
 def serve(dsn, args):
@@ -269,7 +318,9 @@ def serve(dsn, args):
         return {"id": row.pk, "name": row.name}
 
     operations = {}
-    if args.workload:
+    if args.prebuilt_filters:
+        operations[args.workload] = filtered_handler(Item, args.workload)
+    elif args.workload:
         items = query_source(Item)
 
         async def joined(pk: int):
@@ -379,7 +430,7 @@ REQUESTS = [
 ]
 
 
-def workload_requests(workload=None):
+def workload_requests(workload=None, *, prebuilt_filters=False):
     """Build all request and response pairs outside the timed section."""
     pairs = {}
     for pk in range(1, ROWS + 1):
@@ -394,6 +445,13 @@ def workload_requests(workload=None):
             # The fifth batch wins. Dropping the cutoff returns the eighth,
             # and dropping the ordering makes first() choose the first batch.
             responses = (("ranked", {"id": pk + 4 * ROWS, "group_id": pk, "rank": pk + 4}),)
+        elif workload == "sliced":
+            rows = [{"id": pk + j * ROWS, "group_id": pk, "rank": pk + j} for j in (3, 2, 1)]
+            responses = (("sliced", {"rows": rows}),)
+        elif prebuilt_filters and workload == "grouped":
+            responses = (("grouped", {"group_id": pk, "size": 5, "highest": pk + 4}),)
+        elif prebuilt_filters and workload == "annotated":
+            responses = (("annotated", {"id": pk + 2 * ROWS, "score": pk + 3}),)
         for op, expected in responses:
             if op == "group":
                 request = REQUESTS[pk - 1]
@@ -498,7 +556,7 @@ def total_pss(pids):
 
 async def measure(port, pids, parent, count, args, keys):
     sockets = []
-    pairs = workload_requests(args.workload) if args.workload else None
+    pairs = workload_requests(args.workload, prebuilt_filters=args.prebuilt_filters) if args.workload else None
 
     async def batch(duration, samples):
         deadline = time.perf_counter() + duration
@@ -550,6 +608,7 @@ async def measure(port, pids, parent, count, args, keys):
         "mode": "django" if args.django else "loop",
         "native": not (args.django or args.no_native),
         "prebuilt": args.prebuilt,
+        **({"prebuilt_filters": True} if args.prebuilt_filters else {}),
         "server_binding": args.server_binding,
         "prepare_threshold": args.prepare_threshold,
         "operation": args.workload or ("locked_update" if args.locked_update else "acreate" if args.create else "aget"),
@@ -610,6 +669,11 @@ def main():
     modes.add_argument("--django", action="store_true", help="Turn off BOLT_ASYNC_ORM_ON_LOOP")
     modes.add_argument("--no-native", action="store_true", help="Keep Django's builder with on-loop execution")
     parser.add_argument("--prebuilt", action="store_true", help="Start requests from a prebuilt Django QuerySet")
+    parser.add_argument(
+        "--prebuilt-filters",
+        action="store_true",
+        help="Build one filtered QuerySet per key at startup (implies --prebuilt)",
+    )
     parser.add_argument("--asgi", action="store_true", help="Run a standard Django ASGI worker on Uvicorn and asyncio")
     parser.add_argument("--django-pool", type=int, help="Size of Django's psycopg pool with --asgi --django")
     parser.add_argument("--processes", type=int, default=1, help="Bolt server processes on Linux")
@@ -621,13 +685,19 @@ def main():
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
     operations.add_argument("--create", action="store_true", help="Benchmark one Group.acreate() per HTTP POST")
-    operations.add_argument("--workload", choices=("joined", "annotated", "grouped", "ranked", "increment", *MIXES))
+    operations.add_argument("--workload", choices=(*FILTERED_READS, "increment", *MIXES))
     parser.add_argument("--duration", type=float, default=10, help="Timed seconds per concurrency level")
     parser.add_argument("--warmup", type=float, default=2, help="Warmup seconds per level")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[64, 128, 256])
     parser.add_argument("--db-delay-ms", type=float, default=0, help="Emulated PostgreSQL round-trip delay in ms")
     parser.add_argument("--worker-port", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.prebuilt_filters:
+        if args.workload not in FILTERED_READS:
+            parser.error(f"--prebuilt-filters requires --workload from {', '.join(FILTERED_READS)}")
+        args.prebuilt = True
+    elif args.workload == "sliced":
+        parser.error("--workload sliced requires --prebuilt-filters")
     if args.prepare_threshold is not None and (not args.server_binding or args.prepare_threshold < 0):
         parser.error("--prepare-threshold requires --server-binding and a non-negative count")
     if args.processes < 1 or not 1 <= args.workers <= 512:
@@ -689,6 +759,8 @@ def main():
         command.append("--no-native")
     if args.prebuilt:
         command.append("--prebuilt")
+    if args.prebuilt_filters:
+        command.append("--prebuilt-filters")
     if args.workload:
         command.extend(("--workload", args.workload))
     if args.remote_db:

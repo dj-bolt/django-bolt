@@ -22,6 +22,27 @@ def enable_native(monkeypatch):
     monkeypatch.setattr(_orm_native, "enabled", True)
 
 
+@pytest.mark.asyncio
+async def test_loop_does_not_inspect_a_replacement_feature_object(monkeypatch):
+    class CustomFeatures:
+        def __getattribute__(self, name):
+            raise AssertionError(f"Inspected custom backend features on the loop: {name}")
+
+    db = DatabaseWrapper({"OPTIONS": {}})
+    query = Item.objects.values("live").annotate(n=Count("pk")).query
+
+    def compile_query():
+        return compile_statement(query.clone().get_compiler(connection=db))
+
+    expected = query.clone().get_compiler(connection=db).as_sql()
+    assert compile_query() == expected
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "features", CustomFeatures())
+        assert compile_query() is None
+    assert compile_query() == expected
+    assert db.connection is None
+
+
 @pytest.mark.parametrize("ordering", [("-size",), ("owner__rank",), ("live", "-size")])
 @pytest.mark.parametrize("having", [None, Q(n__gt=1), Q(n__gt=1) | Q(rank=3)])
 def test_grouping_includes_hidden_distinct_default_ordering(monkeypatch, ordering, having):

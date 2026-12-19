@@ -274,11 +274,24 @@ impl Schema {
                 .unwrap();
             }
         }
-        for table in &joins.tables {
+        joins.prepare_orderings(&mut schema, &paths);
+        schema.joins = Some(Arc::new(joins));
+        if let Some(keys) = ordering {
+            schema.ordering = schema.orders(keys, None)?;
+        }
+        Some(schema)
+    }
+}
+
+impl Joins {
+    /// Compile related Meta.ordering once, after all public field numbers are fixed.
+    fn prepare_orderings(&mut self, schema: &mut Schema, paths: &[u64]) {
+        for (table, &path) in self.tables.iter().zip(&paths[1..]) {
             let link = &table.link;
             if link.path.is_empty() {
                 continue;
             }
+            let mut joined_target = None;
             let expanded = link
                 .ordering
                 .iter()
@@ -291,28 +304,44 @@ impl Schema {
                     // Recursive ordering by another relation or a cycle needs
                     // Django's full ordering resolver.
                     if (attr.name != attr.attname && attr.name == name)
-                        || joins.lookups.contains_key(&name)
+                        || self.lookups.contains_key(&name)
                     {
                         return None;
                     }
+                    // find_ordering_name() recurses from the joined alias.
+                    // Ordering by "author" with Meta.ordering = ["pk"] uses
+                    // author.id, while an explicit "author__pk" can trim the
+                    // join to the local FK. Keep the two SQL columns distinct
+                    // for join selection, DISTINCT and GROUP BY.
+                    let field = if !link.reverse && field == table.offset + link.right {
+                        *joined_target.get_or_insert_with(|| {
+                            // Ordering slots follow all addressable fields. They
+                            // never participate in lookup or projection binding.
+                            let index = schema.fields.len();
+                            let target = &schema.fields[field];
+                            schema
+                                .columns
+                                .push(format!(r#"{}."{}""#, table.alias, target.column));
+                            schema.fields.push(target.clone());
+                            self.paths.push(path);
+                            self.votes.push(path);
+                            self.nullable.push(link.child.fields[link.right].nullable);
+                            index
+                        })
+                    } else {
+                        field
+                    };
                     Some(Order {
-                        name,
+                        name: None,
                         field,
                         descending,
                     })
                 })
                 .collect();
-            joins.orderings.insert(link.path.clone(), expanded);
+            self.orderings.insert(link.path.clone(), expanded);
         }
-        schema.joins = Some(Arc::new(joins));
-        if let Some(keys) = ordering {
-            schema.ordering = schema.orders(keys, None)?;
-        }
-        Some(schema)
     }
-}
 
-impl Joins {
     pub fn lookup(&self, name: &str) -> Option<usize> {
         self.lookups.get(name).copied()
     }
@@ -324,14 +353,15 @@ impl Joins {
     pub fn expand_order(&self, select: &Select, order: &[Order]) -> Option<Vec<Order>> {
         let mut result = None;
         for (i, key) in order.iter().enumerate() {
-            let items = self.orderings.get(&key.name).and_then(Option::as_ref);
+            let name = key.name.as_ref()?;
+            let items = self.orderings.get(name).and_then(Option::as_ref);
             // A projected alias takes precedence over related Meta.ordering.
             if let Some(items) = items
                 && !items.is_empty()
                 && !select
                     .projection
                     .as_ref()
-                    .is_some_and(|p| p.names.contains(&key.name))
+                    .is_some_and(|p| p.names.contains(name))
             {
                 let result = result.get_or_insert_with(|| order[..i].to_vec());
                 result.extend(items.iter().map(|item| Order {
@@ -482,6 +512,15 @@ impl Joins {
     /// Nested groups update joins before their parent receives any votes.
     /// A child AND inside XOR can therefore require an INNER join even
     /// though the XOR itself passes no votes to its parent.
+    /// Active aliases of a concrete Query precede any joins which the
+    /// compiler still has to allocate for SELECT or ORDER BY. A live alias
+    /// may outlast the predicate that created it, including after overrides.
+    pub(super) fn covers_existing(&self, expr: &Predicate, aliases: usize) -> bool {
+        self.requirements(expr, false).is_some_and(|(used, _)| {
+            used.trailing_ones() as usize == aliases && used.count_ones() as usize == aliases
+        })
+    }
+
     fn requirements(&self, expr: &Predicate, negated: bool) -> Option<(u64, u64)> {
         let mut inner = 0;
         let (used, votes) = self.collect_votes(expr, negated, &mut inner)?;
@@ -719,6 +758,28 @@ mod tests {
                 compile(&schema, &select, &[], Terminal::All).unwrap().sql,
                 r#"SELECT "node"."parent_id" AS "parent__pk" FROM "node""#
             );
+        }
+    }
+
+    #[test]
+    fn related_ordering_starts_at_the_joined_alias() {
+        for (version, alias) in [((5, 2), "T2"), ((6, 0), "T2"), ((6, 1), "\"T2\"")] {
+            let root = node(version);
+            let mut parent = link(&root);
+            parent.ordering = vec!["pk".into()];
+            let schema = Schema::join_graph(&root, vec![parent], vec![], None).unwrap();
+            let mut select = Select::default();
+            select.project(&schema, vec!["parent__pk".into()]).unwrap();
+            select
+                .order_by(&schema, vec!["-parent".into(), "parent__pk".into()])
+                .unwrap();
+            let sql = compile(&schema, &select, &[], Terminal::All).unwrap().sql;
+            assert!(sql.contains(&format!(r#"LEFT OUTER JOIN "node" {alias} ON"#)));
+            assert!(sql.ends_with(&format!(r#"ORDER BY {alias}."id" DESC, 1 ASC"#)));
+            select.order_by(&schema, vec!["parent__pk".into()]).unwrap();
+            let trimmed = compile(&schema, &select, &[], Terminal::All).unwrap().sql;
+            assert!(!trimmed.contains(" JOIN "));
+            assert!(trimmed.ends_with("ORDER BY 1 ASC"));
         }
     }
 

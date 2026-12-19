@@ -733,17 +733,23 @@ def pending(qs):
     return None
 
 
-def plain_read(qs, *, projections=False):
+def plain_read(qs, *, terminal=None):
     """Check the QuerySet state before branching or reading a private terminal clone."""
     return (
         type(qs) is QuerySet
         and _root_active.unchanged()
         and standard_queryset(qs)
-        and qs._result_cache is None
+        # Django evaluates these reads on a clone. afirst() has already
+        # returned from the cache unless it must add primary-key ordering.
+        and (
+            qs._result_cache is None
+            or terminal in ("get", "first", "last", "earliest", "latest", "aggregate")
+            and type(qs._result_cache) is list
+        )
         and (
             qs._iterable_class is ModelIterable
             and qs._fields is None
-            or projections
+            or terminal not in (None, "write")
             and type(qs._fields) is tuple
             and qs._iterable_class is not ModelIterable
         )
@@ -1232,7 +1238,7 @@ def _slice(self, k):
 
 def filtered_plan(qs, terminal):
     """Use a concrete query for one terminal operation and leave it attached to its owner."""
-    if not plain_read(qs, projections=terminal != "write") or (qs._for_write and terminal != "write"):
+    if not plain_read(qs, terminal=terminal) or (qs._for_write and terminal != "write"):
         return None
     lowered = _orm_terminal.lower(qs, terminal)
     if lowered is None:
@@ -1253,21 +1259,73 @@ def _scalar_keywords(kwargs):
     return True
 
 
+def can_iterate(qs, warm, private):
+    """Cheap rejection only. The terminal still validates the live query and every shared lookup."""
+    if not enabled or (type(qs) is not QuerySet and not standard_queryset(qs)):
+        return False
+    if type(query := qs._query) is _Pending:
+        return True
+    if not warm or type(qs) is not QuerySet or not _orm_root.possible_root(query, filtered=True):
+        return False
+    if private:
+        return True
+    data = object.__getattribute__(query, "__dict__")
+    for key in data:
+        if type(key) is not str:
+            return False
+    return (
+        type(aliases := data.get("alias_map")) is dict
+        and bool(aliases)
+        and (len(aliases) > 1 or data.get("select_related", False) is False)
+        and type(annotations := data.get("annotations")) is dict
+        and not annotations
+        and data.get("distinct", False) is False
+    )
+
+
+def _stable_rows(qs, schema):
+    # Public iteration retains this Query. Every selected join must already
+    # have its validated, live alias. Even ordering by a foreign key's
+    # attname can add an alias with a final reference count of zero.
+    data = vars(qs._query)
+    if data.get("distinct") is True or data["annotations"]:
+        return False
+    if type(schema) is _orm_relations.RelatedSchema:
+        if len(data["alias_map"]) != len(schema.tables):
+            return False
+        schema = schema.base
+    # With a local plan, lower() has already proved that all non-base
+    # aliases are trimmed. No local column below can reactivate them.
+    elif not data["alias_map"]:
+        return False
+    if schema._ordering or not schema.names:
+        return False
+    for key in data.get("order_by", ()):
+        name = key.removeprefix("-")
+        if qs._fields is not None and name not in qs._fields:
+            return False
+        if name == "pk":
+            name = schema._pk.attname
+        if name not in schema.names or schema.names.index(name) in schema._targets:
+            return False
+    return True
+
+
 def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False):
     """Return SQL, fresh parameters and result metadata. A miss leaves the query untouched."""
     if not enabled or not _orm_root.standard_terminal(terminal):
         return None
-    checked = None
+    checked = concrete_schema = None
     state = pending(qs) if terminal == "all" else _branch(qs)
     if state is None:
-        # Iteration must preserve the original Query's compiler metadata.
-        # Only methods evaluated on a private clone may use a transient plan.
-        if (terminal == "all" and not private) or type(qs) is not QuerySet or type(qs._query) is not Query:
+        if type(qs) is not QuerySet or type(qs._query) is not Query:
             return None
+        public = terminal == "all" and not private
         state = filtered_plan(qs, terminal)
-        if state is None:
+        if state is None or (public and not _stable_rows(qs, state.schema)):
             return None
         checked = state.plan
+        concrete_schema = state.schema
     plan = state.plan
     if terminal in ("earliest", "latest"):
         if not _orm_root.standard_order():
@@ -1301,6 +1359,10 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
                     return None
                 checked = plan
     schema = state.schema
+    # A terminal filter or ordering can reuse a trimmed join with its own
+    # ON clause. Let Django resolve any new paths against existing aliases.
+    if concrete_schema is not None and schema is not concrete_schema and len(qs._query.alias_map) > 1:
+        return None
     lookups = plan.lookups()
     expressions = plan.expression_lookups() if plan.has_annotations else None
     checks = lookups
@@ -1314,6 +1376,14 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     adapters = _orm_postgres.integer_adapters(wrapper, checks)
     # A different plan or a pending QuerySet needs the full schema check.
     if adapters is None or (plan is not checked and not schema.accepts(lookups)):
+        return None
+    # A terminal operation can add a join after lowering a concrete Query.
+    # Subquery operands retain their own graphs, even on a local outer query.
+    joined = type(schema) is _orm_relations.RelatedSchema
+    nested_join = state.subqueries and any(
+        type(inner.schema) is _orm_relations.RelatedSchema and inner.schema.paths for inner, _ in state.subqueries
+    )
+    if ((joined and schema.paths) or nested_join) and not _orm_postgres.supports_joins(wrapper):
         return None
     if state.combinator and not _orm_postgres.supports_combinations(wrapper):
         return None
@@ -1339,7 +1409,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
         if (qs._fields is None) != (qs._iterable_class is ModelIterable):
             return None
         # related_shape checks the root model and each child together.
-        related = qs._fields is None and type(schema) is _orm_relations.RelatedSchema and schema.children
+        related = qs._fields is None and joined and schema.children
         if not related and not native_supported(qs, names):
             return None
     statement = plan.compile(terminal, adapters)
@@ -1359,6 +1429,13 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
         shape = ProjectedRows(shape, names, related or ())
     if names is not None and schema.conversions:
         shape = with_converters(shape, schema.related_names if related else names, schema.conversions)
+    if terminal == "all" and checked is not None and not private:
+        # The resolved compiler copies the WHERE container but shares its
+        # simple leaves and keeps the model selection's base alias.
+        if qs._fields is None:
+            _ = qs._query.base_table
+        for lookup in qs._query.where.children:
+            _ = lookup.contains_aggregate, lookup.contains_over_clause
     return *statement, shape
 
 

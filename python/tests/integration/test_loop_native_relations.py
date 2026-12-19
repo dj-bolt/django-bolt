@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from contextlib import nullcontext
 from copy import deepcopy
 
@@ -497,6 +498,75 @@ def test_cached_join_reads_shared_and_related_field_hooks_on_every_get(bylines, 
             patch.setattr(name, "select_format", upper.__get__(name))
             assert await row() == ("Loops", "ADA", "ada@example.com")
         assert await row() == original
+        return {"ok": True}
+
+    check(api)
+
+
+def test_live_backend_join_hooks_change_fresh_and_prebuilt_reads(on_loop, monkeypatch):
+    prebuilt = BlogPost.objects.using(pg.ALIAS).select_related("author").order_by("title")
+    restricted = prebuilt.filter(author__name__in=["Ada", "Bob"])
+    api = BoltAPI()
+
+    def no_match(self, lhs_table, lhs_field, rhs_table, rhs_field):
+        return lhs_field.get_col(lhs_table), models.Value(None, output_field=models.IntegerField())
+
+    @api.get("/read")
+    async def read():
+        ops = connections[pg.ALIAS].ops
+        posts = BlogPost.objects.using(pg.ALIAS)
+        related = posts.select_related("author")
+        filtered = posts.filter(author__name="Ada")
+        nested = posts.filter(pk__in=filtered.values("pk"))
+
+        async def results():
+            return (
+                await prebuilt.afirst() is not None,
+                await related.afirst() is not None,
+                await filtered.acount(),
+                await nested.aexists(),
+            )
+
+        assert await results() == (True, True, 2, True)
+        assert (await restricted.aget(title="Loops")).author.name == "Ada"
+        for target in (ops, type(ops), type(ops).__base__):
+            with monkeypatch.context() as patch:
+                patch.setattr(target, "prepare_join_on_clause", no_match.__get__(ops) if target is ops else no_match)
+                assert await results() == (False, False, 0, False)
+                with pytest.raises(BlogPost.DoesNotExist):
+                    await restricted.aget(title="Loops")
+            assert await results() == (True, True, 2, True)
+            assert (await restricted.aget(title="Loops")).author.name == "Ada"
+        return {"ok": True}
+
+    check(api)
+
+
+def test_join_type_hooks_stay_on_the_worker(on_loop, monkeypatch):
+    posts = BlogPost.objects.using(pg.ALIAS).select_related("author")
+    api = BoltAPI()
+    calls = []
+
+    def observe(method):
+        def track(field, connection):
+            calls.append(threading.get_ident())
+            return method(field, connection)
+
+        return track
+
+    @api.get("/read")
+    async def read():
+        assert (await posts.aget(title="Loops")).author.name == "Ada"
+        for cls, name in (
+            (models.ForeignKey, "db_type"),
+            (type(Author._meta.pk), "rel_db_type"),
+            (models.Field, "db_type_parameters"),
+        ):
+            calls.clear()
+            with monkeypatch.context() as patch:
+                patch.setattr(cls, name, observe(getattr(cls, name)))
+                assert (await posts.aget(title="Loops")).author.name == "Ada"
+            assert calls and threading.get_ident() not in calls
         return {"ok": True}
 
     check(api)

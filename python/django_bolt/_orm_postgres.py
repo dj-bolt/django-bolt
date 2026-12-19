@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from functools import lru_cache
 from types import FunctionType, ModuleType
 
 import django
@@ -14,7 +15,8 @@ from django.db.models.sql import query as sql_query
 from django.utils import connection as connection_module
 
 from . import _core, _orm_temporal
-from ._orm_hooks import CLASS_METADATA, constants, django_hooks
+from ._orm_eligibility import _COLUMN_TYPE_HOOKS
+from ._orm_hooks import CLASS_METADATA, check_cached, constants, django_hooks, original
 
 # DatabaseOperations.compiler() imports this module lazily. Check its
 # live binding before skipping compiler construction for reads or writes.
@@ -249,6 +251,27 @@ def integer_adapters(wrapper, lookups: tuple[tuple[int, str], ...], *, worker_in
         # can be compiled under several timezone.override() contexts.
         return (*adapters, ops._prepare_tzname_delta(zone))
     return adapters
+
+
+@lru_cache(maxsize=1)
+def _join_guard(operations):
+    # PostgreSQL delegates to the base implementation before choosing a cast.
+    return _core._OrmGuard(
+        (
+            *_COLUMN_TYPE_HOOKS,
+            constants(operations, prepare_join_on_clause=original(operations, "prepare_join_on_clause")),
+            constants(
+                operations.__base__, prepare_join_on_clause=original(operations.__base__, "prepare_join_on_clause")
+            ),
+        )
+    )
+
+
+def supports_joins(wrapper) -> bool:
+    """The native join graph emits column equality without calling the backend."""
+    # integer_adapters() already validated the wrapper and operations types.
+    ops = vars(wrapper)["ops"]
+    return "prepare_join_on_clause" not in vars(ops) and check_cached(_join_guard, type(ops))
 
 
 _SET_FEATURES = (

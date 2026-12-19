@@ -6,9 +6,11 @@ from types import SimpleNamespace
 
 import pytest
 from django.db.backends.postgresql.base import DatabaseWrapper
+from django.db.models import IntegerField, Value
 from psycopg.types.range import Range
 
 from django_bolt import (
+    _orm_compiler,
     _orm_expressions,
     _orm_intercept,
     _orm_native,
@@ -17,6 +19,7 @@ from django_bolt import (
     _orm_resolved_lookups,
 )
 
+from .test_orm_differential import Item
 from .test_orm_resolved_json import Document
 from .test_orm_resolved_tuples import Location
 
@@ -68,6 +71,37 @@ def test_tuple_backend(exercise, db_wrapper):
         False,
         lambda: _orm_resolved_lookups.tuple_columns(node, db_wrapper.features) is not None,
     )
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("hook", ["backend", "foreign_key", "target", "restriction"])
+def test_join_template_respects_live_hooks(db_wrapper, monkeypatch, warm, hook):
+    query = Item.objects.select_related("owner").filter(label="one").query
+    cache = _orm_compiler.SelectCache()
+
+    def compiler():
+        return query.clone().get_compiler(connection=db_wrapper)
+
+    def no_match(lhs_table, lhs_field, rhs_table, rhs_field):
+        return lhs_field.get_col(lhs_table), Value(None, output_field=IntegerField())
+
+    original = compiler().as_sql()
+    if warm:
+        assert cache.compile(compiler()) == original
+    with monkeypatch.context() as patch:
+        field = Item._meta.get_field("owner")
+        if hook == "backend":
+            patch.setattr(db_wrapper.ops, "prepare_join_on_clause", no_match)
+        elif hook == "foreign_key":
+            patch.setattr(field, "db_type", lambda *_args, **_kwargs: "text")
+        elif hook == "target":
+            patch.setattr(field.target_field, "rel_db_type", lambda *_args, **_kwargs: "text")
+        else:
+            patch.setattr(type(field), "get_extra_restriction", lambda *_args: Value(False))
+        changed = compiler().as_sql()
+        assert original != changed
+        assert cache.compile(compiler()) == changed
+    assert cache.compile(compiler()) == original
 
 
 def test_lookup_operations(exercise, db_wrapper):

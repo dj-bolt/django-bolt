@@ -314,11 +314,12 @@ def compile_statement(compiler, *, checked=False, leased=False, extensions=False
         connection = default_backend()
         if connection is None:
             return None
-    # Rust delegates this decision to the backend. Never run a replacement
-    # hook on a borrowed connection or during an extension preview.
-    if worker_grouping(connection) and (extensions or _get_running_loop() is not None):
-        return None
+    # Validate the backend first. Even reading a replacement feature
+    # object's instance dictionary can run application code.
     if not ordinary(connection, worker_in=custom_in):
+        return None
+    # Only a compiler on its owning thread may call a custom grouping hook.
+    if (extensions or _get_running_loop() is not None) and worker_grouping(connection):
         return None
     if write and not extensions and not _orm_native_writes.resolved_supported(compiler):
         return None

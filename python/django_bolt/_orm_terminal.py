@@ -51,40 +51,132 @@ _HOOKS = _core._OrmGuard(
 )
 
 
-def _local_table(data, table, filtered, related=False):
-    # Foreign-key predicates may leave trimmed joins. Only the base
-    # table can contribute SQL, including during ORDER BY resolution.
+_JOIN_HOOKS = _core._OrmGuard(
+    (
+        constants(
+            Join,
+            (
+                "join_field",
+                "join_type",
+                "parent_alias",
+                "table_alias",
+                "table_name",
+                "join_fields",
+                "join_cols",
+                "nullable",
+                "filtered_relation",
+            ),
+            identity=original(Join, "identity", property),
+        ),
+        *django_hooks((Join,), ("__eq__", "__hash__", "promote", "demote")).values(),
+    )
+)
+
+
+def _pair(items, left, right):
+    return (
+        type(items) is tuple
+        and len(items) == 1
+        and type(pair := items[0]) is tuple
+        and len(pair) == 2
+        and pair[0] is left
+        and pair[1] is right
+    )
+
+
+def _joined(base, aliases, fields):
+    """Replay Django's existing inner joins in alias order, before implicit joins."""
+    if len(aliases) > 65 or not _SQL[Join].unchanged() or not _JOIN_HOOKS.unchanged():
+        return None
+    # The alias map follows WHERE construction, whereas select_related()
+    # follows model field order. Don't infer one ordering from the other.
+    sources = {base._table: ("", base)}
+    bindings = {}
+    paths = []
+    for alias, entry in aliases.items():
+        if alias is base._table:
+            continue
+        if (
+            type(entry) is not Join
+            or type(attrs := vars(entry)) is not dict
+            or len(attrs) != 9
+            or any(type(key) is not str for key in attrs)
+            or attrs.get("table_alias") is not alias
+            or attrs.get("table_name") is not alias
+            or type(parent := attrs.get("parent_alias")) is not str
+            or parent not in sources
+            or type(kind := attrs.get("join_type")) is not str
+            or kind != "INNER JOIN"
+            or attrs.get("nullable") is not False
+            or attrs.get("filtered_relation", False) is not None
+        ):
+            return None
+        prefix, source = sources[parent]
+        field = attrs.get("join_field")
+        if (
+            parent is not source._table
+            or (i := source._checks.position(field)) not in source._targets
+            or (column := source._fields[i][2])[4]
+            or (live := _orm_schema._target(field)) is None
+            or live[0] is not source._targets[i][1]
+            or (table := _orm_relations._table(live[1]["model"])) is None
+            or table._table is not alias
+            or (j := table._checks.position(live[0])) is None
+            or not _pair(attrs.get("join_fields"), field, live[0])
+            or not _pair(attrs.get("join_cols"), column[2], table._fields[j][2][2])
+        ):
+            return None
+        path = prefix + column[0]
+        paths.append(path)
+        sources[alias] = (path + "__", table)
+        bindings[alias] = (path + "__", table._checks, table._targets)
+
+    schema = _orm_relations.existing(base, tuple(paths), fields)
+    if schema is None or not schema.resolves_fields():
+        return None
+    # A second lookup can produce a different table schema after a
+    # metadata change or cache eviction. Bind only these same columns.
+    if any(source is not schema.tables[i] for i, (_, source) in enumerate(sources.values())):
+        return None
+    return schema, bindings
+
+
+def _tables(data, table, filtered, related=False):
+    """Count active joins. A local FK predicate can leave trimmed aliases."""
     aliases, refs, tables = data["alias_map"], data["alias_refcount"], data["table_map"]
     if not aliases:
         # A SELECT can specify ordering, joins or limits before it needs
         # any aliases. Its first reference to the table belongs to the clone.
-        return (
+        if (
             not filtered
             and not refs
             and not tables
             and not data["used_aliases"]
             and "_lookup_joins" not in data
             and "base_table" not in data
-        )
+        ):
+            return 0
+        return None
     if (
         not len(aliases) == len(refs) == len(tables)
         or next(iter(aliases), None) is not table
         or data.get("base_table", table) is not table
     ):
-        return False
+        return None
     for mapping in (refs, tables, aliases):
         for key in mapping:
             if type(key) is not str:
-                return False
+                return None
     for key in data["used_aliases"]:
-        if key is not table:
-            return False
+        if key is not table and (type(key) is not str or key not in aliases):
+            return None
     if filtered or "_lookup_joins" in data:
         if type(path := data.get("_lookup_joins")) is not list or next(iter(path), None) is not table:
-            return False
+            return None
         for key in path:
             if type(key) is not str or key not in aliases:
-                return False
+                return None
+    active = 0
     for key, entry in aliases.items():
         if (
             type(count := refs.get(key)) is not int
@@ -92,22 +184,28 @@ def _local_table(data, table, filtered, related=False):
             or len(names) != 1
             or next(iter(names), None) is not key
         ):
-            return False
+            return None
         if key is table:
             if (
                 type(entry) is not BaseTable
                 or count <= 0
                 or type(attrs := vars(entry)) is not dict
                 or len(attrs) != 2
+                or any(type(attr) is not str for attr in attrs)
                 or attrs.get("table_name") is not table
                 or attrs.get("table_alias") is not table
             ):
-                return False
-        # A select_related() join can reuse an existing alias and its
-        # restrictions. Leave every such query to the resolved compiler.
-        elif related or type(entry) is not Join or count:
-            return False
-    return True
+                return None
+        elif type(entry) is not Join or count < 0:
+            return None
+        elif count:
+            active += 1
+        elif related or key in data["used_aliases"]:
+            return None
+    # A trimmed alias can be reused during join resolution.
+    if active and active != len(aliases) - 1:
+        return None
+    return active
 
 
 def _ordered_columns(schema):
@@ -145,7 +243,7 @@ def _selection(tree):
 
 
 def lower(qs, terminal):
-    """Lower a concrete query only for operations that would evaluate a clone."""
+    """Read a concrete query once. Public iteration also checks which aliases it retains."""
     if (
         (data := _orm_root.read_state(qs._query, qs.model, filtered=True, projected=qs._fields is not None)) is None
         or not standard_compiler()
@@ -164,6 +262,9 @@ def lower(qs, terminal):
     ):
         return None
     sliced = low != 0 or high is not None
+    # A concrete sliced summary needs Django's subquery layout.
+    if sliced and terminal == "aggregate":
+        return None
     # None means ordinary rows. An empty tuple means DISTINCT.
     distinct = None
     if ("distinct" in data or "distinct_fields" in data) and (
@@ -172,7 +273,7 @@ def lower(qs, terminal):
         or type(distinct := data.get("distinct_fields", ())) is not tuple
         or any(type(key) is not str for key in distinct)
         # A sliced DISTINCT may require a subquery to hide sort columns.
-        or (sliced and not distinct and terminal in ("count", "aggregate"))
+        or (sliced and not distinct and terminal == "count")
     ):
         return None
     fields = None
@@ -195,12 +296,17 @@ def lower(qs, terminal):
     if (
         (base := _orm_schema.schema_for(qs.model)) is None
         or (not qs._fields and not base.names)
-        or not _local_table(data, base._table, children, fields is not None)
+        or (active := _tables(data, base._table, children, fields is not None)) is None
         or not base.resolves_fields()
     ):
         return None
     schema = base
-    if fields is not None:
+    bindings = None
+    if active:
+        if terminal == "write" or not children or (joined := _joined(base, data["alias_map"], fields)) is None:
+            return None
+        schema, bindings = joined
+    elif fields is not None:
         schema = _orm_relations.select_related(base, fields)
         if schema is None or not schema.resolves_fields():
             return None
@@ -231,15 +337,18 @@ def lower(qs, terminal):
     # DISTINCT ON can request joins before ORDER BY. Let Django
     # assign aliases if several related paths are also selected.
     if distinct is not None and (
-        (distinct and fields is not None and len(schema.tables) > 2) or (plan := plan.distinct(distinct)) is None
+        (distinct and (fields is not None or active) and len(schema.tables) > 2)
+        or (plan := plan.distinct(distinct)) is None
     ):
         return None
     if fields is not None and (plan := plan.select_related(fields)) is None:
         return None
     if children:
-        # Django already resolved each lookup against the local table.
-        # Read live instances even if a new registration now overrides it.
-        plan = plan.filter_resolved(Q, base._checks, children, _orm_schema.TERMINAL_COMPARISONS, base._targets)
+        # Read live operands on the table that supplied each lookup, even
+        # if a new lookup registration now overrides its original class.
+        plan = plan.filter_resolved(
+            Q, base._checks, children, _orm_schema.TERMINAL_COMPARISONS, base._targets, bindings
+        )
         if plan is None:
             return None
     if qs._fields is not None:

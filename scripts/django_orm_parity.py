@@ -603,7 +603,7 @@ if NATIVE:
             "async_iteration": 1,
             "aiterator": 1,
             "aiterator_invalid_chunk_size": None,
-            "aiterator_prefetch_related": 1,
+            "aiterator_prefetch_related": 2,
             "acount": 1,
             "acount_cached_result": 1,
             "aaggregate": 1,
@@ -663,8 +663,9 @@ if NATIVE:
             "ticket6154": 2,  # Nested Q objects across joins.
             "ticket9985": 2,  # Repeated projections, then a subquery.
         },
-        # Django rounds floats in IntegerField comparisons in ticket12239.
-        "queries.tests.Queries2Tests": {"ticket4289": 7, "ticket12239": 4},
+        # The first float lookup warms the connection via the resolved
+        # renderer. Subsequent reads reuse Django's prepared integer bounds.
+        "queries.tests.Queries2Tests": {"ticket4289": 7, "ticket12239": 16},
         "queries.tests.Queries5Tests": {"ticket5261": 5},  # Combinations of empty Q objects.
         "queries.tests.NullInExcludeTest": {"null_in_exclude_qs": 4},
         "queries.tests.ValuesQuerysetTests": {"flat_values_list": 1, "named_values_list_flat": None},
@@ -2074,13 +2075,17 @@ def native_test(case, method, runner):
             empty = NATIVE_EMPTY.get(case.id(), NATIVE_EMPTY.get(method.__name__, 0))
             case.assertEqual(calls["empty"], empty, calls)
             if method.__name__ in {"test_aiterator", "test_aiterator_prefetch_related"}:
-                # The first FETCH returns all three models.
+                # The first FETCH returns all three models. Prefetch adds
+                # a separate read for the related rows.
                 case.assertEqual(calls["cursor"], 1, calls)
-                case.assertEqual(calls["read"], 0, calls)
+                case.assertEqual(calls["read"], expected - 1, calls)
             else:
                 case.assertEqual(calls["read"], expected + calls["empty"], calls)
                 case.assertGreaterEqual(calls["fetch"], expected, calls)
             case.assertEqual(calls["rows"], NATIVE_ROW_BATCHES.get(case.id(), expected + empty), calls)
+            if case.id() == "queries.tests.Queries2Tests.test_ticket12239":
+                case.assertEqual(calls["completed"], 17, calls)
+                case.assertEqual(calls["resolved_sql"], 1, calls)
             if case.id() in NATIVE_WRITE_ONLY or (not expected and empty):
                 case.assertEqual(calls["fetch"], 0, calls)
                 case.assertEqual(calls["django"], 0, calls)

@@ -434,13 +434,14 @@ impl Select {
     fn ordering(&self, schema: &Schema, sql: &mut String, order: &[Order], terminal: Terminal) {
         let reverse = self.reversed ^ (terminal == Terminal::Last);
         let position = |key: &Order| {
+            let name = key.name.as_ref()?;
             if let Some(p) = &self.projection
                 && !p.names.is_empty()
             {
                 return p
                     .names
                     .iter()
-                    .position(|name| name == &key.name)
+                    .position(|alias| alias == name)
                     .map(|index| self.order_position(schema, key, index));
             }
             if !matches!(terminal, Terminal::Count | Terminal::Summary(_)) {
@@ -448,7 +449,7 @@ impl Select {
             }
             // A sliced count adds col1, col2, ... to an unaliased SELECT.
             // Django gives these aliases priority over model field names.
-            let suffix = key.name.strip_prefix("col")?;
+            let suffix = name.strip_prefix("col")?;
             let index = suffix.parse::<usize>().ok()?.checked_sub(1)?;
             let width = if self.projection.is_some() || self.distinct.is_some() {
                 schema.width()

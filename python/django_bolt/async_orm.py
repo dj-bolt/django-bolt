@@ -78,6 +78,7 @@ from django.db.utils import (
 )
 
 from . import _core, _orm_intercept, _orm_native, _orm_resolved, _orm_runtime, _orm_transaction, _orm_watch, _orm_writes
+from ._orm_aggregates import count_result, count_state, standard_aggregation
 from ._orm_compiler import SelectCache
 from ._orm_construction import can_fold_clone, filter_for_read, one_row
 from ._orm_eligibility import can_bind, has_empty_predicate, owner_converters
@@ -2297,13 +2298,15 @@ async def _native_select(
     if compiled is None:
         return _MISSING
     sql, params, shape = compiled
+    if terminal == "count":
+        shape = count_state(type(wrapper.ops))
     try:
         rows = await pool.fetch(wrapper, sql, params) if sql else []
     except _OnThread:
         # The pool can decline the parameters only before sending the statement.
         return _MISSING
     if terminal == "count":
-        return rows[0][0] if rows else 0
+        return count_result(shape, rows, wrapper)
     if terminal == "exists":
         return bool(rows)
     if terminal == "aggregate":
@@ -2357,11 +2360,10 @@ async def _fetch_all(queryset: QuerySet, database: _Database, *, private=False) 
     """Fill the result cache of ``queryset``: ``QuerySet._fetch_all`` with the query on the event loop."""
     pool = database.pool
     alias = pool.alias
-    planned = _orm_native.is_plan(queryset)
-    # Terminal clones don't expose Django's compilation metadata. Validate
-    # their concrete predicates before allocating a compiler on a warm pool.
-    if planned or (private and _orm_native.enabled and pool.pg_version is not None):
-        items = await _native_select(queryset, database, "all", private=not planned)
+    # A private terminal clone can discard compiler metadata. For public
+    # iteration try only reads that can retain it on the original Query.
+    if _orm_native.can_iterate(queryset, pool.pg_version is not None, private):
+        items = await _native_select(queryset, database, "all", private=private)
         if items is not _MISSING:
             if queryset._prefetch_related_lookups:
                 queryset._prefetch_done = True
@@ -2947,7 +2949,7 @@ async def _ain_bulk(self: QuerySet, id_list: Any = None, *, field_name: str = "p
             # Don't replay any reads already completed.
             _orm_transaction.allow_fallback()
             qs = await SyncToAsync(base.filter)(**{f"{field_name}__in": batch})
-        await _fetch_all(qs, database)
+        await _fetch_all(qs, database, private=type(base) is QuerySet and qs is not base)
         try:
             items = collect(qs._result_cache)
         except SynchronousOnlyOperation:
@@ -3017,6 +3019,8 @@ async def _scalar(queryset: QuerySet, database: _Database, *, exists: bool) -> A
         result = await _native_select(queryset, database, "exists" if exists else "count")
         if result is not _MISSING:
             return result
+    if not exists and not standard_aggregation():
+        return None
     # A declined compiler repeats the public count() or exists() on its owner.
     # Hand off before Django invokes an application predicate's clone().
     if not isinstance(database.pool, _orm_transaction._TransactionPool) and not can_fold_clone(queryset):
@@ -3081,6 +3085,10 @@ async def _aggregation(
     alias = pool.alias
     defer = pool.pg_version is None and has_empty_predicate(queryset)
     if not defer and not await _prepare(pool, wrapper):
+        return _MISSING
+    # A custom outer compiler can change the inner query. Delegate before
+    # _to_the_statement() can run the hook and a fallback can repeat it.
+    if not standard_aggregation():
         return _MISSING
 
     def build() -> Any:

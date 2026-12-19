@@ -57,7 +57,7 @@ impl Schema {
             Self::from_links(&joins.root, links, selected, None, Some(Box::new(aliases)))?;
         schema.ordering.clone_from(&logical.ordering);
         for order in &mut schema.ordering {
-            order.field = *schema.names.get(&order.name)?;
+            order.field = *schema.names.get(order.name.as_ref()?)?;
         }
         Some(Arc::new(schema))
     }
