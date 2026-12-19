@@ -13,7 +13,7 @@ import pytest
 from asgiref.sync import sync_to_async
 from django.core.exceptions import FieldError
 from django.db import NotSupportedError, connections
-from django.db.models import F, Q, QuerySet, Subquery, Value
+from django.db.models import Exists, F, Q, QuerySet, Subquery, Value
 from django.db.models.functions import Coalesce
 from django.db.models.lookups import Exact
 from django.db.models.signals import post_init
@@ -167,6 +167,34 @@ def test_native_branches_freeze_mutable_arguments_and_inspect_as_django_queries(
         changed = authors.filter(name__in=["Ada", "Cy"])
         changed.query.add_q(Q(name="Cy"))
         assert (await changed.aget()).name == "Cy"
+        return {"ok": True}
+
+    check(api)
+
+
+def test_reverse_exclusion_round_trips_as_a_django_query(on_loop):
+    def authors():
+        return Author.objects.using(pg.ALIAS).exclude(posts__published=False).order_by("name")
+
+    def nested_queries(query):
+        return [type(lookup.lhs.query) for lookup in query.where.leaves() if isinstance(lookup.lhs, Exists)]
+
+    original = authors().query
+    assert nested_queries(original) == [Query]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        base = authors()
+        # Django resolves the multivalued exclude() as a correlated EXISTS.
+        # Its inner query must remain usable after the public Query is pickled.
+        saved = pickle.dumps(base.all().query)
+        restored = Author.objects.using(pg.ALIAS)
+        restored.query = pickle.loads(saved)
+        assert nested_queries(restored.query) == nested_queries(original)
+        assert restored.query.sql_with_params() == original.sql_with_params()
+        assert [row.name async for row in restored] == ["Bob", "Cy"]
+        assert [row.name async for row in base.filter(posts__published=True)] == ["Bob"]
         return {"ok": True}
 
     check(api)

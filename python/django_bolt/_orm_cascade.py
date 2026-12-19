@@ -327,15 +327,30 @@ async def cascade(
     writing = False
     try:
         async with _orm_transaction.write_transaction(alias) as tx:
-            objects = [instance] if instance is not None else await tx.all(qs)
-            # A listener may have connected during acquisition or the read.
-            if not await _collect(qs, collector, objects, tx):
-                return None
+            # Never run a late model receiver while collecting. A declined
+            # delete may still have to read the same objects on Django's thread.
+            collecting = tx._collecting
+            tx._collecting = True
+            try:
+                objects = [instance] if instance is not None else await tx.all(qs)
+                if not await _collect(qs, collector, objects, tx):
+                    return None
+            finally:
+                tx._collecting = collecting
             if (statements := _statements(collector)) is None:
                 return None
             writing = True
-            for label, sql, params in statements:
+            for index, (label, sql, params) in enumerate(statements):
                 count = await tx.execute(sql, params)
+                # Collector sends post_delete after each collected model's
+                # last batch. Never skip a new receiver or replay a DELETE.
+                if post_delete.receivers and any(
+                    not model._meta.auto_created
+                    and post_delete.has_listeners(model)
+                    and any(item[0] == model._meta.label for item in statements[index:])
+                    for model in collector.data
+                ):
+                    raise NotSupportedError("A post_delete receiver connected during a cascade.")
                 if count:
                     counts[label] += count
     except (NotSupportedError, SynchronousOnlyOperation):

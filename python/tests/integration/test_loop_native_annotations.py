@@ -256,6 +256,50 @@ def test_unsupported_extensions_replay_private_snapshots(on_loop):
     check(api)
 
 
+def test_fallback_clones_share_scalar_annotations_but_keep_their_own_mapping(on_loop):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        source = pg._posts().annotate(step=F("id") + 1).order_by("pk")
+        child = source.annotate(normalized=Lower("title"))
+        assert [(p.step, p.normalized) async for p in child] == [(2, "loops"), (3, "lanes"), (4, "pools")]
+        # Query.clone() copies the mapping, retaining the expressions inside.
+        shared = child.query.annotations.pop("step")
+        with django_calls() as calls:
+            assert (await source.aget(step=2)).title == "Loops"
+        assert not calls, calls
+        shared.rhs.value = 40
+        assert (await source.aget(step=41)).title == "Loops"
+        assert source.query.annotations["step"] is shared
+        assert "normalized" not in source.query.annotations
+        return {"ok": True}
+
+    check(api)
+
+
+def test_fallback_clone_keeps_fields_lazy_and_honors_late_converters(on_loop, monkeypatch):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        source = pg._posts().annotate(step=F("id") + 1).alias(lazy=Value("text"))
+
+        def premature(*args, **kwargs):
+            raise AssertionError("The unused alias must stay lazy")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(models.CharField, "__init__", premature)
+            child = source.annotate(normalized=Lower("title"))
+        shared = child.query.annotations["step"]
+        delta = 80
+        shared.convert_value = lambda value, _expression, _connection: value + delta
+        assert (await source.aget(step=2)).step == 82
+        return {"ok": True}
+
+    check(api)
+
+
 def related_groups():
     return (
         pg.Author.objects.using(pg.ALIAS)

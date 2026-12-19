@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import sys
+import warnings
 
 import pytest
 from django.db.models import lookups
@@ -71,23 +72,49 @@ def test_shared_check_does_not_hide_module_changes():
     assert second.unchanged()
 
 
-@pytest.mark.skipif(sys.implementation.name != "cpython", reason="CPython preserves str subclass keys in class dicts")
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="CPython permits non-string class keys")
 def test_class_keys_can_change_membership_without_a_dictionary_edit():
     _orm_watch.enable()
 
-    class Key(str):
+    # CPython 3.14.11 copies str subclasses to exact strings in type().
+    # A non-string key keeps its own equality method in the class namespace.
+    class Key:
+        def __hash__(self):
+            return hash("as_sql")
+
+        def __eq__(self, other):
+            return active and other == "as_sql"
+
+    active = False
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", ".*non-string key", RuntimeWarning)
+        cls = type("Lookup", (), {Key(): object()})
+    guard = _core._OrmGuard((constants(cls, ("as_sql",)),))
+    assert "as_sql" not in vars(cls)
+    assert guard.unchanged()
+    active = True
+    assert "as_sql" in vars(cls)
+    assert not guard.unchanged()
+    active = False
+    assert guard.unchanged()
+
+
+def test_lookup_name_can_change_membership_without_a_dictionary_edit():
+    _orm_watch.enable()
+
+    class Name(str):
         __hash__ = str.__hash__
 
         def __eq__(self, other):
             return active and super().__eq__(other)
 
     active = False
-    cls = type("Lookup", (), {Key("as_sql"): object()})
-    guard = _core._OrmGuard((constants(cls, ("as_sql",)),))
-    assert "as_sql" not in vars(cls)
+    name = Name("as_sql")
+    guard = _core._OrmGuard((constants(lookups.Exact, (name,)),))
+    assert name not in vars(lookups.Exact)
     assert guard.unchanged()
     active = True
-    assert "as_sql" in vars(cls)
+    assert name in vars(lookups.Exact)
     assert not guard.unchanged()
     active = False
     assert guard.unchanged()

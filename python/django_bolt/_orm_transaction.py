@@ -18,7 +18,7 @@ from django.db.models.query import MAX_GET_RESULTS
 from django.db.models.sql import Query
 from django.db.transaction import TransactionManagementError
 
-from . import _orm_native, _orm_runtime, _orm_writes, async_orm
+from . import _orm_native, _orm_rows, _orm_runtime, _orm_writes, async_orm
 from ._orm_construction import filter_for_read
 from ._orm_eligibility import can_bind
 from ._orm_queryset import standard_queryset
@@ -87,9 +87,19 @@ class _TransactionPool:
 class Transaction:
     """A single PostgreSQL session leased to the task that entered transaction()."""
 
-    __slots__ = ("_callbacks", "_execute_batch", "_failed", "_owner", "_savepoint_id", "_session", "orm_pool")
+    __slots__ = (
+        "_callbacks",
+        "_collecting",
+        "_execute_batch",
+        "_failed",
+        "_owner",
+        "_savepoint_id",
+        "_session",
+        "orm_pool",
+    )
 
     def __init__(self, session: Any, pool: Any, batch: Any) -> None:
+        self._collecting = False
         self._callbacks: list[tuple[Callable[[], Any], bool]] | None = None
         self._savepoint_id = 0
         self.orm_pool = _TransactionPool(self, pool)
@@ -239,6 +249,9 @@ class Transaction:
         rows = await async_orm._rows(self.orm_pool, compiler)
         if rows is None:
             raise NotSupportedError("The query cannot be compiled on the transaction's connection.")
+        # The native row builder also declines late initialization hooks.
+        if self._collecting and _orm_rows._has_listeners(clone.model):
+            raise NotSupportedError("A model receiver connected during a cascade read.")
         return async_orm._build(clone, compiler, rows, alias)
 
     async def all(self, queryset: QuerySet) -> list:

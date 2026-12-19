@@ -706,6 +706,7 @@ For write workloads, the script also enables loop writes in both app runs.
 
 Replace `--workload reads` with `--workload mixed` to exercise changing keys across five operations.
 Each client cycles through three point reads, two joins, one annotation, one grouped count and one counter increment.
+Clients start at different points in the key rotation so short runs cover more of the 128 groups.
 The script checks every response and the committed counters, including warmup requests.
 To measure one operation, use `--workload joined`, `annotated`, `grouped` or `increment`.
 
@@ -772,6 +773,11 @@ the operation fails before sending that statement. When an adapter installed on
 one connection prepares a write that the loop cannot accept, Bolt raises
 `NotSupportedError`. Retrying on a different connection could apply a second
 conversion or silently change the values.
+
+Connect signal receivers during application startup. If a new receiver would
+need to handle a cascade or many-to-many removal after a DELETE has started,
+Bolt raises `NotSupportedError` and rolls back that operation. It never repeats
+the write on another connection.
 
 ### Atomic ORM blocks
 

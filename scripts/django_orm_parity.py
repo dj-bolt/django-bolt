@@ -1436,7 +1436,7 @@ class StatementCoverage:
     """Trace ORM dispatches, optionally accounting for setup and teardown separately."""
 
     def __init__(self, *, include_fixtures=False):
-        from django_bolt import _orm_intercept, async_orm  # noqa: PLC0415
+        from django_bolt import _orm_intercept, _orm_writes, async_orm  # noqa: PLC0415
 
         # The full suite also exercises ORM operations outside test methods.
         # Keep separate producer records so a fixture cannot seed a test hit.
@@ -1471,7 +1471,12 @@ class StatementCoverage:
             if (fn := getattr(getattr(compiler, name), method, None)) is not None
         }
         self.bridge = _orm_intercept._Execution
-        self.local_executors = {_orm_intercept._Cursor.execute.__code__, _orm_intercept._run.__code__}
+        self.local_executors = {
+            _orm_intercept._Cursor.execute.__code__,
+            _orm_intercept._run.__code__,
+            # A pre-send pool refusal can move a bound UPDATE to its owner's cursor.
+            inspect.unwrap(_orm_writes._execute_bound_update).__code__,
+        }
         # Instrumentation can install a shared *args wrapper on many methods.
         # Observe Django's real arguments and skip its decorators when finding
         # the caller. An unrelated decorated method must never count as SQL.

@@ -3,6 +3,7 @@
 use super::annotations::{ALIAS, Annotations, Comparison, Input as ComparisonInput, Right};
 use super::expressions::Expression;
 use super::having;
+use super::joins::JoinStep;
 use super::operand::{Operand, Rhs, Snapshot};
 use super::plan::{Connector, Kind, Op, Predicate, Schema, Select};
 use super::query::Subquery;
@@ -552,7 +553,7 @@ impl Filter {
         args: &Bound<'_, PyTuple>,
         kwargs: &Bound<'_, PyDict>,
         negate: bool,
-        previous: impl Iterator<Item = &'a Predicate>,
+        previous: impl Iterator<Item = JoinStep<'a>> + Clone,
     ) -> PyResult<Option<Self>> {
         let annotations = select.and_then(|select| select.annotations.as_deref());
         if !args.is_exact_instance_of::<PyTuple>() || !kwargs.is_exact_instance_of::<PyDict>() {
@@ -593,17 +594,12 @@ impl Filter {
             connector: Connector::And,
             children,
         };
-        if let Some(joins) = &schema.joins {
-            // An aggregate FILTER resolves its Q against the joined rows.
-            // A queryset filter instead splits negated multi-valued lookups.
-            if (select.is_some() && joins.split_exclude(&mut predicate).is_none())
-                || (inputs.check_join_guards
-                    && joins
-                        .prepare_guards(&mut predicate, select, previous)
-                        .is_none())
-            {
-                return Ok(None);
-            }
+        if let Some(joins) = &schema.joins
+            && joins
+                .prepare_filter(&mut predicate, select, previous, inputs.check_join_guards)
+                .is_none()
+        {
+            return Ok(None);
         }
         if let (Some(aliases), Some(annotations)) = (&mut inputs.aliases, annotations) {
             aliases.split = having::partition(&predicate, annotations);

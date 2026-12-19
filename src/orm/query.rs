@@ -17,8 +17,10 @@ use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 use super::annotated_sql;
 use super::annotations::{ALIAS, Comparison, Input, Right};
-use super::joins::Link;
-use super::plan::{Aggregate, AggregateInput, Field, Function, Kind, Schema, Select, Terminal};
+use super::joins::{JoinStep, Link};
+use super::plan::{
+    Aggregate, AggregateInput, Field, Function, Kind, Projection, Schema, Select, Terminal,
+};
 use super::predicate::Filter;
 use super::{sql, writes};
 
@@ -30,7 +32,7 @@ enum Step {
     Order(Py<PyTuple>),
     Distinct(Py<PyTuple>),
     Reverse,
-    Project(Py<PyTuple>),
+    Project(Py<PyTuple>, Arc<Projection>),
     Related(Py<PyTuple>),
     Slice(usize, Option<usize>),
 }
@@ -51,6 +53,16 @@ impl Query {
         })
     }
 
+    fn join_history(&self) -> impl Iterator<Item = JoinStep<'_>> + Clone {
+        self.steps.iter().filter_map(|step| match &**step {
+            Step::Filter(filter, _) => Some(JoinStep::Filter(&filter.predicate)),
+            Step::Project(_, projection) => Some(JoinStep::Project(&projection.fields)),
+            Step::Annotate(range, _) => Some(JoinStep::Annotate(range)),
+            Step::Compare(test) => Some(JoinStep::Compare(test)),
+            _ => None,
+        })
+    }
+
     fn comparisons(&self) -> impl Iterator<Item = &Comparison> {
         self.steps.iter().filter_map(|step| match &**step {
             Step::Compare(test) => Some(test),
@@ -64,7 +76,7 @@ impl Query {
             || self.combined().is_some()
                 && !matches!(
                     step,
-                    Step::Order(_) | Step::Reverse | Step::Project(_) | Step::Slice(..)
+                    Step::Order(_) | Step::Reverse | Step::Project(..) | Step::Slice(..)
                 )
         {
             return None;
@@ -161,13 +173,14 @@ type LinkInfo = (
 
 #[pymethods]
 impl Query {
-    #[pyo3(signature = (links, selected, ordering))]
+    #[pyo3(signature = (links, selected, ordering, trimmed=None))]
     fn join_graph(
         &self,
         py: Python<'_>,
         links: Vec<LinkInfo>,
         selected: Vec<usize>,
         ordering: Option<Vec<String>>,
+        trimmed: Option<Vec<(usize, String)>>,
     ) -> Option<Self> {
         if !self.steps.is_empty() {
             return None;
@@ -187,7 +200,14 @@ impl Query {
                 },
             )
             .collect();
-        let schema = Schema::join_graph(&self.schema, links, selected, ordering)?;
+        let mut schema = Schema::join_graph(&self.schema, links, selected, ordering)?;
+        if let Some(targets) = trimmed {
+            // Only compare these table identities. They never enter the SQL.
+            Arc::get_mut(schema.joins.as_mut()?)?.trimmed = targets
+                .into_iter()
+                .map(|(field, table)| (field, format!(r#""{table}""#)))
+                .collect();
+        }
         Some(Self {
             schema: Arc::new(schema),
             select: Select::default(),
@@ -278,7 +298,7 @@ impl Query {
                 args,
                 kwargs,
                 negate,
-                self.filters().map(|f| &f.predicate),
+                self.join_history(),
             )
         };
         let Some(mut filter) = parse(&self.schema)? else {
@@ -462,7 +482,8 @@ impl Query {
     fn project(&self, columns: &Bound<'_, PyTuple>) -> Option<Self> {
         let mut select = self.select.clone();
         select.project(&self.schema, names(columns)?)?;
-        self.push(select, Step::Project(columns.clone().unbind()))
+        let projection = select.projection.clone()?;
+        self.push(select, Step::Project(columns.clone().unbind(), projection))
     }
 
     #[pyo3(signature = (start, stop))]
@@ -579,7 +600,9 @@ impl Query {
                 Step::Reverse => ops.append(("reverse", PyTuple::empty(py), PyDict::new(py)))?,
                 Step::Order(keys) => ops.append(("order_by", keys.bind(py), PyDict::new(py)))?,
                 Step::Distinct(keys) => ops.append(("distinct", keys.bind(py), PyDict::new(py)))?,
-                Step::Project(names) => ops.append(("values", names.bind(py), PyDict::new(py)))?,
+                Step::Project(names, _) => {
+                    ops.append(("values", names.bind(py), PyDict::new(py)))?
+                }
                 Step::Related(names) => {
                     ops.append(("select_related", names.bind(py), PyDict::new(py)))?
                 }
@@ -681,7 +704,7 @@ impl Query {
             || self.steps.iter().any(|step| {
                 !matches!(
                     &**step,
-                    Step::Filter(..) | Step::Order(_) | Step::Project(_) | Step::Reverse
+                    Step::Filter(..) | Step::Order(_) | Step::Project(..) | Step::Reverse
                 )
             })
         {

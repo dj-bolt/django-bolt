@@ -185,6 +185,10 @@ async def _run(manager, method, objects, clear, alias):
     if clear or old:
         values = Manager.get_queryset(manager).using(alias) if clear else old
         await links.filter(manager._build_remove_filters(values)).adelete()
+        # Django always sends post_remove/post_clear, even if no link matched.
+        # A receiver connected while deleting cannot run on this lease.
+        if signals.m2m_changed.receivers and signals.m2m_changed.has_listeners(manager.through):
+            raise NotSupportedError("A many-to-many receiver connected during deletion.")
     if name in ("add", "set") and objects:
         directions = [(manager.source_field_name, manager.target_field_name)]
         if manager.symmetrical:

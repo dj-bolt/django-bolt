@@ -73,6 +73,20 @@ impl Schema {
 }
 
 impl Joins {
+    pub(super) fn trimmed_target(&self, field: usize) -> Option<&str> {
+        let (graph, field) = match &self.aliases {
+            Some(aliases) => (
+                aliases.logical.joins.as_deref()?,
+                *aliases.fields.get(field)?,
+            ),
+            None => (self, field),
+        };
+        graph
+            .trimmed
+            .iter()
+            .find_map(|(index, target)| (*index == field).then_some(target.as_str()))
+    }
+
     pub fn filter_paths(&self, predicate: &Predicate) -> Option<u64> {
         if self.many == 0 {
             return Some(0);

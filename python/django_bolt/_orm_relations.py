@@ -265,6 +265,27 @@ class _Graph:
             self.paths[path] = index
         return index
 
+    def trimmed_targets(self):
+        """Django allocates FK aliases even for a local *_id comparison."""
+        if not any(link[5] for link in self.links):
+            return ()
+        joined = {(parent, left) for _, parent, left, _, reverse, *_ in self.links if not reverse}
+        offset = 0
+        targets = []
+        for index, table in enumerate(self.tables):
+            for column, (field, expected, _) in table._targets.items():
+                if (index, column) in joined:
+                    continue
+                resolved = _orm_schema._target(field)
+                if resolved is None or resolved[0] is not expected:
+                    return None
+                opts = resolved[1]
+                target = opts["db_table"]
+                self.checks.append(constants(opts, db_table=target))
+                targets.append((offset + column, target))
+            offset += len(table._fields)
+        return targets
+
     def resolve(self, path):
         parent = 0
         prefix = ""
@@ -348,8 +369,10 @@ def _build(base, paths, selection, ordering, order_terms=()):
             return None
     elif not graph.links and ordering is None:
         return base
+    if (trimmed := graph.trimmed_targets()) is None:
+        return None
     try:
-        plan = base.plan.join_graph(graph.links, graph.selected, ordering)
+        plan = base.plan.join_graph(graph.links, graph.selected, ordering, trimmed)
     except UnicodeEncodeError:
         return None
     return RelatedSchema(graph, plan, selection, ordering) if plan is not None else None

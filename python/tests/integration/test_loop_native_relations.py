@@ -186,6 +186,111 @@ def test_multi_valued_paths_keep_each_filter_scope(on_loop):
     check(api)
 
 
+def test_negated_filter_reuses_only_the_current_filters_materialized_aliases(on_loop):
+    with connections[pg.ALIAS].schema_editor() as editor:
+        editor.create_model(Comment)
+    posts = BlogPost.objects.using(pg.ALIAS)
+    authors = Author.objects.using(pg.ALIAS)
+    comments = Comment.objects.using(pg.ALIAS)
+    comments.create(author=authors.get(name="Ada"), post=posts.get(title="Pools"), text="lead")
+    comments.create(author=authors.get(name="Bob"), post=posts.get(title="Loops"), text="reply")
+
+    def queries():
+        rows = BlogPost.objects.using(pg.ALIAS)
+        lead = Q(author__comments__text="lead")
+        reply = Q(comments__text="reply")
+        hidden = Q(comments__text="hidden")
+        # The first materialized comment join belongs to the author. Neither
+        # a correlated subquery nor a deferred ordering reserves that alias.
+        return (
+            rows.filter(~hidden, lead, ~reply),
+            rows.order_by("comments__text").filter(lead, ~reply),
+            rows.filter(~hidden).filter(lead, ~reply),
+            rows.filter(lead).filter(~reply),  # A separate filter starts a new scope.
+        )
+
+    expected = [sorted(q.values_list("title", flat=True)) for q in queries()]
+    assert expected == [["Lanes", "Loops"]] * 3 + [["Lanes"]]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            for query, titles in zip(queries(), expected, strict=True):
+                assert await query.acount() == len(titles)
+                assert sorted([title async for title in query.values_list("title", flat=True)]) == titles
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+@isolate_apps("tests")
+def test_exclusions_keep_aliases_reserved_by_trimmed_foreign_keys(on_loop):
+    class Reviewer(models.Model):
+        score = models.IntegerField()
+        parent = models.ForeignKey("self", null=True, related_name="children", on_delete=models.CASCADE)
+        favorite = models.ForeignKey("Review", null=True, related_name="+", on_delete=models.SET_NULL)
+
+        class Meta:
+            app_label = "tests"
+
+    class Review(models.Model):
+        score = models.IntegerField()
+        reviewer = models.ForeignKey(Reviewer, on_delete=models.CASCADE, related_name="reviews")
+
+        class Meta:
+            app_label = "tests"
+
+    with connections[pg.ALIAS].schema_editor() as editor:
+        editor.create_model(Reviewer)
+        editor.create_model(Review)
+    people = Reviewer.objects.using(pg.ALIAS)
+    reviews = Review.objects.using(pg.ALIAS)
+    root = people.create(score=-1)
+    for score, ratings in ((10, (1, 2)), (20, (1,))):
+        person = people.create(score=score, parent=root)
+        for rating in ratings:
+            people.create(score=rating, parent=person)
+            review = reviews.create(score=rating, reviewer=person)
+        people.filter(pk=person.pk).update(favorite=review)
+
+    def queries():
+        rows = Reviewer.objects.using(pg.ALIAS)
+        children = Q(children__score=1) & ~Q(children__score=2)
+        ratings = Q(reviews__score=1) & ~Q(reviews__score=2)
+        parent = Q(parent__score=-1)
+        check_child = parent & ~Q(children__score=2)
+        # Django keeps the alias even when it can use the local FK column.
+        # The positive join now has a different alias from the inner query.
+        return (
+            rows.values("parent__pk").filter(children),
+            rows.exclude(parent__children__score=99).filter(children),
+            rows.filter(favorite_id__gt=0).filter(children),
+            rows.filter(favorite_id__gt=0).filter(ratings),
+            rows.values("favorite_id").values("score").filter(ratings),
+            # Reversing the projection and first filter changes which
+            # relation gets the alias used by the inner self join.
+            rows.values("favorite__pk").filter(parent).filter(check_child),
+            rows.filter(parent).values("favorite__pk").filter(check_child),
+        )
+
+    expected = [sorted(q.values_list("score", flat=True)) for q in queries()]
+    assert expected == [[20]] * 6 + [[10, 20]]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            for query, scores in zip(queries(), expected, strict=True):
+                assert await query.acount() == len(scores)
+                assert sorted([score async for score in query.values_list("score", flat=True)]) == scores
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
 def test_permission_ordering_and_many_to_many(on_loop):
     with connections[pg.ALIAS].schema_editor() as editor:
         for model in (ContentType, Permission, Group):

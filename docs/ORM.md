@@ -61,6 +61,13 @@ a Django `Query`. The same representation can arrive from a manager or a synchro
 `_orm_resolved.compile_statement()` compiles that tree in Rust, including nested queries.
 It leaves field conversion, public ORM methods and model construction hooks with Django.
 
+Preserve Django's filter order when allocating aliases. A foreign key that
+uses the local ID column can still reserve an alias, even when the JOIN is
+absent from the SQL. For a negated reverse lookup, the aliases available in
+the current filter determine whether the correlated EXISTS compares a related
+row or its parent. A later filter starts a new scope. When replay creates an
+EXISTS internally, expose an ordinary Django Query for that operand too.
+
 A child query can start a new plan from a concrete `Query`. This includes
 operations such as `acount()` and `afirst()` that Django evaluates on a clone.
 `_orm_root.untouched()` verifies the initial SELECT, including inherited defaults,
@@ -91,6 +98,9 @@ operation discards the related selection.
 
 A single-row read with a database router clones the predicates before asking for the
 database. Django copies the WHERE node and can share individual lookups with the parent.
+Clones also share resolved annotation objects. Keep their mappings separate
+and check shared operands before the parent uses its native plan again.
+Inspect cached converters without forcing a lazy output field to resolve.
 For routed updates, resolve assignments on the private update query before asking for
 the rollback and execution aliases. Keep that query if the worker must finish the operation.
 An immutable native UPDATE on a known database can bind its operands before
@@ -172,7 +182,10 @@ For a cascading delete, use the collector's batches and ordering. A related
 model that Django must collect can have dependents eligible for fast deletion.
 Read its keys on the same lease as the root, recheck the deletion plan and
 pass those rows to Django's CASCADE handler. Prepare all statements before
-writing. Once a write starts, propagate an error so the lease rolls back.
+writing. A listener can connect during a read. Check again before building
+any model instances so initialization receivers run once on Django's worker.
+If a required delete receiver appears after a DELETE has already started,
+raise and roll back the operation without repeating the write.
 
 Apply converters in the final column order.
 Django selects the root columns first, then the annotations, then the related columns.
@@ -260,6 +273,8 @@ Every upstream suite compares individual passing, skipped and expected-failure t
 Use `--require-native` to track the SQL object from a successful Rust compilation.
 On the loop, the monitor observes driver submission and completion.
 On a Django connection, it checks the SQL at cursor entry, before execute wrappers.
+This includes a bound UPDATE redirected to its owning cursor before a loop send.
+A raw cursor call with the same SQL object must leave that origin available.
 The report separates original completions (`local_completed`) from wrapper rewrites (`local_rewritten_completed`).
 Wrappers can forward a statement more than once. The report counts extra completions in `local_repeated_completed` when present.
 A rewrite or a blocked call cannot satisfy the native completion check.

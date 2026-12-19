@@ -10,8 +10,17 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use super::annotations::ALIAS;
+use super::annotations::{ALIAS, Comparison};
 use super::plan::{Connector, Op, Order, Predicate, Schema, Select, Terminal};
+
+/// Builder operations that resolve aliases before SQL compilation.
+/// Ordering and select_related are deferred until the compiler runs.
+pub(super) enum JoinStep<'a> {
+    Filter(&'a Predicate),
+    Project(&'a [usize]),
+    Annotate(&'a std::ops::Range<usize>),
+    Compare(&'a Comparison),
+}
 
 /// A Django relationship. Field numbers are local to their respective tables.
 /// Empty paths are the intermediate tables of many-to-many relationships.
@@ -59,6 +68,7 @@ struct JoinState {
 pub(super) struct Joins {
     root: Arc<Schema>,
     aliases: Option<Box<Aliases>>,
+    pub(super) trimmed: Vec<(usize, String)>,
     selected: Vec<usize>,
     tables: Vec<Table>,
     /// Bit i represents the i-th join. Each column depends on the entire
@@ -110,6 +120,7 @@ impl Schema {
         let mut joins = Joins {
             root: root.clone(),
             aliases,
+            trimmed: Vec::new(),
             selected,
             tables: Vec::with_capacity(links.len()),
             paths: vec![0; root.fields.len()],
@@ -356,15 +367,32 @@ impl Joins {
     /// Django resolves each new filter using the join types left by earlier
     /// filters. In particular, an INNER join no longer requires a null guard
     /// for a non-null column. New paths still start with their own nullability.
-    pub fn prepare_guards<'a>(
+    pub fn prepare_filter<'a>(
         &self,
         expr: &mut Predicate,
         select: Option<&Select>,
-        previous: impl Iterator<Item = &'a Predicate>,
+        previous: impl Iterator<Item = JoinStep<'a>> + Clone,
+        check_guards: bool,
     ) -> Option<()> {
+        // An aggregate FILTER resolves its Q against the joined rows.
+        // Only queryset filters split negated multi-valued lookups.
+        let split = select.is_some() && self.many != 0 && Self::may_split(expr);
+        if !check_guards && !split {
+            return Some(());
+        }
         let mut state = JoinState::default();
         if let Some(select) = select {
-            let (used, required) = self.existing(select, previous)?;
+            if split {
+                self.split_exclude(expr, select, previous.clone())?;
+                if !check_guards {
+                    return Some(());
+                }
+            }
+            let predicates = previous.filter_map(|step| match step {
+                JoinStep::Filter(predicate) => Some(predicate),
+                _ => None,
+            });
+            let (used, required) = self.existing(select, predicates)?;
             self.promote(used & !required, &mut state);
             state.seen = used | required;
         }

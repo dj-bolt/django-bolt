@@ -11,7 +11,7 @@ import pytest
 from django.db.backends.utils import CursorDebugWrapper, CursorWrapper
 from django.db.models.sql.constants import SINGLE
 
-from django_bolt import _orm_intercept
+from django_bolt import _orm_intercept, _orm_native_writes, _orm_writes
 
 from . import test_orm_coverage_gates as gates
 from .test_orm_differential import Item
@@ -278,4 +278,23 @@ def test_wrapper_repeating_an_execution_does_not_create_submissions(observed, po
     assert coverage.local_completed == 1
     assert coverage.local_rewritten_completed == 0
     assert gates.parity.sql_totals(coverage)["local_repeated_completed"] == 2
+    coverage.verify(owned=True, writes=True)
+
+
+def test_bound_update_retry_on_owner_is_tracked_separately_from_raw_sql(postgres, monkeypatch):
+    coverage = gates.parity.StatementCoverage()
+    coverage.test = unittest.TestCase()
+    cursor = CursorWrapper(Mock(rowcount=1), postgres)
+    monkeypatch.setattr(postgres, "cursor", lambda: cursor)
+    monkeypatch.setattr(_orm_writes, "connections", {postgres.alias: postgres})
+    sql, params = "UPDATE item SET rank = %s WHERE uid = %s", (7, 1)
+    # The command was compiled before a connection receiver required Django's cursor.
+    coverage.trace.record(_orm_native_writes.compile_update.__code__, (sql, params), {})
+    with coverage.monitor():
+        cursor.execute(sql, params)  # Raw execution must not consume the ORM origin.
+        retry = inspect.unwrap(_orm_writes._execute_bound_update)
+        assert retry(postgres.alias, sql, params) == 1
+    assert cursor.cursor.execute.call_count == 2
+    assert coverage.local == {"update": 1}
+    assert coverage.local_completed == 1
     coverage.verify(owned=True, writes=True)

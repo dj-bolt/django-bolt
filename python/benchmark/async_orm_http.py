@@ -21,6 +21,7 @@ separately to measure prepared statements.
 Use --workload mixed for 3 point reads, 2 joins, 1 annotation, 1 grouped
 aggregate and 1 atomic counter increment per 8 requests per client.
 Each client sends one request at a time over a persistent HTTP/1.1 connection.
+For named workloads, clients start at different points in the full key rotation.
 For Bolt, --processes starts separate Linux workers and --workers sets the
 threads in each process. Both default to one. Linux CPU and connection counts
 use ascending worker PID order. Summed RSS counts shared pages in each worker.
@@ -503,7 +504,10 @@ async def measure(port, pids, parent, count, args, keys):
         deadline = time.perf_counter() + duration
         async with asyncio.TaskGroup() as tasks:
             for i, (reader, writer) in enumerate(sockets):
-                tasks.create_task(client(reader, writer, i, deadline, samples, keys, args, pairs))
+                # Stagger the mix as well as the keys. Adjacent offsets alone
+                # send all clients through nearly the same keys in short runs.
+                offset = (i * ROWS // count) * len(MIX) + i % len(MIX) if args.workload else i
+                tasks.create_task(client(reader, writer, offset, deadline, samples, keys, args, pairs))
 
     try:
         for _ in range(count):

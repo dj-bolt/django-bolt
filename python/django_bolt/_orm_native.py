@@ -17,9 +17,9 @@ import django
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connections
-from django.db.models import Q, QuerySet, sql
+from django.db.models import DecimalField, FloatField, IntegerField, Q, QuerySet, sql
 from django.db.models import query as django_query
-from django.db.models.expressions import Col
+from django.db.models.expressions import BaseExpression, Col, CombinedExpression, Value
 from django.db.models.query import ModelIterable
 from django.db.models.sql import query as sql_query
 from django.db.models.sql.query import Query
@@ -81,6 +81,8 @@ _QUERY_METHODS = django_hooks(
         "_get_col",
         "build_lookup",
         "resolve_lookup_value",
+        "resolve_expression",
+        "split_exclude",
         "set_values",
         "add_fields",
         "clear_limits",
@@ -94,9 +96,24 @@ _QUERY_METHODS = django_hooks(
 )
 
 
+_resolve_expression = vars(Query).get("resolve_expression")
+
+
+def _resolve_subquery(self, *args, **kwargs):
+    # split_exclude() builds an EXISTS operand using self.__class__.
+    # Once Django resolves its aliases, the nested query must be public too.
+    query = _resolve_expression(self, *args, **kwargs)
+    query.__class__ = Query
+    return query
+
+
 # Django clones query operands using the original class. Keep construction
 # hooks on the private class until the complete query tree is rebuilt.
-_ReplayQuery = type("_ReplayQuery", (Query,), dict(_QUERY_METHODS[Query][2], base_table=_orm_root.BASE_TABLE))
+_ReplayQuery = type(
+    "_ReplayQuery",
+    (Query,),
+    dict(_QUERY_METHODS[Query][2], base_table=_orm_root.BASE_TABLE, resolve_expression=_resolve_subquery),
+)
 _WHERE_CONSTRUCTOR = (
     constants(vars(sql_query), WhereNode=WhereNode),
     constants(WhereNode, ("__init__", "__new__")),
@@ -259,23 +276,34 @@ def _lookup_state(where):
     return checks
 
 
+def _same_attrs(obj, original, *, expression=False, output=None):
+    current = object.__getattribute__(obj, "__dict__")
+    if type(current) is not dict or len(current) < len(original):
+        return False
+    remaining = len(original)
+    for name, value in current.items():
+        if type(name) is not str:
+            return False
+        if name in original:
+            if original[name] is not value:
+                return False
+            remaining -= 1
+        # Django may cache these properties while compiling a sibling.
+        elif expression and name == "identity" or output is not None and name in ("output_field", "convert_value"):
+            continue
+        elif name not in ("contains_aggregate", "contains_over_clause") or value is not False:
+            return False
+    return remaining == 0 and (output is None or _stock_output(current, output))
+
+
 def _same_lookup_state(checks):
     if checks is None:
         return False
     for lookup, cls, attrs, lhs, column, values in checks:
         if type(lookup) is not cls or type(lhs) is not Col:
             return False
-        for obj, original in ((lookup, attrs), (lhs, column)):
-            current = object.__getattribute__(obj, "__dict__")
-            if type(current) is not dict or any(
-                type(name) is not str
-                or name not in original
-                and (name not in ("contains_aggregate", "contains_over_clause") or value is not False)
-                for name, value in current.items()
-            ):
-                return False
-            if any(current.get(name, _Sharing) is not value for name, value in original.items()):
-                return False
+        if not _same_attrs(lookup, attrs) or not _same_attrs(lhs, column):
+            return False
         if attrs.get("bilateral_transforms"):
             return False
         rhs = attrs.get("rhs")
@@ -286,8 +314,88 @@ def _same_lookup_state(checks):
     return True
 
 
+_OUTPUT_FIELDS = {"int": IntegerField, "float": FloatField, "decimal": DecimalField}
+
+
+def _stock_output(data, expected):
+    # Django may fill either cache while compiling a sibling. Validate
+    # only existing values. Reading output_field can construct a Field.
+    if "output_field" not in data:
+        return "convert_value" not in data
+    field = data["output_field"]
+    if type(field) is not expected or not _orm_expressions._SCALAR_HOOKS.unchanged():
+        return False
+    attrs = _orm_aggregates._attributes(field)
+    if attrs is None or "instance_lookups" in attrs or not _orm_aggregates._FIELD_HOOKS.isdisjoint(attrs):
+        return False
+    if "convert_value" not in data:
+        return True
+    converter = data["convert_value"]
+    if type(converter) is not FunctionType or converter.__closure__ is not None:
+        return False
+    # Use the guarded class method with an already populated field. Never
+    # invoke or bind a converter supplied by the caller.
+    probe = object.__new__(BaseExpression)
+    vars(probe)["output_field"] = field
+    stock = vars(BaseExpression)["convert_value"].func(probe)
+    return converter.__globals__ is stock.__globals__ and converter.__code__ is stock.__code__
+
+
+def _annotation_state(annotations, plan):
+    """Track Django's shallow annotation clones, including nested scalar operands."""
+    checks = []
+    names, casts = plan.annotation_shape()
+    outputs = {id(annotations[names[i]]): _OUTPUT_FIELDS[kind] for i, kind in casts if names[i] in annotations}
+    pending = list(annotations.values())
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        cls = type(node)
+        if cls is CombinedExpression:
+            pending.extend((node.lhs, node.rhs))
+        elif cls is not Value and cls is not Col:
+            return None
+        attrs = _orm_aggregates._attributes(node)
+        if attrs is None:
+            return None
+        if cls is not Col and (field := attrs.get("output_field")) is not None:
+            if (state := _orm_aggregates._attributes(field)) is None:
+                return None
+            checks.append((field, type(field), state, None))
+        checks.append((node, cls, attrs, outputs.get(id(node))))
+    return checks
+
+
+class _SharedExpressions(NamedTuple):
+    """Django copies the containers but shares their resolved expressions across clones."""
+
+    where: WhereNode
+    lookups: list | None
+    annotations: dict | None
+    checks: list | None
+
+    def unchanged(self):
+        if not _same_lookup_state(self.lookups):
+            return False
+        if not self.annotations:
+            return True
+        return self.checks is not None and all(
+            type(node) is cls and _same_attrs(node, attrs, expression=True, output=output)
+            for node, cls, attrs, output in self.checks
+        )
+
+    def bind(self, query):
+        query.where = _copy_where(self.where)
+        if self.annotations:
+            query.annotations = self.annotations.copy()
+            query._annotation_select_cache = None
+
+
 class _Sharing:
-    """Django shares set operands until clone(), and lookup instances after it."""
+    """Django shares set operands until clone(), and lookup and annotation instances after it."""
 
     __slots__ = ("cloned", "connector", "parts", "resolved")
 
@@ -299,7 +407,7 @@ class _Sharing:
 
     def exposed(self):
         # A caller may have edited any query or lookup that escaped.
-        if self.resolved and (None in self.resolved or not _same_lookup_state(self.resolved[WhereNode][1])):
+        if self.resolved and (None in self.resolved or not self.resolved[WhereNode].unchanged()):
             return True
         if not self.parts:
             return False
@@ -316,30 +424,36 @@ class _Sharing:
             not state.combinator
             and self.connector is None
             and not state.subqueries
-            and not state.plan.has_annotations
+            and (not state.plan.has_annotations or not (state.plan.has_aggregates or state.plan.has_predicates))
             and type(state.schema) is _orm_schema.Schema
         )
 
-    def bind_where(self, query, *, public=False):
-        # Keep the first set of lookups across concurrent or reentrant
+    def bind_expressions(self, query, *, plan=None):
+        # Keep the first set of lookups and annotations across concurrent or reentrant
         # inspection. Query structure belongs to each branch separately.
         shared = self.resolved.get(WhereNode)
         if shared is None:
-            snapshot = (_copy_where(query.where), None if public else _lookup_state(query.where))
+            annotations = query.annotations.copy() if query.annotations else None
+            checks = None
+            if annotations and plan is not None and _orm_expressions._SCALAR_HOOKS.unchanged():
+                checks = _annotation_state(annotations, plan)
+            snapshot = _SharedExpressions(
+                _copy_where(query.where), None if plan is None else _lookup_state(query.where), annotations, checks
+            )
             shared = self.resolved.setdefault(WhereNode, snapshot)
             if shared is snapshot:
                 return
-        query.where = _copy_where(shared[0])
+        shared.bind(query)
 
     def branch(self, state):
-        """Give a child its own WHERE, sharing only Django's existing lookups."""
+        """Share existing lookups and annotations while keeping the containers private."""
         if self.cloned and not state.combinator:
             (source,) = self.parts
             return source.sharing.branch(source)
         if not self.local(state):
             return self.operand(state)
         query = state.resolve(_ReplayQuery if _stock_where() else _where_replay_query())
-        self.bind_where(query)
+        self.bind_expressions(query, plan=state.plan)
         return query
 
     def operand(self, state):
@@ -397,7 +511,7 @@ class _Pending(NamedTuple):
             query = self.resolve(replay)
             if sharing is not None:
                 if sharing.local(self):
-                    sharing.bind_where(query, public=True)
+                    sharing.bind_expressions(query)
                     original = None
                 else:
                     original = query.clone()
