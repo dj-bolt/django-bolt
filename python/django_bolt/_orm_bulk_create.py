@@ -148,7 +148,7 @@ def _returned(group: _Group, batches: list) -> list:
     return [row for batch in batches for row in batch]
 
 
-async def _insert_batches(alias: str, groups: list[_Group]) -> bool:
+async def _insert_batches(qs: QuerySet, alias: str, groups: list[_Group]) -> bool:
     # A later batch can need a synchronous encoder. Check all parameters
     # before taking the lease or sending any of the statements.
     database = groups[0].wrapper.Database
@@ -165,7 +165,16 @@ async def _insert_batches(alias: str, groups: list[_Group]) -> bool:
                 returning = group.returning
                 if group.statements is None:
                     batches = []
-                    for objects in group.batches():
+                    for index, objects in enumerate(group.batches()):
+                        # Opening a lease or awaiting an earlier batch can change save hooks.
+                        if (
+                            not _orm_writes._safe_backend(group.wrapper)
+                            or not _orm_writes._insert_fields(qs, objects, keep_pk=True)
+                            or not _orm_writes._safe_rows(objects, group.columns, insert=True)
+                        ):
+                            if group is groups[0] and index == 0:
+                                return False
+                            raise NotSupportedError("A later batch requires Django's synchronous save path.")
                         statement = group.compile(objects)
                         if statement is None or not can_bind(statement[1], database):
                             raise NotSupportedError("The INSERT requires synchronous binding.")
@@ -241,9 +250,13 @@ async def abulk_create(
         return await fallback()
     if not fields:
         return await fallback()
-    db = await _orm_writes._writer(self)
+    db, recheck, _ = await _orm_writes._insert_writer(self)
     if db is None:
         return await fallback()
+    if recheck:
+        fields = _orm_writes._insert_fields(self, items, keep_pk=True)
+        if not fields:
+            return await fallback()
     pool, wrapper = db
     if not wrapper.features.can_return_rows_from_bulk_insert:
         return await fallback()
@@ -271,7 +284,7 @@ async def abulk_create(
                 return await fallback()
             rows = []
         _apply(group, rows, pool.alias)
-    elif not await _insert_batches(pool.alias, groups):
+    elif not await _insert_batches(self, pool.alias, groups):
         # Binding or acquisition failed before the first INSERT was sent.
         if group.statements:
             _orm_writes._check_prepared_retry(wrapper)

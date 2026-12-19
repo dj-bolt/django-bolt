@@ -7,7 +7,7 @@ from typing import Any
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, ImproperlyConfigured, SynchronousOnlyOperation
-from django.db import NotSupportedError, transaction
+from django.db import NotSupportedError, connections, transaction
 from django.db.models import (
     AutoField,
     BigAutoField,
@@ -82,7 +82,27 @@ def configure(reads: bool, *, supported: bool) -> None:
 async def _writer(queryset: QuerySet) -> async_orm._Database | None:
     # Set before routing, just as QuerySet.update() and bulk_create() do.
     queryset._for_write = True
-    db = async_orm._query_database(queryset)
+    return await _prepare_writer(async_orm._query_database(queryset))
+
+
+async def _insert_writer(queryset: QuerySet) -> tuple[async_orm._Database | None, bool, str | None]:
+    """Keep the selected alias even when the operation must finish on a worker."""
+    queryset._for_write = True
+    loop = async_orm._loop_for_reads()
+    if loop is None:
+        return None, False, None
+    routed = not queryset._db and has_routers()
+    try:
+        alias = queryset.db
+    except SynchronousOnlyOperation:
+        return None, False, None
+    db = async_orm._database_on(loop, alias)
+    # Routers and first-connection receivers can change previously checked save hooks.
+    recheck = routed or (db is not None and db.pool.pg_version is None)
+    return await _prepare_writer(db), recheck, alias
+
+
+async def _prepare_writer(db):
     if db is None or not await async_orm._prepare(db.pool, db.wrapper) or not _safe_backend(db.wrapper):
         return None
     return db
@@ -253,6 +273,16 @@ def _finish_update(queryset, query, route):
         return query.get_compiler(queryset.db if route is None else route[1]).execute_sql(ROW_COUNT)
 
 
+@sync_to_async
+def _execute_bound_update(alias, sql, params):
+    # A connection receiver can require Django's cursor after the compiler
+    # captured the assignment and its target. Run that SQL once with the
+    # owner's wrappers. Rebuilding it could pick up later caller mutations.
+    with transaction.mark_for_rollback_on_error(using=alias), connections[alias].cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.rowcount
+
+
 async def _worker_update(queryset, values, prepared=None, route=None):
     if prepared is not None:
         count = await _orm_transaction.fallback(_finish_update, queryset, prepared, route)
@@ -271,7 +301,7 @@ async def aupdate(self: QuerySet, **kwargs: Any) -> int:
     if not _can_update(self):
         return await _orm_transaction.fallback(_aupdate, self, **kwargs)
     self._for_write = True
-    prepared = route = None
+    statement = prepared = route = None
     if not self._db and has_routers():
         loop = async_orm._loop_for_reads()
         if loop is None or (prepared := _prepare_update(self, kwargs)) is None:
@@ -284,31 +314,51 @@ async def aupdate(self: QuerySet, **kwargs: Any) -> int:
         db = async_orm._database_on(loop, route[1])
     else:
         db = async_orm._query_database(self)
-        if db is not None and db.pool.pg_version is None and (prepared := _prepare_update(self, kwargs)) is None:
-            return await _worker_update(self, kwargs)
-    if db is None or not await async_orm._prepare(db.pool, db.wrapper):
+        if db is not None and db.pool.pg_version is None:
+            # Like Django, resolve the assignment and its target before opening
+            # a connection. A pending plan has immutable filters. Its local
+            # UPDATE needs no server version and can bind its arguments now.
+            if _orm_native.pending(self) is not None:
+                try:
+                    statement = _orm_native_writes.compile_update(self, db.wrapper, kwargs)
+                except SynchronousOnlyOperation:
+                    if _owns_adapters(db.wrapper):
+                        raise
+            if statement is None and (prepared := _prepare_update(self, kwargs)) is None:
+                return await _worker_update(self, kwargs)
+    # A complete native command can open the first connection itself.
+    # Otherwise the compiler needs the wrapper's PostgreSQL version.
+    if db is None:
         return await _worker_update(self, kwargs, prepared, route)
-    try:
-        statement = _update_sql(
-            self,
-            db.wrapper,
-            kwargs,
-            in_transaction=isinstance(db.pool, _orm_transaction._TransactionPool),
-            prepared=prepared,
-        )
-    except SynchronousOnlyOperation:
-        if _owns_adapters(db.wrapper):
-            raise
-        statement = None
+    bound_before_open = statement is not None
     if statement is None:
-        return await _worker_update(self, kwargs, prepared, route)
+        if db.pool.pg_version is None:
+            await db.pool.prepare()
+        if not async_orm._prepare_wrapper(db.pool, db.wrapper):
+            return await _worker_update(self, kwargs, prepared, route)
+        try:
+            statement = _update_sql(
+                self,
+                db.wrapper,
+                kwargs,
+                in_transaction=isinstance(db.pool, _orm_transaction._TransactionPool),
+                prepared=prepared,
+            )
+        except SynchronousOnlyOperation:
+            if _owns_adapters(db.wrapper):
+                raise
+            statement = None
+        if statement is None:
+            return await _worker_update(self, kwargs, prepared, route)
     sql, params = statement
     # Outside the fallback block: a cancelled or failed write must never be replayed.
     count = await db.pool.command(db.wrapper, sql, params) if sql else 0
     if count is None:
         # Acquisition refused the slot before the command was sent.
         _check_prepared_retry(db.wrapper)
-        return await _worker_update(self, kwargs, prepared, route)
+        if not bound_before_open:
+            return await _worker_update(self, kwargs, prepared, route)
+        count = await _orm_transaction.fallback(_execute_bound_update, db.pool.alias, sql, params)
     self._result_cache = None
     return count
 

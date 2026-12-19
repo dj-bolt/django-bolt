@@ -10,17 +10,19 @@ from typing import Any, NamedTuple
 
 from django.core.exceptions import FieldDoesNotExist
 from django.db import DEFAULT_DB_ALIAS, connections, router
-from django.db.models import ForeignKey, Manager, Model, QuerySet, prefetch_related_objects
+from django.db.models import ForeignKey, ForeignObject, Manager, Model, QuerySet, prefetch_related_objects
 from django.db.models.base import ModelBase, ModelState
 from django.db.models.fields import related_descriptors
-from django.db.models.fields.related_descriptors import ForwardManyToOneDescriptor
+from django.db.models.fields.related_descriptors import ForwardManyToOneDescriptor, ReverseManyToOneDescriptor
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
 from django.db.models.sql import Query
+from django.db.models.utils import AltersData
 from django.db.utils import ConnectionRouter
+from django.utils.functional import cached_property
 
 from . import _core, _orm_expressions, _orm_native, _orm_relations, _orm_root, _orm_rows, _orm_schema, async_orm
-from ._orm_eligibility import _filtered_target, can_compile_query, safe_filters, safe_value
+from ._orm_eligibility import _filtered_target, _reverse_related_model, can_compile_query, safe_filters, safe_value
 from ._orm_hooks import constants, django_hooks, original
 from ._orm_queryset import has_routers, standard_manager, standard_queryset
 from ._orm_rows import standard_iterator
@@ -211,6 +213,107 @@ _related_hooks = _core._OrmGuard(
 ).unchanged
 
 
+_manager_state = ("__getattribute__", "__getattr__", "_db", "_hints", "model", "field", "instance", "core_filters")
+_manager_hooks = _core._OrmGuard(
+    (
+        *django_hooks((Manager, AltersData), (*_manager_state, "get_queryset")).values(),
+        *django_hooks((ForeignKey,), ("target_field",)).values(),
+        *django_hooks(
+            (QuerySet,), ("_add_hints", "using", "_avoid_cloning", "_enable_cloning", "_disable_cloning")
+        ).values(),
+        constants(vars(related_descriptors), connections=connections),
+        constants(vars(ForeignKey), ("foreign_related_fields",)),
+        constants(
+            vars(ForeignObject),
+            foreign_related_fields=original(ForeignObject, "foreign_related_fields", cached_property),
+        ),
+    )
+).unchanged
+
+
+def _reverse_manager(manager: Manager) -> bool:
+    """Check the generated reverse FK manager before running Django's get_queryset()."""
+    cls = type(manager)
+    if (
+        type(cls) is not type
+        or len(cls.__bases__) != 2
+        or cls.__bases__[0] is not Manager
+        or cls.__bases__[1] is not AltersData
+        or not _manager_hooks()
+        or not _related_hooks()
+        or not _orm_native._root_active.unchanged()
+        or not _orm_native._constructor.unchanged()
+        or not _orm_root.standard_filter()
+        or has_routers()
+        or "allow_relation" in vars(router)
+        or any(name in vars(cls) for name in (*_manager_state, "__dict__"))
+        or type(data := vars(manager)) is not dict
+        or getattr_static(manager, "_queryset_class", None) is not QuerySet
+        or any(
+            getattr_static(manager, name, None) is not original(cls, name)
+            for name in ("get_queryset", "_apply_rel_filters")
+        )
+    ):
+        return False
+    parent = data.get("instance")
+    if (
+        not _plain_model(type(parent))
+        or type(field := data.get("field")) is not ForeignKey
+        or type(model := data.get("model")) is not ModelBase
+        or vars(field).get("model") is not model
+        or type(name := vars(field).get("name")) is not str
+        or type(filters := data.get("core_filters")) is not dict
+        or len(filters) != 1
+        or next(iter(filters)) is not name
+        or next(iter(filters.values())) is not parent
+        or type(hints := data.get("_hints")) is not dict
+        or hints
+        or "_prefetched_objects_cache" in vars(parent)
+        or _orm_relations.loaded_assignment(field, parent) is None
+        or not (target := _orm_schema._target(field))
+        or target[0] is not target[1].get("pk")
+        or type(keys := vars(field).get("foreign_related_fields")) is not tuple
+        or len(keys) != 1
+        or keys[0] is not target[0]
+        or type(state := vars(parent).get("_state")) is not ModelState
+        or type(alias := vars(state).get("db")) is not str
+        or ((db := data.get("_db")) is not None and (type(db) is not str or db != alias))
+        or not _postgres(alias)
+    ):
+        return False
+    # Only the original class cached on Django's descriptor may enter the loop.
+    accessor = vars(vars(field)["remote_field"]).get("accessor_name")
+    return (
+        type(accessor) is str
+        and type(descriptor := vars(type(parent)).get(accessor)) is ReverseManyToOneDescriptor
+        and vars(descriptor).get("field") is field
+        and vars(descriptor).get("related_manager_cls") is cls
+    )
+
+
+def _many_filter(qs: QuerySet, name: str, value, owner) -> bool:
+    """Leave Django's sticky through-table predicate on the original Query."""
+    path, _, column = name.partition("__")
+    if (
+        not column
+        or "__" in column
+        or qs._sticky_filter is not False
+        or qs._defer_next_filter is not False
+        or not _plain_model(type(owner))
+        or type(state := vars(owner).get("_state")) is not ModelState
+        or type(alias := vars(state).get("db")) is not str
+        or (qs._db is not None and (type(qs._db) is not str or qs._db != alias))
+        or has_routers()
+        or not _postgres(alias)
+        or not _manager_hooks()
+        or not (schema := _orm_schema.schema_for(qs.model))
+        or not schema.resolves_fields()
+        or _reverse_related_model(qs.model, path) is not type(owner)
+    ):
+        return False
+    return _orm_relations.many_filter(schema, path, column, owner, value)
+
+
 def _reverse_filter(qs: QuerySet, pending) -> bool:
     """Recognize a reverse manager's deferred equality without consuming the filter."""
     if (
@@ -226,24 +329,25 @@ def _reverse_filter(qs: QuerySet, pending) -> bool:
         or not _orm_native._root_active.unchanged()
         or not _orm_root.standard_filter()
         or not _related_hooks()
-        or not _orm_root.untouched(qs._query, qs.model)
         or qs._result_cache is not None
         or qs._for_write is not False
         or qs._iterable_class is not ModelIterable
         or type(hints := qs._hints) is not dict
         or len(hints) != 1
         or type(known := qs._known_related_objects) is not dict
-        or len(known) != 1
+        or len(known) > 1
+        or not _orm_root.untouched(qs._query, qs.model, sticky=not known)
     ):
         return False
     name, parent = next(iter(terms.items()))
     hint, owner = next(iter(hints.items()))
+    if type(name) is not str or type(hint) is not str or hint != "instance":
+        return False
+    if not known:
+        return _many_filter(qs, name, parent, owner)
     field, objects = next(iter(known.items()))
     if (
-        type(name) is not str
-        or type(hint) is not str
-        or hint != "instance"
-        or owner is not parent
+        owner is not parent
         or type(field) is not ForeignKey
         or type(objects) is not dict
         or len(objects) != 1
@@ -549,7 +653,9 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
             return MISS
         del values["self"]
     if adapter.owner is Manager:
-        if not standard_manager(receiver) or type(receiver).get_queryset is not _get_queryset:
+        if not (standard_manager(receiver) and type(receiver).get_queryset is _get_queryset) and not (
+            simple and _reverse_manager(receiver)
+        ):
             return MISS
         receiver = receiver.get_queryset()
     if adapter.owner is Model:

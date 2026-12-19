@@ -315,12 +315,12 @@ async def _insert(obj: Model, fields: list, pool: Any, wrapper: Any = None, *, r
     return True
 
 
-async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool, update_fields: Any) -> bool:
-    """Return False only when the entire save can still run safely on a thread."""
+def _save_plan(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool, update_fields: Any):
+    """Read concrete fields and determine how Django will save the current primary key."""
     opts = obj._meta
     returning = opts.db_returning_fields
     if type(returning) is not list:
-        return False
+        return None
     db_defaults = len(returning) > 1
     if db_defaults:
         expected = [
@@ -331,10 +331,10 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
         if len(expected) != len(returning) or any(
             field is not actual for field, actual in zip(expected, returning, strict=True)
         ):
-            return False
+            return None
     fields = _orm_writes._insert_fields(qs, [obj], allow_db_defaults=db_defaults)
     if not fields or any(name in vars(obj) for name in _SAVE_HOOKS):
-        return False
+        return None
     inserting = force_insert or obj.pk is None
     # An explicit override still belongs in the database's RETURNING list.
     resolved_insert = db_defaults
@@ -342,24 +342,40 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
         value = getattr(obj, field.attname)
         if not _plain_value(value):
             if not inserting or not _insert_expression(value):
-                return False
+                return None
             resolved_insert = True
     if update_fields is not None:
         if type(update_fields) not in (list, tuple, set, frozenset) or not update_fields:
-            return False
+            return None
         update_fields = frozenset(update_fields)
         if not update_fields.issubset(obj._meta._non_pk_concrete_field_names):
-            return False
+            return None
     if (force_update or update_fields) and (force_insert or obj.pk is None):
-        return False
+        return None
+    return fields, inserting, resolved_insert, update_fields
+
+
+async def _save(
+    obj: Model, qs: QuerySet, force_insert: bool, force_update: bool, update_fields: Any
+) -> tuple[bool, str | None]:
+    """Return the selected alias for a safe retry before any write has run."""
+    plan = _save_plan(obj, qs, force_insert, force_update, update_fields)
+    if plan is None:
+        return False, None
     obj._prepare_related_fields_for_save(operation_name="save")
-    db = await _orm_writes._writer(qs)
+    db, recheck, alias = await _orm_writes._insert_writer(qs)
     if db is None:
-        return False
+        return False, alias
     pool, wrapper = db
+    if recheck:
+        # The router receives the instance and may even assign its primary key.
+        plan = _save_plan(obj, qs, force_insert, force_update, update_fields) if _ordinary(type(obj)) else None
+        if plan is None:
+            return False, alias
+    fields, inserting, resolved_insert, update_fields = plan
     if inserting:
         if not await _insert(obj, fields, pool, wrapper, resolved=resolved_insert):
-            return False
+            return False, alias
     else:
         values = [
             (f, None, f.pre_save(obj, False))
@@ -367,7 +383,7 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
             if not f.primary_key and (not update_fields or f.name in update_fields or f.attname in update_fields)
         ]
         if not values:
-            return False
+            return False, alias
         base = type(obj)._base_manager.using(pool.alias)
         try:
             statement = _orm_native_writes.compile_update(
@@ -383,12 +399,12 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
         except SynchronousOnlyOperation:
             if _orm_writes._owns_adapters(wrapper):
                 raise
-            return False
+            return False, alias
         else:
             count = await pool.command(wrapper, sql, params) if sql else 0
             if count is None:
                 _orm_writes._check_prepared_retry(wrapper)
-                return False
+                return False, alias
         if count == 0:
             # Django 5.2 raises DatabaseError, 6.0+ a per-model subclass.
             error = getattr(type(obj), "NotUpdated", DatabaseError)
@@ -400,10 +416,10 @@ async def _save(obj: Model, qs: QuerySet, force_insert: bool, force_update: bool
             # proceeds to INSERT. Never reissue that UPDATE.
             if not await _insert(obj, fields, pool, resolved=resolved_insert):
                 await _orm_transaction.fallback(_asave, obj, force_insert=True, using=pool.alias)
-                return True
+                return True, None
     obj._state.db = pool.alias
     obj._state.adding = False
-    return True
+    return True, None
 
 
 async def asave(
@@ -437,8 +453,11 @@ async def asave(
         # Model.save() routes with the instance hint. QuerySet.create()
         # instead routes with the original queryset and its hints.
         qs = QuerySet(model=type(self), using=using, hints={"instance": self})
-        if await _save(self, qs, force_insert, force_update, update_fields):
+        saved, alias = await _save(self, qs, force_insert, force_update, update_fields)
+        if saved:
             return
+        if alias is not None:
+            using = alias
     return await _orm_transaction.fallback(
         _asave,
         self,
@@ -468,10 +487,11 @@ async def acreate(self: QuerySet, **kwargs: Any) -> Model:
         return await _orm_transaction.fallback(_acreate, self, **kwargs)
     obj = model(**kwargs)
     self._for_write = True
-    if not await _save(obj, self, True, False, None):
-        # Do not run the constructor or defaults again after fallback.
+    saved, alias = await _save(obj, self, True, False, None)
+    if not saved:
+        # Do not repeat the constructor, defaults or a completed routing decision.
         _orm_transaction.allow_fallback()
-        await sync_to_async(lambda: obj.save(force_insert=True, using=self.db))()
+        await sync_to_async(lambda: obj.save(force_insert=True, using=self.db if alias is None else alias))()
     if hasattr(self, "_fetch_mode"):
         obj._state.fetch_mode = self._fetch_mode
     return obj

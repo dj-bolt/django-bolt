@@ -397,6 +397,70 @@ def test_cached_join_reads_shared_and_related_field_hooks_on_every_get(bylines, 
     check(api)
 
 
+def test_prebuilt_related_reads_preserve_the_source_and_recheck_sql_hooks(on_loop, monkeypatch):
+    posts = BlogPost.objects.using(pg.ALIAS).select_related("author").order_by("title")
+    published = posts.filter(published=True)
+    page = posts[1:3]
+    query = posts.query
+    original = query.select_related
+    field = BlogPost._meta.get_field("author")
+    name = Author._meta.get_field("name")
+    api = BoltAPI()
+
+    def only_bob(alias, related_alias):
+        return Exact(name.get_col(alias), "Bob")
+
+    @api.get("/read")
+    async def read():
+        assert (await posts.afirst()).author.name == "Ada"
+        assert (await posts.alast()).author.name == "Bob"
+        assert (await page.afirst()).title == "Loops"
+        assert (await published.aearliest("title")).title == "Loops"
+        assert (await published.alatest("title")).author.name == "Bob"
+        assert (await published.aget(author__name="Ada")).title == "Loops"
+        assert await page.acount() == 2
+        assert await page.aexists()
+        assert await published.aaggregate(n=Count("pk")) == {"n": 2}
+        with monkeypatch.context() as patch:
+            patch.setattr(field, "get_extra_restriction", only_bob)
+            assert (await posts.afirst()).title == "Pools"
+            assert await posts.acount() == 3
+        assert (await posts.afirst()).title == "Lanes"
+        assert posts.query is query and query.select_related is original
+        assert posts._result_cache is page._result_cache is published._result_cache is None
+        return {"ok": True}
+
+    check(api)
+
+
+def test_prebuilt_join_reads_current_nested_selection(bylines):
+    rows = Byline.objects.using(pg.ALIAS).select_related("parent__writer", "writer")
+    selected = rows.query.select_related
+    names = Author.objects.using(pg.ALIAS).order_by("-name")[1:3]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert (await names.afirst()).name == "Bob"
+        assert await names.acount() == 2 and await names.aexists()
+        assert (await rows.aget(code="A")).parent is None
+        b = await rows.aget(code="B")
+        assert b.writer.name == "Bob" and b.parent.writer.name == "Ada"
+        selected["parent"].clear()
+        b = await rows.aget(code="B")
+        assert b.writer.name == "Bob" and "writer" not in b.parent._state.fields_cache
+        selected["parent"]["writer"] = {}
+        assert (await rows.aget(code="B")).parent.writer.name == "Ada"
+        selected["bad_relation"] = {}
+        with pytest.raises(FieldError):
+            await rows.aget(code="B")
+        assert rows.query.select_related is selected
+        assert names._result_cache is rows._result_cache is None
+        return {"ok": True}
+
+    check(api)
+
+
 def test_live_join_restriction_is_respected(on_loop, monkeypatch):
     field = BlogPost._meta.get_field("author")
     name = Author._meta.get_field("name")

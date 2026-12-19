@@ -28,6 +28,7 @@ _MEMBERS = (*_MAPS, "model", "where", "alias_cols", "used_aliases")
 # Query.clone() and Query.chain() can add two explicit defaults.
 _ALLOWED = frozenset((*_MEMBERS, "_annotation_select_cache", "filter_is_sticky"))
 _FILTERED = _ALLOWED | {
+    "select_related",
     "base_table",
     "_lookup_joins",
     "order_by",
@@ -38,7 +39,6 @@ _FILTERED = _ALLOWED | {
     "high_mark",
 }
 _PROJECTED = _FILTERED | {
-    "select_related",
     "deferred_loading",
     "select",
     "values_select",
@@ -85,6 +85,9 @@ QUERYSET_HOOKS = (
 
 # The Query constructor builds the root predicate. A custom initializer
 # can restrict the rows before the first filter is added.
+_node_create = original(tree.Node, "create", classmethod)
+# Bind only Django's factory, even if an app already modified WhereNode.
+CREATE_WHERE = _node_create.__get__(None, WhereNode) if type(_node_create) is classmethod else None
 INIT_HOOKS = (
     constants(vars(sql_query), WhereNode=WhereNode),
     *django_hooks((Query, WhereNode), _ACCESS).values(),
@@ -92,7 +95,7 @@ INIT_HOOKS = (
     constants(
         vars(tree.Node),
         _PREDICATE,
-        create=original(tree.Node, "create", classmethod),
+        create=_node_create,
         __init__=original(tree.Node, "__init__"),
     ),
     constants(vars(WhereNode), (*_PREDICATE, "create", "__init__"), default="AND"),
@@ -265,6 +268,7 @@ def single_filter(qs, pair):
 
 
 # The other flags live on Query itself until a queryset changes them.
+BASE_TABLE = original(Query, "base_table", cached_property)
 QUERY_HOOKS = (
     *CHAIN_HOOKS,
     *(constants(vars(base), _MEMBERS) for base in Query.__mro__[1:-1]),
@@ -274,7 +278,7 @@ QUERY_HOOKS = (
         compiler="SQLCompiler",
         base_table_class=BaseTable,
         join_class=Join,
-        base_table=original(Query, "base_table", cached_property),
+        base_table=BASE_TABLE,
         annotation_select=original(Query, "annotation_select", property),
         extra_select=original(Query, "extra_select", property),
         default_cols=True,
@@ -318,7 +322,7 @@ def possible_root(query, *, filtered=False):
     )
 
 
-def read_state(query, model, *, filtered=False, projected=False):
+def read_state(query, model, *, filtered=False, projected=False, sticky=False):
     """Recognize only stock SELECT state and a plain AND root."""
     if type(query) is not Query or model is None or not _ORIGINAL.unchanged():
         return None
@@ -333,7 +337,7 @@ def read_state(query, model, *, filtered=False, projected=False):
         data.get("model") is not model
         or data.get("alias_cols") is not True
         or data.get("_annotation_select_cache") is not None
-        or data.get("filter_is_sticky", False) is not False
+        or data.get("filter_is_sticky", False) is not sticky
         or type(data.get("used_aliases")) is not set
         or type(where := data.get("where")) is not WhereNode
     ):
@@ -367,6 +371,6 @@ def read_state(query, model, *, filtered=False, projected=False):
     return data
 
 
-def untouched(query, model):
-    data = read_state(query, model)
+def untouched(query, model, *, sticky=False):
+    data = read_state(query, model, sticky=sticky)
     return data is not None and not data["used_aliases"] and not vars(data["where"])["children"]

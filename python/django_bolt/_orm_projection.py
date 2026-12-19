@@ -24,7 +24,18 @@ _HOOKS = _core._OrmGuard(
         *django_hooks((*_ITERABLES, BaseIterable), ("__new__", "__init__", "__getattribute__", "__setattr__")).values(),
     )
 )
-_COLUMN = _PREDICATE_FLAGS | {"alias", "target", "output_field", "identity", "_constructor_args"}
+# Query.get_aggregation() and ResolvedOuterRef.resolve_expression() can
+# leave their flags on a field's shared cached_col. Only accept the
+# ordinary local column result of either operation.
+_COLUMN = _PREDICATE_FLAGS | {
+    "alias",
+    "target",
+    "output_field",
+    "identity",
+    "_constructor_args",
+    "contains_subquery",
+    "possibly_multivalued",
+}
 
 
 def ordered_column(col, table, field, output=None):
@@ -112,6 +123,8 @@ def matches(qs, data, schema, ordered):
             attrs.get("alias") is not schema._table
             or attrs.get("contains_aggregate", False) is not False
             or attrs.get("contains_over_clause", False) is not False
+            or attrs.get("contains_subquery", False) is not False
+            or attrs.get("possibly_multivalued", False) is not False
             or (i := schema._checks.position(attrs.get("target"))) is None
         ):
             return False

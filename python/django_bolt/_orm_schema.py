@@ -382,6 +382,18 @@ def _native_fields(fields):
     return tuple(included)
 
 
+@lru_cache(maxsize=128)
+def _class_guards(bases, *, root=False, writes=False):
+    # These guards contain Django's class dictionaries and our expected
+    # hooks only. Share them across models, checking live values on every use.
+    common = _COMMON if root else ()
+    checks = (*common, *(_FIELD_CLASSES[base] for base in bases))
+    return (
+        _core._OrmGuard(checks, replacement=_orm_nested.REPLACEMENT),
+        _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in bases)) if writes else None,
+    )
+
+
 class Schema:
     """Share only the empty plan and column metadata across requests."""
 
@@ -421,10 +433,8 @@ class Schema:
         # A field class can share several base classes with another column.
         self._bases = frozenset(base for cls in classes for base in cls.__mro__[:-1])
         self._graph_guard = None
-        self._checks = self._guard((*_COMMON, *(_FIELD_CLASSES[base] for base in self._bases)))
-        self.write_checks = (
-            _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in self._bases)) if classes <= WRITE_FIELDS else None
-        )
+        hooks, self.write_checks = _class_guards(self._bases, root=True, writes=classes <= WRITE_FIELDS)
+        self._checks = self._guard(hooks)
 
         # Recheck Django's live field map against these columns for assignments and F() inputs.
         self.write_fields = (
@@ -438,7 +448,7 @@ class Schema:
             self._model,
             (self._table, self._pk, self._ordering),
             self._fields,
-            _core._OrmGuard(hooks, replacement=_orm_nested.REPLACEMENT),
+            hooks,
             _MODEL_GUARD,
             tuple(
                 (
@@ -464,7 +474,8 @@ class Schema:
         previous = self._graph_guard
         if previous is not None and previous[0] == classes:
             return previous[1]
-        guard = self._guard(tuple(_FIELD_CLASSES[base] for base in classes))
+        hooks, _ = _class_guards(classes)
+        guard = self._guard(hooks)
         self._graph_guard = classes, guard
         return guard
 
@@ -636,3 +647,4 @@ def schema_for(model: type) -> Schema | None:
 
 def clear() -> None:
     _schema.cache_clear()
+    _class_guards.cache_clear()

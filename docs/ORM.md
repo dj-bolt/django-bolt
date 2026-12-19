@@ -28,8 +28,10 @@ a new step. SQL rendering observes the hooks installed when the query executes.
 The process can retain up to 128 model schemas. Eviction leaves existing plans valid.
 A separate cache holds up to 128 relation graphs. Each graph can include up to 64 joins.
 Check the live field and relation hooks after a cache hit.
-Tables in a relation graph share checks for common field classes. Each table still
-checks the current field instances, lookup registrations, foreign keys and model metadata.
+Tables in a relation graph share checks for common field classes. A third cache
+retains up to 128 sets of Django class dictionaries and expected method identities.
+Each execution compares the live methods against those identities and checks the
+individual fields, lookup registrations, foreign keys and model metadata.
 A plan can have up to 64 operations. A longer chain can continue as a Django query.
 
 ### Choose a compiler
@@ -48,7 +50,7 @@ map when adding a filter. Recheck the live query after a pool wait. Keep
 `pending()` and Django’s `_clone()` separate from this check so inspecting,
 cloning or executing the parent cannot change its representation.
 
-For a filtered or projected QuerySet, `_orm_terminal.lower()` reads the
+For a filtered, projected, ordered or sliced QuerySet, `_orm_terminal.lower()` reads the
 live query when Django would evaluate a clone. It recognizes local comparisons,
 text patterns, ranges, null tests and membership tests joined by AND.
 `_orm_projection` checks each selected column, alias and iterator. The plan
@@ -56,10 +58,19 @@ preserves ordering, limits and repeated predicates. The caller can share and
 mutate a lookup between calls, so the plan belongs to one execution. Iterating
 the original QuerySet still preserves its compiler metadata and result cache.
 
+A private clone can also lower `select_related()` by reading its current path
+tree and validating the join graph. Existing joins can influence alias selection,
+so those queries keep the resolved compiler. Follow Django when a scalar
+operation discards the related selection.
+
 A single-row read with a database router clones the predicates before asking for the
 database. Django copies the WHERE node and can share individual lookups with the parent.
 For routed updates, resolve assignments on the private update query before asking for
 the rollback and execution aliases. Keep that query if the worker must finish the operation.
+An immutable native UPDATE on a known database can bind its operands before
+opening the first connection. If a receiver installs a wrapper and the pool
+declines the command before sending, pass the same SQL and parameters to the
+Django cursor. Rebuilding from the caller's QuerySet could target different rows.
 Recheck routing before lowering the target of a bulk update or delete.
 A bulk update intersects the existing predicates with each batch's primary keys.
 Django's model, lookup, compiler and routing overrides can all affect which rows

@@ -341,7 +341,8 @@ async def article_page(term: str, offset: int) -> list[dict]:
 On Django 5.2, 6.0 and 6.1, Bolt can build this query in Rust before Django creates a SQL query.
 Each new QuerySet keeps its own plan. You can apply different slices to the same filters.
 Bolt shares column metadata for up to 128 model schemas per process.
-A separate cache holds up to 128 sets of relation paths.
+Two separate caches hold up to 128 sets of relation paths and 128 sets of field class checks.
+Bolt checks the current hooks and field instances on every use.
 Each execution binds the current parameters and runs the query in PostgreSQL.
 
 | Operation | What the native compiler supports |
@@ -392,16 +393,16 @@ model’s initial SELECT, Bolt checks the original query each time you filter,
 project, order or call a method such as `acount()` or `afirst()`. The new
 operation leaves the parent and its result cache alone.
 
-If you created a filtered QuerySet before entering the loop, Bolt can read its
-current filters, ordering and limits directly. This works for single-row reads
+If you created a QuerySet before entering the loop, Bolt can read its
+current filters, ordering, limits and `select_related()` paths directly. This works for single-row reads
 such as `aget()` and `afirst()`, as well as `acount()`, `aexists()` and
 supported aggregates. You can also select local columns with `values()` or
 `values_list()`. Each call gets a fresh plan, so changes to the query and its
 parameters are visible on the next call. Django’s result cache rules still apply.
 
-With writes enabled, eligible updates, bulk updates and deletes also use the
-current filters after database routing. More complex queries can use the
-resolved compiler.
+With writes enabled, Bolt follows Django’s routing order for updates, bulk updates and deletes.
+An update preserves its target if opening a new connection runs a receiver that changes
+the original QuerySet. More complex queries can use the resolved compiler.
 
 You can use ordinary `TextChoices` and `IntegerChoices` members in filters.
 Bolt keeps the parameter type so psycopg can select the same adapter.
@@ -853,6 +854,7 @@ Some reads need the database connection of a thread, or sync code. For these rea
 | A read in async code that sync code calls with `async_to_sync()` | The thread of the sync code can have a transaction. |
 | A database with another `ENGINE`, for example PostGIS or django-tenants | Another backend can change how a connection opens. |
 | A database with `OPTIONS["cursor_factory"]` or with `AUTOCOMMIT` off | Bolt requires standard cursors and a database configured for autocommit. |
+| A custom psycopg `row_factory` or a receiver that changes how a cursor executes SQL or retrieves results | Django runs these hooks on the cursor that owns the result and its column metadata. |
 | Server-side binding with Django query logging or the Debug Toolbar SQL panel active | Django uses a synchronous cursor to format bound values for the log. |
 | A database whose connections have an execute wrapper from a `connection_created` receiver | A wrapper of `connection.execute_wrapper()` is sync code around the query. It measures the time of the query and gets its error. |
 | A QuerySet class with its own `get()`, `first()`, `last()`, `earliest()`, `latest()`, `exists()`, `contains()`, `in_bulk()`, `count()`, `aggregate()` or `_fetch_all()`, or with its own iterable class | Your code runs in place of Django's code, and it can query. |

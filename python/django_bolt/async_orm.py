@@ -81,7 +81,7 @@ from . import _core, _orm_intercept, _orm_native, _orm_resolved, _orm_runtime, _
 from ._orm_compiler import SelectCache
 from ._orm_construction import can_fold_clone, filter_for_read, one_row
 from ._orm_eligibility import can_bind, has_empty_predicate, owner_converters
-from ._orm_hooks import configure_method, constants, original
+from ._orm_hooks import CLASS_METADATA, configure_method, constants, original
 from ._orm_prefetch import prefetch
 from ._orm_queryset import has_routers, standard_queryset
 from ._orm_rows import ConvertedRows, ProjectedRows, RowShape, model_rows, native_rows, standard_iterator
@@ -564,6 +564,32 @@ class _Binding:
             if kind == _Libpq.ROWS:
                 self.names[self.pending] = statement.plan[0]
             self.pending = None
+
+
+# A receiver may customize adaptation only. Bolt calls those hooks directly.
+_CURSOR_BINDING = frozenset(("_convert_query", "_query_cls", "mogrify"))
+_CURSOR_MEMBERS = CLASS_METADATA | _CURSOR_BINDING | {"__parameters__", "__type_params__"}
+
+
+def _cursor_hook(cursor: Any, database: Any, *, server: bool) -> str | None:
+    backend = sys.modules[_BACKEND_MODULE]
+    expected = getattr(backend, "ServerBindingCursor" if server else "Cursor", None)
+    # Inspect the class before reading any cursor attributes. A proxy need
+    # not implement row_factory or expose the underlying psycopg connection.
+    if type(type(cursor)) is not type:
+        return "a custom cursor"
+    for owner in type(cursor).__mro__:
+        if owner is expected:
+            break
+        if not vars(owner).keys() <= _CURSOR_MEMBERS:
+            return "a custom cursor"
+    else:
+        return "a custom cursor"
+    if any(type(key) is not str or key not in _CURSOR_BINDING for key in vars(cursor)):
+        return "a custom cursor"
+    if cursor.row_factory is not database.rows.tuple_row:
+        return "a custom row factory"
+    return None
 
 
 def _positional_cursor(cursor: Any, database: Any, *, server: bool) -> Any:
@@ -1243,25 +1269,34 @@ class _Pool:
         finally:
             self.opening_slots -= spare
         try:
-            link = _Connection(self, django_cursor, loop)
+            if own.execute_wrappers:
+                hook = "an execute wrapper"
+            else:
+                hook = _cursor_hook(
+                    django_cursor,
+                    self.database,
+                    server=self.settings_dict["OPTIONS"].get("server_side_binding") is True,
+                )
+            link = _Connection(self, django_cursor, loop) if hook is None else None
         except BaseException:
             own.connection.pgconn.finish()
             self._closed_one()
             raise
         self.pg_version = own.pg_version
-        if own.execute_wrappers:
-            # The loop cannot call the wrapper around a query: see ``_database_on``. The read
-            # that opened this connection uses a thread, and so does each later read.
+        if link is None:
+            # A receiver can customize the connection after Django has read OPTIONS.
+            # Row factories need the result metadata of a real psycopg cursor.
             if not self.wrapped:
                 self.wrapped = True
                 logger.info(
                     "The async ORM reads of the database %r use the ORM thread pool: "
-                    "a connection_created receiver installs an execute wrapper.",
+                    "a connection_created receiver installs %s.",
                     self.alias,
+                    hook,
                 )
-            link.close()
+            own.connection.pgconn.finish()
             self._closed_one()
-            # A receiver can add its wrapper after the first connection. The reads in
+            # A receiver can install a hook after the first connection. The reads in
             # flight on the connections before end there, and then these connections close.
             self.close()
             raise _OnThread
@@ -1799,6 +1834,10 @@ def _new_pool(loop: asyncio.AbstractEventLoop, alias: str, wrapper: Any) -> _Poo
     elif "cursor_factory" in settings_dict["OPTIONS"]:
         # A custom cursor can change parameter binding or result handling.
         reason = "OPTIONS has a cursor_factory"
+    elif (
+        factory := settings_dict["OPTIONS"].get("row_factory")
+    ) is not None and factory is not database.rows.tuple_row:
+        reason = "OPTIONS has a custom row_factory"
     else:
         addresses = _libpq_addresses(database)
         # The pipeline mode needs libpq 14.

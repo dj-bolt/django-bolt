@@ -1,4 +1,4 @@
-"""Build a single-use plan from the current state of a filtered or projected QuerySet.
+"""Build a single-use plan from the current state of an existing QuerySet.
 
 Django can share lookups between clones. Read the live operands, ordering
 and limits for each operation, without attaching anything to the caller's
@@ -20,7 +20,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_projection, _orm_root, _orm_schema
+from . import _core, _orm_projection, _orm_relations, _orm_root, _orm_schema
 from ._orm_eligibility import _COMPILERS, _ORDER_HOOKS, _SQL, standard_compiler
 from ._orm_hooks import constants, django_hooks, original
 
@@ -51,10 +51,21 @@ _HOOKS = _core._OrmGuard(
 )
 
 
-def _local_table(data, table, filtered):
+def _local_table(data, table, filtered, related=False):
     # Foreign-key predicates may leave trimmed joins. Only the base
     # table can contribute SQL, including during ORDER BY resolution.
     aliases, refs, tables = data["alias_map"], data["alias_refcount"], data["table_map"]
+    if not aliases:
+        # A SELECT can specify ordering, joins or limits before it needs
+        # any aliases. Its first reference to the table belongs to the clone.
+        return (
+            not filtered
+            and not refs
+            and not tables
+            and not data["used_aliases"]
+            and "_lookup_joins" not in data
+            and "base_table" not in data
+        )
     if (
         not len(aliases) == len(refs) == len(tables)
         or next(iter(aliases), None) is not table
@@ -92,7 +103,9 @@ def _local_table(data, table, filtered):
                 or attrs.get("table_alias") is not table
             ):
                 return False
-        elif type(entry) is not Join or count:
+        # A select_related() join can reuse an existing alias and its
+        # restrictions. Leave every such query to the resolved compiler.
+        elif related or type(entry) is not Join or count:
             return False
     return True
 
@@ -103,6 +116,32 @@ def _ordered_columns(schema):
         if col is not None and not _orm_projection.ordered_column(col, schema._table, field):
             return False
     return True
+
+
+def _selection(tree):
+    if tree is True:
+        return ()
+    if type(tree) is not dict or not tree:
+        return None
+    # Query.add_select_related() splits each path into a nested dict.
+    # Read the live selection without interpreting application keys.
+    fields = []
+    pending = [("", tree)]
+    count = 0
+    while pending:
+        prefix, node = pending.pop()
+        count += len(node)
+        if count > 64:
+            return None
+        for name, child in node.items():
+            if type(name) is not str or not name or "__" in name or type(child) is not dict:
+                return None
+            path = f"{prefix}__{name}" if prefix else name
+            if child:
+                pending.append((path, child))
+            else:
+                fields.append(path)
+    return tuple(fields)
 
 
 def lower(qs, terminal):
@@ -122,23 +161,50 @@ def lower(qs, terminal):
         or extra
         or type(default := data.get("default_ordering", True)) is not bool
         or type(standard := data.get("standard_ordering", True)) is not bool
-        or (not (children := vars(data["where"])["children"]) and qs._fields is None)
-        or (schema := _orm_schema.schema_for(qs.model)) is None
-        or (not qs._fields and not schema.names)
-        or (qs._fields is None and schema.conversions)
-        or not _local_table(data, schema._table, children)
-        or not schema.resolves_fields()
-        # Django has already resolved each lookup. Check the live classes
-        # below, even if a newer registration would now choose another one.
-        or not schema.accepts(())
     ):
         return None
+    fields = None
+    if (selection := data.get("select_related", False)) is not False and (
+        terminal == "write" or qs._fields is not None or (fields := _selection(selection)) is None
+    ):
+        return None
+    children = vars(data["where"])["children"]
+    if (
+        not children
+        and qs._fields is None
+        and (
+            terminal == "write" or (fields is None and not order and default and standard and not low and high is None)
+        )
+    ):
+        return None
+    # exists() clears the select clause. Django also discards
+    # select_related on both the inner and outer aggregate queries.
+    if terminal in ("count", "exists", "aggregate"):
+        fields = None
+    if (
+        (base := _orm_schema.schema_for(qs.model)) is None
+        or (not qs._fields and not base.names)
+        or not _local_table(data, base._table, children, fields is not None)
+        or not base.resolves_fields()
+    ):
+        return None
+    schema = base
+    if fields is not None:
+        schema = _orm_relations.select_related(base, fields)
+        if schema is None or not schema.resolves_fields():
+            return None
+    if (qs._fields is None and schema.conversions) or not schema.accepts(()):
+        return None
     plan = schema.plan
+    if fields is not None and (plan := plan.select_related(fields)) is None:
+        return None
     if children:
-        plan = plan.filter_resolved(Q, schema._checks, children, _orm_schema.TERMINAL_COMPARISONS, schema._targets)
+        # Django already resolved each lookup against the local table.
+        # Read live instances even if a new registration now overrides it.
+        plan = plan.filter_resolved(Q, base._checks, children, _orm_schema.TERMINAL_COMPARISONS, base._targets)
         if plan is None:
             return None
-    ordered = order or schema._ordering or terminal in ("first", "last", "earliest", "latest")
+    ordered = order or base._ordering or terminal in ("first", "last", "earliest", "latest")
     if ordered and not _ORDER_HOOKS.unchanged():
         return None
     if qs._fields is not None:
@@ -146,7 +212,9 @@ def lower(qs, terminal):
             return None
         if (plan := plan.project(qs._fields)) is None:
             return None
-    elif ordered and not _ordered_columns(schema):
+    elif ordered and (
+        not _ordered_columns(base) or (fields is not None and not all(_ordered_columns(t) for t in schema.tables[1:]))
+    ):
         return None
     if order or not default:
         for key in order:

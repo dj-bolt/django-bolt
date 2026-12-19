@@ -1067,6 +1067,49 @@ def test_fast_delete_observes_raw_delete_installed_by_router(record, monkeypatch
     assert list(record.objects.using(pg.ALIAS).values_list("label", flat=True)) == ["b"]
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_first_pending_update_keeps_target_and_expression_at_connection_open(record, wrapped):
+    rows = record.objects.using(pg.ALIAS)
+    rows.bulk_create([record(label=label) for label in ("a", "b")])
+    expression = models.F("count") + 1
+    statements = []
+    api = BoltAPI()
+
+    def capture(execute, sql, params, many, context):
+        if sql.startswith("UPDATE"):
+            statements.append(sql)
+        return execute(sql, params, many, context)
+
+    @api.get("/write")
+    async def write():
+        selected = record.objects.using(pg.ALIAS).filter(label="a")
+        opened = []
+
+        def on_connect(sender, connection, **kwargs):
+            if connection.alias != pg.ALIAS:
+                return
+            if not opened:
+                # Django has already resolved the expression and copied the WHERE
+                # node when a new connection runs its receivers.
+                selected.query.where.children.clear()
+                expression.rhs.value = 9
+                opened.append(connection.alias)
+            if wrapped:
+                connection.execute_wrappers.append(capture)
+
+        connection_created.connect(on_connect)
+        try:
+            assert await selected.aupdate(count=expression) == 1
+        finally:
+            connection_created.disconnect(on_connect)
+        assert opened and not selected.query.where.children
+        return {"ok": True}
+
+    run(api)
+    assert len(statements) == int(wrapped)
+    assert list(rows.order_by("label").values_list("count", flat=True)) == [1, 0]
+
+
 @pytest.mark.parametrize("during", ["routing", "connection"])
 def test_update_copies_where_before_routing_and_connection_setup(record, during):
     api = BoltAPI()

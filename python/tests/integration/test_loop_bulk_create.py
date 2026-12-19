@@ -1,9 +1,12 @@
 """Batched INSERTs share one loop transaction and mirror Django's conflict handling."""
 
+from threading import get_ident
+
 import django
 import pytest
 from django.core.exceptions import FieldDoesNotExist
 from django.db import IntegrityError, NotSupportedError, connections
+from django.db.backends.signals import connection_created
 from django.db.models import F
 from django.test import override_settings
 
@@ -246,3 +249,35 @@ def test_explicit_insert_is_rolled_back_when_implicit_group_fails(commands):
 
     with TestClient(api) as client:
         assert client.get("/mixed").json() == {"ok": True}
+
+
+def test_timestamped_batches_recheck_hooks_when_opening_the_lease(commands, monkeypatch):
+    api = BoltAPI()
+    calls = []
+
+    def prepare(instance, add):
+        calls.append(get_ident())
+        return instance.name.upper()
+
+    def install(connection, **kwargs):
+        if connection.alias == pg.ALIAS:
+            monkeypatch.setitem(vars(Author._meta.get_field("name")), "pre_save", prepare)
+
+    @api.get("/late")
+    async def write():
+        authors = Author.objects.using(pg.ALIAS)
+        # Warm the ordinary pool before the multi-batch insert opens a separate connection.
+        await authors.acount()
+        connection_created.connect(install)
+        try:
+            objects = await authors.abulk_create([Author(name="first"), Author(name="second")], batch_size=1)
+        finally:
+            connection_created.disconnect(install)
+        rows = authors.filter(pk__in=[obj.pk for obj in objects]).order_by("pk")
+        return {"loop": get_ident() in calls, "names": [obj.name async for obj in rows]}
+
+    with TestClient(api) as client:
+        response = client.get("/late")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"loop": False, "names": ["FIRST", "SECOND"]}
+        assert len(calls) == 2

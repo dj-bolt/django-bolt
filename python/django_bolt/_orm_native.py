@@ -20,7 +20,9 @@ from django.db import connections
 from django.db.models import Q, QuerySet, sql
 from django.db.models import query as django_query
 from django.db.models.query import ModelIterable
+from django.db.models.sql import query as sql_query
 from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
 
 from . import (
     _core,
@@ -47,6 +49,7 @@ _clone = QuerySet._clone
 _query = vars(QuerySet).get("query")
 _combined = QuerySet._not_support_combined_queries
 _combinator_query = QuerySet._combinator_query
+_clear_combined = vars(QuerySet).get("_clear_ordering_in_combined_queries")
 _union = QuerySet.union
 _intersection = QuerySet.intersection
 _difference = QuerySet.difference
@@ -77,6 +80,8 @@ _QUERY_METHODS = django_hooks(
         "build_lookup",
         "resolve_lookup_value",
         "set_values",
+        "add_fields",
+        "clear_limits",
         "add_ordering",
         "clear_ordering",
         "add_distinct_fields",
@@ -85,8 +90,41 @@ _QUERY_METHODS = django_hooks(
         "set_limits",
     ),
 )
-_query_init = Query.__init__
-_stock_construction = _core._OrmGuard(tuple(_QUERY_METHODS.values())).unchanged
+
+
+# Django clones query operands using the original class. Keep construction
+# hooks on the private class until the complete query tree is rebuilt.
+_ReplayQuery = type("_ReplayQuery", (Query,), dict(_QUERY_METHODS[Query][2], base_table=_orm_root.BASE_TABLE))
+_WHERE_CONSTRUCTOR = (
+    constants(vars(sql_query), WhereNode=WhereNode),
+    constants(vars(WhereNode), ("__init__", "__new__")),
+)
+_stock_where = _core._OrmGuard(_WHERE_CONSTRUCTOR).unchanged
+_stock_construction = _core._OrmGuard(
+    (*_QUERY_METHODS.values(), constants(vars(Query), base_table=_orm_root.BASE_TABLE), *_WHERE_CONSTRUCTOR)
+).unchanged
+
+
+class _ReplayScope(dict):
+    def __missing__(self, name):
+        return vars(sql_query)[name]
+
+
+@lru_cache(maxsize=1)
+def _where_replay_query():
+    # Only an actual WhereNode replacement needs isolated globals. These
+    # methods call WhereNode() directly. Django's create() bypasses a
+    # subclass initializer. Keep all other module lookups live.
+    scope = _ReplayScope(WhereNode=_orm_root.CREATE_WHERE)
+    methods = {}
+    for name in ("__init__", "_add_q", "build_filter"):
+        if (method := vars(_ReplayQuery).get(name)) is not None:
+            local = FunctionType(method.__code__, scope, name, method.__defaults__, method.__closure__)
+            local.__kwdefaults__ = method.__kwdefaults__
+            methods[name] = local
+    return type("_ReplayWhereQuery", (_ReplayQuery,), methods)
+
+
 _BASE = (
     *_orm_root.QUERYSET_HOOKS,
     *django_hooks(
@@ -167,6 +205,29 @@ def _apply_ordering(query, fields):
     query.add_ordering(*fields)
 
 
+def _clear_base_table(query):
+    # Query.clone() invalidates this cached property even on nested operands.
+    state = vars(query)
+    state.pop("base_table", None)
+    for operand in state.get("combined_queries", ()):
+        _clear_base_table(operand)
+
+
+class _CombinedOperand(NamedTuple):
+    """Only the query participates in Django's combinator rules."""
+
+    query: Query
+
+    def _chain(self):
+        # These operands are private, with no sticky filters or deferred state.
+        # Building real QuerySets now would invoke newly installed hooks.
+        return _CombinedOperand(self.query.chain())
+
+    if type(_clear_combined) is FunctionType:
+        # Django 6.1 clears ordering on the remaining operands.
+        _clear_ordering_in_combined_queries = _clear_combined
+
+
 class _Pending(NamedTuple):
     """A read-only snapshot. Resolving it gives the caller a private Django query."""
 
@@ -180,43 +241,38 @@ class _Pending(NamedTuple):
     def resolve(self, query_class=Query):
         # Replay into one fresh Django query. Each operation starts with its
         # own aliases, as it would after Query.chain().
-        unchanged = _stock_construction()
-        if unchanged or query_class is not Query:
-            query = query_class(self.model)
+        if query_class is Query and not _stock_construction():
+            replay = _ReplayQuery if _stock_where() else _where_replay_query()
+            query = self.resolve(replay)
+            pending = [query]
+            while pending:
+                part = pending.pop()
+                if type(part) is replay:
+                    part.__class__ = Query
+                    pending.extend(part.combined_queries)
+            return query
+        replaying = query_class is not Query and issubclass(query_class, _ReplayQuery)
+        if replaying:
+            query = object.__new__(query_class)
+            query_class.__init__(query, self.model)
         else:
-            query = object.__new__(Query)
-            _query_init(query, self.model)
+            query = query_class(self.model)
         if self.plan is self.schema.plan:
             return query
-        if unchanged:
-            return self._replay(query, query_class)
-        # Bind the original methods only on this private query. Remove them
-        # before the caller can derive a new query or compile the SQL.
-        methods, _, captured = _QUERY_METHODS[Query]
-        data = vars(query)
-        restored = []
-        try:
-            for name, method in captured:
-                if name != "__init__" and methods.get(name) is not method and name not in data:
-                    data[name] = method.__get__(query)
-                    restored.append(name)
-            return self._replay(query, query_class)
-        finally:
-            for name in restored:
-                del data[name]
-
-    def _replay(self, query, query_class):
         changed = self.schema.changed_lookups(self.plan.lookups())
         changed_expressions = self.plan.has_annotations and not _orm_expressions.unchanged(self.plan)
         projected = False
         for operation, args, kwargs in self.plan.steps(Q):
             query.used_aliases.clear()
+            _clear_base_table(query)
             if operation == "combine":
                 combinator, include_all, plans = args
                 # Use Django's own version-specific combination rules when a
                 # caller explicitly asks for a Query. Each operand is private.
                 parts = [
-                    QuerySet(self.model, _Pending(self.model, self.schema, p, subqueries=self.subqueries).resolve())
+                    _CombinedOperand(
+                        _Pending(self.model, self.schema, p, subqueries=self.subqueries).resolve(query_class)
+                    )
                     for p in plans
                 ]
                 query = _combinator_query(parts[0], combinator, *parts[1:], all=include_all).query
@@ -273,8 +329,9 @@ class _Pending(NamedTuple):
                 if changed or changed_expressions:
                     _restore_lookups(query, condition, changed, query.used_aliases)
                 query.add_q(condition)
-        if self.chained or query_class is not Query:
+        if self.chained or (query_class is not Query and not replaying):
             query.used_aliases.clear()
+            _clear_base_table(query)
         return query
 
     def __deepcopy__(self, memo):

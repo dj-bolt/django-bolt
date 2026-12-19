@@ -9,7 +9,7 @@ from django.db.models import Case, F, Value, When
 from django.db.models.functions import Concat
 from django.test import override_settings
 
-from django_bolt import BoltAPI, async_orm
+from django_bolt import BoltAPI, _orm_native_writes, async_orm
 from tests.test_models import BlogPost
 
 from . import test_async_orm_on_loop_postgres as pg
@@ -25,7 +25,7 @@ pytestmark = pytest.mark.postgres
 @pytest.mark.parametrize("joined", [True, False])
 @pytest.mark.parametrize("mixed", [True, False])
 @override_settings(BOLT_ASYNC_ORM_WRITES_ON_LOOP=True)
-def test_prepared_bulk_case_uses_the_resolved_renderer(on_loop, joined, mixed):
+def test_prepared_bulk_case_uses_one_native_renderer_on_the_loop(on_loop, joined, mixed):
     api = BoltAPI()
     target = BlogPost.objects.using(pg.ALIAS)
     if joined:
@@ -43,10 +43,13 @@ def test_prepared_bulk_case_uses_the_resolved_renderer(on_loop, joined, mixed):
     @api.get("/read")
     async def read():
         async with async_orm.transaction(using=pg.ALIAS):
-            with trace_compilation() as compiled, compiled_natively():
+            with trace_compilation(builder=_orm_native_writes.compile_bulk_update) as compiled, compiled_natively():
                 count = await target.abulk_update([first, duplicate, second, last], ["content", "title"])
             assert count == (2 if joined else 3)
-            assert compiled == [("SQLUpdateCompiler", threading.get_ident())]
+            # An unrestricted literal batch can go straight to the Rust builder.
+            # Joined targets and expression assignments need a resolved UpdateQuery.
+            renderer = "SQLUpdateCompiler" if joined or mixed else "compile_bulk_update"
+            assert compiled == [(renderer, threading.get_ident())]
             rows = BlogPost.objects.using(pg.ALIAS).order_by("pk").values_list("title", "content")
             assert [row async for row in rows] == expected
         return {"ok": True}

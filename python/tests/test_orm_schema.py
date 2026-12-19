@@ -130,6 +130,38 @@ def test_schema_eviction_preserves_live_queries_and_rebinds_parameters():
         clear()
 
 
+@isolate_apps()
+def test_models_with_the_same_field_classes_check_live_hooks_independently(monkeypatch):
+    class Product(models.Model):
+        cost = models.IntegerField()
+
+        class Meta:
+            app_label = "schema_cache"
+
+    class Order(models.Model):
+        total = models.IntegerField()
+
+        class Meta:
+            app_label = "schema_cache"
+
+    product, order = schema_for(Product), schema_for(Order)
+    try:
+        assert product.accepts(()) and order.accepts(())
+        with monkeypatch.context() as patch:
+            patch.setitem(vars(Product._meta.get_field("cost")), "get_col", Hook())
+            assert not product.accepts(()) and order.accepts(())
+        with monkeypatch.context() as patch:
+            patch.setattr(models.IntegerField, "get_col", Hook())
+            assert not product.accepts(()) and not order.accepts(())
+        with monkeypatch.context() as patch:
+            patch.setattr(models.IntegerField, "pre_save", Hook())
+            assert not product.write_checks.unchanged() and not order.write_checks.unchanged()
+        assert product.accepts(()) and order.accepts(())
+        assert product.write_checks.unchanged() and order.write_checks.unchanged()
+    finally:
+        clear()
+
+
 def test_partial_schema_excludes_columns_that_need_django(monkeypatch):
     clear()
     try:

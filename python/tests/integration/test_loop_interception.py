@@ -236,8 +236,8 @@ def test_cancelled_sync_to_async_call_cannot_reuse_its_loop(on_loop, statements)
 
 
 @contextmanager
-def trace_compilation():
-    """Record compilation on either backend, preserving the observed thread."""
+def trace_compilation(*, builder=None):
+    """Record successful builder and compiler calls with their executing threads."""
     from django_bolt import _orm_resolved  # noqa: PLC0415
 
     events = []
@@ -248,27 +248,30 @@ def trace_compilation():
     def record(code, offset):
         events.append((names[code], threading.get_ident()))
 
-    def resolved(code, offset, result):
-        # A decline is followed by the stock compiler, counted by record().
-        if result is not None:
-            compiler = sys._getframe(1).f_locals["compiler"]
-            events.append((type(compiler).__name__, threading.get_ident()))
+    def compiled(code, offset, result):
+        if result is None:
+            return  # A decline is followed by another compilation path.
+        name = type(sys._getframe(1).f_locals["compiler"]).__name__ if code is resolved else builder.__name__
+        events.append((name, threading.get_ident()))
 
-    native = _orm_resolved.compile_statement.__code__
+    resolved = _orm_resolved.compile_statement.__code__
+    native = (resolved,) if builder is None else (resolved, builder.__code__)
     monitor = sys.monitoring
     tool = next(slot for slot in range(6) if monitor.get_tool(slot) is None)
     monitor.use_tool_id(tool, "compiler thread test")
     try:
         monitor.register_callback(tool, monitor.events.PY_START, record)
-        monitor.register_callback(tool, monitor.events.PY_RETURN, resolved)
-        monitor.set_local_events(tool, native, monitor.events.PY_RETURN)
+        monitor.register_callback(tool, monitor.events.PY_RETURN, compiled)
+        for code in native:
+            monitor.set_local_events(tool, code, monitor.events.PY_RETURN)
         for code in names:
             monitor.set_local_events(tool, code, monitor.events.PY_START)
         yield events
     finally:
         for code in names:
             monitor.set_local_events(tool, code, 0)
-        monitor.set_local_events(tool, native, 0)
+        for code in native:
+            monitor.set_local_events(tool, code, 0)
         monitor.register_callback(tool, monitor.events.PY_RETURN, None)
         monitor.register_callback(tool, monitor.events.PY_START, None)
         monitor.free_tool_id(tool)

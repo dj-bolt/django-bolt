@@ -130,7 +130,9 @@ async def _get_or_create(
         async with scope as lease:
             entered = True
             # Check again after the lookup and lease, before calling factories or model hooks.
-            if _can_save(qs.model, None, params, None):
+            if _can_save(qs.model, None, params, None) and _orm_save._ordinary(
+                qs.model, create_values=params, resolve_defaults=True
+            ):
                 obj = qs.model(**dict(resolve_callables(params)))
                 obj._prepare_related_fields_for_save(operation_name="save")
                 fields = _orm_writes._insert_fields(qs, [obj])
@@ -174,6 +176,8 @@ aget_or_create.alters_data = True
 
 
 async def _update(tx: Any, qs: QuerySet, obj: Model, defaults: dict | None) -> None:
+    if not _can_save(qs.model, None, None, defaults) or not _orm_save._ordinary(qs.model):
+        raise _Unavailable
     defaults = defaults or {}
     for name, value in resolve_callables(defaults):
         setattr(obj, name, value)

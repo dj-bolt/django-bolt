@@ -182,6 +182,14 @@ def _seed() -> None:
     LoopProbe.objects.using(ALIAS).create(label="b")
 
 
+def _close_orm_threads() -> None:
+    """Drain only the executor that the test fixture owns."""
+    pool = concurrency._orm_executor
+    if pool is not None:
+        concurrency._orm_executor = None
+        shutdown_closing_connections(pool)
+
+
 def _add_database(postgres_database, monkeypatch, django_db_blocker, options: dict[str, Any]) -> Any:
     """Add a PostgreSQL database to Django, with the tables and the rows of the tests.
 
@@ -218,9 +226,7 @@ def _add_database(postgres_database, monkeypatch, django_db_blocker, options: di
             yield LoopDb(postgres_database, application_name)
         finally:
             try:
-                orm_pool = concurrency._orm_executor
-                if orm_pool is not None:
-                    shutdown_closing_connections(orm_pool)
+                _close_orm_threads()
             finally:
                 connections[ALIAS].close()
                 # With ``OPTIONS["pool"]``, Django keeps a connection pool for the alias.
@@ -1550,7 +1556,10 @@ def test_a_wrapper_that_a_connection_created_receiver_installs_gets_the_query_an
             seen.clear()
             error = client.get("/division-by-zero").json()
             connections[ALIAS].close()
-            # The loop connection that showed the wrapper is closed.
+            # The requests can use different workers. A worker that ran only
+            # /threads may still hold a healthy connection. Close the workers'
+            # Django connections before checking the independent loop connection.
+            _close_orm_threads()
             on_loop.wait_for_backends(0)
     finally:
         connection_created.disconnect(install)
@@ -2898,6 +2907,107 @@ def test_a_database_with_a_cursor_factory_reads_on_the_orm_pool(on_loop, caplog)
     assert _loop_log(caplog) == [
         f"The async ORM reads of the database {ALIAS!r} use the ORM thread pool: OPTIONS has a cursor_factory."
     ]
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+@pytest.mark.parametrize("source", ["options", "receiver"])
+def test_custom_row_factory_changes_models_and_projections(on_loop, source, monkeypatch):
+    seen = []
+
+    def factory(cursor):
+        names = [column.name for column in cursor.description or ()]
+        if "name" not in names:
+            return tuple
+
+        def make_row(values):
+            data = list(values)
+            i = names.index("name")
+            seen.append(data[i])
+            data[i] = f"wrapped:{data[i]}"
+            return tuple(data)
+
+        return make_row
+
+    def install(sender, connection, **kwargs):
+        if connection.alias == ALIAS:
+            connection.connection.row_factory = factory
+
+    api = BoltAPI()
+
+    @api.get("/factory")
+    async def names():
+        rows = Author.objects.using(ALIAS).order_by("pk")
+        first = await rows.aget(name="Ada")
+        values = [value async for value in rows.values_list("name", flat=True)]
+        return {"model": first.name, "values": values}
+
+    if source == "options":
+        monkeypatch.setitem(connections.settings[ALIAS]["OPTIONS"], "row_factory", factory)
+    else:
+        connection_created.connect(install)
+    try:
+        with TestClient(api) as client:
+            response = client.get("/factory")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"model": "wrapped:Ada", "values": ["wrapped:Ada", "wrapped:Bob", "wrapped:Cy"]}
+        assert seen == ["Ada", "Ada", "Bob", "Cy"]
+    finally:
+        connection_created.disconnect(install)
+
+
+@pytest.mark.parametrize("hook", ["execute", "proxy", "instance", "fetchmany"])
+def test_connection_receiver_can_change_which_rows_a_cursor_returns(on_loop, hook):
+    def install(sender, connection, **kwargs):
+        if connection.alias != ALIAS:
+            return
+        db = connection.connection
+        original = db.cursor_factory
+
+        def rewrite(execute, sql, params=None, **kwargs):
+            if params and tuple(params) == ("Ada",):
+                params = ("Bob",)
+            return execute(sql, params, **kwargs)
+
+        class Custom(original):
+            def execute(self, *args, **kwargs):
+                return rewrite(super().execute, *args, **kwargs)
+
+        class Proxy:
+            def __init__(self, *args, **kwargs):
+                self.cursor = Custom(*args, **kwargs)
+
+            def __getattr__(self, name):
+                if name == "row_factory":
+                    raise AttributeError(name)
+                return getattr(self.cursor, name)
+
+        class Fetch(original):
+            def fetchmany(self, *args, **kwargs):
+                rows = super().fetchmany(*args, **kwargs)
+                return [tuple("Bob" if value == "Ada" else value for value in row) for row in rows]
+
+        def changed(*args, **kwargs):
+            cursor = original(*args, **kwargs)
+            execute = cursor.execute
+            cursor.execute = lambda *a, **kw: rewrite(execute, *a, **kw)
+            return cursor
+
+        db.cursor_factory = {"execute": Custom, "proxy": Proxy, "instance": changed, "fetchmany": Fetch}[hook]
+
+    api = BoltAPI()
+
+    @api.get("/cursor")
+    async def read():
+        return {"name": (await Author.objects.using(ALIAS).aget(name="Ada")).name}
+
+    connection_created.connect(install)
+    try:
+        with TestClient(api) as client:
+            response = client.get("/cursor")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"name": "Bob"}
+    finally:
+        connection_created.disconnect(install)
 
 
 def test_auser_gives_a_user_whose_model_queries_when_it_builds_an_instance(users):

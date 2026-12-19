@@ -741,6 +741,27 @@ def loaded_tuple_keys(lhs, rhs, *, many):
     return rows if many else rows[0]
 
 
+def many_filter(schema, path, column, owner, value):
+    """Validate a manager's pending relation__field equality without applying it."""
+    # One relation name must lead to two foreign keys via a single through table.
+    graph = for_fields(schema, (path,))
+    if (
+        type(graph) is not RelatedSchema
+        or len(graph.tables) != 3
+        or graph.tables[-1]._model is not type(owner)
+        or not graph.resolves_fields()
+        or not graph.accepts(())
+        or (target := graph._targets.get(path)) is None
+        or type(key := vars(target).get("name")) is not str
+        or key != column
+        or (index := _column(graph.tables[-1], target)) is None
+        or not graph.tables[-1].can_filter(((index, "exact"),))
+    ):
+        return False
+    keys = _loaded_keys((owner,), target, type(owner))
+    return keys is not None and type(keys[0]) is type(value) and keys[0] == value
+
+
 def _instance_target(schema, path):
     if type(schema) is RelatedSchema:
         if path in schema._targets:

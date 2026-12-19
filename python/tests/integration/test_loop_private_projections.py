@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from django.db import connections
+from django.db.models import Count, Exists, F, OuterRef
 from django.db.models.query import ValuesIterable
 from django.db.models.sql.compiler import PositionRef
 
@@ -83,6 +84,30 @@ def test_concrete_projection_sql_and_types(on_loop):
             assert getattr(shape, "_fields", shape) == query.values_select
             assert rows.query is query and vars(query) == snapshot
             assert rows._result_cache is None
+        return {"ok": True}
+
+    check(api)
+
+
+def test_concrete_projection_reuses_a_column_after_a_correlated_aggregate(on_loop, monkeypatch):
+    posts = BlogPost.objects.using(pg.ALIAS)
+    same_post = posts.filter(pk=OuterRef("pk"))
+    matching = posts.filter(Exists(same_post)).annotate(post_key=F("pk"))
+    assert matching.aggregate(total=Count("post_key")) == {"total": 3}
+    rows = posts.values_list("pk", flat=True).order_by("pk")
+    expected = rows.query.get_compiler(using=pg.ALIAS).as_sql()
+    first = rows.first()
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        compiled = _orm_native.compile_select(rows, connections[pg.ALIAS], "all", private=True)
+        assert compiled is not None and compiled[:2] == expected
+        assert await rows.afirst() == first
+        with monkeypatch.context() as patch:
+            patch.setitem(vars(rows.query.select[0]), "as_postgresql", lambda _compiler, _connection: ("-17", ()))
+            assert await rows.afirst() == -17
+        assert await rows.afirst() == first
         return {"ok": True}
 
     check(api)
