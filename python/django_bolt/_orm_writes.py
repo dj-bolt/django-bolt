@@ -4,14 +4,28 @@ from __future__ import annotations
 
 from typing import Any
 
+from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.core.exceptions import EmptyResultSet, ImproperlyConfigured, SynchronousOnlyOperation
-from django.db import NotSupportedError
-from django.db.models import AutoField, BigAutoField, F, ForeignKey, Model, OneToOneField, QuerySet, SmallAutoField
+from django.db import NotSupportedError, transaction
+from django.db.models import (
+    AutoField,
+    BigAutoField,
+    F,
+    ForeignKey,
+    JSONField,
+    Model,
+    OneToOneField,
+    QuerySet,
+    SmallAutoField,
+)
 from django.db.models.sql import Query, UpdateQuery
+from django.db.models.sql.constants import ROW_COUNT
 
 from . import (
+    _core,
     _orm_bulk_update,
+    _orm_construction,
     _orm_delete,
     _orm_native,
     _orm_native_writes,
@@ -23,16 +37,32 @@ from . import (
     async_orm,
 )
 from ._orm_bulk_create import abulk_create as abulk_create
-from ._orm_eligibility import _insert_operands, safe_value
-from ._orm_queryset import standard_queryset
+from ._orm_eligibility import _insert_operands, ordinary_options, safe_value
+from ._orm_hooks import configure_method, django_hooks, original
+from ._orm_queryset import has_routers, standard_queryset
 from ._orm_relations import loaded_assignment
 
 SETTING = "BOLT_ASYNC_ORM_WRITES_ON_LOOP"
-_update = QuerySet.update
+_update = original(QuerySet, "update")
 _aupdate = QuerySet.aupdate
-_bulk_create = QuerySet.bulk_create
+_bulk_create = original(QuerySet, "bulk_create")
 _abulk_create = QuerySet.abulk_create
 _MISSING = object()
+_JSON_WRITE = _core._OrmGuard(tuple(django_hooks((JSONField,), ("pre_save", "get_default", "has_default")).values()))
+
+
+def _plain_json(field) -> bool:
+    """Keep custom codecs and save hooks on the worker for every batch."""
+    if type(field) is not JSONField or not _JSON_WRITE.unchanged():
+        return False
+    data = vars(field)
+    return (
+        data.get("encoder") is None
+        and data.get("decoder") is None
+        and "pre_save" not in data
+        and "get_default" not in data
+        and "has_default" not in data
+    )
 
 
 def configure(reads: bool, *, supported: bool) -> None:
@@ -45,30 +75,15 @@ def configure(reads: bool, *, supported: bool) -> None:
     _orm_upsert.configure(enabled and supported)
     _orm_save.configure(enabled and supported)
     _orm_bulk_update.configure(enabled and supported)
-    for name, method, original in (
-        ("aupdate", aupdate, _aupdate),
-        ("abulk_create", abulk_create, _abulk_create),
-    ):
-        if enabled and supported:
-            if QuerySet.__dict__[name] is original:
-                setattr(QuerySet, name, method)
-        elif QuerySet.__dict__[name] is method:
-            setattr(QuerySet, name, original)
+    configure_method(QuerySet, "aupdate", _aupdate, aupdate, enabled=enabled and supported)
+    configure_method(QuerySet, "abulk_create", _abulk_create, abulk_create, enabled=enabled and supported)
 
 
-async def _writer(queryset: QuerySet, *, update: bool = False) -> async_orm._Database | None:
+async def _writer(queryset: QuerySet) -> async_orm._Database | None:
     # Set before routing, just as QuerySet.update() and bulk_create() do.
     queryset._for_write = True
     db = async_orm._query_database(queryset)
-    if db is None:
-        return None
-    if db.pool.pg_version is None:
-        await db.pool.prepare()
-    if not async_orm._prepare_wrapper(db.pool, db.wrapper):
-        return None
-    # A local UPDATE validates backend and field hooks in its native compiler.
-    # Recheck the full backend before resolving a declined assignment in Django.
-    if not update and not _safe_backend(db.wrapper):
+    if db is None or not await async_orm._prepare(db.pool, db.wrapper) or not _safe_backend(db.wrapper):
         return None
     return db
 
@@ -135,31 +150,56 @@ def _safe_assignments(queryset, values, *, in_transaction=False):
     return True
 
 
+def _build_update(queryset: QuerySet, values: dict[str, Any]) -> UpdateQuery | None:
+    # A pending plan has no Django Query to clone. Replay it directly
+    # into a private UpdateQuery and let Django resolve all assignments.
+    state = _orm_native.pending(queryset)
+    if state is None:
+        query = queryset.query.chain(UpdateQuery)
+    elif _orm_native_writes._UPDATE.unchanged() and _orm_native.direct(queryset, rows=False):
+        query = state.resolve(UpdateQuery)
+    else:
+        # Replay into UpdateQuery would skip Lookup.clone() and run a
+        # replacement _setup_query() before the filters exist.
+        return None
+    query.add_update_values(values)
+    if query.related_updates:
+        return None
+    # _can_update() has already ruled out ordering by an annotation.
+    query.clear_select_clause()
+    return query
+
+
 def _update_sql(
-    queryset: QuerySet, wrapper: Any, kwargs: dict[str, Any], *, bulk: bool = False, in_transaction: bool = False
+    queryset: QuerySet,
+    wrapper: Any,
+    kwargs: dict[str, Any],
+    *,
+    bulk: bool = False,
+    in_transaction: bool = False,
+    prepared: UpdateQuery | None = None,
 ) -> tuple[str, Any] | None:
     """Compile one UPDATE. None means it would take multiple statements."""
     try:
-        statement = _orm_native_writes.compile_update(queryset, wrapper, kwargs)
-        if statement is not None:
-            return statement
-        # add_update_values() can invoke resolve_expression() before the
-        # compiler exists. Recheck after inspecting operands, which can resolve
-        # more fields. Bulk CASEs were checked before constructing them.
-        if not bulk and (
-            not _safe_backend(wrapper)
-            or not _safe_assignments(queryset, kwargs, in_transaction=in_transaction)
-            or not _safe_backend(wrapper)
-        ):
-            return None
-        # A pending plan has no Django Query to clone. Replay it directly
-        # into a private UpdateQuery and let Django resolve all assignments.
-        state = _orm_native.pending(queryset)
-        query = state.resolve(UpdateQuery) if state is not None else queryset.query.chain(UpdateQuery)
-        query.add_update_values(kwargs)
-        if query.related_updates:
-            return None
-        query.clear_select_clause()
+        if prepared is not None:
+            if not _safe_backend(wrapper):
+                return None
+            query = prepared
+        else:
+            statement = _orm_native_writes.compile_update(queryset, wrapper, kwargs)
+            if statement is not None:
+                return statement
+            # add_update_values() can invoke resolve_expression() before the
+            # compiler exists. Recheck after inspecting operands, which can resolve
+            # more fields. Bulk CASEs were checked before constructing them.
+            if not bulk and (
+                not _safe_backend(wrapper)
+                or not _safe_assignments(queryset, kwargs, in_transaction=in_transaction)
+                or not _safe_backend(wrapper)
+            ):
+                return None
+            if (query := _build_update(queryset, kwargs)) is None:
+                return None
         compiler = query.get_compiler(using=wrapper.alias)
         if "pk" in query.annotations or "pk__in" in query.annotations:
             # A joined UPDATE can introduce a lookup on the alias. Leave
@@ -186,12 +226,42 @@ def _can_update(queryset: QuerySet) -> bool:
     )
 
 
-async def _worker_update(queryset, values):
-    # Resolving a pending plan for one worker-only assignment must not
-    # materialize a reused queryset. Keep Django's cache invalidation.
-    if _orm_native.pending(queryset) is None:
-        return await _orm_transaction.fallback(_aupdate, queryset, **values)
-    count = await _orm_transaction.fallback(_aupdate, queryset._chain(), **values)
+def _prepare_update(queryset, values):
+    # Django copies the WHERE tree and resolves assignments before routing.
+    # Copying only the QuerySet would replay update hooks after the router.
+    leased = _orm_transaction.active_atomic() is not None
+    if (
+        not ordinary_options(queryset.model._meta)
+        or not _orm_native_writes.standard_update()
+        or not _safe_assignments(queryset, values, in_transaction=leased)
+    ):
+        return None
+    if _orm_native.pending(queryset) is None and (
+        not _orm_construction.standard_clone(queryset) or not safe_value(queryset._query, sql_only=True, leased=leased)
+    ):
+        return None
+    try:
+        return _build_update(queryset, values)
+    except SynchronousOnlyOperation:
+        return None
+
+
+@sync_to_async
+def _finish_update(queryset, query, route):
+    """Finish a prepared update on its worker without a second clone or assignment pass."""
+    with transaction.mark_for_rollback_on_error(using=queryset.db if route is None else route[0]):
+        return query.get_compiler(queryset.db if route is None else route[1]).execute_sql(ROW_COUNT)
+
+
+async def _worker_update(queryset, values, prepared=None, route=None):
+    if prepared is not None:
+        count = await _orm_transaction.fallback(_finish_update, queryset, prepared, route)
+    else:
+        # Resolving a pending plan for one worker-only assignment must not
+        # materialize a reused queryset. Keep Django's cache invalidation.
+        if _orm_native.pending(queryset) is None:
+            return await _orm_transaction.fallback(_aupdate, queryset, **values)
+        count = await _orm_transaction.fallback(_aupdate, queryset._chain(), **values)
     queryset._result_cache = None
     return count
 
@@ -200,26 +270,45 @@ async def aupdate(self: QuerySet, **kwargs: Any) -> int:
     """Django resolves expressions and joins. Multi-table updates stay on a thread."""
     if not _can_update(self):
         return await _orm_transaction.fallback(_aupdate, self, **kwargs)
-    db = await _writer(self, update=True)
-    if db is None:
-        return await _worker_update(self, kwargs)
+    self._for_write = True
+    prepared = route = None
+    if not self._db and has_routers():
+        loop = async_orm._loop_for_reads()
+        if loop is None or (prepared := _prepare_update(self, kwargs)) is None:
+            return await _worker_update(self, kwargs)
+        try:
+            # QuerySet.update() asks separately for the rollback and execution aliases.
+            route = self.db, self.db
+        except SynchronousOnlyOperation:
+            return await _worker_update(self, kwargs, prepared)
+        db = async_orm._database_on(loop, route[1])
+    else:
+        db = async_orm._query_database(self)
+        if db is not None and db.pool.pg_version is None and (prepared := _prepare_update(self, kwargs)) is None:
+            return await _worker_update(self, kwargs)
+    if db is None or not await async_orm._prepare(db.pool, db.wrapper):
+        return await _worker_update(self, kwargs, prepared, route)
     try:
         statement = _update_sql(
-            self, db.wrapper, kwargs, in_transaction=isinstance(db.pool, _orm_transaction._TransactionPool)
+            self,
+            db.wrapper,
+            kwargs,
+            in_transaction=isinstance(db.pool, _orm_transaction._TransactionPool),
+            prepared=prepared,
         )
     except SynchronousOnlyOperation:
         if _owns_adapters(db.wrapper):
             raise
         statement = None
     if statement is None:
-        return await _worker_update(self, kwargs)
+        return await _worker_update(self, kwargs, prepared, route)
     sql, params = statement
     # Outside the fallback block: a cancelled or failed write must never be replayed.
     count = await db.pool.command(db.wrapper, sql, params) if sql else 0
     if count is None:
         # Acquisition refused the slot before the command was sent.
         _check_prepared_retry(db.wrapper)
-        return await _worker_update(self, kwargs)
+        return await _worker_update(self, kwargs, prepared, route)
     self._result_cache = None
     return count
 
@@ -248,7 +337,11 @@ def _insert_fields(
         return None
     fields = opts.concrete_fields
     if any(
-        (type(field).__module__ != "django.db.models.fields" and type(field) not in (ForeignKey, OneToOneField))
+        (
+            type(field).__module__ != "django.db.models.fields"
+            and type(field) not in (ForeignKey, OneToOneField)
+            and not _plain_json(field)
+        )
         or not safe_value(field, sql_only=True)
         or field.generated
         or "pre_save" in vars(field)

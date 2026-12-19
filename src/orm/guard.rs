@@ -1,5 +1,6 @@
 //! Check live Django class dictionaries without binding their descriptors.
 
+mod conditions;
 mod tree;
 
 use pyo3::exceptions::PyKeyError;
@@ -7,7 +8,8 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
 use pyo3::types::{
-    PyBool, PyDict, PyFrozenSet, PyIterator, PyMappingProxy, PySet, PyString, PyTuple, PyType,
+    PyBool, PyDict, PyFrozenSet, PyIterator, PyList, PyMappingProxy, PySet, PyString, PyTuple,
+    PyType,
 };
 
 type Entries = Vec<(Py<PyString>, Py<PyAny>)>;
@@ -306,18 +308,217 @@ fn _orm_registered<'py>(
     merged.get_item(name)
 }
 
+type Target<'py> = (Bound<'py, PyAny>, Bound<'py, PyDict>);
+
+/// Read only the instance dictionary, even when an application has
+/// installed __getattribute__. Model metadata and FK targets stay live.
+#[pyclass(frozen, name = "_OrmModelGuard", module = "django_bolt._core")]
+struct ModelGuard {
+    model_base: Py<PyType>,
+    options_type: Py<PyType>,
+    getattribute: Py<PyAny>,
+    fields: Py<FieldGuard>,
+    classes: Vec<Py<PyType>>,
+    relations: Vec<(Py<PyType>, Py<PyType>)>,
+}
+
+impl ModelGuard {
+    fn data<'py>(&self, obj: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = obj.py();
+        Ok(self
+            .getattribute
+            .bind(py)
+            .call1((obj, intern!(py, "__dict__")))?
+            .cast_into_exact::<PyDict>()
+            .ok())
+    }
+}
+
+// Take a snapshot before comparing positions. Django can supply a mutable list.
+fn snapshot(value: Bound<'_, PyAny>) -> Option<Bound<'_, PyTuple>> {
+    if let Ok(list) = value.cast_exact::<PyList>() {
+        Some(list.to_tuple())
+    } else {
+        value.cast_into_exact::<PyTuple>().ok()
+    }
+}
+
+#[pymethods]
+impl ModelGuard {
+    #[new]
+    fn new(
+        model_base: Py<PyType>,
+        options_type: Py<PyType>,
+        getattribute: Py<PyAny>,
+        fields: Py<FieldGuard>,
+        classes: Vec<Py<PyType>>,
+        relations: Vec<(Py<PyType>, Py<PyType>)>,
+    ) -> Self {
+        Self {
+            model_base,
+            options_type,
+            getattribute,
+            fields,
+            classes,
+            relations,
+        }
+    }
+
+    fn options<'py>(&self, model: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let py = model.py();
+        if !model.is_exact_instance(self.model_base.bind(py)) {
+            return Ok(None);
+        }
+        // A descriptor at _meta must never bind during speculative planning.
+        let attrs = model.getattr(intern!(py, "__dict__"))?;
+        if !attrs.is_exact_instance_of::<PyMappingProxy>() {
+            return Ok(None);
+        }
+        let opts = attrs.call_method1(intern!(py, "get"), (intern!(py, "_meta"),))?;
+        if !opts.is_exact_instance(self.options_type.bind(py)) {
+            return Ok(None);
+        }
+        let Some(data) = self.data(&opts)? else {
+            return Ok(None);
+        };
+        let attrs = data.as_any();
+        if !matches(&data, intern!(py, "model"), model)?
+            || !attrs
+                .get_item(intern!(py, "abstract"))?
+                .is(PyBool::new(py, false))
+            || !attrs
+                .get_item(intern!(py, "parents"))?
+                .cast_exact::<PyDict>()
+                .is_ok_and(|v| v.is_empty())
+            || !attrs
+                .get_item(intern!(py, "proxy"))?
+                .is(PyBool::new(py, false))
+            || !attrs
+                .get_item(intern!(py, "private_fields"))?
+                .cast_exact::<PyList>()
+                .is_ok_and(|v| v.is_empty())
+            || !attrs
+                .get_item(intern!(py, "order_with_respect_to"))?
+                .is_none()
+            || !attrs
+                .get_item(intern!(py, "db_table"))?
+                .is_exact_instance_of::<PyString>()
+            || !attrs
+                .get_item(intern!(py, "local_fields"))?
+                .is_exact_instance_of::<PyList>()
+        {
+            return Ok(None);
+        }
+        let ordering = attrs.get_item(intern!(py, "ordering"))?;
+        if !ordering.is_exact_instance_of::<PyTuple>() && !ordering.is_exact_instance_of::<PyList>()
+        {
+            return Ok(None);
+        }
+        Ok(Some(data))
+    }
+
+    /// Resolve a single scalar key without following joins or binding Django descriptors.
+    fn target<'py>(&self, field: &Bound<'py, PyAny>) -> PyResult<Option<Target<'py>>> {
+        let py = field.py();
+        let Some((_, expected)) = self
+            .relations
+            .iter()
+            .find(|(cls, _)| field.is_exact_instance(cls.bind(py)))
+        else {
+            return Ok(None);
+        };
+        let Some(data) = self.data(field)? else {
+            return Ok(None);
+        };
+        let Some(rel) = data.get_item(intern!(py, "remote_field"))? else {
+            return Ok(None);
+        };
+        if !rel.is_exact_instance(expected.bind(py)) {
+            return Ok(None);
+        }
+        let Some(names) = data.get_item(intern!(py, "to_fields"))?.and_then(snapshot) else {
+            return Ok(None);
+        };
+        if names.len() != 1 {
+            return Ok(None);
+        }
+        let Some(attrs) = self.data(&rel)? else {
+            return Ok(None);
+        };
+        let Some(model) = attrs.get_item(intern!(py, "model"))? else {
+            return Ok(None);
+        };
+        let Some(opts) = self.options(&model)? else {
+            return Ok(None);
+        };
+        let name = names.get_borrowed_item(0)?;
+        if name.is_none() {
+            let pk = opts.as_any().get_item(intern!(py, "pk"))?;
+            return Ok(Some((pk, opts)));
+        }
+        if !name.is_exact_instance_of::<PyString>() {
+            return Ok(None);
+        }
+        let local = opts.as_any().get_item(intern!(py, "local_fields"))?;
+        let Ok(local) = local.cast_exact::<PyList>() else {
+            return Ok(None);
+        };
+        for candidate in local.to_tuple().iter() {
+            // Check class identity before looking inside a field. An unknown
+            // metaclass can run arbitrary code in __hash__ or __eq__.
+            let cls = candidate.get_type();
+            if !self.classes.iter().any(|known| cls.is(known.bind(py))) {
+                return Ok(None);
+            }
+            let Some(attrs) = self.data(&candidate)? else {
+                return Ok(None);
+            };
+            if let Some(key) = attrs.get_item(intern!(py, "name"))?
+                && key.is_exact_instance_of::<PyString>()
+                && key.eq(name)?
+            {
+                return Ok(Some((candidate, opts)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn same_target(
+        &self,
+        field: &Bound<'_, PyAny>,
+        target: &Bound<'_, PyAny>,
+        cls: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let Some((live, opts)) = self.target(field)? else {
+            return Ok(false);
+        };
+        let py = field.py();
+        Ok(live.is(target)
+            && self.fields.get().ordinary(
+                target,
+                cls,
+                &opts.as_any().get_item(intern!(py, "db_table"))?,
+                &opts.as_any().get_item(intern!(py, "model"))?,
+                None,
+            )?)
+    }
+}
+
 // Some field types need Python checks in addition to the registry checks.
 type FilterRule = (Py<Guard>, Py<PyTuple>, bool);
 
 /// Check fields and lookup classes in one pass per table. A filter needs
 /// only the columns it touches. A terminal must recheck the entire table.
 #[pyclass(frozen, name = "_OrmSchemaGuard", module = "django_bolt._core")]
-struct SchemaGuard {
+pub(super) struct SchemaGuard {
     model: Py<PyAny>,
     table: Py<PyAny>,
+    pk: Py<PyAny>,
+    ordering: Py<PyTuple>,
     columns: Py<PyTuple>,
+    positions: ahash::AHashMap<usize, usize>,
     hooks: Py<Guard>,
-    fields: Py<FieldGuard>,
+    models: Py<ModelGuard>,
     filters: Vec<FilterRule>,
     lookups: Py<PyDict>,
 }
@@ -327,22 +528,37 @@ impl SchemaGuard {
     #[new]
     fn new(
         model: Py<PyAny>,
-        table: Py<PyAny>,
-        columns: Py<PyTuple>,
+        layout: (Py<PyAny>, Py<PyAny>, Py<PyTuple>),
+        columns: &Bound<'_, PyTuple>,
         hooks: Py<Guard>,
-        fields: Py<FieldGuard>,
+        models: Py<ModelGuard>,
         filters: Vec<FilterRule>,
         lookups: Py<PyDict>,
-    ) -> Self {
-        Self {
+    ) -> PyResult<Self> {
+        let (table, pk, ordering) = layout;
+        let mut positions = ahash::AHashMap::with_capacity(columns.len());
+        for (index, row) in columns.iter_borrowed().enumerate() {
+            let column = row.cast_exact::<PyTuple>()?;
+            let field = column.get_borrowed_item(0)?;
+            positions.insert(field.as_ptr() as usize, index);
+        }
+        Ok(Self {
             model,
             table,
-            columns,
+            pk,
+            ordering,
+            columns: columns.clone().unbind(),
+            positions,
             hooks,
-            fields,
+            models,
             filters,
             lookups,
-        }
+        })
+    }
+
+    /// The immutable columns hold each field for the lifetime of this index.
+    fn position(&self, field: &Bound<'_, PyAny>) -> Option<usize> {
+        self.positions.get(&(field.as_ptr() as usize)).copied()
     }
 
     /// Query.names_to_path() uses the live mapping, including "pk" resolved
@@ -380,18 +596,49 @@ impl SchemaGuard {
         })
     }
 
+    #[pyo3(signature = (keys, project=None))]
     fn accepts(
         &self,
-        fields: &Bound<'_, PyTuple>,
         keys: &Bound<'_, PyAny>,
+        project: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Option<bool>> {
-        let py = fields.py();
-        if !self.hooks.get().unchanged(py)?
-            || !self.fields.get().unchanged(
-                fields,
+        let py = keys.py();
+        let models = self.models.get();
+        let model = self.model.bind(py);
+        let Some(opts) = models.options(model)? else {
+            return Ok(Some(false));
+        };
+        if !matches(&opts, intern!(py, "db_table"), self.table.bind(py))?
+            || !matches(&opts, intern!(py, "pk"), self.pk.bind(py))?
+        {
+            return Ok(Some(false));
+        }
+        let Some(order) = opts.get_item(intern!(py, "ordering"))?.and_then(snapshot) else {
+            return Ok(Some(false));
+        };
+        let expected = self.ordering.bind(py);
+        if order.len() != expected.len() {
+            return Ok(Some(false));
+        }
+        let local = opts.as_any().get_item(intern!(py, "local_fields"))?;
+        let Ok(local) = local.cast_exact::<PyList>() else {
+            return Ok(Some(false));
+        };
+        let mut fields = local.to_tuple();
+        if let Some(project) = project {
+            // Sparse layouts still use Python's custom scalar eligibility rules.
+            fields = project.call1((fields,))?.cast_into_exact::<PyTuple>()?;
+        }
+        if !order
+            .iter_borrowed()
+            .zip(expected.iter_borrowed())
+            .all(|(a, b)| a.is(b))
+            || !self.hooks.get().unchanged(py)?
+            || !models.fields.get().unchanged(
+                &fields,
                 self.columns.bind(py),
                 self.table.bind(py),
-                self.model.bind(py),
+                model,
             )?
         {
             return Ok(Some(false));
@@ -434,7 +681,7 @@ impl SchemaGuard {
                 let cls = row.get_borrowed_item(1)?;
                 let column = row.get_borrowed_item(2)?.cast::<PyTuple>()?;
                 if !hooks.get().unchanged(py)?
-                    || !self.fields.get().ordinary(
+                    || !self.models.get().fields.get().ordinary(
                         &field,
                         &cls,
                         self.table.bind(py),
@@ -568,6 +815,7 @@ impl RowGuard {
 pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(_orm_registered, m)?)?;
     m.add_class::<tree::TreeGuard>()?;
+    m.add_class::<ModelGuard>()?;
     m.add_class::<SchemaGuard>()?;
     m.add_class::<Guard>()?;
     m.add_class::<RowGuard>()?;

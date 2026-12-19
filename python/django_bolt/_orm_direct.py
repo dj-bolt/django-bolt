@@ -8,19 +8,21 @@ from operator import getitem
 from types import FunctionType, MethodType
 from typing import Any, NamedTuple
 
-from django.conf import settings
 from django.core.exceptions import FieldDoesNotExist
 from django.db import DEFAULT_DB_ALIAS, connections, router
-from django.db.models import Manager, Model, QuerySet, prefetch_related_objects
+from django.db.models import ForeignKey, Manager, Model, QuerySet, prefetch_related_objects
 from django.db.models.base import ModelBase, ModelState
+from django.db.models.fields import related_descriptors
+from django.db.models.fields.related_descriptors import ForwardManyToOneDescriptor
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
 from django.db.models.sql import Query
+from django.db.utils import ConnectionRouter
 
-from . import _core, _orm_expressions, _orm_native, async_orm
+from . import _core, _orm_expressions, _orm_native, _orm_relations, _orm_root, _orm_rows, _orm_schema, async_orm
 from ._orm_eligibility import _filtered_target, can_compile_query, safe_filters, safe_value
-from ._orm_hooks import constants, original
-from ._orm_queryset import standard_manager, standard_queryset
+from ._orm_hooks import constants, django_hooks, original
+from ._orm_queryset import has_routers, standard_manager, standard_queryset
 from ._orm_rows import standard_iterator
 
 MISS = object()
@@ -118,14 +120,9 @@ def configure() -> None:
     _adapters = adapters
 
 
-def _has_routers() -> bool:
-    # Don't instantiate a router just to test eligibility.
-    return bool(settings.DATABASE_ROUTERS or vars(router).get("routers") or router._routers)
-
-
 def _postgres(alias: str | None, default: str | None = None) -> bool:
     if alias is None:
-        if _has_routers():
+        if has_routers():
             return False
         alias = default if default is not None else DEFAULT_DB_ALIAS
     return type(alias) is str and connections.settings.get(alias, {}).get("ENGINE") == "django.db.backends.postgresql"
@@ -178,7 +175,7 @@ def _can_build(model: type, related: Any = False, depth: int = 0, filtered=None)
 
 def _can_prefetch(root: type, lookups: tuple) -> bool:
     for path in lookups:
-        if type(path) is not str or _has_routers():
+        if type(path) is not str or has_routers():
             return False
         model = root
         for name in path.split("__"):
@@ -204,15 +201,92 @@ def _can_prefetch(root: type, lookups: tuple) -> bool:
     return True
 
 
-def _source(qs: QuerySet) -> bool:
-    # Inspect the stored query. Reading qs.query can run a deferred filter.
+_related_hooks = _core._OrmGuard(
+    (
+        *django_hooks((ConnectionRouter,), ("allow_relation",)).values(),
+        *django_hooks((ForeignKey,), ("is_cached", "set_cached_value", "cache_name")).values(),
+        *django_hooks((ForwardManyToOneDescriptor,), ("__set__", "__getattribute__", "field")).values(),
+        constants(vars(related_descriptors), router=router),
+    )
+).unchanged
+
+
+def _reverse_filter(qs: QuerySet, pending) -> bool:
+    """Recognize a reverse manager's deferred equality without consuming the filter."""
+    if (
+        type(qs) is not QuerySet
+        or type(qs.model) is not ModelBase
+        or type(pending) is not tuple
+        or len(pending) != 3
+        or pending[0] is not False
+        or type(pending[1]) is not tuple
+        or pending[1]
+        or type(terms := pending[2]) is not dict
+        or len(terms) != 1
+        or not _orm_native._root_active.unchanged()
+        or not _orm_root.standard_filter()
+        or not _related_hooks()
+        or not _orm_root.untouched(qs._query, qs.model)
+        or qs._result_cache is not None
+        or qs._for_write is not False
+        or qs._iterable_class is not ModelIterable
+        or type(hints := qs._hints) is not dict
+        or len(hints) != 1
+        or type(known := qs._known_related_objects) is not dict
+        or len(known) != 1
+    ):
+        return False
+    name, parent = next(iter(terms.items()))
+    hint, owner = next(iter(hints.items()))
+    field, objects = next(iter(known.items()))
+    if (
+        type(name) is not str
+        or type(hint) is not str
+        or hint != "instance"
+        or owner is not parent
+        or type(field) is not ForeignKey
+        or type(objects) is not dict
+        or len(objects) != 1
+        or not _plain_model(type(parent))
+        or (key := _orm_relations.loaded_assignment(field, parent)) is None
+    ):
+        return False
+    # Django uses the live parent key in the WHERE and the original key
+    # to populate the relation cache. Leave a changed parent to the worker.
+    cached, value = next(iter(objects.items()))
+    if (
+        value is not parent
+        or type(cached) is not type(key)
+        or cached != key
+        or type(state := vars(parent).get("_state")) is not ModelState
+        or type(alias := vars(state).get("db")) is not str
+        or (qs._db is not None and (type(qs._db) is not str or qs._db != alias))
+        or has_routers()
+        or "allow_relation" in vars(router)
+        or not _postgres(alias)
+        or type(descriptor := vars(qs.model).get(name)) is not ForwardManyToOneDescriptor
+        or vars(descriptor).get("field") is not field
+        or not (schema := _orm_schema.schema_for(qs.model))
+        or not schema.resolves_fields()
+        or not _orm_rows._plain(qs.model, schema.names)
+    ):
+        return False
+    for index, (item, _, column, _) in enumerate(schema._fields):
+        if item is field:
+            return name == column[0] and schema.can_filter(((index, "exact"),))
+    return False
+
+
+def _source(qs: QuerySet, *, related: bool = False) -> bool:
+    # Inspect the stored query. Only Django's getter can apply its pending filter.
     return (
         standard_queryset(qs)
-        and qs._deferred_filter is None
         and type(qs._prefetch_related_lookups) is tuple
         and _methods.get("db") is _db
-        and _postgres(qs._db)
         and (qs._result_cache is None or type(qs._result_cache) is list)
+        and (
+            _postgres(qs._db) if (pending := qs._deferred_filter) is None else related and _reverse_filter(qs, pending)
+        )
     )
 
 
@@ -339,7 +413,7 @@ async def _refresh(obj, using=None, fields=None, from_queryset=None):
     model = type(obj)
     data = vars(obj)
     if (
-        _has_routers()
+        has_routers()
         or model._meta.private_fields
         or model._meta.pk.attname not in data
         or not safe_filters(model, (), {"pk": data[model._meta.pk.attname]})
@@ -430,7 +504,7 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
     if func is getitem:
         return await _subscript(*args) if len(args) == 2 and not kwargs else MISS
     if func is list or func is tuple or func is len or func is bool or func is iter or func is _fetch:
-        if len(args) != 1 or kwargs or not _standard_evaluation() or not _source(args[0]):
+        if len(args) != 1 or kwargs or not _standard_evaluation() or not _source(args[0], related=True):
             return MISS
         qs = args[0]
         cached = qs._result_cache
@@ -493,7 +567,7 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
         if not _plain_row(receiver, model):
             return MISS
     else:
-        if _methods.get(name) is not adapter.sync or not _source(receiver):
+        if _methods.get(name) is not adapter.sync or not _source(receiver, related=simple):
             return MISS
         if name in ("get", "first", "last", "earliest", "latest") and not _standard_evaluation():
             return MISS

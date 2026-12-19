@@ -16,6 +16,7 @@ from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import IntegrityError, NotSupportedError, connections, models
 from django.db.backends.postgresql import compiler as pg_compiler
 from django.db.backends.postgresql.compiler import SQLDeleteCompiler, SQLInsertCompiler, SQLUpdateCompiler
+from django.db.backends.signals import connection_created
 from django.db.backends.utils import CursorWrapper
 from django.db.models import F, Q
 from django.db.models.deletion import Collector
@@ -58,7 +59,7 @@ def record(on_loop):
 
 
 @contextmanager
-def observe(*, write_checks=None):
+def observe(*, write_checks=None, resolved_on=None):
     compilers = {cls.as_sql.__code__: cls.__name__ for cls in (SQLInsertCompiler, SQLUpdateCompiler, SQLDeleteCompiler)}
     counts = Counter()
     statements = []
@@ -77,6 +78,8 @@ def observe(*, write_checks=None):
             cls = type(frame.f_locals["compiler"])
             if cls in (SQLInsertCompiler, SQLUpdateCompiler, SQLDeleteCompiler):
                 counts[cls.__name__] += 1
+                if resolved_on is not None:
+                    resolved_on.append((cls.__name__, get_ident()))
         if event != "call":
             return
         code = frame.f_code
@@ -247,17 +250,25 @@ def test_reused_writer_keeps_routing_hints_across_native_configuration(record):
         else:
             rows = stored[0]
             native = False
-        with observe() as (counts, statements):
+        resolved = []
+        with observe(resolved_on=resolved) as (counts, statements):
             selected = rows.filter(label="a")
             assert selected._for_write
             assert await selected.aupdate(count=F("count") + 1) == 1
+        with observe() as (read_counts, extra_writes):
             assert (await selected.aget()).count == (1 if native else 2)
-        assert len(statements) == 1
+        assert len(statements) == 1 and not extra_writes
         assert calls and all(call == (get_ident(), {"marker": hint}) for call in calls)
         if native:
-            assert not counts, counts
+            # Django resolves the assignment before routing. Rust compiles
+            # that private query once, on this loop.
+            assert counts == {"Query": 1, "SQLUpdateCompiler": 1}
+            # The subsequent get() takes its own private copy before calling the router.
+            assert read_counts == {"Query": 1}
+            assert resolved == [("SQLUpdateCompiler", get_ident())]
         else:
             assert counts["SQLUpdateCompiler"] == 1
+            assert not resolved
         return {"ok": True}
 
     with override_settings(DATABASE_ROUTERS=[Router()]):
@@ -810,6 +821,455 @@ def test_update_respects_replaced_query_and_compiler_after_warmup(record, monkey
         assert (changed, (await row.aget()).count) == ((1, 9) if override == "query" else (0, 3))
         assert await row.aupdate(count=4) == 1
         assert (await row.aget()).count == 4
+        return {"ok": True}
+
+    run(api)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_prebuilt_writes_follow_shared_predicates_and_transaction(record):
+    api = BoltAPI()
+    selected = record.objects.using(pg.ALIAS).filter(label="a", count__gte=1).prefetch_related("owner")
+    query = selected.query
+    predicate = next(term for term in query.where.children if term.lhs.target.name == "label")
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        owner = await rows.acreate(label="owner")
+        a, b = await rows.abulk_create([record(label=s, count=1, owner=owner) for s in "ab"])
+        a.count, b.count = 10, 20
+        duplicate = record(pk=b.pk, count=30)
+        with observe() as (counts, statements):
+            assert await selected.aupdate(count=F("count") + 2) == 1
+            predicate.rhs = "b"
+            assert await selected.abulk_update([a, b, duplicate], ["count"]) == 1
+            with pytest.raises(RuntimeError, match="rollback"):
+                async with async_orm.atomic(pg.ALIAS) as tx:
+                    with pytest.raises(NotSupportedError, match="without prefetches"):
+                        await tx.update(selected, count=40)
+                    assert await tx.update(selected.prefetch_related(None), count=40) == 1
+                    assert await selected.adelete() == (1, {record._meta.label: 1})
+                    raise RuntimeError("rollback")
+        assert not counts, counts
+        assert [sql.split()[0] for sql, _ in statements] == ["UPDATE", "UPDATE", "UPDATE", "DELETE"]
+        assert selected.query is query
+        assert (await rows.aget(pk=a.pk)).count == 3
+        [current] = [row async for row in selected]
+        assert (current.pk, current.count, current.owner.label) == (b.pk, 20, "owner")
+        assert await selected.adelete() == (1, {record._meta.label: 1})
+        assert selected._result_cache is None
+        assert await selected.adelete() == (0, {})
+        assert [row async for row in selected] == []
+        return {"ok": True}
+
+    run(api)
+
+
+def test_prebuilt_writes_plan_after_routing_the_actual_write_target(record):
+    api = BoltAPI()
+    calls = []
+    manager = record.objects.db_manager(hints={"marker": "test"})
+    root = manager.all()
+    selected = manager.filter(label="a")
+    deleting = manager.filter(label="a")
+    [predicate] = selected.query.where.children
+
+    class Router:
+        def db_for_read(self, model, **hints):
+            return "default"
+
+        def db_for_write(self, model, **hints):
+            calls.append((get_ident(), hints))
+            predicate.rhs = "b"
+            return pg.ALIAS
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        a, b = await rows.abulk_create([record(label=s) for s in "ab"])
+        a.count, b.count = 5, 7
+        resolved = []
+        with observe(resolved_on=resolved) as (counts, statements):
+            assert await selected.aupdate(count=3) == 1
+            assert (await rows.aget(pk=b.pk)).count == 3
+            assert await root.abulk_update([a, b], ["count"], batch_size=1) == 2
+            assert await deleting.adelete() == (1, {record._meta.label: 1})
+        assert counts == {"SQLUpdateCompiler": 1}
+        assert resolved == [("SQLUpdateCompiler", get_ident())]
+        assert calls and all(call == (get_ident(), {"marker": "test"}) for call in calls)
+        assert selected._for_write and root._for_write and not deleting._for_write
+        assert [sql.split()[0] for sql, _ in statements] == ["UPDATE", "UPDATE", "UPDATE", "DELETE"]
+        assert [row.count async for row in rows] == [7]
+        return {"ok": True}
+
+    with override_settings(DATABASE_ROUTERS=[Router()]):
+        run(api)
+
+
+def test_prebuilt_write_rechecks_query_hooks_after_warmup(record, monkeypatch):
+    api = BoltAPI()
+    selected = record.objects.using(pg.ALIAS).filter(label="a")
+    [predicate] = selected.query.where.children
+    setup = models.sql.UpdateQuery._setup_query
+
+    def restrict(query):
+        setup(query)
+        query.add_q(Q(pk=-1))
+
+    def clone(term):
+        return type(term)(term.lhs, "b")
+
+    class RestrictedDelete(models.sql.DeleteQuery):
+        def get_compiler(self, *args, **kwargs):
+            self.add_q(Q(pk=-1))
+            return super().get_compiler(*args, **kwargs)
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        await rows.abulk_create([record(label=s) for s in "ab"])
+        assert await selected.aupdate(count=1) == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(type(predicate), "clone", clone, raising=False)
+            assert await selected.aupdate(count=2) == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(models.sql.UpdateQuery, "_setup_query", restrict)
+            assert await selected.aupdate(count=3) == 0
+        with monkeypatch.context() as patch:
+            patch.setattr(models.sql, "DeleteQuery", RestrictedDelete)
+            assert await selected.adelete() == (0, {})
+        assert [row.count async for row in rows.order_by("label")] == [1, 2]
+        return {"ok": True}
+
+    run(api)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_prebuilt_writes_reread_empty_in_and_null_predicates(record):
+    api = BoltAPI()
+    selected = record.objects.using(pg.ALIAS).filter(count__in=[1], active__isnull=True)
+    predicates = {term.lookup_name: term for term in selected.query.where.children}
+    values = predicates["in"].rhs
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        _, b, c = await rows.abulk_create(
+            [record(label="a", count=1), record(label="b", count=2, active=False), record(label="c", count=2)]
+        )
+        b.count, c.count = 12, 99
+        with observe() as (counts, statements):
+            assert await selected.aupdate(count=F("count") + 10) == 1
+            values.clear()
+            assert await selected.aupdate(count=-1) == 0
+            assert await selected.abulk_update([b, c], ["count"]) == 0
+            assert await selected.adelete() == (0, {})
+            values.extend([2, None, 2])
+            predicates["isnull"].rhs = False
+            assert await selected.abulk_update([b, c], ["count"]) == 1
+            predicates["isnull"].rhs = True
+            assert await selected.adelete() == (1, {record._meta.label: 1})
+        assert not counts, counts
+        assert [sql.split()[0] for sql, _ in statements] == ["UPDATE", "UPDATE", "DELETE"]
+        assert [(row.label, row.count) async for row in rows.order_by("label")] == [("a", 11), ("b", 12)]
+        return {"ok": True}
+
+    run(api)
+
+
+@pytest.mark.parametrize("method", ["using", "filter", "update"])
+def test_prebuilt_bulk_update_rechecks_scope_after_routing(record, monkeypatch, method):
+    api = BoltAPI()
+    selected = record.objects.db_manager(hints={"restrict": True}).filter(count=0)
+    original = getattr(models.QuerySet, method)
+    apply_filter = models.QuerySet.filter
+
+    def restricted(qs, *args, **kwargs):
+        return original(apply_filter(qs, label="a"), *args, **kwargs)
+
+    class Router:
+        def db_for_write(self, model, **hints):
+            if hints.get("restrict") and getattr(models.QuerySet, method) is original:
+                patch.setattr(models.QuerySet, method, restricted)
+            return pg.ALIAS
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        a, b = await rows.abulk_create([record(label=s) for s in "ab"])
+        a.count, b.count = 1, 2
+        assert await selected.abulk_update([a, b], ["count"]) == 1
+        return {"ok": True}
+
+    with monkeypatch.context() as patch, override_settings(DATABASE_ROUTERS=[Router()]):
+        run(api)
+    assert list(record.objects.using(pg.ALIAS).order_by("label").values_list("count", flat=True)) == [1, 0]
+
+
+@pytest.mark.parametrize("method", ["_chain", "_filter_or_exclude_inplace", "add_q", "using"])
+def test_root_bulk_update_keeps_custom_filter_scope(record, monkeypatch, method):
+    api = BoltAPI()
+    selected = record.objects.db_manager(hints={"restrict": True}).all()
+    owner = {"using": selected, "add_q": Query}.get(method, models.QuerySet)
+    original = getattr(owner, method)
+
+    def restrict(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if method == "add_q":
+            original(args[0], Q(label="a"))
+        else:
+            target = args[0] if method == "_filter_or_exclude_inplace" else result
+            target.query.add_q(Q(label="a"))
+        return result
+
+    class Router:
+        def db_for_write(self, model, **hints):
+            if hints.get("restrict"):
+                patch.setattr(owner, method, restrict)
+            return pg.ALIAS
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        a, b = await rows.abulk_create([record(label=s) for s in "ab"])
+        a.count, b.count = 1, 2
+        assert await selected.abulk_update([a, b], ["count"]) == 1
+        return {"ok": True}
+
+    with monkeypatch.context() as patch, override_settings(DATABASE_ROUTERS=[Router()]):
+        run(api)
+    assert list(record.objects.using(pg.ALIAS).order_by("label").values_list("count", flat=True)) == [1, 0]
+
+
+def test_fast_delete_observes_raw_delete_installed_by_router(record, monkeypatch):
+    api = BoltAPI()
+    selected = record.objects.db_manager(hints={"restrict": True}).all()
+    raw_delete = models.QuerySet._raw_delete
+
+    def restrict(qs, using):
+        return raw_delete(qs.filter(label="a"), using)
+
+    class Router:
+        def db_for_write(self, model, **hints):
+            if hints.get("restrict"):
+                patch.setattr(models.QuerySet, "_raw_delete", restrict)
+            return pg.ALIAS
+
+    @api.get("/write")
+    async def write():
+        await record.objects.using(pg.ALIAS).abulk_create([record(label=s) for s in "ab"])
+        assert await selected.adelete() == (1, {record._meta.label: 1})
+        return {"ok": True}
+
+    with monkeypatch.context() as patch, override_settings(DATABASE_ROUTERS=[Router()]):
+        run(api)
+    assert list(record.objects.using(pg.ALIAS).values_list("label", flat=True)) == ["b"]
+
+
+@pytest.mark.parametrize("during", ["routing", "connection"])
+def test_update_copies_where_before_routing_and_connection_setup(record, during):
+    api = BoltAPI()
+    rows = record.objects.using(pg.ALIAS)
+    rows.bulk_create([record(label=s) for s in "ab"])
+    manager = record.objects.db_manager(hints={"restrict": True}) if during == "routing" else rows
+    selected = manager.filter(label="a")
+    where = selected.query.where
+    [lookup] = where.children
+
+    def mutate():
+        # Django copies the WHERE structure, but retains the existing lookup.
+        lookup.rhs = "b"
+        where.children.clear()
+
+    class Router:
+        def db_for_write(self, model, **hints):
+            if hints.get("restrict"):
+                mutate()
+            return pg.ALIAS
+
+    def connected(sender, connection, **kwargs):
+        if during == "connection" and connection.alias == pg.ALIAS:
+            mutate()
+
+    @api.get("/write")
+    async def write():
+        assert await selected.aupdate(count=4) == 1
+        return {"ok": True}
+
+    connection_created.connect(connected)
+    try:
+        with override_settings(DATABASE_ROUTERS=[Router()]):
+            run(api)
+    finally:
+        connection_created.disconnect(connected)
+    assert not where.children
+    assert list(rows.order_by("label").values_list("count", flat=True)) == [0, 4]
+
+
+@pytest.mark.parametrize("method", ["collect", "delete", "delete_batch", "do_query", "_chain"])
+def test_delete_honors_custom_collector_and_query_methods(record, monkeypatch, method):
+    api = BoltAPI()
+    calls = []
+    chain = models.QuerySet._chain
+
+    def block(*args, **kwargs):
+        calls.append(method)
+        if method == "delete":
+            return 0, {}
+        return None if method == "collect" else 0
+
+    def restricted(qs):
+        clone = chain(qs)
+        clone._raw_delete = block
+        return clone
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        obj = await rows.acreate(label="keep")
+        selected = rows.filter(pk=obj.pk)
+        with monkeypatch.context() as patch:
+            if method in ("delete_batch", "do_query"):
+                patch.setattr(models.sql.DeleteQuery, method, block)
+                count, _ = await obj.adelete(using=pg.ALIAS)
+            else:
+                if method == "_chain":
+                    patch.setattr(models.QuerySet, method, restricted)
+                else:
+                    patch.setattr(Collector, method, block)
+                count, _ = await selected.adelete()
+        assert calls == [method]
+        assert count == 0
+        assert await rows.filter(label="keep").aexists()
+        return {"ok": True}
+
+    run(api)
+
+
+@pytest.mark.parametrize("worker", [False, True])
+def test_update_prepares_before_routing_and_uses_execution_alias(record, monkeypatch, worker):
+    api = BoltAPI()
+    value = models.Value(7)
+    selected = record.objects.db_manager(hints={"restrict": True}).filter(label="a")
+    routes = []
+    adapters = []
+    prepare = models.IntegerField.get_db_prep_save
+
+    def late(*args, **kwargs):
+        raise AssertionError("The UPDATE builder ran again after routing.")
+
+    def adapt(field, operand, connection):
+        adapters.append(get_ident())
+        return prepare(field, operand, connection)
+
+    class Router:
+        def db_for_write(self, model, **hints):
+            if not hints.get("restrict"):
+                return pg.ALIAS
+            routes.append(get_ident())
+            if len(routes) == 1:
+                for method in ("_setup_query", "add_update_values", "add_update_fields", "clear_select_clause"):
+                    patch.setattr(models.sql.UpdateQuery, method, late)
+                value.value = 999
+                if worker:
+                    patch.setattr(models.IntegerField, "get_db_prep_save", adapt)
+                return "default"
+            return pg.ALIAS
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        await rows.abulk_create([record(label=s) for s in "ab"])
+        resolved = []
+        with observe(resolved_on=resolved) as (counts, _):
+            assert await selected.aupdate(count=value) == 1
+        assert routes == [get_ident(), get_ident()]
+        if worker:
+            assert adapters and get_ident() not in adapters
+        else:
+            assert counts == {"SQLUpdateCompiler": 1}
+            assert resolved == [("SQLUpdateCompiler", get_ident())]
+        return {"ok": True}
+
+    with monkeypatch.context() as patch, override_settings(DATABASE_ROUTERS=[Router()]):
+        run(api)
+    assert list(record.objects.using(pg.ALIAS).order_by("label").values_list("count", flat=True)) == [7, 0]
+
+
+@pytest.mark.parametrize("prebuilt", [False, True])
+@pytest.mark.parametrize("routed", [False, True])
+def test_update_clones_custom_lookup_once(record, monkeypatch, prebuilt, routed):
+    api = BoltAPI()
+    manager = record.objects.db_manager(None if routed else pg.ALIAS, hints={"restrict": True})
+    selected = manager.filter(label="a")
+    [lookup] = selected.query.where.children
+    calls = []
+
+    class Router:
+        def db_for_write(self, model, **hints):
+            return pg.ALIAS
+
+    def clone(term):
+        calls.append(term.rhs)
+        return type(term)(term.lhs, "b")
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        await rows.abulk_create([record(label=s) for s in "ab"])
+        target = selected if prebuilt else manager.filter(label="a")
+        with monkeypatch.context() as patch:
+            patch.setattr(type(lookup), "clone", clone, raising=False)
+            assert await target.aupdate(count=4) == 1
+        assert calls == ["a"]
+        assert [r.count async for r in rows.order_by("label")] == [0, 4]
+        return {"ok": True}
+
+    with override_settings(DATABASE_ROUTERS=[Router()]):
+        run(api)
+
+
+def test_raw_delete_does_not_run_delete_query_setup(record, monkeypatch):
+    api = BoltAPI()
+
+    def setup(query):
+        raise AssertionError("QuerySet._raw_delete() only clones the original query.")
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        await rows.abulk_create([record(label=s) for s in "ab"])
+        with monkeypatch.context() as patch:
+            patch.setattr(models.sql.DeleteQuery, "_setup_query", setup, raising=False)
+            assert await rows.filter(label="a").adelete() == (1, {record._meta.label: 1})
+        assert [r.label async for r in rows] == ["b"]
+        return {"ok": True}
+
+    run(api)
+
+
+def test_update_setup_receives_filtered_query(record, monkeypatch):
+    api = BoltAPI()
+    setup = models.sql.UpdateQuery._setup_query
+    seen = []
+
+    def restrict(query):
+        setup(query)
+        seen.append(len(query.where.children))
+        if query.where.children:
+            query.add_q(Q(pk=-1))
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        await rows.acreate(label="keep")
+        target = rows.filter(label="keep")
+        with monkeypatch.context() as patch:
+            patch.setattr(models.sql.UpdateQuery, "_setup_query", restrict)
+            assert await target.aupdate(count=4) == 0
+        assert seen == [1]
+        assert (await rows.aget()).count == 0
         return {"ok": True}
 
     run(api)

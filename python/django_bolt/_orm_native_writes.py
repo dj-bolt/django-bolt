@@ -21,7 +21,7 @@ from django.db.models.options import Options
 from django.db.models.sql import DeleteQuery, InsertQuery, Query
 from django.db.models.sql.subqueries import UpdateQuery
 
-from . import _core, _orm_contrib, _orm_expressions, _orm_native, _orm_postgres, _orm_schema, _orm_subqueries
+from . import _core, _orm_contrib, _orm_expressions, _orm_native, _orm_postgres, _orm_root, _orm_schema, _orm_subqueries
 from ._orm_eligibility import _FIELDS, _NODES, _ORDER_INPUTS, _SCALARS, _registered, _standard_sql, safe_value
 from ._orm_hooks import constants, django_hooks
 
@@ -91,7 +91,7 @@ def _snapshot(value, memo):
     return clone
 
 
-def _compiler(query, compiler):
+def _compiler(query, compiler, *, resolved=False):
     return _core._OrmGuard(
         (
             constants(vars(pg), **{compiler.__name__: compiler}),
@@ -117,12 +117,16 @@ def _compiler(query, compiler):
                     "_as_sql",
                 ),
             ).values(),
+            # A resolved statement has already run the write builder. A
+            # joined write can still create a private SELECT at compile time.
+            *django_hooks(
+                (Query if resolved else query,),
+                ("_setup_query", "add_update_values", "add_update_fields", "clear_select_clause"),
+            ).values(),
             *django_hooks(
                 (query,),
                 (
                     "__init__",
-                    "add_update_values",
-                    "add_update_fields",
                     "insert_values",
                     "chain",
                     "get_compiler",
@@ -130,7 +134,6 @@ def _compiler(query, compiler):
                     "get_meta",
                     "clone",
                     "bump_prefix",
-                    "clear_select_clause",
                     "clear_ordering",
                     "set_annotation_mask",
                     "set_extra_mask",
@@ -182,9 +185,10 @@ _OPS = frozenset(
 # either write compiler can bypass them, without importing on a cache hit.
 _WRITE_BINDINGS = (
     constants(vars(django_query), sql=sql),
-    constants(vars(sql), UpdateQuery=UpdateQuery),
+    constants(vars(sql), UpdateQuery=UpdateQuery, DeleteQuery=DeleteQuery),
     *_orm_postgres.COMPILER_MODULE,
 )
+_UPDATE_BINDINGS = _core._OrmGuard(_WRITE_BINDINGS)
 _validated_operations = None
 
 
@@ -202,8 +206,8 @@ def _operations(cls):
 
 _RESOLVED_COMPILERS = {
     pg.SQLInsertCompiler: _INSERT,
-    pg.SQLUpdateCompiler: _UPDATE,
-    pg.SQLDeleteCompiler: _DELETE,
+    pg.SQLUpdateCompiler: _compiler(UpdateQuery, pg.SQLUpdateCompiler, resolved=True),
+    pg.SQLDeleteCompiler: _compiler(DeleteQuery, pg.SQLDeleteCompiler, resolved=True),
 }
 _ASSIGNMENT_TYPES = (
     models.Case,
@@ -256,6 +260,16 @@ _UPDATE_FIELD_HOOKS = _core._OrmGuard(
 )
 
 
+def standard_update() -> bool:
+    """Validate the query and expression hooks before resolving a routed UPDATE."""
+    return (
+        _UPDATE_BINDINGS.unchanged()
+        and _UPDATE.unchanged()
+        and _RESOLVED_ASSIGNMENTS.unchanged()
+        and _RESOLVED_FIELD_HOOKS.unchanged()
+    )
+
+
 def resolved_supported(compiler):
     """Preserve the compiler and field hooks of an existing, eligible Django write."""
     guard = _RESOLVED_COMPILERS.get(type(compiler))
@@ -291,7 +305,7 @@ def resolved_supported(compiler):
     return _RESOLVED_ASSIGNMENTS.unchanged() and flags.update_can_self_select
 
 
-def _adapters(schema, plan, wrapper, compiler):
+def _adapters(schema, plan, wrapper, compiler, *, checked=False):
     lookups = plan.lookups()
     adapters = _orm_postgres.integer_adapters(wrapper, lookups)
     if (
@@ -301,7 +315,7 @@ def _adapters(schema, plan, wrapper, compiler):
         or not _operations(type(wrapper.ops)).unchanged()
         or not schema.names
         or schema.write_checks is None
-        or not schema.accepts(lookups)
+        or (not checked and not schema.accepts(lookups))
         or not schema.write_checks.unchanged()
     ):
         return None
@@ -329,22 +343,35 @@ def returning_rows(model, wrapper, rows, compiler):
 
 
 def _target(qs, wrapper, filters, compiler):
-    """Accept only a pending local query. The caller supplies any extra PK restriction."""
+    """Compile the routed query, intersecting any extra PK restriction."""
+    if not _orm_native.enabled:
+        return None
+    checked = False
     state = _orm_native.pending(qs)
+    if state is None and type(qs) is models.QuerySet and qs._for_write is True and type(qs._query) is Query:
+        # Django chains a private write query. Read any shared predicates
+        # afresh after routing and never replace the caller's mutable Query.
+        state = _orm_native._branch(qs)
+        if state is None:
+            state = _orm_native.filtered_plan(qs, "write")
+            # Only these already-resolved lookups have been checked. An
+            # additional batch restriction needs the current PK lookup.
+            checked = filters is None
     if (
         state is None
         or state.subqueries
         or type(state.schema) is not _orm_schema.Schema
-        or not _orm_native.enabled
         or "get_field" in vars(qs.model._meta)
     ):
         return None
     plan = state.plan
     if filters is not None:
+        if not _orm_root.standard_filter():
+            return None
         args, kwargs = ((filters,), {}) if type(filters) is models.Q else ((), filters)
         if (plan := plan.filter(models.Q, args, kwargs, False)) is None:
             return None
-    adapters = _adapters(state.schema, plan, wrapper, compiler)
+    adapters = _adapters(state.schema, plan, wrapper, compiler, checked=checked)
     return (plan, adapters, state.schema) if adapters is not None else None
 
 

@@ -134,6 +134,16 @@ def original(owner, name, kind=FunctionType):
     return _UNSUPPORTED
 
 
+def configure_method(owner, name, previous, replacement, *, enabled):
+    """Only replace Django's method, even if another app ran before Bolt loaded."""
+    current = vars(owner).get(name)
+    if enabled:
+        if current is previous and current is original(owner, name):
+            setattr(owner, name, replacement)
+    elif current is replacement:
+        setattr(owner, name, previous)
+
+
 def constants(mapping, missing=(), **values):
     # The same native identity test also detects in-place edits to dictionaries.
     if type(mapping) is dict:

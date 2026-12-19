@@ -22,9 +22,14 @@ Each stage can defer to Django. The [user guide](src/topics/async-orm.md#build-a
 | Build results | `_orm_rows.py`, `src/orm/rows.rs` | Use decoded values. Preserve Django's model state, row class, result cache and prefetch behavior. |
 
 A QuerySet branch shares immutable steps with its parent. Its filter values belong to the branch.
+When a later hook replaces a query construction method, replay existing steps with
+the original Django method on a private query. Restore the live methods before adding
+a new step. SQL rendering observes the hooks installed when the query executes.
 The process can retain up to 128 model schemas. Eviction leaves existing plans valid.
 A separate cache holds up to 128 relation graphs. Each graph can include up to 64 joins.
 Check the live field and relation hooks after a cache hit.
+Tables in a relation graph share checks for common field classes. Each table still
+checks the current field instances, lookup registrations, foreign keys and model metadata.
 A plan can have up to 64 operations. A longer chain can continue as a Django query.
 
 ### Choose a compiler
@@ -43,13 +48,22 @@ map when adding a filter. Recheck the live query after a pool wait. Keep
 `pending()` and Django’s `_clone()` separate from this check so inspecting,
 cloning or executing the parent cannot change its representation.
 
-For an existing filtered query, `_orm_terminal.compile_private()` can use the
-final clone of a single-row read to build a one-use plan. Each predicate must
-be a local comparison against a bound integer or string. Validate the selected
-columns, aliases, ordering, slice and active Django hooks before execution.
-The caller may still hold references to the predicates, so never store the plan
-on either QuerySet. Build Django’s compiler only when the private plan declines.
-Iteration of the original QuerySet always retains its compiler metadata.
+For a filtered or projected QuerySet, `_orm_terminal.lower()` reads the
+live query when Django would evaluate a clone. It recognizes local comparisons,
+text patterns, ranges, null tests and membership tests joined by AND.
+`_orm_projection` checks each selected column, alias and iterator. The plan
+preserves ordering, limits and repeated predicates. The caller can share and
+mutate a lookup between calls, so the plan belongs to one execution. Iterating
+the original QuerySet still preserves its compiler metadata and result cache.
+
+A single-row read with a database router clones the predicates before asking for the
+database. Django copies the WHERE node and can share individual lookups with the parent.
+For routed updates, resolve assignments on the private update query before asking for
+the rollback and execution aliases. Keep that query if the worker must finish the operation.
+Recheck routing before lowering the target of a bulk update or delete.
+A bulk update intersects the existing predicates with each batch's primary keys.
+Django's model, lookup, compiler and routing overrides can all affect which rows
+qualify. A failed check must leave the original query available for Django.
 
 A local `aupdate()` checks assignment and `F()` targets against the live field
 map. Check the field classes Django would infer for expression operands too.

@@ -236,6 +236,22 @@ impl Query {
         self.push(self.select.clone(), Step::Related(keys.clone().unbind()))
     }
 
+    /// Reuse the builder for concrete Django lookups in their original order.
+    /// Read and validate the whole AND before parsing it as one filter step.
+    fn filter_resolved<'py>(
+        &self,
+        q_cls: &Bound<'py, PyType>,
+        guard: &super::guard::SchemaGuard,
+        children: &Bound<'py, PyList>,
+        classes: &Bound<'py, PyDict>,
+        targets: &Bound<'py, PyDict>,
+    ) -> PyResult<Option<Self>> {
+        let Some(args) = guard.conditions(children, classes, targets)? else {
+            return Ok(None);
+        };
+        self.filter(q_cls, &args, &PyDict::new(children.py()), false)
+    }
+
     fn filter(
         &self,
         q_cls: &Bound<'_, PyType>,

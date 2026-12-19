@@ -250,6 +250,10 @@ _FILTER_CHECKS = {
     for cls in (*_KINDS, *_RELATIONS)
 }
 _LOOKUP_METHODS = (
+    # Query.chain() clones any lookup with a clone attribute.
+    "clone",
+    "__getattribute__",
+    "__getattr__",
     *_LOOKUP_MEMBERS,
     "as_sql",
     "as_postgresql",
@@ -294,7 +298,6 @@ TERMINAL_COMPARISONS = {
     cls: (name, _lookup_guard(name, cls, _COMPARISON_METHODS))
     for mapping in (_INTEGER, _PLAIN, _RELATED)
     for name, cls in mapping.items()
-    if name in ("exact", "lt", "lte", "gt", "gte")
 }
 
 
@@ -346,69 +349,18 @@ def _output_lookup(name, lookup):
     )
 
 
-def _options(model):
-    if type(model) is not ModelBase or type(opts := vars(model).get("_meta")) is not Options:
-        return None
-    data = object.__getattribute__(opts, "__dict__")
-    if (
-        type(data) is not dict
-        or data.get("model") is not model
-        or data["abstract"] is not False
-        or type(data["parents"]) is not dict
-        or data["parents"]
-        or data["proxy"] is not False
-        or type(data["private_fields"]) is not list
-        or data["private_fields"]
-        or data["order_with_respect_to"] is not None
-        or type(data["db_table"]) is not str
-        or type(data["local_fields"]) is not list
-        or (type(data["ordering"]) is not tuple and type(data["ordering"]) is not list)
-    ):
-        return None
-    return data
-
-
-def _target(field):
-    """Read a scalar foreign key without resolving descriptors or following joins."""
-    data = object.__getattribute__(field, "__dict__")
-    if type(data) is not dict:
-        return None
-    rel = data.get("remote_field")
-    names = data.get("to_fields")
-    if type(rel) is not _RELATIONS[type(field)] or (type(names) is not list and type(names) is not tuple):
-        return None
-    names = tuple(names)
-    if len(names) != 1:
-        return None
-    attrs = object.__getattribute__(rel, "__dict__")
-    if type(attrs) is not dict:
-        return None
-    opts = _options(attrs.get("model"))
-    if opts is None:
-        return None
-    if names[0] is None:
-        return opts["pk"], opts
-    if type(names[0]) is str:
-        for candidate in opts["local_fields"]:
-            if type(candidate) is not models.AutoField and type(type(candidate)) is not type:
-                return None
-            if type(candidate) not in _KINDS and type(candidate) not in _RELATIONS:
-                return None
-            attrs = object.__getattribute__(candidate, "__dict__")
-            if type(attrs) is not dict:
-                return None
-            name = attrs.get("name")
-            if type(name) is str and name == names[0]:
-                return candidate, opts
-    return None
-
-
-def _same_target(field, target, cls) -> bool:
-    resolved = _target(field)
-    if resolved is None or resolved[0] is not target:
-        return False
-    opts = resolved[1]
-    return _ordinary(target, cls, opts["db_table"], opts["model"])
+# Keep exact class identities only. Model and field state are always read live.
+_MODEL_GUARD = _core._OrmModelGuard(
+    ModelBase,
+    Options,
+    object.__getattribute__,
+    _FIELD_GUARD,
+    tuple(cls for cls in (*_KINDS, *_RELATIONS) if cls is models.AutoField or type(cls) is type),
+    tuple(_RELATIONS.items()),
+)
+_options = _MODEL_GUARD.options
+_target = _MODEL_GUARD.target
+_same_target = _MODEL_GUARD.same_target
 
 
 def _standard_json(field):
@@ -434,12 +386,13 @@ class Schema:
     """Share only the empty plan and column metadata across requests."""
 
     __slots__ = (
+        "_bases",
         "_checks",
         "_fields",
+        "_graph_guard",
         "_indirect",
         "_model",
         "_ordering",
-        "_positions",
         "_pk",
         "_table",
         "_targets",
@@ -456,7 +409,6 @@ class Schema:
         self._pk = opts["pk"]
         self._ordering = ordering
         self._fields = tuple(fields)
-        self._positions = {id(field): index for index, (field, _, _, _) in enumerate(fields)}
         self._targets = targets
         self._indirect = indirect
         # An empty tuple disallows implicit all-column projections on a partial schema.
@@ -467,25 +419,11 @@ class Schema:
         classes.update(cls for _, _, cls in targets.values())
         classes.update(cls for _, _, cls in indirect)
         # A field class can share several base classes with another column.
-        bases = {base for cls in classes for base in cls.__mro__[:-1]}
-        self._checks = _core._OrmSchemaGuard(
-            model,
-            self._table,
-            self._fields,
-            _core._OrmGuard((*_COMMON, *(_FIELD_CLASSES[base] for base in bases)), replacement=_orm_nested.REPLACEMENT),
-            _FIELD_GUARD,
-            tuple(
-                (
-                    _FILTER_CHECKS[cls],
-                    _REGISTRIES[cls],
-                    allowed is _RELATED or cls in _TEMPORAL or cls is models.DecimalField,
-                )
-                for _, cls, _, allowed in fields
-            ),
-            _LOOKUP_CLASSES,
-        )
+        self._bases = frozenset(base for cls in classes for base in cls.__mro__[:-1])
+        self._graph_guard = None
+        self._checks = self._guard((*_COMMON, *(_FIELD_CLASSES[base] for base in self._bases)))
         self.write_checks = (
-            _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in bases)) if classes <= WRITE_FIELDS else None
+            _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in self._bases)) if classes <= WRITE_FIELDS else None
         )
 
         # Recheck Django's live field map against these columns for assignments and F() inputs.
@@ -494,6 +432,41 @@ class Schema:
             if self.write_checks is not None
             else None
         )
+
+    def _guard(self, hooks):
+        return _core._OrmSchemaGuard(
+            self._model,
+            (self._table, self._pk, self._ordering),
+            self._fields,
+            _core._OrmGuard(hooks, replacement=_orm_nested.REPLACEMENT),
+            _MODEL_GUARD,
+            tuple(
+                (
+                    _FILTER_CHECKS[cls],
+                    _REGISTRIES[cls],
+                    allowed is _RELATED or cls in _TEMPORAL or cls is models.DecimalField,
+                )
+                for _, cls, _, allowed in self._fields
+            ),
+            _LOOKUP_CLASSES,
+        )
+
+    def graph_guard(self, covered):
+        """Partition the class checks at graph construction, never their results."""
+        if not covered:
+            # The root checks all compiler hooks as for a standalone SELECT.
+            covered.update(self._bases)
+            return self._checks
+        classes = self._bases - covered
+        covered.update(classes)
+        # Different paths often join the same table. Keep one immutable
+        # guard with this schema and reuse it only for the same class set.
+        previous = self._graph_guard
+        if previous is not None and previous[0] == classes:
+            return previous[1]
+        guard = self._guard(tuple(_FIELD_CLASSES[base] for base in classes))
+        self._graph_guard = classes, guard
+        return guard
 
     def resolves_fields(self) -> bool:
         """Check the current name bindings when adding a step, before any deferred SQL."""
@@ -554,23 +527,9 @@ class Schema:
                     return False
         return True
 
-    def accepts(self, lookups: tuple[tuple[int, str], ...]) -> bool:
-        opts = _options(self._model)
-        if (
-            opts is None
-            or opts["db_table"] is not self._table
-            or opts["pk"] is not self._pk
-            # Another thread can resize a list between len() and indexing.
-            or len(order := tuple(opts["ordering"])) != len(self._ordering)
-        ):
-            return False
-        fields = tuple(opts["local_fields"])
-        if not self.names:
-            fields = _native_fields(fields)
-        for i, key in enumerate(self._ordering):
-            if order[i] is not key:
-                return False
-        valid = self._checks.accepts(fields, lookups)
+    def accepts(self, lookups: tuple[tuple[int, str], ...], guard=None) -> bool:
+        checks = self._checks if guard is None else guard
+        valid = checks.accepts(lookups, None if self.names else _native_fields)
         if valid is False:
             return False
         if self.conversions and not all(_standard_json(field) for field in self.conversions.values()):

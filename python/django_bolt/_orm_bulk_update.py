@@ -29,17 +29,25 @@ from django.db.models.functions import Cast
 from django.db.models.lookups import In, IntegerFieldExact
 from django.db.models.sql import UpdateQuery
 
-from . import _orm_native, _orm_native_writes, _orm_resolved, _orm_schema, _orm_transaction, _orm_writes
+from . import (
+    _core,
+    _orm_construction,
+    _orm_native,
+    _orm_native_writes,
+    _orm_resolved,
+    _orm_schema,
+    _orm_transaction,
+    _orm_writes,
+)
 from ._orm_bulk_expressions import _LiteralCase, _LiteralCast, _PreparedIn
 from ._orm_eligibility import can_bind, safe_value
+from ._orm_hooks import configure_method, django_hooks, original
 from ._orm_queryset import standard_queryset
 
-_bulk_update = QuerySet.bulk_update
+_bulk_update = original(QuerySet, "bulk_update")
 _abulk_update = QuerySet.abulk_update
-_filter = QuerySet.filter
-_filter_or_exclude = QuerySet._filter_or_exclude
-_using = QuerySet.using
-_iter = QuerySet.__iter__
+_BATCH_METHODS = _core._OrmGuard(tuple(django_hooks((QuerySet,), ("using", "filter", "update")).values()))
+_iter = original(QuerySet, "__iter__")
 _in_prep = In.get_prep_lookup
 _in_db_prep = In.get_db_prep_lookup
 _in_batch = In.batch_process_rhs
@@ -47,10 +55,7 @@ _exact = _orm_schema._LOOKUP_CLASSES[IntegerFieldExact]
 
 
 def configure(enabled: bool) -> None:
-    if enabled and QuerySet.abulk_update is _abulk_update:
-        QuerySet.abulk_update = abulk_update
-    elif not enabled and QuerySet.abulk_update is abulk_update:
-        QuerySet.abulk_update = _abulk_update
+    configure_method(QuerySet, "abulk_update", _abulk_update, abulk_update, enabled=enabled)
 
 
 def _keys(pk: Any, pks: list, wrapper: Any) -> list | None:
@@ -87,10 +92,9 @@ def _assignment(field: Any, items: tuple, pks: list, keys: list | None) -> Expre
 
 def _prepare_items(qs: QuerySet, objs: Any, fields: Any, batch_size: int | None) -> tuple | None:
     if (
-        not _orm_writes._can_update(qs)
+        not _BATCH_METHODS.unchanged()
+        or not _orm_writes._can_update(qs)
         or QuerySet.bulk_update is not _bulk_update
-        or QuerySet.filter is not _filter
-        or QuerySet.using is not _using
         or (_orm_native.pending(qs) is None and qs.query.annotations)
         or not getattr(qs, "_cloning_enabled", True)
         or type(fields) not in (tuple, list)
@@ -161,15 +165,13 @@ def _statement(qs: QuerySet, wrapper: Any, items: tuple, fields: list) -> tuple 
                 cast = _LiteralCast if type(value) is _LiteralCase else Cast
                 value = cast(value, output_field=field)
             updates[field.attname] = value
-        source = qs.query
         if (
             keys is not None
-            and QuerySet._filter_or_exclude in (_filter_or_exclude, _orm_native.filter_rows)
+            and (source := _orm_construction.filter_source(qs)) is not None
             and not source.where
             and not source.alias_map
             and not source.extra
             and not source._filtered_relations
-            and not qs._defer_next_filter
             and pk.get_lookup("in") is In
             and In.get_prep_lookup is _in_prep
             and In.get_db_prep_lookup is _in_db_prep
@@ -222,7 +224,9 @@ async def abulk_update(self: QuerySet, objs: Any, fields: Any, batch_size: int |
     pk = self.model._meta.pk
     limit = wrapper.ops.bulk_batch_size([pk, pk, *resolved], items)
     size = min(limit, batch_size) if batch_size else limit
-    if size < 1:
+    # Django calls using().filter().update() after routing. A router or
+    # connection_created receiver can install a filter during setup.
+    if size < 1 or not _BATCH_METHODS.unchanged() or not standard_queryset(self):
         return await fallback()
     if size >= len(items):
         statement = _statement(self, wrapper, items, resolved)

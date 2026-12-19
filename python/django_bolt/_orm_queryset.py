@@ -2,16 +2,63 @@
 
 from __future__ import annotations
 
+from inspect import getattr_static
 from types import FunctionType
 from typing import Any
 
+from django.conf import LazySettings, Settings, UserSettingsHolder, global_settings, settings
+from django.db import router
 from django.db.models import Field, Manager, QuerySet
 from django.db.models.sql.query import Query
+from django.db.utils import ConnectionRouter
+from django.utils.functional import cached_property
 
-from ._orm_hooks import CLASS_METADATA
+from . import _core
+from ._orm_hooks import CLASS_METADATA, constants, django_hooks, original
 
 _QUERYSET_API = frozenset(dir(QuerySet)) - CLASS_METADATA
 _MANAGER_API = frozenset(dir(Manager)) - CLASS_METADATA - {"creation_counter", "auto_created", "use_in_migrations"}
+_MISSING = object()
+_ROUTING = _core._OrmGuard(
+    (
+        *django_hooks((ConnectionRouter,), ("db_for_read", "db_for_write")).values(),
+        constants(vars(ConnectionRouter), routers=original(ConnectionRouter, "routers", cached_property)),
+    )
+)
+
+
+def empty_router_source():
+    """Inspect the first read's router list without instantiating a router."""
+    configured = getattr_static(router, "_routers", _MISSING)
+    if configured is None:
+        if type(settings) is not LazySettings:
+            return False
+        configured = getattr_static(settings, "DATABASE_ROUTERS", _MISSING)
+        if configured is _MISSING:
+            wrapped = getattr_static(settings, "_wrapped", None)
+            if type(wrapped) not in (Settings, UserSettingsHolder):
+                return False
+            configured = getattr_static(wrapped, "DATABASE_ROUTERS", _MISSING)
+            if (
+                configured is _MISSING
+                and type(wrapped) is UserSettingsHolder
+                and getattr_static(wrapped, "default_settings", None) is global_settings
+            ):
+                configured = vars(global_settings).get("DATABASE_ROUTERS")
+    return type(configured) in (list, tuple) and not configured
+
+
+def has_routers() -> bool:
+    """Detect live routing overrides without instantiating a router."""
+    if type(router) is not ConnectionRouter or not _ROUTING.unchanged():
+        return True
+    data = vars(router)
+    if "db_for_read" in data or "db_for_write" in data:
+        return True
+    routers = data.get("routers", _MISSING)
+    if routers is _MISSING:
+        return not empty_router_source()
+    return type(routers) is not list or bool(routers)
 
 
 def _adds_helpers_only(cls: type, parent: type, api: frozenset[str]) -> bool:

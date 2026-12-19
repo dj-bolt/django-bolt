@@ -38,7 +38,7 @@ from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import ExplainInfo, Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
 from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
-from django.utils import deconstruct, safestring
+from django.utils import deconstruct, safestring, tree
 from django.utils.functional import cached_property
 from django.utils.safestring import SafeData, SafeString
 
@@ -271,6 +271,9 @@ _SQL_HOOKS = frozenset(
         "as_sql",
         "as_postgresql",
         "select_format",
+        # Query.clone() asks each predicate for a clone when present.
+        # A private compilation copy must never call application code here.
+        "clone",
         "_resolve_output_field",
         # Django may traverse a lookup again while replacing window columns
         # with references to a derived table, even on an already resolved query.
@@ -376,6 +379,62 @@ _TREE_GUARD = _core._OrmTreeGuard(
 )
 
 
+# Retain the actual class dictionaries. Code replacing one of Django's SQL
+# hooks after initialization must still see the original operation.
+_STANDARD_COMPILER = _core._OrmGuard(
+    (
+        *django_hooks(
+            (pg.SQLCompiler,),
+            (
+                "as_sql",
+                "compile",
+                "pre_sql_setup",
+                "setup_query",
+                "get_default_columns",
+                "get_select",
+                "get_order_by",
+                "_order_by_pairs",
+                "find_ordering_name",
+                "_setup_joins",
+                "get_group_by",
+                "get_from_clause",
+                "get_distinct",
+                "get_combinator_sql",
+                "_get_combinator_part_sql",
+                "get_qualify_sql",
+                "get_related_selections",
+                "get_select_for_update_of_arguments",
+                "get_extra_select",
+                "quote_name",
+                "quote_name_unless_alias",
+            ),
+        ).values(),
+        *django_hooks((expressions.F,), ("__init__", "resolve_expression")).values(),
+        *django_hooks((expressions.Ref,), ("__init__", "resolve_expression", "as_sql", "as_postgresql")).values(),
+        *django_hooks((lookups.Lookup, expressions.Ref), ("get_source_expressions", "replace_expressions")).values(),
+        *django_hooks((WhereNode,), ("leaves", "replace_expressions", "split_having_qualify")).values(),
+        constants(vars(WhereNode), ("__init__",)),
+        constants(vars(tree.Node), __init__=original(tree.Node, "__init__")),
+        *django_hooks(
+            (functions.Random, functions.Cast), ("__init__", "resolve_expression", "as_sql", "as_postgresql")
+        ).values(),
+        *django_hooks((expressions.Col, expressions.ColPairs), ("relabeled_clone",)).values(),
+        *django_hooks((expressions.Col,), ("as_sql", "as_postgresql")).values(),
+        *django_hooks(
+            (*_RELATIONS, ForeignObjectRel, ManyToOneRel, OneToOneRel), ("get_extra_restriction", "get_joining_fields")
+        ).values(),
+    )
+)
+
+
+_SUPPORTED = VERSION[:2] in ((5, 2), (6, 0), (6, 1))
+
+
+def standard_compiler():
+    """Check the Django methods shared by direct and resolved compilation."""
+    return _SUPPORTED and _STANDARD_COMPILER.unchanged()
+
+
 def _standard_sql(cls, seen) -> bool:
     if cls in seen:
         return True
@@ -408,7 +467,12 @@ _OPTIONS = _core._OrmGuard(
 
 
 def ordinary_options(opts):
-    return type(opts) is Options and _OPTIONS.unchanged() and _OPTIONS_METHODS.isdisjoint(vars(opts))
+    return (
+        type(opts) is Options
+        and _OPTIONS.unchanged()
+        and type(data := vars(opts)) is dict
+        and data.keys().isdisjoint(_OPTIONS_METHODS)
+    )
 
 
 _UNKNOWN_COLUMN = object()
@@ -639,6 +703,7 @@ def _field(field, path=(), *, sql_only=False, metadata=False, metadata_target=Fa
 
 
 _ORDER_BY = (
+    constants(vars(sql_compiler), PositionRef=PositionRef),
     constants(
         vars(expressions.OrderBy),
         ("expression", "descending", "nulls_first", "nulls_last"),
@@ -652,9 +717,10 @@ _ORDER_BY = (
 _ORDER_HOOKS = _core._OrmGuard(
     (
         *django_hooks(
-            (expressions.F, expressions.OrderBy),
+            (expressions.F, expressions.OrderBy, PositionRef),
             (
                 "__init__",
+                "__setattr__",
                 "__getattribute__",
                 "resolve_expression",
                 "get_source_expressions",
@@ -892,8 +958,10 @@ def _ordering(
         return True
     # Even a plain string or Meta.ordering becomes an OrderBy during
     # compilation. A replacement can change the generated SQL.
-    if not _ORDER_HOOKS.unchanged():
-        return False
+    if _ORDER_HOOKS not in seen:
+        if not _ORDER_HOOKS.unchanged():
+            return False
+        seen.add(_ORDER_HOOKS)
     seen.add((id(model), id(keys), id(query)))
     for key in keys:
         if type(key) is str:
@@ -1650,14 +1718,25 @@ def _model(
     model, related, seen, projected=False, *, sql_only=False, filtered=None, query=None, worker_keys=False, columns=None
 ) -> bool:
     """Check columns that Django can add during compilation, including implicit joins."""
-    if type(model) is not ModelBase or not ordinary_options(opts := vars(model).get("_meta")):
+    if type(model) is not ModelBase:
         return False
-    key = (id(model), id(related), projected, id(query))
+    attrs = vars(model)
+    if (
+        not ordinary_options(opts := attrs.get("_meta"))
+        or type(opts.parents) is not dict
+        or type(related) not in (bool, dict)
+    ):
+        return False
+    # Compound SELECTs and correlated subqueries often share a table.
+    # A flat model layout can be validated once in this walk, provided
+    # every column passed without a projection- or query-specific grant.
+    flat = not related and not opts.parents
+    key = (id(model),) if flat else (id(model), id(related), projected, id(query))
     if key in seen:
         return True
-    seen.add(key)
-    if type(opts.parents) is not dict or type(related) not in (bool, dict):
-        return False
+    if not flat:
+        # Recursive relations need their own cycle check before traversal.
+        seen.add(key)
     for parent in opts.parents:
         # A valid parent is a strict ancestor. Preserve diamond inheritance
         # without accepting a cycle in the lock and selection traversal.
@@ -1665,7 +1744,6 @@ def _model(
             return False
         if not _model(parent, related is True, seen, sql_only=sql_only, query=query):
             return False
-    attrs = vars(model)
     local = iter(opts.local_fields)
     column_types = (expressions.Col, expressions.ColPairs)
     while (extra := _SCALAR_FIELDS.next_extra(local, attrs, seen, id, column_types)) is not None:
@@ -1674,6 +1752,7 @@ def _model(
             return False
         cls = type(field)
         if not _field(field, sql_only=sql_only, metadata=sql_only):
+            flat = False
             if (
                 sql_only
                 and cls is models.ForeignObject
@@ -1715,6 +1794,8 @@ def _model(
             and not _model(field.remote_field.model, True, seen, sql_only=sql_only)
         ):
             return False
+    if flat:
+        seen.add(key)
     if type(related) is dict:
         for name, child in related.items():
             if type(name) is not str or type(child) is not dict:
@@ -2312,9 +2393,25 @@ def _single_table_update(data):
     return all(type(name) is str and type(count := refs.get(name)) is int and count == 0 for name in names)
 
 
+class _DispatchLocks:
+    """Record lock ownership while checking the whole statement, including write operands."""
+
+    __slots__ = ("required",)
+
+    def __init__(self):
+        self.required = False
+
+
 def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, outer_select=False) -> bool:
     cls = type(query)
-    if not _QUERY_GUARDS[cls].unchanged():
+    # _standard_sql() records the exact Query class after its first
+    # guard. Only class hooks are shared. Inspect each instance below.
+    if cls not in seen and (
+        not _QUERY_GUARDS[cls].unchanged()
+        or not _standard_sql(cls, seen)
+        or not _standard_sql(_COMPILERS[cls], seen)
+        or not _standard_sql(expressions.Col, seen)
+    ):
         return False
     data = vars(query)
     if (
@@ -2322,21 +2419,20 @@ def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, o
         or not _QUERY_METHODS.isdisjoint(data)
         or "join_class" in data
         or "base_table_class" in data
-        or (
-            query.select_for_update is not False
-            and (
-                query.select_for_update is not True
-                or (not leased and (cls is not UpdateQuery or not _single_table_update(data)))
-            )
-        )
-        or not _standard_sql(cls, seen)
-        or not _standard_sql(_COMPILERS[cls], seen)
-        or not _standard_sql(expressions.Col, seen)
         or type(query.annotations) is not dict
         or type(query.extra_order_by) not in (tuple, list)
         or type(query.order_by) not in (tuple, list)
     ):
         return False
+    if query.select_for_update is not False:
+        if query.select_for_update is not True:
+            return False
+        if leased is not True and (cls is not UpdateQuery or not _single_table_update(data)):
+            if type(leased) is not _DispatchLocks:
+                return False
+            # Keep walking. A later hook or invalid operand must still veto
+            # native compilation, even after finding a locking subquery.
+            leased.required = True
     ordering = query.extra_order_by or query.order_by
     filtered = None
     resolved_filters = False
@@ -2901,8 +2997,20 @@ def can_compile(compiler: Any, *, leased=False, worker_keys=False, worker_field=
     return (
         can_compile_query(query, sql_only=True, leased=leased, worker_keys=worker_keys, worker_field=worker_field)
         and _COMPILERS[type(query)] is cls
-        and safe_value(data.get("returning_fields"), sql_only=True)
+        and ((returning := data.get("returning_fields")) is None or safe_value(returning, sql_only=True))
     )
+
+
+def dispatch_lease(compiler, *, local=False) -> bool | None:
+    """Return the lease flag for native dispatch, or None for worker extensions.
+
+    A worker can compile locks on its own connection. Discover them in the
+    original walk instead of repeating validation for every declined query.
+    """
+    if local:
+        return True if can_compile(compiler, leased=True) else None
+    locks = _DispatchLocks()
+    return locks.required if can_compile(compiler, leased=locks) else None
 
 
 def can_bind(params, database) -> bool:

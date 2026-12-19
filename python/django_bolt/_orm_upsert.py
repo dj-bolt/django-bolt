@@ -13,25 +13,20 @@ from django.db.models.sql import Query
 from django.db.models.utils import resolve_callables
 
 from . import _orm_save, _orm_transaction, _orm_writes
+from ._orm_hooks import configure_method, original
 from ._orm_queryset import standard_queryset
 
 _aget_or_create = QuerySet.aget_or_create
 _aupdate_or_create = QuerySet.aupdate_or_create
 _hooks = {
-    name: getattr(QuerySet, name)
+    name: original(QuerySet, name)
     for name in ("get", "create", "get_or_create", "update_or_create", "select_for_update")
 }
 
 
 def configure(enabled: bool) -> None:
-    for name, method, original in (
-        ("aget_or_create", aget_or_create, _aget_or_create),
-        ("aupdate_or_create", aupdate_or_create, _aupdate_or_create),
-    ):
-        if enabled and QuerySet.__dict__[name] is original:
-            setattr(QuerySet, name, method)
-        elif not enabled and QuerySet.__dict__[name] is method:
-            setattr(QuerySet, name, original)
+    configure_method(QuerySet, "aget_or_create", _aget_or_create, aget_or_create, enabled=enabled)
+    configure_method(QuerySet, "aupdate_or_create", _aupdate_or_create, aupdate_or_create, enabled=enabled)
 
 
 def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict | None) -> bool:

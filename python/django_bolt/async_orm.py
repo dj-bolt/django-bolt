@@ -79,10 +79,11 @@ from django.db.utils import (
 
 from . import _core, _orm_intercept, _orm_native, _orm_resolved, _orm_runtime, _orm_transaction, _orm_writes
 from ._orm_compiler import SelectCache
-from ._orm_construction import filter_for_read, one_row
+from ._orm_construction import can_fold_clone, filter_for_read, one_row
 from ._orm_eligibility import can_bind, has_empty_predicate, owner_converters
+from ._orm_hooks import configure_method, constants, original
 from ._orm_prefetch import prefetch
-from ._orm_queryset import standard_queryset
+from ._orm_queryset import has_routers, standard_queryset
 from ._orm_rows import ConvertedRows, ProjectedRows, RowShape, model_rows, native_rows, standard_iterator
 from ._orm_runtime import close_loop_connections as close_loop_connections
 from ._orm_transaction import atomic as atomic
@@ -152,22 +153,22 @@ _django_aearliest = QuerySet.aearliest
 _django_alatest = QuerySet.alatest
 _django_acontains = QuerySet.acontains
 _django_ain_bulk = QuerySet.ain_bulk
-_django_earliest = QuerySet.earliest
-_django_latest = QuerySet.latest
-_django_contains = QuerySet.contains
-_django_in_bulk = QuerySet.in_bulk
-_django_order_by = QuerySet.order_by
-_django_filter = QuerySet.filter
-_django_iter = QuerySet.__iter__
-_django_get_earliest = QuerySet._earliest
-_django_fetch_all = QuerySet._fetch_all
-_django_prefetch = QuerySet._prefetch_related_objects
-_django_get = QuerySet.get
-_django_first = QuerySet.first
-_django_last = QuerySet.last
-_django_exists = QuerySet.exists
-_django_count = QuerySet.count
-_django_aggregate = QuerySet.aggregate
+_django_earliest = original(QuerySet, "earliest")
+_django_latest = original(QuerySet, "latest")
+_django_contains = original(QuerySet, "contains")
+_django_in_bulk = original(QuerySet, "in_bulk")
+_django_order_by = original(QuerySet, "order_by")
+_django_filter = original(QuerySet, "filter")
+_django_iter = original(QuerySet, "__iter__")
+_django_get_earliest = original(QuerySet, "_earliest")
+_django_fetch_all = original(QuerySet, "_fetch_all")
+_django_prefetch = original(QuerySet, "_prefetch_related_objects")
+_django_get = original(QuerySet, "get")
+_django_first = original(QuerySet, "first")
+_django_last = original(QuerySet, "last")
+_django_exists = original(QuerySet, "exists")
+_django_count = original(QuerySet, "count")
+_django_aggregate = original(QuerySet, "aggregate")
 
 # The module of the iterable classes of Django. Another iterable class can
 # query while it builds the rows, which only a thread can do.
@@ -467,20 +468,22 @@ class _Binding:
     """
 
     __slots__ = (
+        "adapt",
         "counts",
         "cursor",
         "layouts",
         "limit",
         "names",
         "pending",
+        "positional",
         "serial",
         "threshold",
-        "transformer",
     )
 
     def __init__(self, cursor: Any, pool: _Pool) -> None:
-        self.transformer = pool.database.adapt.Transformer
-        self.layouts = pool.layouts if _positional_cursor(cursor, pool.database, server=True) else None
+        self.adapt = pool.database.adapt
+        self.positional = _positional_cursor(cursor, pool.database, server=True)
+        self.layouts = pool.layouts if self.positional else None
         self.cursor = cursor
         self.threshold = cursor.connection.prepare_threshold
         limit = cursor.connection.prepared_max
@@ -494,8 +497,14 @@ class _Binding:
 
     def convert(self, sql: Any, params: Any) -> Any:
         cursor = self.cursor
-        tx = self.transformer(cursor)
-        if self.layouts is not None and type(params) is tuple and type(sql) is str and tx.encoding == "utf-8":
+        tx = self.adapt.Transformer(cursor)
+        if (
+            self.layouts is not None
+            and type(params) is tuple
+            and type(sql) is str
+            and tx.encoding == "utf-8"
+            and self.positional()
+        ):
             layout = self.layouts(sql) if len(sql) <= 4096 else self.layouts.__wrapped__(sql)
             if layout is not None and len(layout[1]) == len(params):
                 values = tx.dump_sequence(params, layout[1])
@@ -531,6 +540,9 @@ class _Binding:
                     self.counts.move_to_end(key)
                     if len(self.counts) > self.limit:
                         self.counts.popitem(last=False)
+        if plan is _UNNAMED and not types and not formats and not params:
+            # The zero-argument wire protocol is identical. Avoid allocating empty binding arrays.
+            return link.native.query(sql, statement)
         if not link.native.query_bound(sql, statement, types, formats, params, plan):
             return False
         if plan[0]:
@@ -554,24 +566,45 @@ class _Binding:
             self.pending = None
 
 
-def _positional_cursor(cursor: Any, database: Any, *, server: bool) -> bool:
-    """Use the positional binder only with Django's stock psycopg cursor."""
+def _positional_cursor(cursor: Any, database: Any, *, server: bool) -> Any:
+    """Check the cursor's live conversion methods before bypassing psycopg."""
     backend = sys.modules[_BACKEND_MODULE]
     expected = getattr(backend, "ServerBindingCursor" if server else "Cursor", None)
-    if type(cursor) is not expected:
-        return False
     query_name = "PostgresQuery" if server else "PostgresClientQuery"
     query = getattr(sys.modules.get("psycopg._queries"), query_name, None)
-    if query is None or getattr(cursor, "_query_cls", None) is not query:
-        return False
-    if "_convert_query" in vars(cursor) or expected._convert_query is not database.Cursor._convert_query:
-        return False
-    if not server and ("mogrify" in vars(cursor) or expected.mogrify is not database.ClientCursor.mogrify):
-        return False
-    methods = (expected._convert_query, query.convert, query.dump)
-    if not server:
-        methods += (expected.mogrify,)
-    return all(getattr(method, "__globals__", {}).get("__name__", "").startswith("psycopg.") for method in methods)
+    if type(cursor) is not expected or type(query) is not type:
+        return None
+    methods = ("_query_cls", "_convert_query") if server else ("_query_cls", "_convert_query", "mogrify")
+    checks = [
+        constants(vars(cursor), methods),
+        constants(vars(database.adapt), Transformer=database.adapt.Transformer),
+    ]
+    # Pool connections outlive individual requests. A class override can appear
+    # between two sends, including on an intermediate subclass in the MRO.
+    for cls, names in (
+        (expected, methods),
+        (query, ("__init__", "convert", "dump", "_ensure_bytes", "validate_and_reorder_params")),
+    ):
+        remaining = set(names)
+        for owner in cls.__mro__[:-1]:
+            attrs = vars(owner)
+            present = {name: attrs[name] for name in remaining if name in attrs}
+            for name, value in present.items():
+                if name == "_query_cls":
+                    if value is not query:
+                        return None
+                    continue
+                if type(value) is staticmethod:
+                    value = value.__func__
+                if type(value) is not FunctionType or not value.__globals__.get("__name__", "").startswith("psycopg."):
+                    return None
+            remaining.difference_update(present)
+            checks.append(constants(attrs, remaining, **present))
+            if not remaining:
+                break
+        if remaining:
+            return None
+    return _core._OrmGuard(checks).unchanged
 
 
 class _Connection:
@@ -589,7 +622,8 @@ class _Connection:
 
     __slots__ = (
         "abandoned",
-        "bind_and_send",
+        "_bind_and_send",
+        "_positional",
         "binding",
         "born",
         "call_later",
@@ -664,9 +698,17 @@ class _Connection:
             loader_guard,
         )
 
-        self.bind_and_send = None
-        if self.binding is None and self.encoding == "utf-8" and _positional_cursor(cursor, database, server=False):
-            self.bind_and_send = partial(self.native.bind_and_send, cursor, database.adapt.Transformer)
+        self._bind_and_send = None
+        if self.binding is None and self.encoding == "utf-8":
+            self._positional = _positional_cursor(cursor, database, server=False)
+            if self._positional:
+                self._bind_and_send = partial(self.native.bind_and_send, cursor, database.adapt.Transformer)
+
+    @property
+    def bind_and_send(self) -> Any:
+        if self._bind_and_send is not None and self._positional():
+            return self._bind_and_send
+        return None
 
     def merge(self, sql: Any, params: Any) -> bytes:
         # Read the active encoding under the same libpq lock as mogrify().
@@ -711,6 +753,12 @@ class _Connection:
             self.cancel_timer = None
         self.native.close()
         self.connection.pgconn.finish()
+
+
+def _plain_sql(native: Any, sql: Any) -> bool:
+    # Plain ASCII needs no encoding lookup. Even an empty tuple still
+    # interprets percent escapes and raises for missing parameters.
+    return type(native) is _Libpq and type(sql) is str and sql.isascii() and "%" not in sql
 
 
 class _Statement:
@@ -768,20 +816,37 @@ class _Statement:
         """
         link = self.link
         native = link.native
-        if link.binding is None:
+        binding = link.binding
+        if binding is None:
             waiter = sent = None
-            if type(params) is tuple and type(sql) is str and link.bind_and_send is not None:
+            if type(params) is tuple and type(sql) is str and (bind := link.bind_and_send) is not None:
                 waiter = link.create_future()
-                sent = link.bind_and_send(sql, params, self)
+                if params or not _plain_sql(native, sql):
+                    sent = bind(sql, params, self)
+                else:
+                    self.query = sql.encode("ascii")
+                    sent = native.query(self.query, self)
             if sent is None:
-                self.query = native.exclusive(link.merge, sql, params)
+                if params is None and _plain_sql(native, sql) and link.bind_and_send is not None:
+                    self.query = sql.encode("ascii")
+                else:
+                    self.query = native.exclusive(link.merge, sql, params)
                 if waiter is None:
                     waiter = link.create_future()
                 sent = native.query(self.query, self)
         else:
-            bound = native.exclusive(link.binding.convert, sql, params)
+            if (
+                (params is None or (type(params) is tuple and not params))
+                and binding.layouts is not None
+                and _plain_sql(native, sql)
+                and binding.positional()
+            ):
+                # Retain the session's prepare threshold and statement names.
+                bound = sql.encode("ascii"), (), (), ()
+            else:
+                bound = native.exclusive(binding.convert, sql, params)
             waiter = link.create_future()
-            sent = link.binding.send(self, bound)
+            sent = binding.send(self, bound)
         if not sent:
             link.pool.fail(link)
             raise _StaleConnection("the connection ended")
@@ -2505,18 +2570,30 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
                 loop.call_soon_threadsafe(pool.close_cursor, *cursor)
 
 
+def _route_on_clone(queryset: QuerySet) -> bool:
+    """Django routes a single-row read when the private, limited query is ready.
+
+    A router can change the parent QuerySet or install a hook. A clone owns
+    its WHERE node but can still share individual lookups with its parent.
+    """
+    return not queryset._db and has_routers() and _loop_for_reads() is not None
+
+
 async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     """``QuerySet.aget``. The lines after the pool are those of ``QuerySet.get``, with the fetch awaited."""
     planned = _orm_native.is_plan(self)
     if type(self).get is not _django_get or ((args or kwargs) and (self._query if planned else self.query).combinator):
         return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
-    database = _row_database(self)
-    if database is None:
-        return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
-    if _orm_native.can_derive(self, database.pool.pg_version is not None):
-        items = await _native_select(self, database, "get", args, kwargs)
-        if items is not _MISSING:
-            return _one(self.model, items)
+    if _route_on_clone(self):
+        database = None
+    else:
+        database = _row_database(self)
+        if database is None:
+            return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
+        if _orm_native.can_derive(self, database.pool.pg_version is not None):
+            items = await _native_select(self, database, "get", args, kwargs)
+            if items is not _MISSING:
+                return _one(self.model, items)
     try:
         clone = self._chain() if self.query.combinator else filter_for_read(self, *args, **kwargs)
         if self.query.can_filter() and not self.query.distinct_fields:
@@ -2526,6 +2603,7 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
                 standard_queryset(self)
                 and type(clone).order_by in (_django_order_by, _orm_native.order_rows)
                 and clone is not self
+                and can_fold_clone(clone)
             ):
                 clone.query.clear_ordering(force=True)
             else:
@@ -2536,6 +2614,10 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     # PostgreSQL takes a limit with ``select_for_update``, so ``get`` always sets the limit here.
     limit = MAX_GET_RESULTS
     clone.query.set_limits(high=limit)
+    if database is None:
+        database = _row_database(clone)
+        if database is None:
+            return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
     await _fetch_all(clone, database, private=type(self) is QuerySet and clone is not self)
     return _one(self.model, clone._result_cache)
 
@@ -2582,9 +2664,7 @@ def _stopping_class(queryset_class: type) -> type:
     return stopping
 
 
-async def _first_row(
-    queryset: QuerySet, method: str, database: _Database, django_method: Any, fields: tuple[Any, ...] | None = None
-) -> Any:
+async def _first_row(queryset: QuerySet, method: str, django_method: Any, fields: tuple[Any, ...] | None = None) -> Any:
     """Run first/last or earliest/latest with Django's ordering and limits.
 
     For standard queries a single private clone suffices. For custom
@@ -2592,18 +2672,29 @@ async def _first_row(
     stops where it would query. If a method of the class itself needs the
     database, run the full operation on a thread.
     """
-    if _orm_native.can_derive(queryset, database.pool.pg_version is not None):
-        items = await _native_select(queryset, database, method, fields or ())
-        if items is not _MISSING:
-            if fields is not None:
-                return _one(queryset.model, items)
-            return items[0] if items else None
+    if _route_on_clone(queryset):
+        database = None
+    else:
+        database = _row_database(queryset)
+        if database is None:
+            return await _orm_transaction.fallback(django_method, queryset, *(fields or ()))
+        if _orm_native.can_derive(queryset, database.pool.pg_version is not None):
+            items = await _native_select(queryset, database, method, fields or ())
+            if items is not _MISSING:
+                if fields is not None:
+                    return _one(queryset.model, items)
+                return items[0] if items else None
     try:
         built = one_row(queryset, method, fields)
         private = type(queryset) is QuerySet and built is not None and built is not queryset
         if built is None:
-            clone = queryset._chain()
-            clone.__class__ = _stopping_class(type(queryset))
+            if type(queryset) is QuerySet:
+                # Django creates its own clones. An extra clone can change a custom predicate.
+                clone = object.__new__(_stopping_class(QuerySet))
+                vars(clone).update(vars(queryset))
+            else:
+                clone = queryset._chain()
+                clone.__class__ = _stopping_class(type(queryset))
             return getattr(clone, method)(*(fields or ()))
     except _Unfetched as unfetched:
         private = False
@@ -2611,6 +2702,10 @@ async def _first_row(
         built.__class__ = type(queryset)
     except SynchronousOnlyOperation:
         return await _orm_transaction.fallback(django_method, queryset, *(fields or ()))
+    if database is None:
+        database = _row_database(built)
+        if database is None:
+            return await _orm_transaction.fallback(django_method, queryset, *(fields or ()))
     await _fetch_all(built, database, private=private)
     # ``for obj in queryset[:1]: return obj``
     for row in built._result_cache:
@@ -2622,29 +2717,23 @@ async def _first_row(
 
 
 async def _aearliest(self: QuerySet, *fields: Any) -> Any:
-    database = (
-        _row_database(self)
-        if type(self).earliest is _django_earliest
-        and type(self).get is _django_get
-        and type(self)._earliest is _django_get_earliest
-        else None
-    )
-    if database is None:
+    if (
+        type(self).earliest is not _django_earliest
+        or type(self).get is not _django_get
+        or type(self)._earliest is not _django_get_earliest
+    ):
         return await _orm_transaction.fallback(_django_aearliest, self, *fields)
-    return await _first_row(self, "earliest", database, _django_aearliest, fields)
+    return await _first_row(self, "earliest", _django_aearliest, fields)
 
 
 async def _alatest(self: QuerySet, *fields: Any) -> Any:
-    database = (
-        _row_database(self)
-        if type(self).latest is _django_latest
-        and type(self).get is _django_get
-        and type(self)._earliest is _django_get_earliest
-        else None
-    )
-    if database is None:
+    if (
+        type(self).latest is not _django_latest
+        or type(self).get is not _django_get
+        or type(self)._earliest is not _django_get_earliest
+    ):
         return await _orm_transaction.fallback(_django_alatest, self, *fields)
-    return await _first_row(self, "latest", database, _django_alatest, fields)
+    return await _first_row(self, "latest", _django_alatest, fields)
 
 
 async def _afirst(self: QuerySet) -> Any:
@@ -2660,18 +2749,16 @@ async def _afirst(self: QuerySet) -> Any:
             ordered = self.ordered or (django.VERSION >= (6, 1) and not self.query.default_ordering)
         if ordered:
             return self._result_cache[0] if self._result_cache else None
-    database = _row_database(self) if type(self).first is _django_first else None
-    if database is None:
+    if type(self).first is not _django_first:
         return await _orm_transaction.fallback(_django_afirst, self)
-    return await _first_row(self, "first", database, _django_afirst)
+    return await _first_row(self, "first", _django_afirst)
 
 
 async def _alast(self: QuerySet) -> Any:
     """``QuerySet.alast``."""
-    database = _row_database(self) if type(self).last is _django_last else None
-    if database is None:
+    if type(self).last is not _django_last:
         return await _orm_transaction.fallback(_django_alast, self)
-    return await _first_row(self, "last", database, _django_alast)
+    return await _first_row(self, "last", _django_alast)
 
 
 async def _aexists(self: QuerySet) -> bool:
@@ -2891,6 +2978,10 @@ async def _scalar(queryset: QuerySet, database: _Database, *, exists: bool) -> A
         result = await _native_select(queryset, database, "exists" if exists else "count")
         if result is not _MISSING:
             return result
+    # A declined compiler repeats the public count() or exists() on its owner.
+    # Hand off before Django invokes an application predicate's clone().
+    if not isinstance(database.pool, _orm_transaction._TransactionPool) and not can_fold_clone(queryset):
+        return None
     if _orm_resolved.enabled() or (database.pool.pg_version is None and has_empty_predicate(queryset)):
         # For an existing Query let exists()/get_aggregation() resolve
         # it and compile the complete statement in _compiled(). Splitting
@@ -3049,6 +3140,8 @@ async def _aaggregate(self: QuerySet, *args: Any, **kwargs: Any) -> dict[str, An
         result = await _native_select(self, database, "aggregate", args, kwargs)
         if result is not _MISSING:
             return result
+    if not isinstance(database.pool, _orm_transaction._TransactionPool) and not can_fold_clone(self):
+        return await _orm_transaction.fallback(_django_aaggregate, self, *args, **kwargs)
     result = await _aggregation(self, database, _django_aggregate, args, kwargs, None)
     if result is _MISSING:
         return await _orm_transaction.fallback(_django_aaggregate, self, *args, **kwargs)
@@ -3101,11 +3194,7 @@ def configure() -> None:
         ("acount", _acount, _django_acount),
         ("aaggregate", _aaggregate, _django_aaggregate),
     ):
-        if enabled and QuerySet.__dict__[name] is django_method:
-            setattr(QuerySet, name, method)
-        elif not enabled and QuerySet.__dict__[name] is method:
-            # Only the method of this module goes away. Another library can have its own method here.
-            setattr(QuerySet, name, django_method)
+        configure_method(QuerySet, name, django_method, method, enabled=enabled)
     writes = getattr(settings, _orm_writes.SETTING, False)
     _orm_runtime.configure_transactions(enabled and writes)
     _orm_intercept.configure(enabled, writes=writes)

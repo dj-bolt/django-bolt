@@ -1,21 +1,26 @@
-"""Recognize a fresh query root or the filtered clone of a private terminal.
+"""Recognize a fresh query root or a filtered query for a single operation.
 
 Only an exact, unmodified SELECT is interchangeable with a fresh one. Check
 both instance and inherited state on every use. The caller may keep the
 original Query and mutate it between any two operations.
 """
 
+from __future__ import annotations
+
+from collections import Counter
+
 from django.db.models import QuerySet
+from django.db.models import query as queryset_module
 from django.db.models.sql import query as sql_query
 from django.db.models.sql.datastructures import BaseTable, Join
-from django.db.models.sql.query import Query
+from django.db.models.sql.query import JoinPromoter, Query
 from django.db.models.sql.where import WhereNode
 from django.utils import tree
 from django.utils.functional import cached_property
 
 from . import _core, _orm_aggregates
 from ._orm_eligibility import _PREDICATE_FLAGS, _QUERY_GUARDS
-from ._orm_hooks import Q_CONSTRUCTION_HOOKS, constants, django_hooks, original
+from ._orm_hooks import Q_CONSTRUCTION_HOOKS, Q_HOOKS, constants, django_hooks, original
 
 _TABLES = ("alias_refcount", "alias_map", "table_map")
 _MAPS = (*_TABLES, "external_aliases", "annotations", "extra", "_filtered_relations")
@@ -31,6 +36,17 @@ _FILTERED = _ALLOWED | {
     "standard_ordering",
     "low_mark",
     "high_mark",
+}
+_PROJECTED = _FILTERED | {
+    "select_related",
+    "deferred_loading",
+    "select",
+    "values_select",
+    "selected",
+    "default_cols",
+    "annotation_select_mask",
+    "extra_select_mask",
+    "_extra_select_cache",
 }
 _PREDICATE = ("children", "connector", "negated")
 
@@ -115,13 +131,12 @@ _FILTER = (
     "demote_joins",
 )
 _TREE = ("add", "__bool__", "__len__", "negate")
+_TREE_HOOKS = (
+    constants(vars(WhereNode), _TREE),
+    constants(vars(tree.Node), **{name: original(tree.Node, name) for name in _TREE}),
+)
 standard_filter = _core._OrmGuard(
-    (
-        *Q_CONSTRUCTION_HOOKS,
-        *django_hooks((Query,), _FILTER).values(),
-        constants(vars(WhereNode), _TREE),
-        constants(vars(tree.Node), **{name: original(tree.Node, name) for name in _TREE}),
-    )
+    (*Q_CONSTRUCTION_HOOKS, *django_hooks((Query,), _FILTER).values(), *_TREE_HOOKS)
 ).unchanged
 _PROJECT = (
     *_PATH,
@@ -172,15 +187,81 @@ _WHERE_METHODS = frozenset((*_TREE, "clone", "create"))
 
 
 def ordinary_filter_target(query):
-    """Single-row equality shortcuts must also honor per-instance changes."""
-    return (
-        type(query) is Query
-        and type(data := vars(query)) is dict
-        and _FILTER_METHODS.isdisjoint(data)
-        and type(where := data.get("where")) is WhereNode
-        and type(attrs := vars(where)) is dict
-        and _WHERE_METHODS.isdisjoint(attrs)
+    """Reject unknown instance keys before hashing or comparing them."""
+    if type(query) is not Query or type(data := vars(query)) is not dict:
+        return False
+    for key in data:
+        if type(key) is not str or key in _FILTER_METHODS:
+            return False
+    if type(where := data.get("where")) is not WhereNode or type(attrs := vars(where)) is not dict:
+        return False
+    return all(type(key) is str and key not in _WHERE_METHODS for key in attrs)
+
+
+# The inplace filter receives the result of Django's own _chain(). Check
+# only the Q wrapper, temporary WHERE and join votes we would skip.
+_BLOCKED = vars(queryset_module).get("PROHIBITED_FILTER_KWARGS")
+_SINGLE = frozenset(("add_q", "_add_q", "build_filter", "promote_joins", "demote_joins"))
+_SINGLE_FILTER = _core._OrmGuard(
+    (
+        *Q_HOOKS,
+        *Q_CONSTRUCTION_HOOKS,
+        *INIT_HOOKS,
+        *_TREE_HOOKS,
+        constants(vars(queryset_module), PROHIBITED_FILTER_KWARGS=_BLOCKED),
+        constants(vars(sql_query), JoinPromoter=JoinPromoter, Counter=Counter, AND="AND"),
+        constants(vars(BaseTable), join_type=None),
+        constants(vars(QuerySet), ("_query",)),
+        constants(vars(Query), ("where", "alias_map", "used_aliases")),
+        *django_hooks((BaseTable, QuerySet), ("__getattribute__", "__getattr__")).values(),
+        *django_hooks(
+            (JoinPromoter,),
+            (
+                "__init__",
+                "add_votes",
+                "update_join_types",
+                *_ACCESS,
+                "votes",
+                "connector",
+                "effective_connector",
+                "negated",
+                "num_children",
+            ),
+        ).values(),
+        *django_hooks((Query,), _SINGLE).values(),
     )
+).unchanged
+
+
+def single_filter(qs, pair):
+    """Keep Django's predicate, join resolution and RHS preparation on a concrete query."""
+    key, value = pair
+    if (
+        type(key) is not str
+        or not key
+        or key.startswith("_")
+        or "__" in key
+        or (type(value) is not int and type(value) is not str)
+        or not _SINGLE_FILTER()
+        or type(_BLOCKED) is not frozenset
+        or key in _BLOCKED
+        or not ordinary_filter_target(query := qs._query)
+        or type(aliases := vars(query).get("alias_map")) is not dict
+        or len(aliases) != 1
+        or type(next(iter(aliases), None)) is not str
+        or type(base := next(iter(aliases.values()), None)) is not BaseTable
+        or type(attrs := vars(base)) is not dict
+        or "join_type" in attrs
+    ):
+        return False
+    # Query.add_q() has no existing inner joins to restore on a single
+    # base table. For one positive AND term, JoinPromoter demotes exactly
+    # the joins returned by build_filter(), including any trimmed joins.
+    clause, joins = query.build_filter(pair, can_reuse=query.used_aliases)
+    query.demote_joins(joins)
+    if clause:
+        query.where.add(clause, "AND")
+    return True
 
 
 # The other flags live on Query itself until a queryset changes them.
@@ -228,26 +309,28 @@ QUERY_HOOKS = (
 _ORIGINAL = _core._OrmGuard(QUERY_HOOKS)
 
 
-def possible_root(query):
+def possible_root(query, *, filtered=False):
     """Reject an expanded query cheaply. Never authorize a read from its size."""
     return (
         type(query) is Query
         and type(data := object.__getattribute__(query, "__dict__")) is dict
-        and len(data) <= len(_ALLOWED)
+        and len(data) <= len(_PROJECTED if filtered else _ALLOWED)
     )
 
 
-def read_state(query, model, *, filtered=False):
+def read_state(query, model, *, filtered=False, projected=False):
     """Recognize only stock SELECT state and a plain AND root."""
     if type(query) is not Query or model is None or not _ORIGINAL.unchanged():
         return None
     data = vars(query)
-    allowed = _FILTERED if filtered else _ALLOWED
+    allowed = _PROJECTED if projected else _FILTERED if filtered else _ALLOWED
+    if type(data) is not dict or len(data) > len(allowed):
+        return None
+    for key in data:
+        if type(key) is not str or key not in allowed:
+            return None
     if (
-        type(data) is not dict
-        or len(data) > len(allowed)
-        or any(type(key) is not str or key not in allowed for key in data)
-        or data.get("model") is not model
+        data.get("model") is not model
         or data.get("alias_cols") is not True
         or data.get("_annotation_select_cache") is not None
         or data.get("filter_is_sticky", False) is not False
@@ -259,10 +342,13 @@ def read_state(query, model, *, filtered=False):
         if type(mapping := data.get(name)) is not dict or (mapping and (not filtered or name not in _TABLES)):
             return None
     attrs = vars(where)
+    if type(attrs) is not dict:
+        return None
+    for key in attrs:
+        if type(key) is not str:
+            return None
     if (
-        type(attrs) is not dict
-        or any(type(key) is not str for key in attrs)
-        or type(connector := attrs.get("connector")) is not str
+        type(connector := attrs.get("connector")) is not str
         or connector != "AND"
         or attrs.get("negated") is not False
         or type(attrs.get("children")) is not list

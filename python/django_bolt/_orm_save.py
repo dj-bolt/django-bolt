@@ -12,10 +12,10 @@ import django
 from asgiref.sync import sync_to_async
 from django.core.exceptions import EmptyResultSet, SynchronousOnlyOperation
 from django.db import DatabaseError, connections, router
-from django.db.models import F, Field, ForeignKey, Model, OneToOneField, QuerySet, Value
+from django.db.models import F, Field, ForeignKey, JSONField, Model, OneToOneField, QuerySet, Value
 from django.db.models.base import ModelBase
 from django.db.models.expressions import BaseExpression, Col, DatabaseDefault
-from django.db.models.fields import NOT_PROVIDED
+from django.db.models.fields import NOT_PROVIDED, return_None
 from django.db.models.signals import post_init, post_save, pre_init, pre_save
 from django.db.models.sql import InsertQuery, UpdateQuery
 from django.utils.functional import cached_property
@@ -39,14 +39,14 @@ from ._orm_queryset import standard_manager, standard_queryset
 _asave = Model.asave
 _POSITIONAL_SAVE = django.VERSION[:2] == (5, 2) and _asave is _orm_hooks.original(Model, "asave")
 _acreate = QuerySet.acreate
-_create = QuerySet.create
-_init = Model.__init__
+_create = _orm_hooks.original(QuerySet, "create")
+_init = _orm_hooks.original(Model, "__init__")
 # Both classes can be constructed by Field.get_default(). Their inherited
 # deconstructible constructors need the same checks as other expressions.
 _DB_DEFAULT_HOOKS = (_orm_transforms._guard(DatabaseDefault), _orm_transforms._GUARDS[Value])
 _COLUMN_CONVERTERS = _core._OrmGuard(tuple(_orm_hooks.django_hooks((Col,), ("get_db_converters",)).values()))
 _SAVE_HOOKS = {
-    name: getattr(Model, name)
+    name: _orm_hooks.original(Model, name)
     for name in (
         "save",
         "save_base",
@@ -121,11 +121,19 @@ def _ordinary_db_default(field: Field) -> bool:
         or not safe_value(data.get("_db_default_expression"), sql_only=True)
     ):
         return False
+    return _ordinary_cached_default(field)
+
+
+def _ordinary_cached_default(field: Field) -> bool:
+    """A field can cache its factory even when a previous insert supplied every value."""
+    data = vars(field)
     if "_get_default" not in data:
         return True
     cached = data["_get_default"]
+    if cached is return_None or cached is str:
+        return True
     if cached is data.get("default") and callable(cached):
-        return _safe_default(cached)
+        return (type(field) is JSONField and (cached is dict or cached is list)) or _safe_default(cached)
     # A literal Python default and a database default both cache a closure.
     codes = vars(Field)["_get_default"].func.__code__.co_consts
     return type(cached) is FunctionType and any(cached.__code__ is code for code in codes)
@@ -153,14 +161,8 @@ def _safe_relation(field: ForeignKey, value: Any) -> bool:
 
 
 def configure(enabled: bool) -> None:
-    for cls, name, method, original in (
-        (Model, "asave", asave, _asave),
-        (QuerySet, "acreate", acreate, _acreate),
-    ):
-        if enabled and cls.__dict__[name] is original:
-            setattr(cls, name, method)
-        elif not enabled and cls.__dict__[name] is method:
-            setattr(cls, name, original)
+    _orm_hooks.configure_method(Model, "asave", _asave, asave, enabled=enabled)
+    _orm_hooks.configure_method(QuerySet, "acreate", _acreate, acreate, enabled=enabled)
 
 
 def _ordinary(model: type[Model], *, create_values: dict | None = None, resolve_defaults=False) -> bool:
@@ -191,6 +193,15 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None, resolve_
                 and not _safe_relation(field, create_values[field.name])
             ):
                 return False
+        elif cls is JSONField:
+            if not _orm_writes._plain_json(field):
+                return False
+            if (
+                create_values is not None
+                and field.attname not in create_values
+                and (not _orm_hooks.check_cached(_db_default_guard, cls) or not _ordinary_cached_default(field))
+            ):
+                return False
         elif cls.__module__ != "django.db.models.fields":
             return False
         if type(attrs.get(field.attname)) is not cls.descriptor_class or not safe_value(field, sql_only=True):
@@ -210,6 +221,7 @@ def _ordinary(model: type[Model], *, create_values: dict | None = None, resolve_
             and field.name not in create_values
             and field.attname not in create_values
             and field.has_default()
+            and not (cls is JSONField and (field.default is dict or field.default is list))
             and not _safe_default(field.default, allow_expression=not resolve_defaults)
         ):
             return False

@@ -79,7 +79,10 @@ class RelatedSchema:
         self.base = graph.tables[0]
         self.tables = tuple(graph.tables)
         # Several SQL aliases may share one schema and the same live hooks.
-        self._schemas = tuple(dict.fromkeys(self.tables))
+        # Check Django and each shared field class once per statement.
+        # Every table still checks its columns, lookups and targets.
+        covered = set()
+        self._schemas = tuple((table, table.graph_guard(covered)) for table in dict.fromkeys(self.tables))
         self.children = tuple(graph.children)
         self.paths = tuple(graph.paths)
         self.selection = selection
@@ -112,7 +115,7 @@ class RelatedSchema:
         return grouped
 
     def resolves_fields(self):
-        return all(table.resolves_fields() for table in self._schemas)
+        return all(table.resolves_fields() for table, _ in self._schemas)
 
     def can_filter(self, lookups):
         return (
@@ -125,8 +128,8 @@ class RelatedSchema:
         if not _CHECKS.unchanged() or not self._checks.unchanged():
             return False
         grouped = self._lookups(lookups)
-        for table in self._schemas:
-            if not table.accepts(grouped.get(table, ())):
+        for table, guard in self._schemas:
+            if not table.accepts(grouped.get(table, ()), guard):
                 return False
             for target in table._indirect:
                 if not _orm_schema._same_target(*target):

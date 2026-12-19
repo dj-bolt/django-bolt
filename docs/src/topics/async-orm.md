@@ -392,12 +392,16 @@ model’s initial SELECT, Bolt checks the original query each time you filter,
 project, order or call a method such as `acount()` or `afirst()`. The new
 operation leaves the parent and its result cache alone.
 
-If you already filtered the QuerySet, Bolt can use the final clone that
-Django builds for `aget()`, `afirst()` or `alast()`. For local comparisons
-against integers and strings, Bolt reads the current filter values, ordering
-and limits into a one-use plan. More complex conditions can use the resolved
-compiler. Bolt discards the plan after each call. Django’s usual QuerySet
-result cache rules still apply.
+If you created a filtered QuerySet before entering the loop, Bolt can read its
+current filters, ordering and limits directly. This works for single-row reads
+such as `aget()` and `afirst()`, as well as `acount()`, `aexists()` and
+supported aggregates. You can also select local columns with `values()` or
+`values_list()`. Each call gets a fresh plan, so changes to the query and its
+parameters are visible on the next call. Django’s result cache rules still apply.
+
+With writes enabled, eligible updates, bulk updates and deletes also use the
+current filters after database routing. More complex queries can use the
+resolved compiler.
 
 You can use ordinary `TextChoices` and `IntegerChoices` members in filters.
 Bolt keeps the parameter type so psycopg can select the same adapter.
@@ -496,12 +500,16 @@ DATABASES["default"].setdefault("OPTIONS", {}).update(
 With this example, the sixth execution of the same SQL and parameter types on one connection can prepare the statement. Each execution sends fresh values and reads fresh rows. This server cache is independent of the SQL compilation cache. Set `prepare_threshold=None` (Django's default) to use server-side binding without named statements. Leave preparation disabled with a pooler that switches PostgreSQL sessions between transactions.
 
 For UTF-8 SQL with positional `%s` markers and a tuple of values, Rust handles the markers and escaped `%%` signs.
-Each execution uses a fresh psycopg transformer and the cursor's current adapters.
+Each set of parameters uses a fresh psycopg transformer and the cursor's current adapters.
 With client-side binding, psycopg quotes each value.
 With server-side binding, Rust numbers the markers. The psycopg transformer supplies the values, types and wire formats for each execution.
 The loop pool can reuse up to 128 server layouts for SQL up to 4096 characters.
 A layout contains only the SQL and the requested marker formats.
 Named parameters, explicit formats and other unsupported layouts use psycopg's query parser.
+
+For plain ASCII SQL without percent signs or parameters, Bolt can send the SQL directly.
+The connection still honors its preparation threshold. Bolt checks the cursor's conversion methods
+before each send, so a replacement installed on a warm connection still runs.
 
 Each loop connection tracks up to 100 candidate statements and 100 prepared statements, or fewer if psycopg's `prepared_max` is lower. Bolt prepares only SQL starting with `SELECT ` up to 4096 bytes and 128 parameters. Other queries can still use bound parameters. Bolt evicts the least recently used entry when the cache fills and retires the connection after a prepared statement fails. It propagates the error without retrying the failed query.
 
@@ -716,6 +724,9 @@ PostgreSQL evaluates that subquery as part of the insert.
 For single-row inserts, PostgreSQL can also return the values of standard fields with a `db_default`.
 Django 6.0 and later also refresh fields assigned an expression in a single-row insert.
 Django 5.2 keeps the expression on the model until you reload the field.
+Standard `JSONField` inserts support nested data, SQL nulls and `dict` or `list` defaults.
+Custom encoders and decoders stay on the Django worker. A write that requires a worker
+raises `NotSupportedError` inside `async_orm.atomic()` before sending the statement.
 Django keeps control of signals, field hooks, transaction boundaries and cursor ownership.
 Set `BOLT_ASYNC_ORM_NATIVE = False` to use Django's compiler for reads and writes.
 

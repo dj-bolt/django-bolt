@@ -43,7 +43,6 @@ from django.db.models.sql.compiler import PositionRef
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.db.transaction import TransactionManagementError
-from django.utils import tree
 from django.utils.functional import cached_property
 
 from . import (
@@ -64,10 +63,11 @@ from ._orm_eligibility import (
     can_compile,
     generic_join,
     safe_filters,
+    standard_compiler,
 )
 from ._orm_functions import defaults
 from ._orm_generic import DeferredContentTypes
-from ._orm_hooks import check_cached, constants, django_hooks, original, stock
+from ._orm_hooks import check_cached, django_hooks, original, stock
 from ._orm_parent_writes import joined_where
 from ._orm_postgres import default_backend, default_connection, supports_combinations
 from ._orm_ranges import date_rhs
@@ -246,49 +246,6 @@ def _worker_version(connection, *, owner=False):
 _KINDS["worker_version"] = _worker_version
 _OWNER_KINDS = _KINDS | {"worker_version": partial(_worker_version, owner=True)}
 
-# Retain the actual class dictionaries. Code replacing one of Django's SQL
-# hooks after initialization must still see the original operation.
-_STANDARD = _core._OrmGuard(
-    (
-        *django_hooks(
-            (pg.SQLCompiler,),
-            (
-                "as_sql",
-                "compile",
-                "pre_sql_setup",
-                "setup_query",
-                "get_default_columns",
-                "get_select",
-                "get_order_by",
-                "_order_by_pairs",
-                "find_ordering_name",
-                "_setup_joins",
-                "get_group_by",
-                "get_from_clause",
-                "get_distinct",
-                "get_combinator_sql",
-                "_get_combinator_part_sql",
-                "get_qualify_sql",
-                "get_related_selections",
-                "get_select_for_update_of_arguments",
-                "get_extra_select",
-                "quote_name",
-                "quote_name_unless_alias",
-            ),
-        ).values(),
-        *django_hooks((F,), ("__init__", "resolve_expression")).values(),
-        *django_hooks((Ref,), ("__init__", "resolve_expression", "as_sql", "as_postgresql")).values(),
-        *django_hooks((Lookup, Ref), ("get_source_expressions", "replace_expressions")).values(),
-        *django_hooks((WhereNode,), ("leaves", "replace_expressions", "split_having_qualify")).values(),
-        constants(vars(WhereNode), ("__init__",)),
-        constants(vars(tree.Node), __init__=original(tree.Node, "__init__")),
-        *django_hooks((Random, Cast), ("__init__", "resolve_expression", "as_sql", "as_postgresql")).values(),
-        *django_hooks((Col, ColPairs), ("relabeled_clone",)).values(),
-        *django_hooks((Col,), ("as_sql", "as_postgresql")).values(),
-        *django_hooks(_RELATIONS, ("get_extra_restriction", "get_joining_fields")).values(),
-    )
-)
-
 
 @lru_cache(maxsize=1)
 def _grouping(features):
@@ -330,7 +287,7 @@ def _worker_kinds():
 
 def enabled():
     """Custom compiler hooks keep Django's compilation and cache semantics."""
-    return _orm_native.enabled and _VERSION in ((5, 2), (6, 0), (6, 1)) and _STANDARD.unchanged()
+    return _orm_native.enabled and standard_compiler()
 
 
 def compile_statement(compiler, *, checked=False, leased=False, extensions=False, in_transaction=False, owner=False):

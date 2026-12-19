@@ -32,6 +32,7 @@ from . import (
     _orm_runtime,
     _orm_schema,
     _orm_subqueries,
+    _orm_terminal,
 )
 from ._orm_hooks import Q_HOOKS, constants, django_hooks, stock
 from ._orm_queryset import add_local_lookup, standard_queryset
@@ -49,6 +50,7 @@ _combinator_query = QuerySet._combinator_query
 _union = QuerySet.union
 _intersection = QuerySet.intersection
 _difference = QuerySet.difference
+_inplace = QuerySet._filter_or_exclude_inplace
 _filter = QuerySet._filter_or_exclude
 _order_by = QuerySet.order_by
 _distinct = QuerySet.distinct
@@ -59,6 +61,32 @@ _annotate = QuerySet._annotate
 _getitem = QuerySet.__getitem__
 # Keep these references live. A manager or instrumentation library can
 # replace a method after the server starts.
+# A plan can only start and grow under these construction methods.
+# Replaying its history must not run methods installed after the fact.
+_QUERY_METHODS = django_hooks(
+    (Query,),
+    (
+        "__init__",
+        "__new__",
+        "chain",
+        "clone",
+        "add_q",
+        "_add_q",
+        "build_filter",
+        "_get_col",
+        "build_lookup",
+        "resolve_lookup_value",
+        "set_values",
+        "add_ordering",
+        "clear_ordering",
+        "add_distinct_fields",
+        "add_select_related",
+        "add_annotation",
+        "set_limits",
+    ),
+)
+_query_init = Query.__init__
+_stock_construction = _core._OrmGuard(tuple(_QUERY_METHODS.values())).unchanged
 _BASE = (
     *_orm_root.QUERYSET_HOOKS,
     *django_hooks(
@@ -67,28 +95,11 @@ _BASE = (
             "_chain",
             "filter",
             "exclude",
-            "_filter_or_exclude_inplace",
             "_combinator_query",
             "_clear_ordering_in_combined_queries",
         ),
     ).values(),
-    *django_hooks(
-        (Query,),
-        (
-            "__init__",
-            "chain",
-            "clone",
-            "add_q",
-            "_add_q",
-            "build_filter",
-            "_get_col",
-            "build_lookup",
-            "set_values",
-            "add_ordering",
-            "add_distinct_fields",
-            "set_limits",
-        ),
-    ).values(),
+    *_QUERY_METHODS.values(),
 )
 _originals = _core._OrmGuard(_BASE)
 
@@ -169,9 +180,32 @@ class _Pending(NamedTuple):
     def resolve(self, query_class=Query):
         # Replay into one fresh Django query. Each operation starts with its
         # own aliases, as it would after Query.chain().
-        query = query_class(self.model)
+        unchanged = _stock_construction()
+        if unchanged or query_class is not Query:
+            query = query_class(self.model)
+        else:
+            query = object.__new__(Query)
+            _query_init(query, self.model)
         if self.plan is self.schema.plan:
             return query
+        if unchanged:
+            return self._replay(query, query_class)
+        # Bind the original methods only on this private query. Remove them
+        # before the caller can derive a new query or compile the SQL.
+        methods, _, captured = _QUERY_METHODS[Query]
+        data = vars(query)
+        restored = []
+        try:
+            for name, method in captured:
+                if name != "__init__" and methods.get(name) is not method and name not in data:
+                    data[name] = method.__get__(query)
+                    restored.append(name)
+            return self._replay(query, query_class)
+        finally:
+            for name in restored:
+                del data[name]
+
+    def _replay(self, query, query_class):
         changed = self.schema.changed_lookups(self.plan.lookups())
         changed_expressions = self.plan.has_annotations and not _orm_expressions.unchanged(self.plan)
         projected = False
@@ -337,15 +371,20 @@ def pending(qs):
     return None
 
 
-def plain_read(qs):
+def plain_read(qs, *, projections=False):
     """Check the QuerySet state before branching or reading a private terminal clone."""
     return (
         type(qs) is QuerySet
         and _root_active.unchanged()
         and standard_queryset(qs)
         and qs._result_cache is None
-        and qs._iterable_class is ModelIterable
-        and qs._fields is None
+        and (
+            qs._iterable_class is ModelIterable
+            and qs._fields is None
+            or projections
+            and type(qs._fields) is tuple
+            and qs._iterable_class is not ModelIterable
+        )
         and qs._sticky_filter is False
         and qs._defer_next_filter is False
         and qs._deferred_filter is None
@@ -381,7 +420,7 @@ def can_derive(qs, warm):
         return False
     query = qs._query
     return type(query) is _Pending or (
-        type(qs) is QuerySet and _orm_root.possible_root(query) and (warm or can_branch(qs))
+        type(qs) is QuerySet and _orm_root.possible_root(query, filtered=warm) and (warm or can_branch(qs))
     )
 
 
@@ -630,6 +669,24 @@ def _order_plan(state, fields):
     return state, plan
 
 
+@wraps(_inplace)
+def _append_filter(self, negate, args, kwargs):
+    """Django has already handled cloning, slicing and deferred filters."""
+    if (
+        type(self) is QuerySet
+        and negate is False
+        and type(args) is tuple
+        and not args
+        and type(kwargs) is dict
+        and len(kwargs) == 1
+        and (loop := _get_running_loop()) is not None
+        and (type(loop) is WorkerLoop or _orm_runtime.installed)
+        and _orm_root.single_filter(self, next(iter(kwargs.items())))
+    ):
+        return
+    return _inplace(self, negate, args, kwargs)
+
+
 @wraps(_filter)
 def filter_rows(self, negate, args, kwargs):
     state = _branch(self)
@@ -776,18 +833,44 @@ def _slice(self, k):
     return _getitem(self, k)
 
 
+def filtered_plan(qs, terminal):
+    """Use a concrete query for one terminal operation and leave it attached to its owner."""
+    if not plain_read(qs, projections=terminal != "write") or (qs._for_write and terminal != "write"):
+        return None
+    lowered = _orm_terminal.lower(qs, terminal)
+    if lowered is None:
+        return None
+    schema, plan = lowered
+    return _Pending(qs.model, schema, plan)
+
+
+def _scalar_keywords(kwargs):
+    if type(kwargs) is not dict:
+        return False
+    for key, value in kwargs.items():
+        if type(key) is not str:
+            return False
+        cls = type(value)
+        if cls is not int and cls is not str and cls is not bool and cls is not float and value is not None:
+            return False
+    return True
+
+
 def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False):
     """Return SQL, fresh parameters and result metadata. A miss leaves the query untouched."""
-    if private:
-        # The resolved compiler depends on this module during initialization.
-        from ._orm_terminal import compile_private  # noqa: PLC0415
-
-        return compile_private(qs, wrapper) if enabled and terminal == "all" else None
-    # Iteration evaluates the original query. A terminal that runs on a
-    # private clone can start from an untouched Django root.
-    state = pending(qs) if terminal == "all" else _branch(qs)
-    if state is None or not enabled or not _orm_root.standard_terminal(terminal):
+    if not enabled or not _orm_root.standard_terminal(terminal):
         return None
+    checked = None
+    state = pending(qs) if terminal == "all" else _branch(qs)
+    if state is None:
+        # Iteration must preserve the original Query's compiler metadata.
+        # Only methods evaluated on a private clone may use a transient plan.
+        if (terminal == "all" and not private) or type(qs) is not QuerySet or type(qs._query) is not Query:
+            return None
+        state = filtered_plan(qs, terminal)
+        if state is None:
+            return None
+        checked = state.plan
     plan = state.plan
     if terminal in ("earliest", "latest"):
         if not _orm_root.standard_order():
@@ -802,6 +885,10 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
         state, plan = _order_plan(state, fields)
         if plan is None:
             return None
+        # Explicit names accepted by this same plan use the columns
+        # checked above. Recheck a new join or Meta.get_latest_by.
+        if args and state.plan is checked:
+            checked = plan
         terminal = "first" if terminal == "earliest" else "last"
     elif terminal == "get":
         if not _orm_root.standard_filter():
@@ -810,6 +897,12 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
             state, plan = _filter_plan(state, args, kwargs, False)
             if plan is None:
                 return None
+            # A scalar filter on the same table cannot run an expression
+            # hook. Validate the new lookups against the live registry.
+            if state.plan is checked and not args and _scalar_keywords(kwargs):
+                if not state.schema.can_filter(plan.lookups(True)):
+                    return None
+                checked = plan
     schema = state.schema
     lookups = plan.lookups()
     expressions = plan.expression_lookups() if plan.has_annotations else None
@@ -822,7 +915,8 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     if expressions:
         checks += tuple((0, name) for _, name in expressions)
     adapters = _orm_postgres.integer_adapters(wrapper, checks)
-    if adapters is None or not schema.accepts(lookups):
+    # A different plan or a pending QuerySet needs the full schema check.
+    if adapters is None or (plan is not checked and not schema.accepts(lookups)):
         return None
     if state.combinator and not _orm_postgres.supports_combinations(wrapper):
         return None
@@ -882,6 +976,7 @@ _HOOKS = (
     ("intersection", _intersection, _intersection_rows),
     ("difference", _difference, _difference_rows),
     ("_filter_or_exclude", _filter, filter_rows),
+    ("_filter_or_exclude_inplace", _inplace, _append_filter),
     ("order_by", _order_by, order_rows),
     ("distinct", _distinct, _distinct_rows),
     ("select_related", _select_related, _related),

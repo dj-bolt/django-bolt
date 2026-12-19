@@ -361,6 +361,42 @@ def test_related_one_to_one_primary_key(on_loop):
     check(api)
 
 
+def test_cached_join_reads_shared_and_related_field_hooks_on_every_get(bylines, monkeypatch):
+    api = BoltAPI()
+
+    def upper(self, compiler, sql, params):
+        return f"UPPER({sql})", params
+
+    @api.get("/read")
+    async def read():
+        posts = BlogPost.objects.using(pg.ALIAS).select_related("author")
+
+        async def row():
+            post = await posts.aget(title="Loops")
+            return post.title, post.author.name, post.author.email
+
+        original = ("Loops", "Ada", "ada@example.com")
+        assert await row() == original
+        # Both paths reach Author, but only BlogPost already checks CharField.
+        credits = Byline.objects.using(pg.ALIAS).select_related("writer")
+        assert (await credits.aget(code="A")).writer.name == "Ada"
+        with monkeypatch.context() as patch:
+            patch.setattr(models.CharField, "select_format", upper)
+            assert await row() == ("LOOPS", "ADA", "ADA@EXAMPLE.COM")
+            assert (await credits.aget(code="A")).writer.name == "ADA"
+        with monkeypatch.context() as patch:
+            patch.setattr(models.EmailField, "select_format", upper)
+            assert await row() == ("Loops", "Ada", "ADA@EXAMPLE.COM")
+        with monkeypatch.context() as patch:
+            name = Author._meta.get_field("name")
+            patch.setattr(name, "select_format", upper.__get__(name))
+            assert await row() == ("Loops", "ADA", "ada@example.com")
+        assert await row() == original
+        return {"ok": True}
+
+    check(api)
+
+
 def test_live_join_restriction_is_respected(on_loop, monkeypatch):
     field = BlogPost._meta.get_field("author")
     name = Author._meta.get_field("name")

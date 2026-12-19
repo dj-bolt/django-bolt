@@ -698,3 +698,24 @@ def test_native_projection_omits_custom_scalar_without_probing_its_hooks(monkeyp
             assert schema_for(Prices) is None
     finally:
         clear()
+
+
+def test_live_schema_guard_does_not_probe_a_custom_model_namespace(monkeypatch):
+    class Hooks(dict):
+        def get(self, *args):
+            raise AssertionError("The guard queried an application mapping.")
+
+    schema = schema_for(Tag)
+    assert schema.accepts(())
+    base = type(Tag)
+    original = base.__getattribute__
+
+    def getattribute(model, name):
+        if model is Tag and name == "__dict__":
+            return Hooks()
+        return original(model, name)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(base, "__getattribute__", getattribute)
+        assert not schema.accepts(())
+    assert schema.accepts(())

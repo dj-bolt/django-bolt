@@ -149,3 +149,20 @@ def test_query_defaults_are_inspected_without_binding_descriptors(monkeypatch, n
         patch.setattr(Query, name, Unexpected())
         assert not _orm_root.untouched(source, Author)
     assert _orm_root.untouched(source, Author)
+
+
+@pytest.mark.parametrize("on_where", [False, True])
+def test_filter_checks_do_not_hash_application_metadata(on_where):
+    class Marker:
+        locked = False
+
+        def __hash__(self):
+            if self.locked:
+                raise AssertionError("Inspected an application key")
+            return 1
+
+    query = Query(Author)
+    marker = Marker()
+    vars(query.where if on_where else query)[marker] = "trace"
+    marker.locked = True
+    assert not _orm_root.ordinary_filter_target(query)

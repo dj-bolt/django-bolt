@@ -44,7 +44,7 @@ from . import (
     async_orm,
     concurrency,
 )
-from ._orm_eligibility import can_bind, can_compile, has_empty_predicate
+from ._orm_eligibility import can_bind, dispatch_lease, has_empty_predicate
 from ._worker_loop import WorkerLoop
 
 
@@ -480,12 +480,11 @@ class _Execution:
         if _ordinary_backend(connection, worker=worker):
             # A nested lock is visible only after walking the expressions.
             # Validate it on the owner, even to report an autocommit error.
-            if custom_in or not can_compile(compiler, leased=local):
-                if not custom_in and not local and can_compile(compiler, leased=True):
-                    return self._owner_sql(checked=True, leased=True)
+            lease = None if custom_in else dispatch_lease(compiler, local=local)
+            if lease is None:
                 return self._owner_sql(extensions=True)
-            if worker:
-                return self._owner_sql(checked=True, leased=local)
+            if worker or lease:
+                return self._owner_sql(checked=True, leased=lease)
             compiled, self.connection.result = _run(compiler, self.connection.write)
             if compiled is not None:
                 return compiled

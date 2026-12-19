@@ -6,16 +6,18 @@ import asyncio
 
 import pytest
 from django.db.backends.postgresql import compiler as pg_compiler
-from django.db.models import Q
+from django.db.models import Count, Max, Min, Q
 from django.db.models.expressions import OrderBy
 from django.db.models.lookups import Exact
 from django.db.models.sql.query import Query
+from django.test import override_settings
+from django.test.utils import register_lookup
 
-from django_bolt import BoltAPI, _orm_terminal
+from django_bolt import BoltAPI, _orm_native
 from tests.test_models import Author, BlogPost, Tag
 
 from . import test_async_orm_on_loop_postgres as pg
-from .test_loop_native import check
+from .test_loop_native import check, django_calls
 
 pytestmark = pytest.mark.postgres
 on_loop = pg.on_loop
@@ -158,6 +160,12 @@ def test_private_clone_sql_and_parameter_types_match_django(on_loop):
         yield posts.filter(pk__lt=12).filter(author_id=1).order_by("-id")[:1]
         yield posts.filter(pk__gt=2).order_by("title").reverse()[5:7]
         yield posts.filter(title="Loops")[:1]
+        yield people.filter(name__in=["Ada", "Bob", "Ada", None]).order_by("name")[:2]
+        yield people.filter(pk__range=(3, 7), name__isnull=False)[:4]
+        yield posts.filter(author_id__in=[1, 2], published=True)[:3]
+        yield posts.filter(author_id__isnull=True, published=False)[:1]
+        for pattern in ("iexact", "contains", "icontains", "startswith", "istartswith", "endswith", "iendswith"):
+            yield people.filter(**{f"name__{pattern}": r"A%_\å"})[:1]
 
     expected = []
     for rows in selects():
@@ -171,7 +179,7 @@ def test_private_clone_sql_and_parameter_types_match_django(on_loop):
         for rows, (sql, params) in zip(prepared, expected, strict=True):
             compiler = rows.query.get_compiler(using=pg.ALIAS)
             snapshot = vars(compiler).copy()
-            compiled = _orm_terminal.compile_private(rows, compiler.connection)
+            compiled = _orm_native.compile_select(rows, compiler.connection, "all", private=True)
             assert compiled is not None
             statement, values, names = compiled
             assert (statement, values) == (sql, params)
@@ -199,6 +207,245 @@ def test_long_private_reads_preserve_every_filter_after_the_plan_limit(on_loop):
             assert (await branch.order_by("name").alast()).name == "Cy"
             assert (await branch.aget(name="Bob")).name == "Bob"
             assert await branch.filter(name="Missing").afirst() is None
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_each_terminal_observes_the_current_operands(on_loop, loop_selects):
+    people = Author.objects.using(pg.ALIAS).filter(name__in=["Ada", "Bob"]).order_by("-name")
+    condition = people.query.where.children[0]
+    current = condition.rhs
+    limited = people[1:2]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        # Warm the connection without compiling the shared queryset.
+        await Author.objects.using(pg.ALIAS).aexists()
+        with django_calls(Author) as calls:
+            assert await people.acount() == 2
+            assert await people.aexists()
+            assert (await people.aearliest("name")).name == "Ada"
+            assert (await people.alatest("name")).name == "Bob"
+            assert (await limited.aget()).name == "Ada"
+            assert await people.aaggregate(n=Count("id"), first=Min("name"), last=Max("name")) == {
+                "n": 2,
+                "first": "Ada",
+                "last": "Bob",
+            }
+            current[:] = ["Cy", "Cy"]
+            assert await people.acount() == 1
+            assert (await people.aget(name="Cy")).name == "Cy"
+            assert await people.aaggregate(last=Max("name")) == {"last": "Cy"}
+            assert not await limited.aexists()
+        assert not calls
+        assert [alias for alias, _ in loop_selects] == [pg.ALIAS] * 11
+        with pytest.raises(TypeError, match="Cannot filter"):
+            await limited.aget(name="Cy")
+        assert await limited.aaggregate(n=Count("id")) == {"n": 0}
+        assert people.query.where.children[0] is condition and condition.rhs is current
+        assert not people.query.is_sliced and people._result_cache is limited._result_cache is None
+        return {"ok": True}
+
+    check(api)
+
+
+def test_changed_lookup_clone_can_replace_the_visible_rows(on_loop, monkeypatch):
+    people = Author.objects.using(pg.ALIAS).filter(name="Ada").order_by("name")
+    source = people.query.where.children[0]
+    calls = []
+    api = BoltAPI()
+
+    def replace(self):
+        calls.append(self)
+        return Exact(self.lhs, "Bob" if self is source else "Cy")
+
+    @api.get("/read")
+    async def read():
+        assert (await people.afirst()).name == "Ada"
+        with monkeypatch.context() as patch:
+            patch.setattr(Exact, "clone", replace, raising=False)
+            assert (await people.afirst()).name == "Bob"
+        assert len(calls) == 1 and calls[0] is source
+        assert (await people.afirst()).name == "Ada"
+        assert people._result_cache is None and source.rhs == "Ada"
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_filtered_slices_follow_djangos_ordering_rules(on_loop):
+    def unordered():
+        # One matching row gives an unambiguous result even without ORDER BY.
+        return Author.objects.using(pg.ALIAS).filter(name="Bob").order_by()[:1]
+
+    # Django 6.1 respects order_by() in first(). Older versions attempt to
+    # impose primary-key ordering, which is invalid once a slice is taken.
+    try:
+        expected = unordered().first()
+    except TypeError as exc:
+        error = str(exc)
+    else:
+        error = None
+
+    cleared = unordered()
+    nested = Author.objects.using(pg.ALIAS).filter(pk__gt=0).order_by("name")[1:3][:1]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        if error is None:
+            assert await cleared.afirst() == expected
+        else:
+            with pytest.raises(TypeError) as caught:
+                await cleared.afirst()
+            assert str(caught.value) == error
+        assert (await nested.aget()).name == "Bob"
+        assert await nested.aaggregate(n=Count("*"), name_of_last=Max("name")) == {"n": 1, "name_of_last": "Bob"}
+        assert await nested[1:].aaggregate(n=Count("*")) == {"n": 0}
+        with pytest.raises(TypeError, match="Cannot filter"):
+            await nested.aget(name="Bob")
+        assert (await nested.afirst()).name == "Bob"
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("kind", ["registered", "replaced", "fresh"])
+def test_lookup_clone_selects_the_same_rows_as_django(on_loop, monkeypatch, kind):
+    people = Author.objects.using(pg.ALIAS)
+    names = {"Ada": "Bob", "Bob": "Cy", "Cy": "Ada"}
+
+    def advance(self):
+        return type(self)(self.lhs, names[self.rhs])
+
+    class AdvancingExact(Exact):
+        clone = advance
+
+    if kind == "registered":
+        with register_lookup(Author._meta.get_field("name"), AdvancingExact):
+            source = people.filter(name="Ada")
+    else:
+        source = people.filter(name="Ada")
+        monkeypatch.setattr(Exact, "clone", advance, raising=False)
+
+    def read_sync(rows):
+        return (
+            rows.get(),
+            rows.first(),
+            rows.last(),
+            rows.earliest("name"),
+            rows.latest("name"),
+        )
+
+    expected = read_sync(source)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        rows = people.filter(name="Ada") if kind == "fresh" else source
+        assert (
+            await rows.aget(),
+            await rows.afirst(),
+            await rows.alast(),
+            await rows.aearliest("name"),
+            await rows.alatest("name"),
+        ) == expected
+        assert source._result_cache is None
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("method", ["get", "first", "last", "earliest", "latest"])
+def test_read_router_can_change_parent_after_private_clone(on_loop, loop_selects, method):
+    # Django clones the WHERE node but shares its ordinary lookups. A router
+    # replacing the parent's predicates has a different effect from editing one.
+    def filtered():
+        return Author.objects.db_manager(hints={"active": True}).filter(name="Bob").order_by("pk")
+
+    args = ("pk",) if method in ("earliest", "latest") else ()
+    routes = []
+
+    class Router:
+        def db_for_read(self, model, **hints):
+            if model is Author and hints.get("active"):
+                routes.append(model)
+                if clear:
+                    source.query.where.children.clear()
+                else:
+                    source.query.where.children[0].rhs = "Cy"
+                return pg.ALIAS
+
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        result = await getattr(source, "a" + method)(*args)
+        assert result.name == expected
+        return {"ok": True}
+
+    with override_settings(DATABASE_ROUTERS=[Router()]):
+        for clear in (True, False):
+            source = filtered()
+            routes.clear()
+            expected = getattr(source, method)(*args).name
+            assert expected == ("Bob" if clear else "Cy")
+            expected_routes = routes.copy()
+            routes.clear()
+            source = filtered()
+            check(api)
+            assert routes == expected_routes
+        assert [alias for alias, _ in loop_selects] == [pg.ALIAS, pg.ALIAS]
+
+
+@pytest.mark.parametrize("method", ["count", "exists", "aggregate"])
+def test_declined_scalar_read_does_not_repeat_lookup_clone(on_loop, method):
+    class AdvancingExact(Exact):
+        def clone(self):
+            return type(self)(self.lhs, next(names))
+
+    people = Author.objects.using(pg.ALIAS)
+    with register_lookup(Author._meta.get_field("name"), AdvancingExact):
+        rows = people.filter(name="Ada")
+
+    kwargs = {"name_of_first": Min("name")} if method == "aggregate" else {}
+    names = iter(("Bob", "Missing"))
+    expected = getattr(rows, method)(**kwargs)
+    names = iter(("Bob", "Missing"))
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert await getattr(rows, f"a{method}")(**kwargs) == expected
+        return {"ok": True}
+
+    check(api)
+
+
+def test_prebuilt_get_uses_current_lookups_for_each_new_filter(on_loop):
+    people = Author.objects.using(pg.ALIAS).filter(pk__gt=0)
+    named = people.filter(name="Ada")
+    seen = []
+
+    class Redirect(Exact):
+        def as_sql(self, compiler, connection):
+            seen.append(self.rhs)
+            return '"name" = %s', ("Bob",)
+
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert (await people.aget(name="Ada")).name == "Ada"
+        with register_lookup(Author._meta.get_field("name"), Redirect):
+            assert (await people.aget(name="Ada")).name == "Bob"
+            assert (await named.aget(pk__gt=0)).name == "Ada"
+        assert seen == ["Ada"]
+        assert (await people.aget(name="Ada")).name == "Ada"
         return {"ok": True}
 
     check(api)

@@ -9,26 +9,27 @@ from django.db.models import Model, QuerySet
 from django.db.models.deletion import Collector
 from django.db.models.sql import DeleteQuery, Query
 
-from . import _orm_cascade, _orm_native, _orm_native_writes, _orm_resolved, _orm_transaction, _orm_writes
+from . import (
+    _orm_cascade,
+    _orm_construction,
+    _orm_native,
+    _orm_native_writes,
+    _orm_resolved,
+    _orm_transaction,
+    _orm_writes,
+)
 from ._orm_eligibility import safe_filters, safe_value
-from ._orm_queryset import standard_queryset
+from ._orm_hooks import configure_method, original
 
-_qs_delete = QuerySet.delete
+_qs_delete = original(QuerySet, "delete")
 _qs_adelete = QuerySet.adelete
-_raw_delete = QuerySet._raw_delete
-_model_delete = Model.delete
+_model_delete = original(Model, "delete")
 _model_adelete = Model.adelete
 
 
 def configure(enabled: bool) -> None:
-    for cls, method, original in (
-        (QuerySet, adelete, _qs_adelete),
-        (Model, adelete_instance, _model_adelete),
-    ):
-        if enabled and cls.adelete is original:
-            cls.adelete = method
-        elif not enabled and cls.adelete is method:
-            cls.adelete = original
+    configure_method(QuerySet, "adelete", _qs_adelete, adelete, enabled=enabled)
+    configure_method(Model, "adelete", _model_adelete, adelete_instance, enabled=enabled)
 
 
 def _prepare_query(qs: QuerySet) -> bool:
@@ -53,7 +54,7 @@ def _delete_sql(qs: QuerySet, instance: Model | None, wrapper: Any) -> tuple[str
     if filters is None:
         if not _prepare_query(qs):
             return None
-        query = qs.query.chain(DeleteQuery)
+        query = _orm_cascade.raw_delete_query(qs.query)
     else:
         # Match DeleteQuery.delete_batch() for a single primary key.
         if not safe_filters(qs.model, (), filters):
@@ -69,14 +70,16 @@ async def _delete(qs: QuerySet, origin: QuerySet | Model) -> tuple[int, dict[str
     """None is safe to fall back. Never catch failures from the command."""
     # can_fast_delete() only checks model metadata and signal listeners.
     # Reject unsupported relations before routing or opening a loop connection.
+    if not _orm_cascade.standard_delete():
+        return None
     instance = origin if isinstance(origin, Model) else None
     collector = Collector(using=qs._db, origin=origin)
     target = instance if instance is not None else qs
     fast = collector.can_fast_delete(target)
-    if not fast and (QuerySet._raw_delete is not _raw_delete or not _orm_cascade.supported(qs, collector)):
+    if not fast and not _orm_cascade.supported(qs, collector):
         return None
     db = await _orm_writes._writer(qs)
-    if db is None:
+    if db is None or not _orm_cascade.standard_delete():
         return None
     if not fast:
         if instance is None and not _prepare_query(qs):
@@ -109,12 +112,10 @@ def _can_delete(qs: QuerySet) -> bool:
 
 async def adelete(self: QuerySet) -> tuple[int, dict[str, int]]:
     if (
-        standard_queryset(self)
+        _orm_construction.standard_clone(self)
         and QuerySet.delete is _qs_delete
-        and QuerySet._raw_delete is _raw_delete
         and _can_delete(self)
         and self._fields is None
-        and getattr(self, "_cloning_enabled", True)
     ):
         # Only the clone is routed for writes, including when the source
         # already has a result cache.

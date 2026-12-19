@@ -1125,7 +1125,7 @@ impl LibpqConnection {
     /// Convert positional markers to numbered placeholders without touching the parameters.
     #[staticmethod]
     fn layout(sql: &str) -> Option<(Vec<u8>, usize)> {
-        bind::server(sql.as_bytes())
+        bind::server(sql)
     }
 
     /// Send psycopg-adapted parameters without rendering literals into the SQL.

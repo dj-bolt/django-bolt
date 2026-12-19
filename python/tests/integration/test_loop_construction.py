@@ -14,6 +14,7 @@ from django_bolt.testing import TestClient
 from tests.test_models import Author
 
 from . import test_async_orm_on_loop_postgres as pg
+from .test_loop_native import django_calls
 
 loop_selects = pg.loop_selects
 on_loop = pg.on_loop
@@ -22,7 +23,8 @@ pytestmark = pytest.mark.postgres
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
-def test_plain_reads_build_one_private_query(on_loop, loop_selects, monkeypatch):
+@pytest.mark.parametrize("hooks", [False, True])
+def test_private_reads_respect_query_construction_hooks(on_loop, loop_selects, monkeypatch, hooks):
     api = BoltAPI()
     clones = []
     filters = []
@@ -34,30 +36,38 @@ def test_plain_reads_build_one_private_query(on_loop, loop_selects, monkeypatch)
             clones.append(qs)
         return clone(qs)
 
-    def track_filter(query, *args, **kwargs):
-        if query.model is Author:
-            filters.append(query)
-        return add_q(query, *args, **kwargs)
+    def track_filter(self, *args, **kwargs):
+        if self.model is Author:
+            filters.append(self)
+        return add_q(self, *args, **kwargs)
 
-    monkeypatch.setattr(QuerySet, "_clone", track_clone)
-    monkeypatch.setattr(Query, "add_q", track_filter)
+    if hooks:
+        monkeypatch.setattr(QuerySet, "_clone", track_clone)
+        monkeypatch.setattr(Query, "add_q", track_filter)
 
     @api.get("/private")
     async def private():
         authors = Author.objects.using(pg.ALIAS).all()
         clones.clear()
-        first, last, earliest, latest, bob = await asyncio.gather(
-            authors.afirst(),
-            authors.alast(),
-            authors.aearliest("-name"),
-            authors.alatest("-name"),
-            authors.aget(name="Bob"),
-        )
-        assert [a.name for a in (first, last, earliest, latest, bob)] == ["Ada", "Cy", "Cy", "Ada", "Bob"]
-        assert await authors.acontains(bob)
+        with django_calls(Author) as calls:
+            first, last, earliest, latest, bob = await asyncio.gather(
+                authors.afirst(),
+                authors.alast(),
+                authors.aearliest("-name"),
+                authors.alatest("-name"),
+                authors.aget(name="Bob"),
+            )
+            assert [a.name for a in (first, last, earliest, latest, bob)] == ["Ada", "Cy", "Cy", "Ada", "Bob"]
+            assert await authors.acontains(bob)
         assert len(loop_selects) == 6
-        assert len(clones) == 6 and all(qs is authors for qs in clones)
-        assert not filters
+        if hooks:
+            # A replacement add_q() can change the visible rows. Both get()
+            # and contains() must honor it, each on its own private clone.
+            assert len(clones) == 6 and all(qs is authors for qs in clones)
+            assert len(filters) == 2 and filters[0] is not filters[1]
+            assert all(query is not authors.query for query in filters)
+        else:
+            assert not calls
         assert not authors.query.where and not authors.query.is_sliced
         assert not authors.ordered and authors._result_cache is None
         return {"ok": True}

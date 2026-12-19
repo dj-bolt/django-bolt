@@ -3369,6 +3369,93 @@ def test_prefetch_existence_and_unique_bulk_lookup_run_on_loop(on_loop):
     assert response.json() == {"exists": True, "contains": False, "tags": ["rust"]}
 
 
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+def test_unparameterized_statements_keep_psycopg_semantics(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    api = BoltAPI()
+
+    @api.get("/no-parameters")
+    async def no_parameters():
+        for params in (None, ()):
+            assert await async_orm.fetch(ALIAS, "SELECT 42::int", params) == [(42,)]
+            assert await async_orm.fetch(ALIAS, "SELECT 'Å'::text", params) == [("Å",)]
+        assert await async_orm.fetch(ALIAS, "SELECT '%%'::text", None) == [("%%",)]
+        assert await async_orm.fetch(ALIAS, "SELECT '%%'::text", ()) == [("%",)]
+        with pytest.raises(ProgrammingError):
+            await async_orm.fetch(ALIAS, "SELECT %s::int", ())
+        assert await async_orm.fetch(ALIAS, "SELECT %s::int", (19,)) == [(19,)]
+        rows = await async_orm.fetch(
+            ALIAS,
+            "/* inspect */ SELECT generic_plans + custom_plans FROM pg_prepared_statements "
+            "WHERE statement = 'SELECT 42::int' AND left(name, 6) = '_bolt_'",
+            None,
+        )
+        return {"plans": [row[0] for row in rows]}
+
+    with TestClient(api) as client:
+        response = client.get("/no-parameters")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"plans": [2] if connections[ALIAS].features.uses_server_side_binding else []}
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_unparameterized_statements_keep_custom_cursor_conversion(on_loop, monkeypatch):
+    convert = psycopg.Cursor._convert_query
+
+    def convert_query(cursor, query, params):
+        if query == "SELECT 42::int":
+            query = "SELECT 84::int"
+        return convert(cursor, query, params)
+
+    monkeypatch.setattr(psycopg.Cursor, "_convert_query", convert_query)
+    api = BoltAPI()
+
+    @api.get("/custom-conversion")
+    async def custom_conversion():
+        for params in (None, ()):
+            assert await async_orm.fetch(ALIAS, "SELECT 42::int", params) == [(84,)]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/custom-conversion")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True}
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+def test_warm_session_observes_live_cursor_conversion(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    convert = psycopg.Cursor._convert_query
+
+    def replacement(cursor, query, params):
+        if query.startswith("SELECT 42"):
+            query = query.replace("42", "84")
+        return convert(cursor, query, params)
+
+    api = BoltAPI()
+
+    @api.get("/custom")
+    async def changed():
+        sql = "SELECT 42::int"
+        sql2 = "SELECT 42::int + %s::int"
+        args = [(sql, None), (sql, ()), (sql2, (1,))]
+
+        async def values():
+            return [(await async_orm.fetch(ALIAS, s, p))[0][0] for s, p in args]
+
+        before = await values()
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg.Cursor, "_convert_query", replacement)
+            during = await values()
+        after = await values()
+        return {"results": [before, during, after]}
+
+    with TestClient(api) as client:
+        response = client.get("/custom")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"results": [[42, 42, 43], [84, 84, 85], [42, 42, 43]]}
+
+
 @pytest.mark.parametrize("on_loop", [{"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
 def test_bound_reads_prepare_by_sql_and_parameter_types_and_evict_on_the_same_session(on_loop, monkeypatch):
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")

@@ -10,10 +10,8 @@ from __future__ import annotations
 import sys
 from asyncio.events import _get_running_loop
 from contextvars import ContextVar
-from inspect import getattr_static
 from types import FunctionType, GetSetDescriptorType, ModuleType
 
-from django.conf import LazySettings, Settings, UserSettingsHolder, global_settings, settings
 from django.db import DEFAULT_DB_ALIAS, connections, models, router
 from django.db.models.base import ModelBase
 from django.db.models.manager import ManagerDescriptor
@@ -25,6 +23,7 @@ from django.utils.functional import cached_property
 
 from . import _core, _orm_contrib
 from ._orm_hooks import CLASS_METADATA, django_hooks, stock
+from ._orm_queryset import empty_router_source
 
 _PACKAGE = "django.contrib.contenttypes."
 _MISSING = object()
@@ -65,27 +64,6 @@ def _has_read_route(instance):
     except (AttributeError, TypeError):
         return True
     return type(data) is not dict or "db_for_read" in data
-
-
-def _empty_router_source():
-    """Inspect the first read's router list without instantiating a router."""
-    configured = getattr_static(router, "_routers", _MISSING)
-    if configured is None:
-        if type(settings) is not LazySettings:
-            return False
-        configured = getattr_static(settings, "DATABASE_ROUTERS", _MISSING)
-        if configured is _MISSING:
-            wrapped = getattr_static(settings, "_wrapped", None)
-            if type(wrapped) not in (Settings, UserSettingsHolder):
-                return False
-            configured = getattr_static(wrapped, "DATABASE_ROUTERS", _MISSING)
-            if (
-                configured is _MISSING
-                and type(wrapped) is UserSettingsHolder
-                and getattr_static(wrapped, "default_settings", None) is global_settings
-            ):
-                configured = vars(global_settings).get("DATABASE_ROUTERS")
-    return type(configured) in (list, tuple) and not configured
 
 
 def _manager(opts, original):
@@ -132,7 +110,7 @@ def _cached_id(model, content_type):
     if routers is _MISSING:
         # str(query) can precede the first QuerySet.db access. Keep both
         # router initialization and the lookup on the worker in that case.
-        if not stock("routers", vars(routes).get("func")) or not _empty_router_source():
+        if not stock("routers", vars(routes).get("func")) or not empty_router_source():
             return None
     elif type(routers) is not list or (routers and any(_has_read_route(item) for item in routers)):
         return None

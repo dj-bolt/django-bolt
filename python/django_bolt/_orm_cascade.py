@@ -7,6 +7,8 @@ from collections import Counter
 from django.core.exceptions import EmptyResultSet, SynchronousOnlyOperation
 from django.db import NotSupportedError, connections
 from django.db.models import CASCADE, DO_NOTHING, ForeignKey, Model, OneToOneField, Q, QuerySet
+from django.db.models import base as model_module
+from django.db.models import query as queryset_module
 from django.db.models.deletion import Collector, get_candidate_relations_to_delete
 from django.db.models.expressions import Col
 from django.db.models.fields.related_lookups import RelatedIn
@@ -16,10 +18,22 @@ from django.db.models.sql import DeleteQuery, Query
 from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
 from django.db.models.sql.where import WhereNode
 
-from . import _orm_native, _orm_native_writes, _orm_resolved, _orm_transaction
+from . import _core, _orm_native, _orm_native_writes, _orm_resolved, _orm_transaction
 from ._orm_eligibility import can_compile_query, safe_filters
-from ._orm_hooks import standard_q
+from ._orm_hooks import constants, django_hooks, standard_q
 from ._orm_queryset import standard_manager, standard_queryset
+
+# These methods can change the deletion set after routing. Both direct
+# and cascading deletes skip parts of Django's collector.
+standard_delete = _core._OrmGuard(
+    (
+        constants(vars(model_module), Collector=Collector),
+        constants(vars(queryset_module), Collector=Collector),
+        *django_hooks((QuerySet,), ("_raw_delete",)).values(),
+        *django_hooks((Collector,), ("__init__", "collect", "delete", "add", "sort", "instances_with_model")).values(),
+        *django_hooks((DeleteQuery,), ("delete_batch", "do_query", "clear_where")).values(),
+    )
+).unchanged
 
 
 def supported(qs: QuerySet, collector: Collector) -> bool:
@@ -127,6 +141,14 @@ def _related_filter(child: QuerySet, parent: type[Model]) -> Q | dict | None:
     return Q(*lookups, _connector=Q.OR)
 
 
+def raw_delete_query(query: Query) -> DeleteQuery:
+    # Match QuerySet._raw_delete(). Query.chain() would also run a
+    # DeleteQuery._setup_query() hook that Django never calls here.
+    clone = query.clone()
+    clone.__class__ = DeleteQuery
+    return clone
+
+
 def _child_delete(child, model, wrapper):
     # Collector passes model instances to RelatedIn. Use the resulting key
     # lists only after Django has resolved and validated every related field.
@@ -137,7 +159,7 @@ def _child_delete(child, model, wrapper):
             statement = _orm_native_writes.compile_delete(base, wrapper, filters=filters)
             if statement is not None:
                 return statement
-    return _statement(child.query.chain(DeleteQuery), wrapper.alias)
+    return _statement(raw_delete_query(child.query), wrapper.alias)
 
 
 def _statement(query: DeleteQuery, using: str) -> tuple:
@@ -198,7 +220,7 @@ async def cascade(
         async with _orm_transaction.write_transaction(alias) as tx:
             objects = [instance] if instance is not None else await tx.all(qs)
             # A listener may have connected during acquisition or the read.
-            if not supported(qs, collector):
+            if not standard_delete() or not supported(qs, collector):
                 return None
             if (statements := _statements(collector, objects)) is None:
                 return None
