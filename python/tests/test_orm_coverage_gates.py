@@ -643,8 +643,12 @@ def test_outcomes_detect_a_changed_expected_error_and_missing_subtests():
         parity.verify_outcomes(expected, run())
 
 
-@pytest.mark.parametrize("failure", ["unmatched", "no_completion", "extra_submission", "wrong_renderer"])
-def test_saved_combination_report_requires_matching_driver_trace(tmp_path, failure):
+@pytest.mark.parametrize("direct_replay", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    ["unmatched", "no_completion", "extra_submission", "wrong_renderer", "mixed", "wrong_terminal", "missing_compiler"],
+)
+def test_saved_combination_report_requires_matching_driver_trace(tmp_path, failure, direct_replay):
     report = tmp_path / "result.json"
     name = "filter/0/0/and/base"
     values = [[], 0, False, []]
@@ -666,6 +670,11 @@ def test_saved_combination_report_requires_matching_driver_trace(tmp_path, failu
     traces = [{"execute_loop": 1, "submit_compiled_loop": 1, "complete_compiled_loop": 1} for _ in range(3)]
     traces.append({"execute_loop": 1, "resolved_loop": 1, "submit_resolved_loop": 1, "complete_resolved_loop": 1})
     app = {"values": values, "native": [{method: 1} for method in native] + [{}], "traces": traces}
+    if direct_replay:
+        traces[3] = traces[0].copy()
+        app["native"][3] = {"all": 1}
+        native["all"] += 1
+        report.write_text(json.dumps(meta))
     candidate = combinations.details(report, "app")
     candidate.write_text(json.dumps([name, app]))
     assert combinations.verify_file(report, require_native=True) == meta
@@ -675,8 +684,24 @@ def test_saved_combination_report_requires_matching_driver_trace(tmp_path, failu
         del traces[0]["complete_compiled_loop"]
     elif failure == "extra_submission":
         traces[2]["submit_compiled_loop"] += 1
+    elif failure == "wrong_renderer":
+        source, other = ("compiled", "resolved") if direct_replay else ("resolved", "compiled")
+        traces[3][f"complete_{other}_loop"] = traces[3].pop(f"complete_{source}_loop")
+    elif failure == "mixed":
+        traces[3]["resolved_loop"] = 1
+        if not direct_replay:
+            app["native"][3] = {"all": 1}
+            native["all"] += 1
+    elif failure == "wrong_terminal":
+        app["native"][3] = {"count": 1}
+        native["count"] += 1
+        native["all"] = 1
+    elif direct_replay:
+        app["native"][3] = {}
+        native["all"] = 1
     else:
-        traces[3]["complete_compiled_loop"] = traces[3].pop("complete_resolved_loop")
+        del traces[3]["resolved_loop"]
+    report.write_text(json.dumps(meta))
     candidate.write_text(json.dumps([name, app]))
     with pytest.raises(AssertionError):
         combinations.verify_file(report, require_native=True)

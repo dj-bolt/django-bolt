@@ -336,8 +336,10 @@ methods without an ORM submission, including tests that only inspect the SQL.
 Many suites overlap. Count distinct test IDs when combining results.
 
 The combinations script compares iteration, count, existence and explicit query
-replay in separate stock and Bolt processes. Its strict mode also checks loop
-placement and the expected number of statements per query.
+replay in separate stock and Bolt processes. Its strict mode requires the Rust
+builder for the first three operations. After reading `qs.query`, iteration can
+use the builder again or the Rust renderer for resolved queries. Each operation
+must submit and complete exactly one statement on the loop through the same path.
 The transaction suite runs setup, each test and cleanup on one Django thread.
 It counts autocommit statements on the loop and checks that active transactions keep their connection.
 The PostgreSQL suite needs ICU collations and permission to install extensions, including `pgcrypto`.

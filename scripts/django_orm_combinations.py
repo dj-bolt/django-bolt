@@ -10,8 +10,9 @@ Use a Python environment with the Bolt extension, Django and psycopg installed.
 The two subprocesses create and drop separate random databases. Each evaluates
 the same 4,480 shapes four ways. The JSON report and two adjacent JSONL files
 record the results and execution traces. The optional native check requires
-the Rust builder for iteration, count and exists. Accessing qs.query forces
-a Django Query, which must use the independent Rust renderer on replay.
+the Rust builder for iteration, count and exists. After accessing qs.query,
+iteration can lower the materialized Query back into the Rust builder or
+use the Rust renderer for resolved queries.
 """
 
 from __future__ import annotations
@@ -447,24 +448,31 @@ def verify_file(src, require_native=False):
         assert control["values"] == result["values"]
         for i, method in enumerate(METHODS):
             native = result["native"][i]
-            assert not native or native == {method: 1}, (name, method, native)
+            # Replay evaluates the materialized QuerySet by iteration. If it
+            # lowers back into the builder its terminal is still "all".
+            terminal = "all" if method == "replay" else method
+            assert not native or native == {terminal: 1}, (name, method, native)
             counts.update(native)
             for mode in outcomes:
                 totals[mode][method].update(outcomes[mode][name]["traces"][i])
-        assert result["native"][3] == {}
-        if require_native:
-            # Each terminal issues a single statement. A template hit or a
-            # declined plan can't stand in for a successful Rust compilation.
-            for method, trace in zip(METHODS, result["traces"], strict=True):
+            if require_native:
+                # Require one successful compilation and a matching trip
+                # through the driver. A cached template alone isn't enough.
+                trace = result["traces"][i]
+                assert native or method == "replay", (name, method, trace)
                 assert "as_sql_loop" not in trace, (name, method, trace)
-                assert trace.get("resolved_loop", 0) == int(method == "replay"), (name, method, trace)
-                source = "resolved" if method == "replay" else "compiled"
+                assert trace.get("resolved_loop", 0) == int(not native), (name, method, trace)
+                source = "compiled" if native else "resolved"
                 driver = {key: n for key, n in trace.items() if key.startswith(("submit_", "complete_"))}
                 assert driver == {f"submit_{source}_loop": 1, f"complete_{source}_loop": 1}, (name, method, trace)
     assert dict(counts) == data["native"]
     print("Calls by terminal", json.dumps(totals, sort_keys=True))
     check_native(outcomes["app"], require_native)
-    print(f"Rust replayed {totals['app']['replay']['resolved_loop']}/{len(outcomes['app'])} materialized queries")
+    direct = sum(bool(case["native"][3]) for case in outcomes["app"].values())
+    resolved = totals["app"]["replay"]["resolved_loop"]
+    print(
+        f"Rust replayed {direct + resolved}/{len(outcomes['app'])} materialized queries ({direct} direct, {resolved} resolved)"
+    )
     assert all(counts[terminal] > 0 for terminal in TERMINALS), counts
     return data
 
