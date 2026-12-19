@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from inspect import getattr_static, signature
-from types import FunctionType
+from inspect import getattr_static
 
 from asgiref.sync import sync_to_async
 from django import VERSION
@@ -33,7 +32,6 @@ _MANAGER_METHODS = (
 if VERSION >= (6, 1):
     _MANAGER_METHODS += ("_add_base", "_remove_base", "_clear_base", "set_base")
 _METHOD_KEYS = frozenset(_MANAGER_METHODS)
-_SIGNATURE = frozenset(("__signature__", "__wrapped__", "__text_signature__"))
 
 
 @lru_cache
@@ -62,6 +60,7 @@ _CHECKS = _core._OrmGuard(
         ).values(),
         *django_hooks(_KEYS, _KEY_HOOKS).values(),
         *django_hooks((ForeignKey,), ("get_foreign_related_value", "get_prep_value")).values(),
+        constants(QuerySet, adelete=_orm_delete.adelete, abulk_create=_orm_writes.abulk_create),
         constants(vars(related_descriptors), signals=signals),
     )
 ).unchanged
@@ -90,6 +89,7 @@ def _ready(manager, method, objects):
         or not _METHOD_KEYS.isdisjoint(vars(manager))
         or not check_cached(_manager_methods, type(manager))
         or not _CHECKS()
+        or (method.__name__ == "set" and not _orm_direct._standard_set_read())
         or not standard_q()
         or not _orm_cascade.standard_delete()
         or (columns := _orm_direct._through_columns(manager)) is None
@@ -121,19 +121,10 @@ def _ready(manager, method, objects):
         or signals.post_delete.has_listeners(through)
         or not {"send", "has_listeners"}.isdisjoint(vars(signals.m2m_changed))
         or not manager._get_add_plan(alias, manager.source_field_name)[2]
-        or QuerySet.adelete is not _orm_delete.adelete
-        or QuerySet.abulk_create is not _orm_writes.abulk_create
     ):
         return None
-    for name in ("using", "values_list"):
-        proxy = getattr_static(Manager, name, None)
-        if (
-            type(proxy) is not FunctionType
-            or proxy.__code__ is not _orm_direct._proxy
-            or getattr(proxy, "__wrapped__", None) is not original(QuerySet, name)
-            or getattr_static(manager, name, None) is not proxy
-        ):
-            return None
+    if not _orm_direct._manager_proxies(manager, "using", "values_list"):
+        return None
     if not all(
         type(obj) is int
         or (
@@ -189,12 +180,15 @@ async def _run(manager, method, objects, clear, alias):
         # A receiver connected while deleting cannot run on this lease.
         if signals.m2m_changed.receivers and signals.m2m_changed.has_listeners(manager.through):
             raise NotSupportedError("A many-to-many receiver connected during deletion.")
+        # Django calls add() after deletion even when no new links remain.
+        if name == "set" and _ready(manager, method, objects) != alias:
+            raise NotSupportedError("The many-to-many insert requires a synchronous hook.")
     if name in ("add", "set") and objects:
         directions = [(manager.source_field_name, manager.target_field_name)]
         if manager.symmetrical:
             directions.append((manager.target_field_name, manager.source_field_name))
         for index, (source, target) in enumerate(directions):
-            if (clear or old or index) and _ready(manager, method, objects) != alias:
+            if index and _ready(manager, method, objects) != alias:
                 raise NotSupportedError("The many-to-many insert requires a synchronous hook.")
             ids = manager._get_target_ids(target, objects)
             rows = [manager.through(**{f"{source}_id": manager.related_val[0], f"{target}_id": key}) for key in ids]
@@ -206,11 +200,7 @@ async def write(manager, method, args, kwargs):
     """Decline before a write. A lease error or uncertain COMMIT must never cause a replay."""
     if _orm_transaction.active_atomic() is None and _orm_transaction._active.get() is not None:
         return False
-    if not _SIGNATURE.isdisjoint(vars(method)):
-        return False
-    try:
-        params = signature(method, follow_wrapped=False).bind(manager, *args, **kwargs).arguments
-    except TypeError:
+    if (params := _orm_direct._relation_arguments(manager, method, args, kwargs)) is None:
         return False
     objects = params.get("objs", ())
     clear = params.get("clear", method.__name__ == "clear")

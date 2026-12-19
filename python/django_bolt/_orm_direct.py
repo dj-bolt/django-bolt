@@ -12,6 +12,7 @@ from typing import Any, NamedTuple
 from django.core.exceptions import FieldDoesNotExist
 from django.db import DEFAULT_DB_ALIAS, connections, router
 from django.db.models import ForeignKey, ForeignObject, Manager, Model, QuerySet, options, prefetch_related_objects
+from django.db.models import query as django_query
 from django.db.models.base import ModelBase, ModelState
 from django.db.models.fields import related_descriptors
 from django.db.models.fields.related_descriptors import (
@@ -24,7 +25,6 @@ from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init, pre_init
 from django.db.models.sql import Query
 from django.db.models.utils import AltersData
-from django.db.utils import ConnectionRouter
 from django.utils.functional import cached_property
 
 from . import _core, _orm_expressions, _orm_native, _orm_relations, _orm_root, _orm_rows, _orm_schema, async_orm
@@ -219,7 +219,6 @@ def _can_prefetch(root: type, lookups: tuple) -> bool:
 
 _related_hooks = _core._OrmGuard(
     (
-        *django_hooks((ConnectionRouter,), ("allow_relation",)).values(),
         *django_hooks((ForeignKey,), ("is_cached", "set_cached_value", "cache_name")).values(),
         *django_hooks((ForwardManyToOneDescriptor,), ("__set__", "__getattribute__", "field")).values(),
         constants(vars(related_descriptors), router=router),
@@ -305,7 +304,6 @@ def _related_manager(manager: Manager, *, many=False) -> bool:
         or not _orm_native._constructor.unchanged()
         or not _orm_root.standard_filter()
         or has_routers()
-        or "allow_relation" in vars(router)
         or any(name in vars(cls) for name in (*_manager_state, "__dict__"))
         or type(data := vars(manager)) is not dict
         or getattr_static(manager, "_queryset_class", None) is not QuerySet
@@ -357,11 +355,19 @@ def _related_manager(manager: Manager, *, many=False) -> bool:
     )
 
 
-_copy_hooks = ("__copy__", "__getstate__", "__setstate__", "__reduce__", "__reduce_ex__")
+_copy_hooks = (
+    "__copy__",
+    "__getstate__",
+    "__setstate__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__getnewargs__",
+    "__getnewargs_ex__",
+)
 _through_hooks = _core._OrmGuard(
     (
         *django_hooks(
-            (Manager,), (*_copy_hooks, "db_manager", "__init__", "__setattr__", "_set_creation_counter")
+            (Manager, AltersData), (*_copy_hooks, "db_manager", "__init__", "__setattr__", "_set_creation_counter")
         ).values(),
         *django_hooks((ForeignKey,), ("null", "db_constraint")).values(),
         constants(ModelBase, _base_manager=original(ModelBase, "_base_manager", property)),
@@ -533,7 +539,6 @@ def _reverse_filter(qs: QuerySet, pending) -> bool:
         or type(alias := vars(state).get("db")) is not str
         or (qs._db is not None and (type(qs._db) is not str or qs._db != alias))
         or has_routers()
-        or "allow_relation" in vars(router)
         or not _postgres(alias)
         or type(descriptor := vars(qs.model).get(name)) is not ForwardManyToOneDescriptor
         or vars(descriptor).get("field") is not field
@@ -766,15 +771,60 @@ async def _explain(qs: QuerySet, /, **options: Any) -> Any:
     return "\n".join(compiler.explain_query())
 
 
-def many_write(func):
+_MANY_PREFIX = "create_forward_many_to_many_manager.<locals>.ManyRelatedManager."
+_REVERSE_PREFIX = "create_reverse_many_to_one_manager.<locals>.RelatedManager."
+_SIGNATURE_HOOKS = frozenset(("__signature__", "__wrapped__", "__text_signature__"))
+_RELATED_CREATE = ("create", "get_or_create", "update_or_create")
+_RELATED_WRITES = ("add", "remove", "clear", "set", *_RELATED_CREATE)
+
+
+def related_write(func):
     """Only Django's generated relation methods use this adapter on a transaction lease."""
     return (
         type(func) is MethodType
         and type(method := func.__func__) is FunctionType
         and method.__globals__ is vars(related_descriptors)
-        and method.__name__ in ("add", "remove", "clear", "set")
-        and method.__qualname__.startswith("create_forward_many_to_many_manager.<locals>.ManyRelatedManager.")
+        and method.__name__ in _RELATED_WRITES
+        and method.__qualname__.startswith((_MANY_PREFIX, _REVERSE_PREFIX))
     )
+
+
+def _standard_set_read(*, model_rows=False):
+    """Use an async key projection only when Django's synchronous iteration has no hooks."""
+    if not _standard_evaluation() or _methods.get("__aiter__") is not async_orm._aiter:
+        return False
+    # Reverse FK set() reads full models. Many-to-many set() already reads flat keys.
+    classes = (
+        (django_query.FlatValuesListIterable, django_query.ModelIterable)
+        if model_rows
+        else (django_query.FlatValuesListIterable,)
+    )
+    init = original(django_query.BaseIterable, "__init__")
+    return all(standard_iterator(cls) and getattr_static(cls, "__init__", None) is init for cls in classes)
+
+
+def _manager_proxies(manager, *names):
+    """Check the manager proxies before calling them on the loop."""
+    for name in names:
+        proxy = getattr_static(Manager, name, None)
+        if (
+            type(proxy) is not FunctionType
+            or proxy.__code__ is not _proxy
+            or getattr(proxy, "__wrapped__", None) is not original(QuerySet, name)
+            or getattr_static(manager, name, None) is not proxy
+        ):
+            return False
+    return True
+
+
+def _relation_arguments(manager, method, args, kwargs):
+    """Leave argument errors and application signature hooks to Django."""
+    if not _SIGNATURE_HOOKS.isdisjoint(vars(method)) or (kwargs and any(type(key) is not str for key in kwargs)):
+        return None
+    try:
+        return signature(method, follow_wrapped=False).bind(manager, *args, **kwargs).arguments
+    except TypeError:
+        return None
 
 
 async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
@@ -818,11 +868,17 @@ async def direct(func: Any, args: tuple, kwargs: dict, *, writes: bool) -> Any:
     if type(func) is MethodType and type(func.__func__) is FunctionType:
         adapter = _adapters.get(func.__func__)
         receiver = func.__self__
-        if adapter is None and writes and many_write(func):
-            from . import _orm_many, _orm_transaction  # noqa: PLC0415
+        if adapter is None and writes and related_write(func):
+            from . import _orm_many, _orm_related_create, _orm_reverse, _orm_transaction  # noqa: PLC0415
 
-            if await _orm_many.write(receiver, func.__func__, args, kwargs):
-                return None
+            method = func.__func__
+            if method.__name__ in _RELATED_CREATE:
+                if not args and (result := await _orm_related_create.create(receiver, method, kwargs)) is not MISS:
+                    return result
+            else:
+                writer = _orm_reverse if method.__qualname__.startswith(_REVERSE_PREFIX) else _orm_many
+                if await writer.write(receiver, method, args, kwargs):
+                    return None
             _orm_transaction.allow_fallback()
             return MISS
         if (

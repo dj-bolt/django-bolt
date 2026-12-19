@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from inspect import getattr_static
-from types import FunctionType
+from types import FunctionType, GetSetDescriptorType
 from typing import Any
 
 from django.conf import LazySettings, Settings, UserSettingsHolder, global_settings, settings
@@ -19,12 +19,13 @@ from ._orm_hooks import CLASS_METADATA, constants, django_hooks, original
 _QUERYSET_API = frozenset(dir(QuerySet)) - CLASS_METADATA
 _MANAGER_API = frozenset(dir(Manager)) - CLASS_METADATA - {"creation_counter", "auto_created", "use_in_migrations"}
 _MISSING = object()
-_ROUTING = _core._OrmGuard(
+_RUNTIME_ROUTES = ("db_for_read", "db_for_write", "allow_relation")
+_standard_routing = _core._OrmGuard(
     (
-        *django_hooks((ConnectionRouter,), ("db_for_read", "db_for_write")).values(),
+        *django_hooks((ConnectionRouter,), (*_RUNTIME_ROUTES, "__getattribute__", "__getattr__")).values(),
         constants(ConnectionRouter, routers=original(ConnectionRouter, "routers", cached_property)),
     )
-)
+).unchanged
 
 
 def empty_router_source():
@@ -48,17 +49,63 @@ def empty_router_source():
     return type(configured) in (list, tuple) and not configured
 
 
+def router_instance_hooks(data: dict, hooks: tuple[str, ...]) -> bool:
+    """Inspect keys before any lookup that could invoke a custom comparison."""
+    if type(data) is not dict:
+        return True
+    # This loop also runs on every read with no configured routers.
+    for name in data:  # noqa: SIM110 - avoid a generator for each query
+        if type(name) is not str or name in hooks:
+            return True
+    return False
+
+
+def has_router_hooks(instance: object, hooks: tuple[str, ...]) -> bool:
+    """Check the router that Django initialized without calling application code.
+
+    A router can govern migrations alone. Check its class and instance on
+    each call. Let Django handle dynamic lookups and custom dictionaries.
+    """
+    cls = type(instance)
+    if type(cls) is not type:
+        return True
+    for base in cls.__mro__:
+        if base is object:
+            break
+        attrs = vars(base)
+        for name in attrs:
+            if type(name) is not str or name in hooks or name in ("__getattribute__", "__getattr__"):
+                return True
+        if "__dict__" in attrs:
+            descriptor = attrs["__dict__"]
+            if (
+                type(descriptor) is not GetSetDescriptorType
+                or descriptor.__objclass__ is not base
+                or descriptor.__name__ != "__dict__"
+            ):
+                return True
+    try:
+        data = object.__getattribute__(instance, "__dict__")
+    except (AttributeError, TypeError):
+        return True
+    return router_instance_hooks(data, hooks)
+
+
 def has_routers() -> bool:
     """Detect live routing overrides without instantiating a router."""
-    if type(router) is not ConnectionRouter or not _ROUTING.unchanged():
+    if type(router) is not ConnectionRouter or not _standard_routing():
         return True
-    data = vars(router)
-    if "db_for_read" in data or "db_for_write" in data:
+    data = router.__dict__
+    if router_instance_hooks(data, _RUNTIME_ROUTES):
         return True
     routers = data.get("routers", _MISSING)
     if routers is _MISSING:
         return not empty_router_source()
-    return type(routers) is not list or bool(routers)
+    if type(routers) is not list:
+        return True
+    if not routers:
+        return False
+    return any(has_router_hooks(item, _RUNTIME_ROUTES) for item in routers)
 
 
 def _adds_helpers_only(cls: type, parent: type, api: frozenset[str]) -> bool:

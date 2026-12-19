@@ -19,6 +19,8 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from django import VERSION
+from django.core.files import base as file_base
+from django.core.files.images import ImageFile
 from django.db import models
 from django.db.backends.postgresql import compiler as pg
 from django.db.models import aggregates, expressions, fields, functions, lookups
@@ -26,7 +28,7 @@ from django.db.models.base import ModelBase
 from django.db.models.constants import OnConflict
 from django.db.models.enums import ChoicesType
 from django.db.models.fields import composite, related_lookups, tuple_lookups
-from django.db.models.fields.files import FieldFile, FileDescriptor, ImageFileDescriptor
+from django.db.models.fields.files import FieldFile, FileDescriptor, ImageFieldFile, ImageFileDescriptor
 from django.db.models.fields.proxy import OrderWrt
 from django.db.models.fields.related_descriptors import ReverseOneToOneDescriptor
 from django.db.models.fields.reverse_related import ForeignObjectRel, ManyToManyRel, ManyToOneRel, OneToOneRel
@@ -1892,18 +1894,93 @@ def _insert_operands(expression, *, leased=False):
     return queries
 
 
+def _file_method(name):
+    # File lives in django.core. The usual hook guard accepts only django.db methods.
+    method = vars(file_base.File).get(name)
+    if (
+        type(method) is FunctionType
+        and method.__globals__ is vars(file_base)
+        and method.__code__.co_qualname == f"File.{name}"
+    ):
+        return method
+    return object()
+
+
+_FILE_EXPRESSIONS = frozenset(("as_sql", "resolve_expression", "prepare_database_save"))
+_FILE_PATH_GUARD = _core._OrmGuard(
+    (
+        *django_hooks(
+            (ImageFieldFile,),
+            (*_FILE_EXPRESSIONS, "__getattribute__", "__getattr__", "name", "_committed", "_file", "field", "instance"),
+        ).values(),
+        *django_hooks((FileDescriptor, ImageFileDescriptor), ("__getattribute__", "__get__", "field")).values(),
+        *django_hooks((models.ImageField,), ("__getattribute__", "attname", "model")).values(),
+        constants(models.FileField, attr_class=FieldFile, descriptor_class=FileDescriptor),
+        constants(models.ImageField, attr_class=ImageFieldFile, descriptor_class=ImageFileDescriptor),
+        # On 5.2 and 6.0, FieldFile inherits File.__bool__.
+        constants(FieldFile, __bool__=original(FieldFile, "__bool__"))
+        if VERSION >= (6, 1)
+        else constants(FieldFile, ("__bool__",)),
+        constants(ImageFile, ("__bool__",)),
+        constants(ImageFieldFile, ("__bool__",)),
+        *(constants(cls, ("__str__",)) for cls in ImageFieldFile.__mro__[:-1] if cls is not file_base.File),
+        constants(file_base.File, __str__=_file_method("__str__"), __bool__=_file_method("__bool__")),
+    )
+)
+
+
+def _committed_path(field, value, obj=None):
+    """Allow the ordinary path conversion only after Django has handled any file I/O."""
+    from . import _orm_native  # noqa: PLC0415
+
+    cls = type(field)
+    if not _orm_native.enabled or not _FILE_PATH_GUARD.unchanged():
+        return False
+    if cls is models.FileField and type(value) is FieldFile:
+        descriptor_type = FileDescriptor
+    elif cls is models.ImageField and type(value) is ImageFieldFile:
+        descriptor_type = ImageFileDescriptor
+    else:
+        return False
+    data = vars(value)
+    attrs = vars(field)
+    return (
+        type(data) is dict
+        and data.get("_committed") is True
+        and type(attrs) is dict
+        and data.get("_file", False) is None
+        and (type(path := data.get("name", False)) is str or path is None)
+        and data.get("field") is field
+        and (obj is None or data.get("instance") is obj)
+        and _FILE_EXPRESSIONS.isdisjoint(data)
+        and attrs.get("width_field") is None
+        and attrs.get("height_field") is None
+        and "attr_class" not in attrs
+        and type(model := attrs.get("model")) is ModelBase
+        and (obj is None or type(obj) is model)
+        and type(name := attrs.get("attname")) is str
+        and type(descriptor := vars(model).get(name)) is descriptor_type
+        and vars(descriptor).get("field") is field
+    )
+
+
+def recheck_file_write(compiler):
+    """A pending upload or a new descriptor can replace a path while the pool opens."""
+    return _FILE_PATH_GUARD.unchanged() and can_compile(compiler)
+
+
 def _insert(query, pending, *, sql_only, leased=False) -> bool:
     model = query.model
     if type(query.objs) not in (list, tuple) or type(query.fields) not in (list, tuple):
         return False
     null_only = None
+    file_paths = False
     for field in query.fields:
-        # A file column is an ordinary path in SQL. FileField.pre_save()
-        # can call storage.save() while compiling an INSERT.
-        # A stock contrib.postgres field may use Field.pre_save(). Its
-        # adapters, placeholder and array element hooks were checked above.
+        # Never construct a file wrapper or save an upload on the loop.
         if type(field) in _FILE_FIELDS:
-            return False
+            if not sql_only:
+                return False
+            file_paths = True
         # INSERT pre_save() and per-column preparation for UNNEST remain
         # on the worker for fields with an explicit codec. Its resulting
         # Jsonb parameters are checked separately before loop dispatch.
@@ -1942,6 +2019,12 @@ def _insert(query, pending, *, sql_only, leased=False) -> bool:
             if field.attname not in data:
                 return False
             value = data[field.attname]
+            if file_paths and type(field) in _FILE_FIELDS:
+                if not _committed_path(field, value, obj):
+                    return False
+                if type(leased) is _DispatchChecks:
+                    leased.recheck_files = True
+                continue
             if null_only and field.attname in null_only and value is not None:
                 return False
             if _PREPARE_DEFAULTS and type(value) is expressions.DatabaseDefault:
@@ -2404,13 +2487,14 @@ def _single_table_update(data):
     return all(type(name) is str and type(count := refs.get(name)) is int and count == 0 for name in names)
 
 
-class _DispatchLocks:
-    """Record lock ownership while checking the whole statement, including write operands."""
+class _DispatchChecks:
+    """Collect requirements during the original query walk, including nested operands."""
 
-    __slots__ = ("required",)
+    __slots__ = ("lease", "recheck_files")
 
-    def __init__(self):
-        self.required = False
+    def __init__(self, local):
+        self.lease = local
+        self.recheck_files = False
 
 
 def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, outer_select=False) -> bool:
@@ -2440,11 +2524,11 @@ def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, o
         if query.select_for_update is not True:
             return False
         if leased is not True and (cls is not UpdateQuery or not _single_table_update(data)):
-            if type(leased) is not _DispatchLocks:
+            if type(leased) is not _DispatchChecks:
                 return False
             # Keep walking. A later hook or invalid operand must still veto
             # native compilation, even after finding a locking subquery.
-            leased.required = True
+            leased.lease = True
     ordering = query.extra_order_by or query.order_by
     filtered = None
     resolved_filters = False
@@ -2535,6 +2619,13 @@ def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, o
                 and (not sql_only or opts.proxy is not True or owner is not opts.concrete_model)
             ):
                 return False
+            if sql_only and (type(value) is FieldFile or type(value) is ImageFieldFile):
+                if not _committed_path(field, value):
+                    return False
+                if type(leased) is _DispatchChecks:
+                    leased.recheck_files = True
+                pending.append(field)
+                continue
             if sql_only and type(type(value)) is ModelBase:
                 from ._orm_relations import loaded_assignment  # noqa: PLC0415
 
@@ -3021,16 +3112,10 @@ def can_compile(compiler: Any, *, leased=False, worker_keys=False, worker_field=
     )
 
 
-def dispatch_lease(compiler, *, local=False) -> bool | None:
-    """Return the lease flag for native dispatch, or None for worker extensions.
-
-    A worker can compile locks on its own connection. Discover them in the
-    original walk instead of repeating validation for every declined query.
-    """
-    if local:
-        return True if can_compile(compiler, leased=True) else None
-    locks = _DispatchLocks()
-    return locks.required if can_compile(compiler, leased=locks) else None
+def dispatch_checks(compiler, *, local=False) -> _DispatchChecks | None:
+    """Keep locks with their owner. Check mutable file paths again after the loop obtains a connection."""
+    checks = _DispatchChecks(local)
+    return checks if can_compile(compiler, leased=True if local else checks) else None
 
 
 def can_bind(params, database) -> bool:

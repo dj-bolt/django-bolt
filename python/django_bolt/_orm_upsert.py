@@ -7,21 +7,34 @@ from typing import Any
 from asgiref.sync import sync_to_async
 from django.db import DatabaseError, IntegrityError, NotSupportedError, transaction
 from django.db.models import AutoField, BigAutoField, Field, Model, QuerySet, SmallAutoField
-from django.db.models.query import ModelIterable
+from django.db.models.query import BaseIterable, ModelIterable
 from django.db.models.signals import post_init, post_save, pre_init, pre_save
 from django.db.models.sql import Query
 from django.db.models.utils import resolve_callables
 
-from . import _orm_save, _orm_transaction, _orm_writes
-from ._orm_hooks import configure_method, original
+from . import _core, _orm_direct, _orm_save, _orm_transaction, _orm_writes, async_orm
+from ._orm_hooks import configure_method, constants, original
 from ._orm_queryset import standard_queryset
+from ._orm_rows import standard_iterator
 
 _aget_or_create = QuerySet.aget_or_create
 _aupdate_or_create = QuerySet.aupdate_or_create
-_hooks = {
+_methods = {
     name: original(QuerySet, name)
     for name in ("get", "create", "get_or_create", "update_or_create", "select_for_update")
 }
+_standard_methods = _core._OrmGuard(
+    (
+        constants(QuerySet, **_methods),
+        constants(ModelIterable, ("__init__", "__new__")),
+        constants(BaseIterable, ("__new__",), __init__=original(BaseIterable, "__init__")),
+    )
+).unchanged
+
+
+def _standard_lookup() -> bool:
+    # Django's get() evaluates len(clone) and constructs a ModelIterable.
+    return _standard_methods() and _orm_direct._standard_evaluation() and standard_iterator(ModelIterable)
 
 
 def configure(enabled: bool) -> None:
@@ -32,7 +45,7 @@ def configure(enabled: bool) -> None:
 def _eligible(qs: QuerySet, kwargs: dict, defaults: dict | None, updates: dict | None) -> bool:
     if (
         not standard_queryset(qs)
-        or any(getattr(QuerySet, name) is not original for name, original in _hooks.items())
+        or not _standard_lookup()
         or (defaults is not None and type(defaults) is not dict)
         or type(qs.query) is not Query
         or qs._iterable_class is not ModelIterable
@@ -116,12 +129,14 @@ def _create(qs: QuerySet, params: dict) -> Model:
 async def _get_or_create(
     qs: QuerySet, kwargs: dict, defaults: dict | None, tx: Any = None, updates: dict | None = None
 ) -> tuple[Model, bool]:
-    # A router or connection receiver can change the write before the lookup.
-    if not _can_save(qs.model, kwargs, defaults, updates):
+    # Routing and opening a connection can install hooks after eligibility.
+    if not _standard_lookup() or not _can_save(qs.model, kwargs, defaults, updates):
         raise _Unavailable
 
     async def get() -> Model:
-        return await tx.get(qs, **kwargs) if tx is not None else await qs.aget(**kwargs)
+        # Django calls get(), including on an IntegrityError retry. Do not
+        # dispatch to an aget() override installed while awaiting the pool.
+        return await tx.get(qs, **kwargs) if tx is not None else await async_orm._aget(qs, **kwargs)
 
     try:
         return await get(), False
@@ -169,7 +184,7 @@ async def _get_or_create(
 
 
 async def aget_or_create(self: QuerySet, defaults: dict | None = None, **kwargs: Any) -> tuple[Model, bool]:
-    if _eligible(self, kwargs, defaults, None):
+    if vars(QuerySet).get("aget") is async_orm._aget and _eligible(self, kwargs, defaults, None):
         db = await _orm_writes._writer(self)
         if db is not None:
             try:

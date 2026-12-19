@@ -119,6 +119,12 @@ resolved compiler. Let Django resolve new paths against previously trimmed
 aliases. A scalar operation can discard the related selection while keeping
 the joins used for filtering.
 
+Leave router initialization to Django. A router that only implements
+`allow_migrate()` does not choose a database for a query. After initialization,
+inspect the instance and its classes for read, write and relation hooks.
+Repeat this check on each operation. Keep dynamic lookups and custom
+descriptors on a worker.
+
 A single-row read with a database router clones the predicates before asking for the
 database. Django copies the WHERE node and can share individual lookups with the parent.
 Clones also share resolved annotation objects. Keep their mappings separate
@@ -198,11 +204,31 @@ copy each adapted parameter into a shared Rust buffer before queueing the
 statement. Store offsets until libpq needs pointers. Keep SQL NULL distinct
 from a value of length zero and reject embedded NUL bytes in text parameters.
 
+Django can resolve a `FileField` or `ImageField` to a path that it has
+already saved. To compile this write on the loop, verify the stored wrapper,
+descriptor, field and conversion methods. Recheck them after opening the
+connection. An upload, open file or image dimension update can use storage.
+Keep that work on the worker. Keep the checks off Django's compiler instance.
+
 For many-to-many changes, verify the generated manager and both through-table
 foreign keys before using Django’s target IDs, conflict plan and removal
 filters. Keep the read, removal and additions of a set operation in the same
 transaction. A late hook can make a later step unsafe. After a write starts,
 roll back the operation instead of starting over on a worker.
+
+Use the scoped QuerySet for a related manager's `create()`, `get_or_create()`
+and `update_or_create()`. An existing row outside the relation cannot satisfy
+the lookup. Django adds a many-to-many link only for a new target. If that
+step needs a worker, hand off only the link. Never repeat the insert.
+
+For a reverse foreign key, validate the full batch before assigning the
+parent on any child. Bulk removal changes the database only. For a nullable
+field, `set()` can compare keys when Django uses standard model equality
+and no receiver observes row construction. Keep the read and writes together
+in one transaction. With `bulk=False`, save each supplied row in order
+when adding it. To remove a link, fetch the row and save only its foreign
+key. These saves require a private transaction. Let Django handle custom
+save methods, signal receivers and application iterators.
 
 For a cascading delete, use the collector's batches and ordering. A related
 model that Django must collect can have dependents eligible for fast deletion.

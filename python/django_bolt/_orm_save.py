@@ -11,7 +11,7 @@ from uuid import uuid4
 import django
 from asgiref.sync import sync_to_async
 from django.core.exceptions import EmptyResultSet, SynchronousOnlyOperation
-from django.db import DatabaseError, connections, router
+from django.db import DatabaseError, connections
 from django.db.models import F, Field, ForeignKey, JSONField, Model, OneToOneField, QuerySet, Value
 from django.db.models.base import ModelBase
 from django.db.models.expressions import BaseExpression, Col, DatabaseDefault
@@ -34,7 +34,7 @@ from . import (
 )
 from ._orm_construction import filter_for_read
 from ._orm_eligibility import _NODES, can_compile, safe_value
-from ._orm_queryset import standard_manager, standard_queryset
+from ._orm_queryset import has_routers, standard_manager, standard_queryset
 
 _asave = Model.asave
 _POSITIONAL_SAVE = django.VERSION[:2] == (5, 2) and _asave is _orm_hooks.original(Model, "asave")
@@ -146,7 +146,7 @@ def _safe_relation(field: ForeignKey, value: Any) -> bool:
     model = type(value)
     if (
         model is not field.remote_field.model
-        or router.routers
+        or has_routers()
         or model.__getattribute__ is not object.__getattribute__
         or model._is_pk_set is not Model._is_pk_set
     ):

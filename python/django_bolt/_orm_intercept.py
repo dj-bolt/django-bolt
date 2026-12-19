@@ -44,7 +44,7 @@ from . import (
     async_orm,
     concurrency,
 )
-from ._orm_eligibility import can_bind, dispatch_lease, has_empty_predicate
+from ._orm_eligibility import can_bind, dispatch_checks, has_empty_predicate, recheck_file_write
 from ._worker_loop import WorkerLoop
 
 
@@ -70,7 +70,7 @@ async def _handoff(self, *args, **kwargs):
     if (
         async_orm.enabled
         and self._thread_sensitive
-        and (concurrency._atomic.get() is None or _writes and _orm_direct.many_write(self.func))
+        and (concurrency._atomic.get() is None or _writes and _orm_direct.related_write(self.func))
     ):
         loop = async_orm._loop_for_reads(check_affinity=False)
     owner = None
@@ -215,10 +215,13 @@ def _ordinary_backend(db, *, worker=False):
     return True
 
 
-def _compile(compiler, pool, wrapper):
+def _compile(compiler, pool, wrapper, recheck_files):
     # Django uses this compiler's select metadata to build rows later.
     # Only borrow the loop's wrapper for the synchronous part. Restore
     # the thread's wrapper before any await, even on EmptyResultSet.
+    # Check before both the native renderer and Django's optional as_sql().
+    if recheck_files and not recheck_file_write(compiler):
+        return None
     original = compiler.connection
     overrides = vars(original.features)
     if not _LOOP_FEATURES.isdisjoint(overrides):
@@ -245,10 +248,10 @@ def _compile(compiler, pool, wrapper):
         compiler.connection = original
 
 
-def _run(compiler, write, statement=None):
+def _run(compiler, write, statement=None, *, recheck_files=False):
     db = compiler.connection
     if not db.queries_logged:
-        return _sync_dispatch(compiler, write, statement)
+        return _sync_dispatch(compiler, write, statement, None, recheck_files)
     # Start Django's timer when the loop sends the query. Finish it on
     # the worker, where Django can render bound values on its own cursor.
     with ExitStack() as log:
@@ -263,7 +266,7 @@ def _run(compiler, write, statement=None):
                 # A stale connection can fail before send. Count the logical query once.
                 debug.cursor = cursor
 
-        compiled, result = _sync_dispatch(compiler, write, statement, record)
+        compiled, result = _sync_dispatch(compiler, write, statement, record, recheck_files)
         if debug is not None and result is None and not write:
             # The pool rejected a replacement connection after a stale
             # link failed before send. Keep the original query timer.
@@ -274,7 +277,7 @@ def _run(compiler, write, statement=None):
         return compiled, result
 
 
-async def _dispatch(compiler, write, statement, record=None):
+async def _dispatch(compiler, write, statement, record, recheck_files):
     """Return the compiled SQL and the result of at most one statement.
 
     A None result lets the thread run the statement before any send.
@@ -311,7 +314,7 @@ async def _dispatch(compiler, write, statement, record=None):
         if not defer and (not await async_orm._prepare(pool, wrapper) or pool.pg_version is None):
             return None, None
         if statement is None:
-            compiled = _compile(compiler, pool, wrapper)
+            compiled = _compile(compiler, pool, wrapper, recheck_files)
             if compiled is None:
                 # No statement was sent. Compile on the owner and let its
                 # cursor decide whether the finished parameters can travel.
@@ -484,16 +487,18 @@ class _Execution:
         if _ordinary_backend(connection, worker=worker):
             # A nested lock is visible only after walking the expressions.
             # Validate it on the owner, even to report an autocommit error.
-            lease = None if custom_in else dispatch_lease(compiler, local=local)
-            if lease is None:
+            checks = None if custom_in else dispatch_checks(compiler, local=local)
+            if checks is None:
                 return self._owner_sql(extensions=True)
-            if worker or lease:
-                return self._owner_sql(checked=True, leased=lease)
-            compiled, self.connection.result = _run(compiler, self.connection.write)
+            if worker or checks.lease:
+                return self._owner_sql(checked=True, leased=checks.lease)
+            compiled, self.connection.result = _run(compiler, self.connection.write, recheck_files=checks.recheck_files)
             if compiled is not None:
                 return compiled
             # Pool preparation or affinity can decline before compilation.
             # The worker still owns a usable compiler.
+            if checks.recheck_files:
+                return self._owner_sql(extensions=True)
             return self._owner_sql(checked=True)
         return self._owner_sql()
 

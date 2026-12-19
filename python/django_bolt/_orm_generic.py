@@ -10,7 +10,7 @@ from __future__ import annotations
 import sys
 from asyncio.events import _get_running_loop
 from contextvars import ContextVar
-from types import FunctionType, GetSetDescriptorType, ModuleType
+from types import FunctionType, ModuleType
 
 from django.db import DEFAULT_DB_ALIAS, connections, models, router
 from django.db.models.base import ModelBase
@@ -23,7 +23,7 @@ from django.utils.functional import cached_property
 
 from . import _core, _orm_contrib
 from ._orm_hooks import CLASS_METADATA, django_hooks, stock
-from ._orm_queryset import empty_router_source
+from ._orm_queryset import empty_router_source, has_router_hooks, router_instance_hooks
 
 _PACKAGE = "django.contrib.contenttypes."
 _MISSING = object()
@@ -35,35 +35,10 @@ _COPY_HOOKS = ("__copy__", "__getstate__", "__setstate__", "__reduce__", "__redu
 _HOOKS = _core._OrmGuard(
     (
         *django_hooks((ManagerDescriptor, DeferredAttribute), ("__get__",)).values(),
-        *django_hooks((ConnectionRouter,), ("db_for_read",)).values(),
+        *django_hooks((ConnectionRouter,), (*_ACCESS, "db_for_read")).values(),
         *django_hooks((models.ForeignKey,), ("get_col", "get_lookup", "get_db_prep_value")).values(),
     )
 )
-
-
-def _has_read_route(instance):
-    """A router can implement migration or relation checks alone.
-
-    Require a plain dictionary and no possible db_for_read handler. Never
-    instantiate a lazy router or access a descriptor to check for a method.
-    """
-    cls = type(instance)
-    if type(cls) is not type:
-        return True
-    for base in cls.__mro__[:-1]:
-        attrs = vars(base)
-        if (
-            "db_for_read" in attrs
-            or "__getattribute__" in attrs
-            or "__getattr__" in attrs
-            or ("__dict__" in attrs and type(attrs["__dict__"]) is not GetSetDescriptorType)
-        ):
-            return True
-    try:
-        data = object.__getattribute__(instance, "__dict__")
-    except (AttributeError, TypeError):
-        return True
-    return type(data) is not dict or "db_for_read" in data
 
 
 def _manager(opts, original):
@@ -102,17 +77,17 @@ def _cached_id(model, content_type):
     """Follow the default manager's existing cache without binding any descriptor."""
     if (
         type(router) is not ConnectionRouter
-        or "db_for_read" in vars(router)
+        or router_instance_hooks(data := vars(router), ("db_for_read",))
         or type(routes := vars(ConnectionRouter).get("routers")) is not cached_property
     ):
         return None
-    routers = vars(router).get("routers", _MISSING)
+    routers = data.get("routers", _MISSING)
     if routers is _MISSING:
         # str(query) can precede the first QuerySet.db access. Keep both
         # router initialization and the lookup on the worker in that case.
         if not stock("routers", vars(routes).get("func")) or not empty_router_source():
             return None
-    elif type(routers) is not list or (routers and any(_has_read_route(item) for item in routers)):
+    elif type(routers) is not list or (routers and any(has_router_hooks(item, ("db_for_read",)) for item in routers)):
         return None
     if (
         type(descriptor := vars(content_type).get("objects")) is not ManagerDescriptor
