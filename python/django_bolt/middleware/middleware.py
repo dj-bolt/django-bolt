@@ -132,7 +132,7 @@ _DICT_MIDDLEWARE_HINT = 'The known types are "cors" (as @cors(...)) and "rate_li
 # The keys that Rust reads from a dict of each type. They are the keyword arguments of the decorator.
 _DICT_MIDDLEWARE_KEYS = {
     "cors": ("type", "origins", "origin_regexes", "methods", "headers", "expose_headers", "credentials", "max_age"),
-    "rate_limit": ("type", "rps", "burst", "key"),
+    "rate_limit": ("type", "rps", "burst", "key", "authenticated"),
 }
 
 # The decorator that does what a keyword argument of @middleware seems to ask for.
@@ -169,7 +169,9 @@ def _check_dict_middleware(spec: dict[str, Any], context: str) -> None:
 
     options = {name: value for name, value in spec.items() if value is not None}
     if spec["type"] == "rate_limit":
-        _checked_rate_limit_config(options.get("rps", 100), options.get("burst"), options.get("key", "ip"))
+        _checked_rate_limit_config(
+            options.get("rps", 100), options.get("burst"), options.get("key", "ip"), options.get("authenticated")
+        )
         return
     _checked_cors_config(
         where,
@@ -555,7 +557,7 @@ def _rate_limit_count(name: str, value: Any) -> int:
     return value
 
 
-def _checked_rate_limit_config(rps: Any, burst: Any, key: Any) -> dict[str, Any]:
+def _checked_rate_limit_config(rps: Any, burst: Any, key: Any, authenticated: Any = None) -> dict[str, Any]:
     """Return the rate limit config that Rust reads. Raise for a bad value.
 
     @rate_limit and a rate_limit dict both use this check.
@@ -571,10 +573,39 @@ def _checked_rate_limit_config(rps: Any, burst: Any, key: Any) -> dict[str, Any]
     # character in its name, so each caller would share one bucket.
     if not _HEADER_NAME.fullmatch(key):
         raise ValueError(f'rate_limit key must be "ip", "user", "api_key" or the name of a request header, got {key!r}')
-    return {"type": "rate_limit", "rps": rps, "burst": burst, "key": key}
+    config = {"type": "rate_limit", "rps": rps, "burst": burst, "key": key}
+    if authenticated is not None:
+        config["authenticated"] = _checked_authenticated_limit(authenticated, key, rps)
+    return config
 
 
-def rate_limit(rps: int = 100, burst: int | None = None, key: str = "ip"):
+def _checked_authenticated_limit(authenticated: Any, key: str, rps: int) -> dict[str, int]:
+    """Return the limit for a caller with an identity. Raise for a bad value.
+
+    Only a key with an identity can select this limit, so another key is an error
+    and not a limit that never applies.
+    """
+    if not isinstance(authenticated, dict):
+        raise TypeError(
+            f"rate_limit authenticated must be a dict, got {type(authenticated).__name__} {authenticated!r}"
+        )
+    unknown = set(authenticated) - {"rps", "burst"}
+    if unknown:
+        raise ValueError(f'rate_limit authenticated holds only "rps" and "burst", got {sorted(unknown)!r}')
+    if not authenticated:
+        raise ValueError('rate_limit authenticated must give "rps" or "burst"')
+    if key.lower() not in ("user", "api_key"):
+        raise ValueError(f'rate_limit authenticated needs key="user" or key="api_key", got {key!r}')
+    auth_rps = _rate_limit_count("authenticated rps", authenticated.get("rps", rps))
+    auth_burst = (
+        auth_rps * 2
+        if authenticated.get("burst") is None
+        else _rate_limit_count("authenticated burst", authenticated["burst"])
+    )
+    return {"rps": auth_rps, "burst": auth_burst}
+
+
+def rate_limit(rps: int = 100, burst: int | None = None, key: str = "ip", authenticated: dict[str, int] | None = None):
     """
     Rate limiting decorator (Rust-accelerated).
 
@@ -596,15 +627,30 @@ def rate_limit(rps: int = 100, burst: int | None = None, key: str = "ip"):
     identity is counted per client address. Both need an auth backend on the
     route or the API; the server refuses to start without one.
 
+    `authenticated` gives a caller with an identity a limit of its own, for
+    example a higher one for signed-in callers of a public route:
+
+        @rate_limit(rps=2, burst=4, key="user", authenticated={"rps": 20, "burst": 40})
+
+    A caller with no identity keeps the base limit, per client address. Each
+    limit has its own buckets. It needs `key="user"` or `key="api_key"`.
+    A missing `rps` defaults to the base `rps`, and a missing `burst` to
+    twice the limit's `rps`.
+
     Args:
         rps: Requests per second limit. An int of 1 or more.
         burst: Burst capacity. An int of 1 or more (defaults to 2x rps).
         key: Rate limit key strategy ("ip", "user", "api_key", or header name)
+        authenticated: Limit for a caller with an identity, as {"rps": int,
+            "burst": int}, with each entry optional.
 
     Raises:
-        TypeError: rps or burst is not an int, or key is not a str.
+        TypeError: rps, burst or authenticated is not an int or a dict, or key
+            is not a str.
         ValueError: rps or burst is less than 1, key is empty or is not a
-            valid header name, or the route already has a @rate_limit.
+            valid header name, authenticated is empty or holds another entry,
+            authenticated is given with a key that has no identity, or the
+            route already has a @rate_limit.
 
     Example:
         @api.get("/api/data")
@@ -615,7 +661,7 @@ def rate_limit(rps: int = 100, burst: int | None = None, key: str = "ip"):
 
     # Check the values here. Rust cannot read a bad value, and the route must
     # not get another limit than the one its author gave.
-    config = _checked_rate_limit_config(rps, burst, key)
+    config = _checked_rate_limit_config(rps, burst, key, authenticated)
 
     def decorator(func):
         _reject_second_config(func, "rate_limit")

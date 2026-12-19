@@ -708,7 +708,7 @@ class TestMiddlewareEntryValidation:
             ),
             (
                 {"type": "rate_limit", "rps": 5, "burst_size": 9},
-                "{where} has the unknown key 'burst_size'. The valid keys are 'type', 'rps', 'burst' and 'key'.",
+                "{where} has the unknown key 'burst_size'. The valid keys are 'type', 'rps', 'burst', 'key' and 'authenticated'.",
             ),
         ],
         ids=["cors-origin", "cors-none-value", "rate-limit-burst-size"],

@@ -97,6 +97,24 @@ A Django session has no identity that Rust can read, so a session request counts
 With a header key, the requests that do not send the header share one bucket.
 A client chooses the value of a header, so it can get a new bucket for each value. Use a header key only for a header that your proxy sets or checks.
 
+## Set a higher limit for a caller with an identity
+
+`authenticated` gives a caller with an identity a limit of its own. A public route often needs a low limit for anonymous callers and a higher one for signed-in callers:
+
+```python
+from django_bolt.auth import JWTAuthentication
+
+
+@api.get("/tokens", auth=[JWTAuthentication()])
+@rate_limit(rps=2, burst=4, key="user", authenticated={"rps": 20, "burst": 40})
+async def tokens() -> dict:
+    return {"tokens": []}
+```
+
+A caller with an identity uses the `authenticated` limit, in buckets of its own. A caller with no identity keeps the base limit, per client address.
+A missing `rps` is the base `rps`, and a missing `burst` is twice the `rps` of the limit.
+`authenticated` needs `key="user"` or `key="api_key"`. A 429 gives the limit that applied in `x-ratelimit-limit` and `x-ratelimit-burst`.
+
 ## Set the client address behind a proxy
 
 With `key="ip"`, Bolt counts the address of the TCP peer. Behind a proxy or a load balancer, that is the address of the proxy.
