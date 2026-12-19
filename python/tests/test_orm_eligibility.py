@@ -22,6 +22,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
 from django.test.utils import isolate_apps
 
+from django_bolt import _orm_eligibility
 from django_bolt._orm_eligibility import can_bind, can_compile, can_compile_query, safe_filters, safe_value
 from tests.test_models import BlogPost, Tag, User, UserProfile
 
@@ -579,6 +580,8 @@ def test_explicit_order_suppresses_default_expressions(monkeypatch):
         (models.expressions.Col, "as_postgresql"),
         (Lower, "as_sql"),
         (SQLCompiler, "as_sql"),
+        (Query, "base_table"),
+        (Query, "extra_select"),
     ],
 )
 def test_reject_sql_overrides_without_binding_descriptors(monkeypatch, owner, name):
@@ -718,3 +721,69 @@ def test_qualified_extra_ordering_accepts_local_columns_only():
     assert can_compile_query(rows.extra(order_by=["-" + column]).query)
     for raw in (column + "__transform", "other.name", "other.missing", column + " + 1"):
         assert not can_compile_query(rows.extra(order_by=[raw]).query)
+
+
+@pytest.mark.parametrize("changed", [None, "descriptor_class", "attname"])
+def test_scalar_field_checks_live_attributes_once_in_order(product, monkeypatch, changed):
+    query = product.objects.all().query
+    assert can_compile_query(query, sql_only=True)
+    events = []
+    expected = models.CharField.descriptor_class
+
+    class DescriptorClass:
+        def __get__(self, instance, owner):
+            events.append("descriptor_class")
+            return object if changed == "descriptor_class" else expected
+
+    def attname(field):
+        events.append("attname")
+        return "missing" if changed == "attname" else vars(field)["attname"]
+
+    monkeypatch.setattr(models.CharField, "descriptor_class", DescriptorClass())
+    monkeypatch.setattr(models.CharField, "attname", property(attname), raising=False)
+    assert can_compile_query(query, sql_only=True) is (changed is None)
+    assert events == ["descriptor_class", "attname"]
+
+
+@isolate_apps("tests")
+def test_scalar_fields_resume_after_special_fields_without_widening_permissions(monkeypatch):
+    class Mixed(models.Model):
+        first = models.CharField(max_length=16)
+        payload = models.JSONField()
+        last = models.IntegerField()
+
+        class Meta:
+            app_label = "tests"
+
+    first, payload, last = (Mixed._meta.get_field(name) for name in ("first", "payload", "last"))
+    seen = set()
+    assert _orm_eligibility._model(Mixed, False, seen, sql_only=True)
+    assert {id(first), id(last)} <= seen
+    assert id(payload) not in seen
+
+    # Stop at the first failure. A later scalar must not be pre-approved.
+    with monkeypatch.context() as patch:
+        patch.setattr(payload.cached_col, "as_sql", object())
+        seen.clear()
+        assert not _orm_eligibility._model(Mixed, False, seen, sql_only=True)
+        assert id(first) in seen
+        assert id(last) not in seen
+
+    monkeypatch.setattr(last.cached_col, "as_sql", object())
+    seen.clear()
+    assert not _orm_eligibility._model(Mixed, False, seen, sql_only=True)
+    assert id(last) not in seen
+
+
+def test_cached_column_with_unknown_metaclass_is_not_compared(product, monkeypatch):
+    class ForeignType(type):
+        def __eq__(cls, other):
+            raise AssertionError("compared a custom column class")
+
+    class Foreign(metaclass=ForeignType):
+        pass
+
+    field = product._meta.pk
+    monkeypatch.setattr(field, "cached_col", Foreign())
+    assert not _orm_eligibility._field(field)
+    assert not _orm_eligibility._model(product, False, set(), sql_only=True)

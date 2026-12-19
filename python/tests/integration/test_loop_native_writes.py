@@ -8,11 +8,13 @@ from collections import Counter
 from contextlib import contextmanager
 from decimal import Decimal
 from threading import get_ident
+from types import ModuleType
 from uuid import UUID
 
 import pytest
 from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import IntegrityError, NotSupportedError, connections, models
+from django.db.backends.postgresql import compiler as pg_compiler
 from django.db.backends.postgresql.compiler import SQLDeleteCompiler, SQLInsertCompiler, SQLUpdateCompiler
 from django.db.backends.utils import CursorWrapper
 from django.db.models import F, Q
@@ -688,6 +690,126 @@ def test_bulk_create_ignores_unused_conflict_columns(related):
         await rows.abulk_create([node(name="a")], update_fields=["bucket"])
         await rows.abulk_create([node(name="b")], ignore_conflicts=True, unique_fields=["bucket"])
         assert [item.name async for item in rows.order_by("name")] == ["a", "b"]
+        return {"ok": True}
+
+    run(api)
+
+
+@pytest.mark.parametrize("override", ["method", "field_class"])
+def test_update_rechecks_implicit_value_field_after_warmup(record, monkeypatch, override):
+    api = BoltAPI()
+    original = models.FloatField.get_db_prep_value
+    calls = []
+
+    def prepare(field, value, connection, prepared=False):
+        calls.append((value, get_ident()))
+        return original(field, value + 5, connection, prepared)
+
+    class CustomFloatField(models.FloatField):
+        get_db_prep_value = prepare
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        obj = await rows.acreate(label="implicit")
+        row = rows.filter(pk=obj.pk)
+        assert await row.aupdate(count=F("count") + 1.0) == 1
+        # The model has no FloatField. Django creates one for the literal.
+        with monkeypatch.context() as patch:
+            if override == "method":
+                patch.setattr(models.FloatField, "get_db_prep_value", prepare)
+            else:
+                patch.setattr(models.fields, "FloatField", CustomFloatField)
+            assert await row.aupdate(count=F("count") + 1.0) == 1
+        [(value, owner)] = calls
+        assert value == 1.0 and owner != get_ident()
+        assert (await row.aget()).count == 7
+        assert await row.aupdate(count=F("count") + 1.0) == 1
+        assert (await row.aget()).count == 8
+        return {"ok": True}
+
+    run(api)
+
+
+def test_update_resolves_live_source_and_assignment_columns(record, monkeypatch):
+    api = BoltAPI()
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        obj = await rows.acreate(label="remap", count=5, price=Decimal("9.00"))
+        row = rows.filter(pk=obj.pk)
+        fields = record._meta._forward_fields_map
+        with monkeypatch.context() as patch:
+            patch.setitem(fields, "price", fields["count"])
+            assert await row.aupdate(count=F("price") + 1) == 1
+        with monkeypatch.context() as patch:
+            patch.setitem(fields, "count", fields["price"])
+            assert await row.aupdate(count=F("price") + 1) == 1
+        result = await row.aget()
+        assert (result.count, result.price) == (6, Decimal("10.00"))
+        return {"ok": True}
+
+    run(api)
+
+
+def test_update_resolves_live_pk_alias(record, monkeypatch):
+    api = BoltAPI()
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        obj = await rows.acreate(label="alias", count=37)
+        row = rows.filter(label=obj.label)
+        assert await row.aupdate(count=F("count") + 1) == 1
+        fields = record._meta._forward_fields_map
+        with monkeypatch.context() as patch:
+            patch.setitem(fields, record._meta.pk.name, fields["count"])
+            assert await row.aupdate(count=F("pk") + 1) == 1
+        assert (await row.aget()).count == 39
+        assert await row.aupdate(count=F("pk")) == 1
+        assert (await row.aget()).count == obj.pk
+        return {"ok": True}
+
+    run(api)
+
+
+@pytest.mark.parametrize("override", ["query", "compiler_module"])
+def test_update_respects_replaced_query_and_compiler_after_warmup(record, monkeypatch, override):
+    api = BoltAPI()
+    calls = []
+
+    class AdjustedUpdate(models.sql.UpdateQuery):
+        def add_update_values(self, values):
+            calls.append(get_ident())
+            return super().add_update_values({"count": values["count"] + 8})
+
+    class RestrictedUpdate(SQLUpdateCompiler):
+        def as_sql(self):
+            calls.append(get_ident())
+            sql, params = super().as_sql()
+            return sql + " AND FALSE", params
+
+    @api.get("/write")
+    async def write():
+        rows = record.objects.using(pg.ALIAS)
+        obj = await rows.acreate(label="override")
+        row = rows.filter(pk=obj.pk)
+        assert await row.aupdate(count=3) == 1
+        with monkeypatch.context() as patch:
+            if override == "query":
+                patch.setattr(models.sql, "UpdateQuery", AdjustedUpdate)
+            else:
+                compiler = ModuleType(pg_compiler.__name__)
+                vars(compiler).update(vars(pg_compiler))
+                compiler.SQLUpdateCompiler = RestrictedUpdate
+                patch.setitem(sys.modules, pg_compiler.__name__, compiler)
+            changed = await row.aupdate(count=1)
+        [owner] = calls
+        assert owner != get_ident()
+        assert (changed, (await row.aget()).count) == ((1, 9) if override == "query" else (0, 3))
+        assert await row.aupdate(count=4) == 1
+        assert (await row.aget()).count == 4
         return {"ok": True}
 
     run(api)

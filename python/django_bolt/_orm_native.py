@@ -1,7 +1,8 @@
 """Build immutable reads before Django allocates a SQL Query.
 
 The public object is still a QuerySet. Its first request for a Django Query
-replays the validated operations. All subsequent changes use that Query.
+replays the validated operations. An untouched concrete Query can also
+serve as the source of a new native branch without replacing the original.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import django
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connections
-from django.db.models import Q, QuerySet
+from django.db.models import Q, QuerySet, sql
 from django.db.models import query as django_query
 from django.db.models.query import ModelIterable
 from django.db.models.sql.query import Query
@@ -27,6 +28,7 @@ from . import (
     _orm_expressions,
     _orm_postgres,
     _orm_relations,
+    _orm_root,
     _orm_runtime,
     _orm_schema,
     _orm_subqueries,
@@ -58,6 +60,7 @@ _getitem = QuerySet.__getitem__
 # Keep these references live. A manager or instrumentation library can
 # replace a method after the server starts.
 _BASE = (
+    *_orm_root.QUERYSET_HOOKS,
     *django_hooks(
         (QuerySet,),
         (
@@ -262,13 +265,27 @@ def _empty(model, schema):
     return _Pending(model, schema, schema.plan)
 
 
+# QuerySet.__init__ calls sql.Query(), and Query.__init__ creates the
+# initial WhereNode. A replacement can attach predicates immediately.
+_constructor = _core._OrmGuard(
+    (
+        constants(vars(QuerySet), query=_resolve),
+        constants(vars(django_query), sql=sql),
+        constants(vars(sql), Query=Query),
+        *_orm_root.QUERYSET_HOOKS,
+        *_orm_root.INIT_HOOKS,
+        *django_hooks((Query,), ("__init__",)).values(),
+    )
+)
+
+
 @wraps(_init)
 def _start(self, model=None, query=None, using=None, hints=None):
     if (
         query is None
         and (loop := _get_running_loop()) is not None
         and (type(loop) is WorkerLoop or _orm_runtime.installed)
-        and QuerySet.query is _resolve
+        and _constructor.unchanged()
         and (type(self) is QuerySet or standard_queryset(self))
         and (schema := _orm_schema.schema_for(model) or _orm_relations.ordered_schema_for(model)) is not None
     ):
@@ -301,10 +318,11 @@ def direct(qs, rows):
 
 
 def pending(qs):
-    """An explicit Query or any access to qs.query ends native construction."""
+    """Return an existing native plan. Never convert an explicit Django Query."""
     if (
         (type(qs) is QuerySet or standard_queryset(qs))
         and type(current := qs._query) is _Pending
+        and _active.unchanged()
         and current.model is qs.model
         and not qs._sticky_filter
         and not qs._defer_next_filter
@@ -314,10 +332,72 @@ def pending(qs):
         and type(qs._prefetch_related_lookups) is tuple
         and getattr(qs, "_cloning_enabled", True)
         and (type(qs) is not QuerySet or standard_queryset(qs))
-        and _active.unchanged()
     ):
         return current
     return None
+
+
+def plain_read(qs):
+    """Check the QuerySet state before branching or reading a private terminal clone."""
+    return (
+        type(qs) is QuerySet
+        and _root_active.unchanged()
+        and standard_queryset(qs)
+        and qs._result_cache is None
+        and qs._iterable_class is ModelIterable
+        and qs._fields is None
+        and qs._sticky_filter is False
+        and qs._defer_next_filter is False
+        and qs._deferred_filter is None
+        and type(qs._for_write) is bool
+        and (qs._db is None or type(qs._db) is str)
+        and type(qs._hints) is dict
+        and type(qs._known_related_objects) is dict
+        and not qs._known_related_objects
+        and type(qs._prefetch_related_lookups) is tuple
+        and getattr(qs, "_cloning_enabled", True) is True
+    )
+
+
+def can_branch(qs):
+    """The caller is deriving a new child, never replacing the parent's query."""
+    return (
+        enabled
+        and type(qs) is QuerySet
+        and (loop := _get_running_loop()) is not None
+        and (type(loop) is WorkerLoop or _orm_runtime.installed)
+        and plain_read(qs)
+        and _orm_root.untouched(qs._query, qs.model)
+    )
+
+
+def can_derive(qs, warm):
+    """Try a read which Django evaluates on a private clone.
+
+    A warm pool checks the query once, at compilation. Don't connect a
+    cold pool just to decline a query. Recheck after a connection wait.
+    """
+    if not enabled or (type(qs) is not QuerySet and not standard_queryset(qs)):
+        return False
+    query = qs._query
+    return type(query) is _Pending or (
+        type(qs) is QuerySet and _orm_root.possible_root(query) and (warm or can_branch(qs))
+    )
+
+
+def _branch(qs):
+    # Only methods which return a new QuerySet may resume a concrete
+    # query. The caller, direct execution and Django's _clone keep it.
+    if type(qs) is QuerySet and type(query := qs._query) is Query:
+        if (
+            _orm_root.possible_root(query)
+            and can_branch(qs)
+            and (schema := _orm_schema.schema_for(qs.model) or _orm_relations.ordered_schema_for(qs.model)) is not None
+        ):
+            return _empty(qs.model, schema) if schema.resolves_fields() else None
+        return None
+    state = pending(qs)
+    return state if state is not None and state.schema.resolves_fields() else None
 
 
 def _copy(qs, state, plan):
@@ -552,8 +632,8 @@ def _order_plan(state, fields):
 
 @wraps(_filter)
 def filter_rows(self, negate, args, kwargs):
-    state = pending(self)
-    if state is not None and type(args) is tuple and type(kwargs) is dict:
+    state = _branch(self)
+    if state is not None and type(args) is tuple and type(kwargs) is dict and _orm_root.standard_filter():
         if args or kwargs:
             state, plan = _filter_plan(state, args, kwargs, negate)
         else:
@@ -576,8 +656,8 @@ def filter_rows(self, negate, args, kwargs):
 
 @wraps(_order_by)
 def order_rows(self, *field_names):
-    state = pending(self)
-    if state is None or state.plan.is_sliced:
+    state = _branch(self)
+    if state is None or state.plan.is_sliced or not _orm_root.standard_order():
         return _order_by(self, *field_names)
     state, plan = _order_plan(state, field_names)
     clone = _copy(self, state, plan)
@@ -588,7 +668,7 @@ def order_rows(self, *field_names):
 
 @wraps(_distinct)
 def _distinct_rows(self, *field_names):
-    state = pending(self)
+    state = _branch(self)
     if state is not None and state.combinator is None and not state.plan.is_sliced:
         plan = state.plan.distinct(field_names)
         if (
@@ -604,7 +684,7 @@ def _distinct_rows(self, *field_names):
 
 @wraps(_select_related)
 def _related(self, *fields):
-    state = pending(self)
+    state = _branch(self)
     if state is not None and self._fields is None:
         schema = _orm_relations.select_related(state.schema, fields)
         if schema is not state.schema:
@@ -622,13 +702,15 @@ def _related(self, *fields):
 
 @wraps(_reverse)
 def _reverse_rows(self):
-    state = pending(self)
+    state = _branch(self)
     if state is not None and (plan := state.plan.reverse()) is not None:
         return _copy(self, state, plan)
     return _reverse(self)
 
 
 def _annotation_plan(state, args, kwargs, select):
+    if not _orm_root.standard_path():
+        return state, None
     inputs = _orm_expressions.bindings(state, args, kwargs, select)
     if inputs is None:
         return state, None
@@ -643,7 +725,7 @@ def _annotation_plan(state, args, kwargs, select):
 
 @wraps(_annotate)
 def _annotate_rows(self, args, kwargs, select=True):
-    state = pending(self)
+    state = _branch(self)
     if state is not None:
         state, plan = _annotation_plan(state, args, kwargs, select)
         if plan is not None:
@@ -654,8 +736,8 @@ def _annotate_rows(self, args, kwargs, select=True):
 @wraps(_values)
 def _project(self, *fields, **expressions):
     # Django validates flat, named, duplicate aliases and expressions before _values().
-    state = pending(self)
-    if state is not None and (fields or state.schema.names):
+    state = _branch(self)
+    if state is not None and (fields or state.schema.names) and _orm_root.standard_projection():
         initial = state.plan
         if expressions:
             state, initial = _annotation_plan(state, (), expressions, True)
@@ -680,7 +762,7 @@ def slice_plan(qs, start, stop):
         (start is None or type(start) is int and 0 <= start <= sys.maxsize)
         and (stop is None or type(stop) is int and 0 <= stop <= sys.maxsize)
         and qs._result_cache is None
-        and (state := pending(qs)) is not None
+        and (state := _branch(qs)) is not None
         and (plan := state.plan.slice(start or 0, stop)) is not None
     ):
         return _copy(qs, state, plan)
@@ -694,13 +776,22 @@ def _slice(self, k):
     return _getitem(self, k)
 
 
-def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
+def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False):
     """Return SQL, fresh parameters and result metadata. A miss leaves the query untouched."""
-    state = pending(qs)
-    if state is None or not enabled:
+    if private:
+        # The resolved compiler depends on this module during initialization.
+        from ._orm_terminal import compile_private  # noqa: PLC0415
+
+        return compile_private(qs, wrapper) if enabled and terminal == "all" else None
+    # Iteration evaluates the original query. A terminal that runs on a
+    # private clone can start from an untouched Django root.
+    state = pending(qs) if terminal == "all" else _branch(qs)
+    if state is None or not enabled or not _orm_root.standard_terminal(terminal):
         return None
     plan = state.plan
     if terminal in ("earliest", "latest"):
+        if not _orm_root.standard_order():
+            return None
         fields = args or qs.model._meta.get_latest_by
         if type(fields) is str:
             fields = (fields,)
@@ -712,10 +803,13 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None):
         if plan is None:
             return None
         terminal = "first" if terminal == "earliest" else "last"
-    elif terminal == "get" and (args or kwargs):
-        state, plan = _filter_plan(state, args, kwargs, False)
-        if plan is None:
+    elif terminal == "get":
+        if not _orm_root.standard_filter():
             return None
+        if args or kwargs:
+            state, plan = _filter_plan(state, args, kwargs, False)
+            if plan is None:
+                return None
     schema = state.schema
     lookups = plan.lookups()
     expressions = plan.expression_lookups() if plan.has_annotations else None
@@ -798,13 +892,14 @@ _HOOKS = (
 )
 
 
-_active = _core._OrmGuard(
-    (
-        *_BASE,
-        *Q_HOOKS,
-        constants(vars(QuerySet), ("__new__",), query=_resolve, **{name: native for name, _, native in _HOOKS}),
-    )
+_ACTIVE = (
+    *_BASE,
+    *Q_HOOKS,
+    constants(vars(QuerySet), ("__new__",), query=_resolve, **{name: native for name, _, native in _HOOKS}),
 )
+# Concrete roots already check QUERY_HOOKS in untouched().
+_root_active = _core._OrmGuard(_ACTIVE)
+_active = _core._OrmGuard((*_ACTIVE, *_orm_root.QUERY_HOOKS))
 
 
 def configure(reads: bool) -> None:

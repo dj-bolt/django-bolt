@@ -10,10 +10,23 @@ from django.conf import settings
 from django.db import DEFAULT_DB_ALIAS, connections
 from django.db import connection as default_connection
 from django.db.backends.postgresql import compiler as pg
+from django.db.models.sql import query as sql_query
 from django.utils import connection as connection_module
 
 from . import _core, _orm_temporal
 from ._orm_hooks import CLASS_METADATA, constants, django_hooks
+
+# DatabaseOperations.compiler() imports this module lazily. Check its
+# live binding before skipping compiler construction for reads or writes.
+COMPILER_MODULE = (
+    constants(vars(sys), modules=sys.modules),
+    constants(sys.modules, **{pg.__name__: pg}),
+    constants(vars(sql_query), connections=connections),
+)
+SELECT_COMPILERS = (
+    *COMPILER_MODULE,
+    constants(vars(pg), SQLCompiler=pg.SQLCompiler, SQLAggregateCompiler=pg.SQLAggregateCompiler),
+)
 
 _PROXY = connection_module.ConnectionProxy
 _PROXY_KEYS = CLASS_METADATA | {

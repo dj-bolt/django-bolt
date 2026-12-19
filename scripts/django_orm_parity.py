@@ -40,7 +40,8 @@ inserts, updates, bulk updates and fast deletes.
 Use --native --disable-native for a negative control. The run must fail.
 Use --require-native with any suite to check every SQL statement sent by
 Bolt during the test methods, including statements that the server rejects.
-With --writes, also reject ORM cursors that bypass interception entirely.
+With --writes, also reject ORM cursors and executor calls to Django’s SQL
+compiler that bypass interception, even when an empty result needs no cursor.
 Use --report PATH to save matched method identities and statement counts.
 The loop_submitted count includes every queue attempt. loop_stale_retries
 counts additional attempts for a read closed before PostgreSQL received it.
@@ -54,8 +55,8 @@ on standard asyncio loops without starting a Bolt API or worker.
 The database user needs CREATEDB. Django creates and drops a randomly named
 test database for each run. The tests come from the locked Django sdist.
 The native, transaction, PostgreSQL, extended, models and extra suites also
-accept Django 5.2.20 and 6.0.11. The additional suite requires Django 6.0.11
-or the locked release. Connection tests always require --owned.
+accept Django 5.2.20 and 6.0.11, as does --additional. Connection tests
+always require --owned.
 """
 
 from __future__ import annotations
@@ -615,7 +616,9 @@ if NATIVE:
             "aearliest": 2,
             "alatest": 2,
             "acreate": 1,
-            "aget_or_create": 1,
+            # With writes on the loop, both the write-routed lookup
+            # and the subsequent count() now start from a native plan.
+            "aget_or_create": 2 if WRITES else 1,
             "aupdate_or_create": 2,
             "aupdate": 1,
             "adelete": 1,
@@ -750,7 +753,6 @@ if NATIVE:
                 "aaggregate",
                 "acount",
                 "acreate",
-                "aget_or_create",
                 "aupdate_or_create",
                 "aexists",
                 "acontains",
@@ -764,11 +766,12 @@ if NATIVE:
             "reverse_selects": 19,
         },
         # These tests also fetch the related objects used by __str__().
-        # Django 6.1 changed how those implicit fetches are constructed.
-        "one_to_one.tests.OneToOneTests": {"manager_get": 20 if django.VERSION >= (6, 1) else 30},
+        # Django 6.1 starts those fetches from a concrete Query. Its
+        # filtered children must use the same builder as older releases.
+        "one_to_one.tests.OneToOneTests": {"manager_get": 30},
         "m2m_through.tests.M2mThroughTests": {
-            "get_on_intermediate_model": 1 if django.VERSION >= (6, 1) else 3,
-            "filter_on_intermediate_model": 1 if django.VERSION >= (6, 1) else 5,
+            "get_on_intermediate_model": 3,
+            "filter_on_intermediate_model": 5,
             "query_model_by_attribute_name_of_related_model": 1,
             "query_first_model_by_intermediate_model_attribute": 1,
             "query_second_model_by_intermediate_model_attribute": 1,
@@ -913,6 +916,7 @@ if NATIVE:
     # These tests mix native row batches with scalar counts or replay.
     NATIVE_ROW_BATCHES.update(
         {
+            "async.test_async_queryset.AsyncQuerySetTest.test_aget_or_create": 1 if WRITES else 0,
             "many_to_many.tests.ManyToManyTests.test_selects": 10,
             "many_to_one.tests.ManyToOneTests.test_reverse_selects": 17,
         }
@@ -957,8 +961,8 @@ def upstream_tests(directory, *, full=False):
     lock = tomllib.loads((Path(__file__).resolve().parents[1] / "uv.lock").read_text())
     package = next(p for p in lock["package"] if p["name"] == "django")
     version = django.get_version()
-    pinned_suites = (NATIVE, TRANSACTIONS, POSTGRES, EXTENDED, MODELS, EXTRA, CONNECTIONS)
-    compare_releases = full or any(pinned_suites) or (CONTRIB and django.VERSION >= (6, 0))
+    pinned_suites = (NATIVE, TRANSACTIONS, POSTGRES, EXTENDED, MODELS, EXTRA, CONNECTIONS, CONTRIB)
+    compare_releases = full or any(pinned_suites)
     if version == package["version"]:
         url, digest = package["sdist"]["url"], package["sdist"]["hash"]
     elif compare_releases and version in PINNED_SDISTS:
@@ -1448,16 +1452,17 @@ class StatementCoverage:
         self.local_rewritten_completed = 0
         self.independent = 0
         self.independent_cases = Counter()
+        self.independent_compilations = Counter()
         self.misses = Counter()
         self.fallbacks = Counter()
         self.as_sql_callers = Counter()
         self.as_sql_sites = Counter()
         self.sql_by_test = defaultdict(Counter)
-        self.compilers = {getattr(compiler, name).as_sql.__code__ for name in compiler.__all__}
+        self.compilers = {inspect.unwrap(getattr(compiler, name).as_sql).__code__ for name in compiler.__all__}
         self.compiler_steps = {
-            compiler.SQLCompiler.setup_query.__code__,
-            compiler.SQLCompiler.get_select.__code__,
-            compiler.SQLCompiler.compile.__code__,
+            inspect.unwrap(compiler.SQLCompiler.setup_query).__code__,
+            inspect.unwrap(compiler.SQLCompiler.get_select).__code__,
+            inspect.unwrap(compiler.SQLCompiler.compile).__code__,
         }
         self.executors = {
             inspect.unwrap(fn).__code__
@@ -1503,14 +1508,61 @@ class StatementCoverage:
             caller = caller.f_back
         return None
 
+    @staticmethod
+    def leading_arguments(frame):
+        code, data = frame.f_code, frame.f_locals
+        names = code.co_varnames
+        args = tuple(data.get(name) for name in names[: min(code.co_argcount, 2)])
+        if len(args) < 2 and code.co_flags & inspect.CO_VARARGS:
+            extra = data.get(names[code.co_argcount + code.co_kwonlyargcount])
+            if type(extra) is tuple:
+                args += extra[:2]
+        return args
+
+    @classmethod
+    def forwards_arguments(cls, frame, cursor, sql):
+        data = frame.f_locals
+        if data.get("self") is cursor and data.get("sql") is sql:
+            return True
+        args = cls.leading_arguments(frame)
+        return len(args) >= 2 and args[0] is cursor and args[1] is sql
+
+    def compiler_caller(self, frame):
+        # A decorated compiler may raise EmptyResultSet without ever
+        # reaching a cursor. Skip a wrapper only when it actually forwards
+        # the same compiler. Separate inspection must stay independent.
+        caller = frame.f_back
+        instance = frame.f_locals.get("self")
+        method = inspect.getattr_static(type(instance), frame.f_code.co_name, None)
+        if type(method) is not FunctionType or method.__code__ is frame.f_code or "__wrapped__" not in vars(method):
+            return caller
+        parent = caller
+        while parent and parent.f_back:
+            code = parent.f_code
+            if code is method.__code__:
+                args = self.leading_arguments(parent)
+                if args and args[0] is instance:
+                    return parent.f_back
+                break
+            if code in self.compilers or code in self.executors or code in self.compiler_steps:
+                break
+            parent = parent.f_back
+        return caller
+
     def cursor_forwarder(self, frame, cursor, sql):
         code = frame.f_code
-        if code in self.executors or code in self.local_executors:
+        if code is self.cursor_execute or code in self.executors or code in self.local_executors:
             return False
         if frame.f_globals.get("__name__") == CursorWrapper.__module__:
             return True
-        # A decorator can delegate to a helper with the same arguments.
-        if frame.f_locals.get("self") is cursor and frame.f_locals.get("sql") is sql:
+        # Helpers needn't call their arguments self and sql. Require both
+        # frames to forward the same objects, so a probe on another cursor
+        # or a raw query with equal SQL cannot inherit the ORM submission.
+        if (
+            frame.f_back is not None
+            and self.forwards_arguments(frame, cursor, sql)
+            and self.forwards_arguments(frame.f_back, cursor, sql)
+        ):
             return True
         # Check the current decorator chain. Instrumentation may be installed
         # after monitoring starts, and variadic wrappers have no self/sql locals.
@@ -1644,7 +1696,7 @@ class StatementCoverage:
             return
         if code in self.compilers or code in self.compiler_steps:
             if active is not None:
-                caller = sys._getframe(2)
+                caller = self.compiler_caller(sys._getframe(1))
                 if code in self.compilers:
                     # Include direct calls in Django's own compiler tests.
                     # These are observable even if no statement is sent.
@@ -1652,6 +1704,11 @@ class StatementCoverage:
                     origin = f"{name}.{caller.f_code.co_qualname}"
                     active.as_sql_callers[origin] += 1
                     active.as_sql_sites[active.case_id(), origin, code.co_qualname] += 1
+                    # An executor can return on EmptyResultSet before it opens
+                    # a cursor. A cursor decorator can also obscure the caller.
+                    # Keep these invocations separate from SQL submissions.
+                    if caller.f_code in self.executors and type(caller.f_locals["self"]) is not self.bridge:
+                        active.independent_compilations[active.case_id(), origin] += 1
                 owner = self.compiler_owner(code, caller)
                 if owner is not None:
                     active.fallbacks[active.case_id(), owner.f_globals["__name__"], owner.f_code.co_name] += 1
@@ -1739,7 +1796,8 @@ class StatementCoverage:
             f"Bolt statements at Django cursor entry. {self.local_completed} completed with the original SQL, "
             f"with {self.local_repeated_completed} additional original SQL executions. "
             f"{self.local_rewritten_completed} completed with wrapper-rewritten SQL. "
-            f"Observed {self.independent} independent Django ORM cursor calls."
+            f"Observed {self.independent} independent Django ORM cursor calls and "
+            f"{self.independent_compilations.total()} Django ORM executor compilations outside Bolt."
         )
         if self.as_sql_callers:
             print(
@@ -1752,6 +1810,10 @@ class StatementCoverage:
             raise RuntimeError(f"Bolt delegated SQL compilation to Django in {self.fallbacks.most_common(20)}")
         if writes and self.independent:
             raise RuntimeError(f"ORM statements bypassed interception in {self.independent_cases.most_common(20)}")
+        if writes and self.independent_compilations:
+            raise RuntimeError(
+                f"ORM compilation bypassed interception in {self.independent_compilations.most_common(20)}"
+            )
 
     def verify(self, *, owned=False, writes=None):
         if writes is None:
@@ -1794,7 +1856,7 @@ class CompilerCoverage:
     def monitor(self):
         from django_bolt import _orm_resolved  # noqa: PLC0415 - stock run must not import Bolt
 
-        codes = [getattr(compiler, name).as_sql.__code__ for name in compiler.__all__]
+        codes = [inspect.unwrap(getattr(compiler, name).as_sql).__code__ for name in compiler.__all__]
         resolved = [_orm_resolved.compile_statement.__code__]
         with (
             monitor_codes(sys.monitoring.events.PY_START, codes, self.record),
@@ -2571,6 +2633,8 @@ def sql_totals(coverage):
         "independent": coverage.independent,
         "django_compiler_calls": coverage.fallbacks.total(),
     }
+    if coverage.independent_compilations:
+        totals["independent_compilations"] = coverage.independent_compilations.total()
     if coverage.local_repeated_completed:
         totals["local_repeated_completed"] = coverage.local_repeated_completed
     return totals

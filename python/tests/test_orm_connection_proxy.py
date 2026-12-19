@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import Mock
 
 import pytest
+from django.core.exceptions import SynchronousOnlyOperation
 from django.db import connection, connections
 from django.db.models import Subquery
 from django.db.models.functions import JSONObject
@@ -91,3 +93,38 @@ def test_do_not_bind_a_changed_proxy(postgres, monkeypatch):
         guard.setitem(vars(connection), "features", object())
         assert _orm_resolved.compile_statement(candidate) is None
     assert _orm_postgres.default_backend() is postgres
+
+
+@pytest.mark.asyncio
+async def test_reentered_loop_compiles_sync_reads_but_preserves_django_async_safety(postgres, monkeypatch):
+    # async_to_sync can carry the sync worker's context back onto its caller loop.
+    compiled = []
+    original = _orm_resolved.compile_statement
+
+    def render(statement, **kwargs):
+        result = original(statement, **kwargs)
+        compiled.append((statement.connection, result))
+        return result
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A synchronous read on an active loop must not dispatch SQL")
+
+    with monkeypatch.context() as patch:
+        patch.delenv("DJANGO_ALLOW_ASYNC_UNSAFE", raising=False)
+        patch.setattr(connections._connections, "default", postgres, raising=False)
+        patch.setattr(_orm_resolved, "compile_statement", render)
+        patch.setattr(_orm_intercept, "_sync_dispatch", unexpected)
+        patch.setattr(_orm_intercept, "_writes", True)
+        execute = _orm_intercept._intercept(_orm_intercept._execute_sql)
+        patch.setattr(postgres.ops.compiler("SQLCompiler"), "execute_sql", execute)
+        expected = Item.objects.filter(pk=7).query.get_compiler(connection=postgres).as_sql()
+        token = _orm_intercept._call.set(_orm_intercept._Call(asyncio.get_running_loop()))
+        try:
+            with pytest.raises(SynchronousOnlyOperation):
+                list(Item.objects.filter(pk=7))
+            with pytest.raises(SynchronousOnlyOperation):
+                Item.objects.filter(pk=7).update(rank=2)
+        finally:
+            _orm_intercept._call.reset(token)
+    assert compiled == [(postgres, expected)]
+    assert postgres.connection is None

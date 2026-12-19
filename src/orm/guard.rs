@@ -5,7 +5,10 @@ mod tree;
 use pyo3::exceptions::PyKeyError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFrozenSet, PyMappingProxy, PyString, PyTuple, PyType};
+use pyo3::sync::critical_section::with_critical_section;
+use pyo3::types::{
+    PyBool, PyDict, PyFrozenSet, PyIterator, PyMappingProxy, PySet, PyString, PyTuple, PyType,
+};
 
 type Entries = Vec<(Py<PyString>, Py<PyAny>)>;
 type Input<'py> = (Py<PyMappingProxy>, Bound<'py, PyFrozenSet>, Entries);
@@ -184,6 +187,83 @@ impl FieldGuard {
     }
 }
 
+/// The scalar subset of _orm_eligibility._field(). Keep the classes alive
+/// and compare by identity: hashing a custom metaclass can run user code.
+#[pyclass(frozen, name = "_OrmScalarFields", module = "django_bolt._core")]
+struct ScalarFields {
+    classes: Vec<Py<PyType>>,
+    field_ok: Py<PyAny>,
+    col_ok: Py<PyAny>,
+}
+
+#[pymethods]
+impl ScalarFields {
+    #[new]
+    fn new(classes: Vec<Py<PyType>>, field_ok: Py<PyAny>, col_ok: Py<PyAny>) -> Self {
+        Self {
+            classes,
+            field_ok,
+            col_ok,
+        }
+    }
+
+    /// Consume a run of scalar fields, stopping at the first Python rule
+    /// (true, field) or failed check (false, field). None means exhausted.
+    fn next_extra<'py>(
+        &self,
+        fields: Bound<'py, PyIterator>,
+        attrs: &Bound<'py, PyAny>,
+        seen: &Bound<'py, PySet>,
+        identity: &Bound<'py, PyAny>,
+        columns: &Bound<'py, PyTuple>,
+    ) -> PyResult<Option<(bool, Bound<'py, PyAny>)>> {
+        let py = attrs.py();
+        let dict = intern!(py, "__dict__");
+        for item in fields {
+            let field = item?;
+            let cls = field.get_type();
+            if !self.classes.iter().any(|c| cls.is(c.bind(py))) {
+                return Ok(Some((true, field)));
+            }
+            let data = field.getattr(dict)?;
+            let Ok(data) = data.cast_exact::<PyDict>() else {
+                return Ok(Some((false, field)));
+            };
+            if !self.field_ok.bind(py).call1((data,))?.is_truthy()? {
+                return Ok(Some((false, field)));
+            }
+            if let Some(col) = data.get_item(intern!(py, "cached_col"))?
+                && !col.is_none()
+            {
+                // An unknown metaclass can implement equality. Only the
+                // exact Django column classes have been checked.
+                if !columns
+                    .iter_borrowed()
+                    .any(|known| col.is_exact_instance(&known))
+                {
+                    return Ok(Some((false, field)));
+                }
+                let state = col.getattr(dict)?;
+                if !state.is_exact_instance_of::<PyDict>()
+                    || !self.col_ok.bind(py).call1((state,))?.is_truthy()?
+                {
+                    return Ok(Some((false, field)));
+                }
+            }
+            // Both attributes can be descriptors. Read them once, in the
+            // same order as the Python loop, even on a mismatch.
+            let expected = cls.getattr(intern!(py, "descriptor_class"))?;
+            let name = field.getattr(intern!(py, "attname"))?;
+            let descriptor = attrs.call_method1(intern!(py, "get"), (name,))?;
+            if !descriptor.get_type().is(&expected) {
+                return Ok(Some((false, field)));
+            }
+            seen.add(identity.call1((&field,))?)?;
+        }
+        Ok(None)
+    }
+}
+
 /// Keep the registry dictionaries live. Django merges them on demand and
 /// invalidates the merged dictionary when an application registers a lookup.
 #[pyfunction]
@@ -263,6 +343,41 @@ impl SchemaGuard {
             filters,
             lookups,
         }
+    }
+
+    /// Query.names_to_path() uses the live mapping, including "pk" resolved
+    /// to its concrete name. Never initialize Django's cached property here.
+    fn resolves_fields(&self, options: &Bound<'_, PyDict>) -> PyResult<bool> {
+        let py = options.py();
+        let Some(mapping) = options.get_item(intern!(py, "_forward_fields_map"))? else {
+            return Ok(true);
+        };
+        let Ok(fields) = mapping.cast_exact::<PyDict>() else {
+            return Ok(false);
+        };
+        with_critical_section(fields, || {
+            // A custom key with the same hash can run application __eq__ in
+            // a speculative lookup. Check every key before looking up a name.
+            if fields
+                .iter()
+                .any(|(key, _)| !key.is_exact_instance_of::<PyString>())
+            {
+                return Ok(false);
+            }
+            for row in self.columns.bind(py).iter_borrowed() {
+                let row = row.cast::<PyTuple>()?;
+                let field = row.get_borrowed_item(0)?;
+                let names = row.get_borrowed_item(2)?.cast::<PyTuple>()?;
+                let name = names.get_borrowed_item(0)?.cast_exact::<PyString>()?;
+                let attname = names.get_borrowed_item(1)?.cast_exact::<PyString>()?;
+                if !matches(fields, &name, &field)?
+                    || (!name.is(attname) && !matches(fields, &attname, &field)?)
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })
     }
 
     fn accepts(
@@ -456,6 +571,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<SchemaGuard>()?;
     m.add_class::<Guard>()?;
     m.add_class::<RowGuard>()?;
+    m.add_class::<ScalarFields>()?;
     m.add_class::<FieldGuard>()
 }
 

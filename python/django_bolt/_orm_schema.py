@@ -19,8 +19,18 @@ from django.db.models.sql.datastructures import BaseTable
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 
-from . import _core, _orm_nested, _orm_temporal
-from ._orm_eligibility import _COLUMN_HOOKS, _FIELD_HOOKS
+from . import _core, _orm_nested, _orm_postgres, _orm_temporal
+from ._orm_eligibility import (
+    _COLUMN_CONSTRUCTION,
+    _COLUMN_HOOKS,
+    _COLUMN_MEMBERS,
+    _FIELD_HOOKS,
+    _LOOKUP_MEMBERS,
+    _ORDER_BY,
+    _SQL_HOOKS,
+    _WHERE_MEMBERS,
+    ordinary_options,
+)
 from ._orm_hooks import class_hooks, custom_scalar, django_hooks
 
 # Django adapts signed integers to psycopg's typed integers. Auto fields
@@ -154,11 +164,25 @@ _DECIMAL = vars(decimal).get("Decimal")
 
 _COLUMN_CLASS = tuple(django_hooks((expressions.Col,), ("__getattribute__",)).values())
 _COMMON = (
+    *_orm_postgres.SELECT_COMPILERS,
     *_COLUMN_CLASS,
+    *_ORDER_BY,
+    *_COLUMN_CONSTRUCTION,
+    *django_hooks((expressions.Col,), _COLUMN_MEMBERS).values(),
     *django_hooks(_SQL_CLASSES, ("as_sql", "as_postgresql")).values(),
+    *django_hooks((BaseTable,), ("table_name", "table_alias")).values(),
+    *django_hooks(
+        (expressions.OrderBy,), ("__init__", "resolve_expression", "get_source_expressions", "set_source_expressions")
+    ).values(),
+    *django_hooks((WhereNode,), _WHERE_MEMBERS).values(),
     *django_hooks(
         (SQLCompiler,),
         (
+            "__init__",
+            "__new__",
+            "__getattribute__",
+            "__getattr__",
+            "__setattr__",
             "compile",
             "get_select",
             "get_converters",
@@ -173,6 +197,9 @@ _COMMON = (
 )
 _FIELD_METHODS = (
     "__getattribute__",
+    "attname",
+    "name",
+    "column",
     "get_db_converters",
     "from_db_value",
     "as_sql",
@@ -196,24 +223,34 @@ _FIELD_METHODS = (
     "target_field",
 )
 _FIELD_CLASSES = django_hooks((*_KINDS, *_RELATIONS), _FIELD_METHODS)
-_WRITE_CLASSES = django_hooks(
-    WRITE_FIELDS,
-    (
-        "get_db_prep_save",
-        "pre_save",
-        "get_placeholder",
-        "get_placeholder_sql",
-        "db_type",
-        "cast_db_type",
-        "db_type_parameters",
-        "rel_db_type",
-    ),
+# The native writer checks the exact schema, including each FK target.
+# Materialized writes may resolve arbitrary fields and need all these checks.
+PREPARATION_METHODS = (
+    "__repr__",
+    "__str__",
+    "pre_save",
+    "get_db_prep_save",
+    "get_db_prep_value",
+    "get_prep_value",
+    "get_placeholder",
+    "get_placeholder_sql",
+    "to_python",
+    "get_internal_type",
+    "get_col",
+    "cached_col",
+    "db_type",
+    "cast_db_type",
+    "db_type_parameters",
+    "rel_db_type",
+    "has_db_default",
 )
+_WRITE_CLASSES = django_hooks(WRITE_FIELDS, frozenset(PREPARATION_METHODS).difference(_FIELD_METHODS))
 _FILTER_CHECKS = {
     cls: _core._OrmGuard((*_COLUMN_CLASS, *(_FIELD_CLASSES[base] for base in cls.__mro__[:-1])))
     for cls in (*_KINDS, *_RELATIONS)
 }
 _LOOKUP_METHODS = (
+    *_LOOKUP_MEMBERS,
     "as_sql",
     "as_postgresql",
     "get_prep_lhs",
@@ -226,8 +263,7 @@ _LOOKUP_METHODS = (
 )
 
 
-def _lookup_guard(name, cls):
-    methods = _LOOKUP_METHODS
+def _lookup_guard(name, cls, methods=_LOOKUP_METHODS):
     pattern = issubclass(cls, lookups.PatternLookup)
     defaults = {
         "lookup_name": name,
@@ -250,6 +286,16 @@ _LOOKUP_CLASSES = {
     cls: _lookup_guard(name, cls) for name, cls in {*_PLAIN.items(), *_INTEGER.items(), *_RELATED.items()}
 }
 _LOOKUP_CLASSES.update(_orm_temporal.GUARDS)
+
+# The private terminal checks an already-resolved lookup. Combine its SQL
+# and binding hooks to inspect each class dictionary only once.
+_COMPARISON_METHODS = tuple(_SQL_HOOKS.union(_LOOKUP_METHODS))
+TERMINAL_COMPARISONS = {
+    cls: (name, _lookup_guard(name, cls, _COMPARISON_METHODS))
+    for mapping in (_INTEGER, _PLAIN, _RELATED)
+    for name, cls in mapping.items()
+    if name in ("exact", "lt", "lte", "gt", "gte")
+}
 
 
 def _registries(cls):
@@ -393,6 +439,7 @@ class Schema:
         "_indirect",
         "_model",
         "_ordering",
+        "_positions",
         "_pk",
         "_table",
         "_targets",
@@ -400,6 +447,7 @@ class Schema:
         "names",
         "plan",
         "write_checks",
+        "write_fields",
     )
 
     def __init__(self, model, opts, fields, targets, ordering, plan, indirect=()):
@@ -408,6 +456,7 @@ class Schema:
         self._pk = opts["pk"]
         self._ordering = ordering
         self._fields = tuple(fields)
+        self._positions = {id(field): index for index, (field, _, _, _) in enumerate(fields)}
         self._targets = targets
         self._indirect = indirect
         # An empty tuple disallows implicit all-column projections on a partial schema.
@@ -437,6 +486,20 @@ class Schema:
         )
         self.write_checks = (
             _core._OrmGuard(tuple(_WRITE_CLASSES[base] for base in bases)) if classes <= WRITE_FIELDS else None
+        )
+
+        # Recheck Django's live field map against these columns for assignments and F() inputs.
+        self.write_fields = (
+            {name: field for field, _, column, _ in fields for name in column[:2]}
+            if self.write_checks is not None
+            else None
+        )
+
+    def resolves_fields(self) -> bool:
+        """Check the current name bindings when adding a step, before any deferred SQL."""
+        opts = vars(self._model).get("_meta")
+        return (
+            ordinary_options(opts) and (data := vars(opts)).get("pk") is self._pk and self._checks.resolves_fields(data)
         )
 
     def can_filter(self, lookups: tuple[tuple[int, str], ...]) -> bool:

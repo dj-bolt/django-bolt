@@ -62,6 +62,121 @@ def test_decorator_added_after_observation_starts_preserves_orm_origin(observed,
         coverage.verify(owned=True, writes=True)
 
 
+@pytest.mark.parametrize("empty", [True, False])
+def test_orm_compilation_bypassing_the_bridge_fails_even_without_a_visible_cursor(
+    observed, postgres, monkeypatch, empty
+):
+    coverage, cursor, run = observed
+    original = type(cursor).execute
+
+    def invoke(wrapper, statement, bindings):
+        return original(wrapper, statement, bindings)
+
+    @wraps(original)
+    def instrumented(*args, **kwargs):
+        return invoke(*args, **kwargs)
+
+    with coverage.monitor():
+        run()
+        if empty:
+            compiler = Item.objects.filter(pk__in=[]).query.get_compiler(connection=postgres)
+            assert inspect.unwrap(type(compiler).execute_sql)(compiler, SINGLE) is None
+        else:
+            monkeypatch.setattr(type(cursor), "execute", instrumented)
+            run(bridged=False)
+    assert cursor.cursor.execute.call_count == (1 if empty else 2)
+    assert coverage.local_completed == 1
+    assert coverage.as_sql_callers.total() == 1
+    assert gates.parity.sql_totals(coverage)["independent_compilations"] == 1
+    with pytest.raises(RuntimeError, match="bypassed interception"):
+        coverage.verify(owned=True, writes=True)
+
+
+@pytest.mark.parametrize("bridged", [False, True])
+@pytest.mark.parametrize("installed_first", [False, True])
+def test_decorated_compiler_does_not_hide_empty_results(observed, postgres, monkeypatch, bridged, installed_first):
+    coverage, cursor, run = observed
+    compiler = Item.objects.filter(pk__in=[]).query.get_compiler(connection=postgres)
+    execute = inspect.unwrap(type(compiler).execute_sql)
+    original = type(compiler).as_sql
+
+    def invoke(fn, args, kwargs):
+        return fn(*args, **kwargs)
+
+    def decorate(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            return invoke(fn, args, kwargs)
+
+        return wrapper
+
+    instrumented = decorate(original)
+    if installed_first:
+        with monkeypatch.context() as patch:
+            patch.setattr(type(compiler), "as_sql", instrumented)
+            coverage = gates.parity.StatementCoverage()
+            coverage.test = unittest.TestCase()
+
+    with coverage.monitor():
+        run()
+        monkeypatch.setattr(type(compiler), "as_sql", instrumented)
+        decorate(lambda: None)()
+        owner = _orm_intercept._Execution(compiler, False, local=True) if bridged else compiler
+        assert execute(owner, SINGLE) is None
+    assert cursor.cursor.execute.call_count == 1
+    assert coverage.local_completed == 1
+    assert coverage.as_sql_callers.total() == 1
+    assert coverage.independent_compilations.total() == int(not bridged)
+    assert coverage.fallbacks.total() == int(bridged)
+    with pytest.raises(RuntimeError, match="delegated SQL compilation" if bridged else "bypassed interception"):
+        coverage.verify(owned=True, writes=True)
+
+
+@pytest.mark.parametrize("signature", ["conventional", "renamed", "variadic", "bound"])
+@pytest.mark.parametrize("observed", [CursorWrapper, CursorDebugWrapper], indirect=True)
+def test_decorator_helpers_count_only_the_forwarded_statement(observed, postgres, monkeypatch, signature):
+    coverage, cursor, run = observed
+    original = type(cursor).execute
+    probe = type(cursor)(Mock(), postgres)
+
+    def conventional(self, sql, params):
+        return original(self, sql, params)
+
+    def renamed(wrapper, statement, bindings):
+        return original(wrapper, statement, bindings)
+
+    def variadic(*args):
+        return original(*args)
+
+    def bound(wrapper, *args):
+        return original(wrapper, *args)
+
+    invoke = {"conventional": conventional, "renamed": renamed, "variadic": variadic, "bound": bound}[signature]
+
+    @wraps(original)
+    def instrumented(*args):
+        wrapper, statement, bindings = args
+        # A trace callback may issue a separate raw query on another cursor
+        # or use the same cursor for SQL that compares equal.
+        invoke(probe, statement, bindings)
+        copy = statement.encode().decode()
+        assert copy == statement and copy is not statement
+        invoke(wrapper, copy, bindings)
+        return invoke(*args)
+
+    with coverage.monitor():
+        monkeypatch.setattr(type(cursor), "execute", instrumented)
+        run()
+        run(bridged=False)
+        cursor.execute("SELECT 1", ())
+    assert cursor.cursor.execute.call_count == 6
+    assert probe.cursor.execute.call_count == 3
+    assert coverage.independent == 1
+    assert coverage.local == {"worker": 1}
+    assert coverage.local_completed == 1
+    assert not coverage.misses
+
+
 def test_manual_compiler_call_and_raw_execution_are_independent_of_bolt(observed, postgres):
     coverage, cursor, run = observed
     with coverage.monitor():

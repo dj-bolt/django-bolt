@@ -2180,14 +2180,16 @@ async def _build_with_hooks(queryset, shape, rows, pool):
     return await SyncToAsync(native_rows)(queryset, shape, rows, pool.alias)
 
 
-async def _native_select(queryset: QuerySet, database: _Database, terminal: str, args=(), kwargs=None) -> Any:
+async def _native_select(
+    queryset: QuerySet, database: _Database, terminal: str, args=(), kwargs=None, *, private=False
+) -> Any:
     """Execute a native plan on the same lease, with the same logging and cancellation."""
     pool, wrapper = database
     if pool.pg_version is None:
         await pool.prepare()
     if not _prepare_wrapper(pool, wrapper):
         return _MISSING
-    compiled = _orm_native.compile_select(queryset, wrapper, terminal, args, kwargs)
+    compiled = _orm_native.compile_select(queryset, wrapper, terminal, args, kwargs, private=private)
     if compiled is None:
         return _MISSING
     sql, params, shape = compiled
@@ -2247,18 +2249,21 @@ def _owner_build(queryset, compiler, rows, alias, **options):
         compiler.connection = original
 
 
-async def _fetch_all(queryset: QuerySet, database: _Database) -> None:
+async def _fetch_all(queryset: QuerySet, database: _Database, *, private=False) -> None:
     """Fill the result cache of ``queryset``: ``QuerySet._fetch_all`` with the query on the event loop."""
-    if _orm_native.is_plan(queryset):
-        items = await _native_select(queryset, database, "all")
+    pool = database.pool
+    alias = pool.alias
+    planned = _orm_native.is_plan(queryset)
+    # Terminal clones don't expose Django's compilation metadata. Validate
+    # their concrete predicates before allocating a compiler on a warm pool.
+    if planned or (private and _orm_native.enabled and pool.pg_version is not None):
+        items = await _native_select(queryset, database, "all", private=not planned)
         if items is not _MISSING:
             if queryset._prefetch_related_lookups:
                 queryset._prefetch_done = True
             queryset._result_cache = items
             return
     # A router can give another database for each call of ``queryset.db``. The read uses the database of its pool.
-    pool = database.pool
-    alias = pool.alias
     compiler = queryset.query.get_compiler(using=alias)
     rows = await _rows(pool, compiler)
     if rows is None:
@@ -2508,7 +2513,7 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     database = _row_database(self)
     if database is None:
         return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
-    if planned:
+    if _orm_native.can_derive(self, database.pool.pg_version is not None):
         items = await _native_select(self, database, "get", args, kwargs)
         if items is not _MISSING:
             return _one(self.model, items)
@@ -2531,7 +2536,7 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
     # PostgreSQL takes a limit with ``select_for_update``, so ``get`` always sets the limit here.
     limit = MAX_GET_RESULTS
     clone.query.set_limits(high=limit)
-    await _fetch_all(clone, database)
+    await _fetch_all(clone, database, private=type(self) is QuerySet and clone is not self)
     return _one(self.model, clone._result_cache)
 
 
@@ -2587,7 +2592,7 @@ async def _first_row(
     stops where it would query. If a method of the class itself needs the
     database, run the full operation on a thread.
     """
-    if _orm_native.is_plan(queryset):
+    if _orm_native.can_derive(queryset, database.pool.pg_version is not None):
         items = await _native_select(queryset, database, method, fields or ())
         if items is not _MISSING:
             if fields is not None:
@@ -2595,16 +2600,18 @@ async def _first_row(
             return items[0] if items else None
     try:
         built = one_row(queryset, method, fields)
+        private = type(queryset) is QuerySet and built is not None and built is not queryset
         if built is None:
             clone = queryset._chain()
             clone.__class__ = _stopping_class(type(queryset))
             return getattr(clone, method)(*(fields or ()))
     except _Unfetched as unfetched:
+        private = False
         built = unfetched.queryset
         built.__class__ = type(queryset)
     except SynchronousOnlyOperation:
         return await _orm_transaction.fallback(django_method, queryset, *(fields or ()))
-    await _fetch_all(built, database)
+    await _fetch_all(built, database, private=private)
     # ``for obj in queryset[:1]: return obj``
     for row in built._result_cache:
         return row
@@ -2880,7 +2887,7 @@ def _to_the_statement(queryset: QuerySet, alias: str, ops: Any, method: Any, arg
 
 async def _scalar(queryset: QuerySet, database: _Database, *, exists: bool) -> Any:
     """Return a simple count or existence result, _MISSING for full compilation, or None for a thread."""
-    if _orm_native.is_plan(queryset):
+    if _orm_native.can_derive(queryset, database.pool.pg_version is not None):
         result = await _native_select(queryset, database, "exists" if exists else "count")
         if result is not _MISSING:
             return result
@@ -3038,7 +3045,7 @@ async def _aaggregate(self: QuerySet, *args: Any, **kwargs: Any) -> dict[str, An
     database = _query_database(self) if type(self).aggregate is _django_aggregate else None
     if database is None:
         return await _orm_transaction.fallback(_django_aaggregate, self, *args, **kwargs)
-    if _orm_native.is_plan(self):
+    if _orm_native.can_derive(self, database.pool.pg_version is not None):
         result = await _native_select(self, database, "aggregate", args, kwargs)
         if result is not _MISSING:
             return result

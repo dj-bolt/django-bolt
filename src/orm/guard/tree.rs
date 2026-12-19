@@ -17,16 +17,23 @@ pub(super) struct TreeGuard {
     rules: AHashMap<usize, Rule>,
     column: Py<PyType>,
     hooks: Py<PyFrozenSet>,
+    column_pairs: Py<PyType>,
+    join: Py<PyType>,
+    join_fields: Vec<Py<PyType>>,
 }
 
 #[pymethods]
 impl TreeGuard {
     #[new]
+    #[pyo3(signature = (scalars, nodes, column, hooks, *, column_pairs, join, join_fields))]
     fn new(
         scalars: Vec<Py<PyType>>,
         nodes: Vec<(Py<PyType>, Py<Guard>, bool)>,
         column: Py<PyType>,
         hooks: Py<PyFrozenSet>,
+        column_pairs: Py<PyType>,
+        join: Py<PyType>,
+        join_fields: Vec<Py<PyType>>,
     ) -> Self {
         let mut rules = AHashMap::with_capacity(scalars.len() + nodes.len());
         for class in scalars {
@@ -39,6 +46,9 @@ impl TreeGuard {
             rules,
             column,
             hooks,
+            column_pairs,
+            join,
+            join_fields,
         }
     }
 
@@ -79,7 +89,7 @@ impl TreeGuard {
                     return Ok(false);
                 };
                 let before = stack.len();
-                if !self.children(data, class.is(&self.column), *function, &mut stack)? {
+                if !self.children(data, class, *function, &mut stack)? {
                     // A converter, relation or transform needs Python's
                     // complete rule for this node, including all its children.
                     stack.truncate(before);
@@ -126,11 +136,13 @@ impl TreeGuard {
     fn children<'py>(
         &self,
         data: &Bound<'py, PyDict>,
-        column: bool,
+        class: &Py<PyType>,
         function: bool,
         stack: &mut Vec<Bound<'py, PyAny>>,
     ) -> PyResult<bool> {
         let py = data.py();
+        let column = class.is(&self.column);
+        let join = class.is(&self.join);
         let mut target = None;
         let mut output = None;
         let mut plain_function = !function;
@@ -143,7 +155,25 @@ impl TreeGuard {
                     return Ok(false);
                 }
                 match name.to_str() {
+                    // Python's _join_parts() inspects all attributes and
+                    // authorizes generic relations separately. Keep that
+                    // policy for unusual joins and nonstandard fields.
+                    Ok("_constructor_args" | "identity") if join => return Ok(false),
                     Ok("_constructor_args" | "identity") => continue,
+                    Ok("join_field")
+                        if join
+                            && !self
+                                .join_fields
+                                .iter()
+                                .any(|field| item.is_exact_instance(field.bind(py))) =>
+                    {
+                        return Ok(false);
+                    }
+                    // Related lookups on ColPairs can carry model instances.
+                    // Python verifies their loaded keys without reading descriptors.
+                    Ok("lhs") if item.is_exact_instance(self.column_pairs.bind(py)) => {
+                        return Ok(false);
+                    }
                     Ok("convert_value") | Err(_) => return Ok(false),
                     Ok("bilateral_transforms")
                         if !item.cast_exact::<PyList>().is_ok_and(|v| v.is_empty()) =>

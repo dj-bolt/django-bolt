@@ -248,7 +248,6 @@ _OWNER_KINDS = _KINDS | {"worker_version": partial(_worker_version, owner=True)}
 
 # Retain the actual class dictionaries. Code replacing one of Django's SQL
 # hooks after initialization must still see the original operation.
-_node_init = vars(tree.Node).get("__init__")
 _STANDARD = _core._OrmGuard(
     (
         *django_hooks(
@@ -282,14 +281,7 @@ _STANDARD = _core._OrmGuard(
         *django_hooks((Lookup, Ref), ("get_source_expressions", "replace_expressions")).values(),
         *django_hooks((WhereNode,), ("leaves", "replace_expressions", "split_having_qualify")).values(),
         constants(vars(WhereNode), ("__init__",)),
-        constants(
-            vars(tree.Node),
-            __init__=_node_init
-            if type(_node_init) is FunctionType
-            and _node_init.__globals__ is vars(tree)
-            and _node_init.__qualname__ == "Node.__init__"
-            else None,
-        ),
+        constants(vars(tree.Node), __init__=original(tree.Node, "__init__")),
         *django_hooks((Random, Cast), ("__init__", "resolve_expression", "as_sql", "as_postgresql")).values(),
         *django_hooks((Col, ColPairs), ("relabeled_clone",)).values(),
         *django_hooks((Col,), ("as_sql", "as_postgresql")).values(),

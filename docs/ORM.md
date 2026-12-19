@@ -35,6 +35,32 @@ a Django `Query`. The same representation can arrive from a manager or a synchro
 `_orm_resolved.compile_statement()` compiles that tree in Rust, including nested queries.
 It leaves field conversion, public ORM methods and model construction hooks with Django.
 
+A child query can start a new plan from a concrete `Query`. This includes
+operations such as `acount()` and `afirst()` that Django evaluates on a clone.
+`_orm_root.untouched()` verifies the initial SELECT, including inherited defaults,
+WHERE state and clone hooks. Resolve field names against Django’s current field
+map when adding a filter. Recheck the live query after a pool wait. Keep
+`pending()` and Django’s `_clone()` separate from this check so inspecting,
+cloning or executing the parent cannot change its representation.
+
+For an existing filtered query, `_orm_terminal.compile_private()` can use the
+final clone of a single-row read to build a one-use plan. Each predicate must
+be a local comparison against a bound integer or string. Validate the selected
+columns, aliases, ordering, slice and active Django hooks before execution.
+The caller may still hold references to the predicates, so never store the plan
+on either QuerySet. Build Django’s compiler only when the private plan declines.
+Iteration of the original QuerySet always retains its compiler metadata.
+
+A local `aupdate()` checks assignment and `F()` targets against the live field
+map. Check the field classes Django would infer for expression operands too.
+When an assignment needs Django resolution, validate the full backend before
+resolving expressions and again before compiling the resulting update.
+
+The resolved compiler checks runs of ordinary scalar fields together in Rust.
+Stop at the first field that needs a Python rule and resume on the same iterator.
+A field or its cached column can change between queries, so retain only the
+class rules across statements.
+
 Use `_orm_subqueries.scalar_operand()` to check QuerySet operands in an INSERT or an ordering expression.
 The check accepts a stored query or a validated plan. Only the real expression can materialize the plan.
 A successful check in an expression does not authorize the same object as a bound literal.
@@ -135,8 +161,12 @@ Keep version differences in that feature map where possible. For example, Django
 
 Run the upstream tests with the matching Django installation and a disposable PostgreSQL server.
 The harness checks the source archive against `uv.lock` or the pinned release hashes in `scripts/django_orm_parity.py`.
-The `--native`, `--transactions`, `--postgres`, `--models`, `--extended` and `--extra` selections also support Django 5.2.20 and 6.0.11 on the loop.
-The `--additional` selection supports Django 6.0.11 and the locked release.
+The `--native`, `--transactions`, `--postgres`, `--models`, `--extended`, `--extra` and `--additional` selections also support Django 5.2.20 and 6.0.11.
+On Django 5.2.20, `--additional` uses Django's normal discovery for the full `timezones.tests` module.
+It finds 67 tests, including 48 database tests also in `--models`.
+A class decorator hides the six admin tests from Django 5.2 discovery. Django 6.0 and later expose them.
+In both subprocesses, `--additional` sets the process time zone to Django's `TIME_ZONE` as `django.conf.Settings` does.
+This keeps `date.today()` and the admin's local date consistent in `ListFiltersTests.test_datefieldlistfilter_with_time_zone_support`.
 The `--connections` selection always requires `--owned`.
 Install Pillow to include the optional ImageField tests.
 Use PostgreSQL 17 for `--postgres` on Django 5.2.20. Two upstream index tests can raise `KeyError: 'type'` on PostgreSQL 18 before Bolt loads.
@@ -172,7 +202,11 @@ It also fails if a wrapper forwards SQL it just compiled with Django.
 The monitor detects calls from Bolt to Django's statement compiler, including on a worker or before a send.
 This covers nested statements, direct calls to Django for column metadata
 and use of Django's predicate compiler with a cached SQL template.
-With `--writes`, an ORM cursor that bypasses Bolt also fails this check.
+With `--writes`, the monitor also rejects an ORM executor that bypasses Bolt
+when compiling or submitting SQL. It counts direct calls to Django's
+statement compiler even if no cursor opens. For example, an empty `__in`
+lookup can stop at compilation, and a synchronous read on a running loop
+must still raise Django's `SynchronousOnlyOperation` before database I/O.
 Statement counts exclude fixture SQL, transaction control, raw cursor calls and
 explicit inspection such as `str(qs.query)`. The `as_sql_callers` table separately
 records every call to Django’s statement `as_sql()` methods by immediate caller.

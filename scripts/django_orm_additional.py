@@ -2,6 +2,20 @@
 
 from __future__ import annotations
 
+import os
+import time
+
+import django
+
+# In Django 5.2 translation.override() wraps AdminTests in a function.
+# Loading it by name constructs a nonexistent runTest. Let Django discover
+# the module as in runtests.py, including the database and serializer tests.
+_TIMEZONES = (
+    ("timezones.tests",)
+    if django.VERSION < (6, 0)
+    else ("timezones.tests.AdminTests", "timezones.tests.LegacyFormsTests", "timezones.tests.NewFormsTests")
+)
+
 # Keep the upstream TestCase implementations, including their fixtures, custom
 # fields, authentication backends, and assertions on the returned objects.
 SCOPE = (
@@ -50,9 +64,7 @@ SCOPE = (
     "sites_tests.tests.SitesFrameworkTests",
     "str",
     "swappable_models",
-    "timezones.tests.AdminTests",
-    "timezones.tests.LegacyFormsTests",
-    "timezones.tests.NewFormsTests",
+    *_TIMEZONES,
     "unmanaged_models",
 )
 
@@ -100,6 +112,12 @@ SYNC_TESTS = (
 
 def configure(settings):
     """Install the contrib dependencies used by Django's own test runner."""
+    # settings.configure() skips the normal django.conf.Settings time zone
+    # setup. The admin date filter compares date.today() and localtime().
+    if hasattr(time, "tzset") and settings.TIME_ZONE:
+        os.environ["TZ"] = settings.TIME_ZONE
+        time.tzset()
+
     settings.INSTALLED_APPS.extend(
         (
             "django.contrib.sessions",

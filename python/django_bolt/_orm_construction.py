@@ -5,37 +5,47 @@ from __future__ import annotations
 from typing import Any
 
 from django.db.models import QuerySet
-from django.db.models.sql.query import Query
 
-from . import _orm_native
-from ._orm_hooks import standard_q
+from . import _core, _orm_native, _orm_root
+from ._orm_eligibility import ordinary_options
+from ._orm_hooks import Q_HOOKS, django_hooks
 from ._orm_queryset import add_local_lookup, standard_queryset
 
 _FILTER = QuerySet.filter
-_FILTER_OR_EXCLUDE = QuerySet._filter_or_exclude
-_FILTER_INPLACE = QuerySet._filter_or_exclude_inplace
 _ORDER_BY = QuerySet.order_by
+
+
+# When native builders are off, the same read shortcut can run with
+# Django's original QuerySet methods. Neither case permits application hooks.
+_DJANGO = _core._OrmGuard(
+    (
+        *_orm_native._BASE,
+        *Q_HOOKS,
+        *_orm_root.CHAIN_HOOKS,
+        *django_hooks((QuerySet,), ("_clone", "_not_support_combined_queries", "_filter_or_exclude")).values(),
+    )
+)
 
 
 def filter_for_read(queryset: QuerySet, /, *args: Any, **kwargs: Any) -> QuerySet:
     """Avoid building Q trees and promoting joins for a single local equality."""
     if (
-        standard_queryset(queryset)
-        and QuerySet.filter is _FILTER
-        and standard_q()
-        and QuerySet._filter_or_exclude in (_FILTER_OR_EXCLUDE, _orm_native.filter_rows)
-        and QuerySet._filter_or_exclude_inplace is _FILTER_INPLACE
-        and not args
+        not args
         and len(kwargs) == 1
+        and (_orm_native._active if _orm_native.enabled else _DJANGO).unchanged()
+        and _orm_root.standard_filter()
+        and standard_queryset(queryset)
         and not queryset._defer_next_filter
         and getattr(queryset, "_cloning_enabled", True)
     ):
         key, value = next(iter(kwargs.items()))
         source = queryset.query
         opts = queryset.model._meta
-        field = opts.pk if key == "pk" else opts._forward_fields_map.get(key)
+        if not ordinary_options(opts):
+            return queryset.filter(*args, **kwargs)
+        field = opts._forward_fields_map.get(opts.pk.name if key == "pk" else key)
         if (
-            type(source) is Query
+            _orm_root.ordinary_filter_target(source)
             and not source.is_sliced
             and not source.combinator
             and not source.annotations

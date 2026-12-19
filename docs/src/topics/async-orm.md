@@ -387,6 +387,18 @@ For example, a window annotation can use Django’s expression resolution and st
 use Rust to generate SQL for the window, its ordering and a filter on its result.
 The same compiler handles eligible queries built before entering the loop.
 
+A shared QuerySet can still use the native builder. When it represents the
+model’s initial SELECT, Bolt checks the original query each time you filter,
+project, order or call a method such as `acount()` or `afirst()`. The new
+operation leaves the parent and its result cache alone.
+
+If you already filtered the QuerySet, Bolt can use the final clone that
+Django builds for `aget()`, `afirst()` or `alast()`. For local comparisons
+against integers and strings, Bolt reads the current filter values, ordering
+and limits into a one-use plan. More complex conditions can use the resolved
+compiler. Bolt discards the plan after each call. Django’s usual QuerySet
+result cache rules still apply.
+
 You can use ordinary `TextChoices` and `IntegerChoices` members in filters.
 Bolt keeps the parameter type so psycopg can select the same adapter.
 A lazy translation can run application code when Django converts it to text.
@@ -574,8 +586,10 @@ The harness matches the SQL object returned by Rust to the one sent to PostgreSQ
 It reports queries built directly in Rust, queries compiled from Django trees and
 statements involving worker hooks. It also rejects calls from Bolt to Django’s statement
 compiler, even when a query raises before execution. With `--writes`, it rejects
-ORM statements that bypass interception entirely. The check excludes fixture setup,
-raw SQL, transaction control and explicit inspection of a QuerySet’s SQL.
+ORM calls that bypass interception, including an executor that uses Django’s
+statement compiler and returns an empty result without opening a cursor.
+The check excludes fixture setup, raw SQL, transaction control and explicit
+inspection of a QuerySet’s SQL.
 
 Use `--owned` with `--compiler --writes --require-native` to keep Django's original
 test classes and fixtures. This checks compilation on connections held by the tests,
@@ -620,12 +634,16 @@ The output records both options for each trial.
 
 By default, each request starts from a model manager. Use `--prebuilt` to start from
 an unevaluated QuerySet created before the worker loop starts. Each request still
-uses fresh parameters and fetches its own results. Compare the same traffic with
-`--no-native` to measure the cost of compiling existing Django queries on the loop.
+uses fresh parameters and fetches its own results. In the mixed workload the
+starting QuerySets have no filters. Use `--workload ranked` to start with an ID
+cutoff and descending rank. The client checks that each request returns the
+highest-ranked item at or below the cutoff for the requested group. Add `--no-native`
+to compare with Django compilation and the same loop driver.
 
 ```shell
 python python/benchmark/async_orm_http.py --workload mixed --concurrency 32 --no-access-log --prebuilt
 python python/benchmark/async_orm_http.py --workload mixed --concurrency 32 --no-access-log --prebuilt --no-native
+python python/benchmark/async_orm_http.py --workload ranked --concurrency 32 --no-access-log --prebuilt
 ```
 
 On Linux, compare one Bolt process with two. Keep the total limit at four database connections.

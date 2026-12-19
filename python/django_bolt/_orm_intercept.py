@@ -524,10 +524,10 @@ def _intercept(original):
             if proxy and (db := _orm_postgres.default_backend()) is None:
                 return original(compiler, *args, **kwargs)
             if compiler.using in (None, db.alias):
-                if call is None or proxy:
-                    # A synchronous caller retains its own connection. A
-                    # sync read attempted on a running loop can compile too.
-                    # Django still checks async safety before opening a cursor.
+                if call is None or proxy or (not write and _get_running_loop() is not None):
+                    # async_to_sync can carry the outer worker's _call back
+                    # onto a loop. Synchronous reads still compile locally.
+                    # Django checks async safety before opening a cursor.
                     if _orm_resolved.enabled() and (not write or _get_running_loop() is None) and _local_wrapper(db):
                         compiler = _Execution(compiler, write, local=True)
                 elif _caller(db):

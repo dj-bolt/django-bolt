@@ -25,6 +25,7 @@ from django.db.models import (
     Sum,
 )
 from django.db.models.expressions import BaseExpression, Col, Star
+from django.db.models.sql import query as sql_query
 from django.db.models.sql.query import Query
 from django.utils.functional import cached_property
 
@@ -111,10 +112,10 @@ def _expression_checks():
     return checks
 
 
-def _summary_checks():
+def _summary_checks(aggregates=_AGGREGATES):
     """Inspect live class dictionaries, including inherited SQL and conversion hooks."""
     methods = django_hooks(
-        (*_AGGREGATES, F, Star, Col),
+        (*aggregates, F, Star, Col),
         (
             "__getattribute__",
             "__getattr__",
@@ -168,6 +169,23 @@ def _summary_checks():
 
 _AGGREGATE_CHECKS = _summary_checks()
 _SUMMARY_HOOKS = _core._OrmGuard((*_expression_checks(), *_AGGREGATE_CHECKS))
+_COUNT_HOOKS = _core._OrmGuard(
+    (
+        *_expression_checks(),
+        *_summary_checks((Count,)),
+        *django_hooks((Count, Star), ("__init__",)).values(),
+        constants(vars(sql_query), Count=Count),
+    )
+)
+
+
+def standard_count():
+    """Query.get_count() constructs a Count('*') with the live Django class."""
+    return (
+        _COUNT_HOOKS.unchanged()
+        and type(_COUNT_OUTPUT) is IntegerField
+        and _FIELD_HOOKS.isdisjoint(vars(_COUNT_OUTPUT))
+    )
 
 
 def _attributes(expr):

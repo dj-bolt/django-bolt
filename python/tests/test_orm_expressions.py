@@ -12,11 +12,11 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from django_bolt import _orm_expressions as expr
-from django_bolt import _orm_rows, _orm_schema
+from django_bolt import _orm_relations, _orm_rows, _orm_schema
 from django_bolt._orm_native import _annotation_plan, _filter_plan, _Pending
 
 from .test_orm_differential import POSTGRES, Item, assert_compiles
-from .test_orm_rows import Reading
+from .test_orm_rows import Link, Reading
 
 
 def test_snapshot_keeps_data_separate_from_operators():
@@ -190,6 +190,33 @@ def test_annotated_rows_recheck_constructor_and_signal_hooks():
         assert actual.next_id == expected.next_id
     finally:
         post_init.disconnect(initialized, sender=Reading)
+
+
+@pytest.mark.parametrize("sender", [Link, Reading])
+def test_annotated_joins_keep_live_constructor_hooks(sender):
+    schema = _orm_relations.select_related(_orm_schema.schema_for(Link), ("source",))
+    state = _Pending(Link, schema, schema.plan.select_related(("source",)))
+    plan = plan_for(state, (), {"next_id": F("pk") + 1}, True)
+    qs = Link.objects.select_related("source").annotate(next_id=F("pk") + 1)
+    shape = expr.row_shape(qs, schema, plan)
+    assert shape is not None
+    rows = [(3, 7, None, 4, 7, "test", True)]
+    seen = []
+
+    def initialized(sender, instance, **kwargs):
+        seen.append((instance.pk, hasattr(instance, "next_id")))
+
+    post_init.connect(initialized, sender=sender)
+    try:
+        assert expr.row_shape(qs, schema, plan) is None
+        assert _orm_rows.native_rows(qs, shape, rows, "replica", defer_hooks=True) is None
+        assert not seen
+        (joined,) = _orm_rows.native_rows(qs, shape, rows, "replica")
+        assert seen == [(3 if sender is Link else 7, False)]
+        assert joined.next_id == 4 and joined.source.label == "test"
+    finally:
+        post_init.disconnect(initialized, sender=sender)
+    assert expr.row_shape(qs, schema, plan) is not None
 
 
 def test_unsupported_aggregate_shapes_and_hooks_defer_without_resolution(monkeypatch):

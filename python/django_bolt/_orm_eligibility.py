@@ -38,7 +38,7 @@ from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import ExplainInfo, Query
 from django.db.models.sql.subqueries import AggregateQuery, DeleteQuery, InsertQuery, UpdateQuery
 from django.db.models.sql.where import ExtraWhere, NothingNode, WhereNode
-from django.utils import safestring
+from django.utils import deconstruct, safestring
 from django.utils.functional import cached_property
 from django.utils.safestring import SafeData, SafeString
 
@@ -109,6 +109,13 @@ def _hooks(classes):
 
 _FIELD_HOOKS = _hooks(_FIELDS) | {"get_placeholder", "get_placeholder_sql", "get_lookups", "get_class_lookups"}
 _COLUMN_HOOKS = _hooks((expressions.Col, expressions.ColPairs)) | {"as_postgresql"}
+# Only classes whose _field() rule consists of the two instance checks.
+# Relations, codecs, generated fields and custom classes stay in Python.
+_SCALAR_FIELDS = _core._OrmScalarFields(
+    (*(_GENERATED_OUTPUTS - {models.GenericIPAddressField, models.JSONField}), models.AutoField),
+    _FIELD_HOOKS.isdisjoint,
+    _COLUMN_HOOKS.isdisjoint,
+)
 _COMPILER_HOOKS = _hooks(_COMPILERS.values())
 _PRE_SAVE = {cls: cls.pre_save for cls in _FIELDS}
 _PREPARE_DEFAULTS = VERSION < (6, 1)
@@ -181,12 +188,20 @@ _QUERY_GUARDS = {
                 ),
             ).values(),
             constants(vars(Join), identity=original(Join, "identity", property)),
-            constants(vars(BaseTable), identity=original(BaseTable, "identity", property)),
+            constants(
+                vars(BaseTable), ("table_name", "table_alias"), identity=original(BaseTable, "identity", property)
+            ),
+            # Even an implicit SELECT can read Field.column. Recheck each
+            # built-in class once, independently of the projection width.
+            *django_hooks(_FIELDS, ("column",)).values(),
             constants(
                 vars(Query),
+                ("table_map", "alias_map", "alias_refcount"),
                 base_table_class=BaseTable,
                 join_class=Join,
+                base_table=original(Query, "base_table", cached_property),
                 annotation_select=original(Query, "annotation_select", property),
+                extra_select=original(Query, "extra_select", property),
                 annotation_select_mask=None,
                 _annotation_select_cache=None,
                 selected=None,
@@ -266,13 +281,53 @@ _SQL_HOOKS = frozenset(
         "resolve_expression",
     )
 )
+
+
+def _constructor(owner):
+    # @deconstructible installs a static method that closes over the
+    # decorated class. A constructor copied from another class is invalid.
+    value = vars(owner).get("__new__")
+    if (
+        type(value) is staticmethod
+        and type(method := value.__func__) is FunctionType
+        and method.__globals__ is vars(deconstruct)
+        and method.__code__.co_freevars == ("klass",)
+        and method.__closure__
+        and method.__closure__[0].cell_contents is owner
+    ):
+        return value
+    return object()
+
+
+_COLUMN_CONSTRUCTION = (
+    constants(vars(expressions.Col), ("__new__",)),
+    constants(vars(expressions.Expression), __new__=_constructor(expressions.Expression)),
+)
+
 # WhereNode may traverse the operands to split HAVING before the renderer
 # reaches an individual lookup. Check class descriptors before that traversal.
-_LOOKUP_SQL_HOOKS = _SQL_HOOKS | {"lhs", "rhs", "bilateral_transforms"}
+_PREDICATE_FLAGS = frozenset(("contains_aggregate", "contains_over_clause"))
+_LOOKUP_MEMBERS = _PREDICATE_FLAGS | {"lhs", "rhs", "bilateral_transforms"}
+_WHERE_MEMBERS = _PREDICATE_FLAGS | {"_contains_aggregate", "_contains_over_clause"}
+_COLUMN_MEMBERS = _PREDICATE_FLAGS | {
+    "alias",
+    "target",
+    "output_field",
+    "_constructor_args",
+    "identity",
+    "__hash__",
+    "copy",
+}
+_NODE_MEMBERS = {
+    WhereNode: _WHERE_MEMBERS,
+    expressions.Col: _COLUMN_MEMBERS,
+    **dict.fromkeys(_LOOKUPS, _LOOKUP_MEMBERS),
+}
 _SQL = {
     cls: _core._OrmGuard(
         (
-            *django_hooks((cls,), _LOOKUP_SQL_HOOKS if cls in _LOOKUPS else _SQL_HOOKS).values(),
+            *django_hooks((cls,), _SQL_HOOKS.union(_NODE_MEMBERS.get(cls, ()))).values(),
+            *(_COLUMN_CONSTRUCTION if cls is expressions.Col else ()),
             *_orm_functions.guards(cls),
         ),
         replacement=_orm_nested.REPLACEMENT if cls in _COMPILERS else None,
@@ -281,8 +336,8 @@ _SQL = {
     if _orm_functions.standard_template(cls)
 }
 
-# Only nodes with the generic attribute walk belong here. The native pass
-# gives back nodes with converters, custom hooks or special operands intact.
+# The native walk returns nodes needing specialized rules intact. This
+# includes generic joins and lookups with a composite key on the left.
 _TREE_GUARD = _core._OrmTreeGuard(
     tuple(_SCALARS),
     [
@@ -291,6 +346,7 @@ _TREE_GUARD = _core._OrmTreeGuard(
             WhereNode,
             NothingNode,
             BaseTable,
+            Join,
             expressions.Value,
             expressions.Col,
             expressions.ColPairs,
@@ -307,13 +363,16 @@ _TREE_GUARD = _core._OrmTreeGuard(
             expressions.Star,
             expressions.DatabaseDefault,
             expressions.RawSQL,
-            *(_LOOKUPS - _RELATED_TUPLES),
+            *_LOOKUPS,
             *(_FUNCTIONS - {expressions.Func}),
         )
         if cls in _SQL
     ],
     expressions.Col,
     _SQL_HOOKS,
+    column_pairs=expressions.ColPairs,
+    join=Join,
+    join_fields=(*_RELATIONS, ManyToOneRel, OneToOneRel, ForeignObjectRel),
 )
 
 
@@ -340,7 +399,12 @@ _OPTIONS_METHODS = frozenset(
         "get_parent_list",
     )
 )
-_OPTIONS = _core._OrmGuard(tuple(django_hooks((Options,), _OPTIONS_METHODS).values()))
+_OPTIONS = _core._OrmGuard(
+    (
+        *django_hooks((Options,), _OPTIONS_METHODS).values(),
+        constants(vars(Options), _forward_fields_map=original(Options, "_forward_fields_map", cached_property)),
+    )
+)
 
 
 def ordinary_options(opts):
@@ -550,7 +614,7 @@ def _field(field, path=(), *, sql_only=False, metadata=False, metadata_target=Fa
                     return False
     col = data.get("cached_col")
     if col is not None:
-        if type(col) not in (expressions.Col, expressions.ColPairs):
+        if type(col) is not expressions.Col and type(col) is not expressions.ColPairs:
             return False
         attrs = vars(col)
         if type(attrs) is not dict or not _COLUMN_HOOKS.isdisjoint(attrs):
@@ -574,14 +638,27 @@ def _field(field, path=(), *, sql_only=False, metadata=False, metadata_target=Fa
     return True
 
 
+_ORDER_BY = (
+    constants(
+        vars(expressions.OrderBy),
+        ("expression", "descending", "nulls_first", "nulls_last"),
+        __new__=_constructor(expressions.OrderBy),
+        template=vars(expressions.OrderBy).get("template")
+        if _orm_functions.standard_template(expressions.OrderBy)
+        else object(),
+    ),
+    *(constants(vars(owner), ("refs", "source", "ordinal", "__new__")) for owner in (PositionRef, expressions.Ref)),
+)
 _ORDER_HOOKS = _core._OrmGuard(
     (
         *django_hooks(
             (expressions.F, expressions.OrderBy),
             (
+                "__init__",
                 "__getattribute__",
                 "resolve_expression",
                 "get_source_expressions",
+                "set_source_expressions",
                 "as_sql",
                 "as_postgresql",
                 "copy",
@@ -591,7 +668,7 @@ _ORDER_HOOKS = _core._OrmGuard(
             ),
         ).values(),
         constants(vars(expressions.F), ("name",)),
-        constants(vars(expressions.OrderBy), ("expression", "descending", "nulls_first", "nulls_last")),
+        *_ORDER_BY,
     )
 )
 _ORDER_KEYS = frozenset(("_constructor_args", "expression", "descending", "nulls_first", "nulls_last"))
@@ -813,6 +890,10 @@ def _ordering(
         return False
     if not keys or (id(model), id(keys), id(query)) in seen:
         return True
+    # Even a plain string or Meta.ordering becomes an OrderBy during
+    # compilation. A replacement can change the generated SQL.
+    if not _ORDER_HOOKS.unchanged():
+        return False
     seen.add((id(model), id(keys), id(query)))
     for key in keys:
         if type(key) is str:
@@ -857,8 +938,6 @@ def _ordering(
                         return False
                     continue
                 name = column
-        elif type(key) in (expressions.OrderBy, expressions.F) and not _ORDER_HOOKS.unchanged():
-            return False
         elif (name := _order_path(key)) is None:
             refs = _order_references(key, model, aliases, deferred)
             if refs is None:
@@ -1587,7 +1666,12 @@ def _model(
         if not _model(parent, related is True, seen, sql_only=sql_only, query=query):
             return False
     attrs = vars(model)
-    for field in opts.local_fields:
+    local = iter(opts.local_fields)
+    column_types = (expressions.Col, expressions.ColPairs)
+    while (extra := _SCALAR_FIELDS.next_extra(local, attrs, seen, id, column_types)) is not None:
+        valid, field = extra
+        if not valid:
+            return False
         cls = type(field)
         if not _field(field, sql_only=sql_only, metadata=sql_only):
             if (

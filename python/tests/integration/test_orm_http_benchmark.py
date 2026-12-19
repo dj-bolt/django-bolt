@@ -105,3 +105,41 @@ def test_prebuilt_benchmark_extends_shared_querysets(native):
     assert result["operation"] == "mixed"
     assert result["requests"] >= 8
     assert result["errors"] == 0
+
+
+@pytest.mark.server_integration
+@pytest.mark.postgres
+@pytest.mark.parametrize("prepared", [False, True])
+def test_ranked_reads_keep_the_cutoff_and_descending_order(prepared):
+    dsn = os.environ.get("DJANGO_BOLT_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Set DJANGO_BOLT_TEST_POSTGRES_DSN to run the PostgreSQL tests.")
+    from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415
+
+    if conninfo_to_dict(dsn).get("host") != "127.0.0.1":
+        pytest.skip("The benchmark needs a local PostgreSQL server.")
+    # The handler must yield batch five. Without the original predicate it
+    # yields batch eight, and Django's default first() would return batch one.
+    output = subprocess.check_output(
+        [
+            sys.executable,
+            str(BENCHMARK),
+            *(["--prebuilt"] if prepared else []),
+            "--workload",
+            "ranked",
+            "--no-access-log",
+            "--concurrency",
+            "8",
+            "--warmup",
+            "0.1",
+            "--duration",
+            "0.2",
+        ],
+        text=True,
+        timeout=90,
+    )
+    result = json.loads(output)
+    assert result["operation"] == "ranked"
+    assert result["prebuilt"] is prepared
+    assert result["requests"] >= 8
+    assert result["errors"] == 0

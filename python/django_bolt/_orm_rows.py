@@ -399,15 +399,17 @@ def _same_cache(field, name):
 
 def related_shape(queryset, names, children):
     """Resolve a depth-first list of (parent index, relation, child attnames)."""
-    if (
-        queryset._iterable_class is not ModelIterable
-        or not native_supported(queryset, names)
-        or not _related_guard.unchanged()
-    ):
+    if queryset._iterable_class is not ModelIterable or not native_supported(queryset, names):
+        return None
+    return related_children(queryset.model, names, children)
+
+
+def related_children(root, names, children):
+    """Validate the related models after native_supported() checks the root."""
+    if not _related_guard.unchanged():
         return None
     links = []
     fields = []
-    root = queryset.model
     for parent, relation, labels in children:
         if not 0 <= parent <= len(links):
             return None

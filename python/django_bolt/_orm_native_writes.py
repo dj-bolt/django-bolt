@@ -9,6 +9,8 @@ from __future__ import annotations
 import django
 from django.db import models
 from django.db.backends.postgresql import compiler as pg
+from django.db.models import expressions, fields, sql
+from django.db.models import query as django_query
 from django.db.models.constants import OnConflict
 from django.db.models.expressions import Col, CombinedExpression, OrderBy
 from django.db.models.fields.related_lookups import RelatedIn
@@ -16,7 +18,8 @@ from django.db.models.fields.tuple_lookups import TupleIn
 from django.db.models.functions import Cast
 from django.db.models.lookups import In
 from django.db.models.options import Options
-from django.db.models.sql import DeleteQuery, InsertQuery, Query, UpdateQuery
+from django.db.models.sql import DeleteQuery, InsertQuery, Query
+from django.db.models.sql.subqueries import UpdateQuery
 
 from . import _core, _orm_contrib, _orm_expressions, _orm_native, _orm_postgres, _orm_schema, _orm_subqueries
 from ._orm_eligibility import _FIELDS, _NODES, _ORDER_INPUTS, _SCALARS, _registered, _standard_sql, safe_value
@@ -174,6 +177,14 @@ _OPS = frozenset(
 )
 
 
+# QuerySet.update() reads sql.UpdateQuery at call time. A fresh backend
+# also imports its compiler module lazily. Check both bindings before
+# either write compiler can bypass them, without importing on a cache hit.
+_WRITE_BINDINGS = (
+    constants(vars(django_query), sql=sql),
+    constants(vars(sql), UpdateQuery=UpdateQuery),
+    *_orm_postgres.COMPILER_MODULE,
+)
 _validated_operations = None
 
 
@@ -182,7 +193,7 @@ def _operations(cls):
     cached = _validated_operations
     if cached is not None and cached[0] is cls:
         return cached[1]
-    guard = _core._OrmGuard(tuple(django_hooks((cls,), _OPS).values()))
+    guard = _core._OrmGuard((*_WRITE_BINDINGS, *django_hooks((cls,), _OPS).values()))
     # Don't cache the absence of a stock method during a temporary override.
     if guard.unchanged():
         _validated_operations = cls, guard
@@ -217,30 +228,30 @@ _RESOLVED_ASSIGNMENTS = _core._OrmGuard(
         ).values()
     )
 )
+# These are the only implicit field classes for a native Value or
+# CombinedExpression. The schema checks every table field and FK target.
+_UPDATE_OUTPUTS = (
+    models.BooleanField,
+    models.CharField,
+    models.IntegerField,
+    models.PositiveIntegerField,
+    models.DecimalField,
+    models.FloatField,
+)
+# Value._resolve_output_field() looks these up on its live fields module.
+_VALUE_FIELDS = (
+    constants(vars(expressions), fields=fields),
+    constants(vars(fields), **{cls.__name__: cls for cls in _UPDATE_OUTPUTS}),
+)
 _RESOLVED_FIELD_HOOKS = _core._OrmGuard(
-    tuple(
-        django_hooks(
-            _FIELDS,
-            (
-                "__repr__",
-                "__str__",
-                "pre_save",
-                "get_db_prep_save",
-                "get_db_prep_value",
-                "get_prep_value",
-                "get_placeholder",
-                "get_placeholder_sql",
-                "to_python",
-                "get_internal_type",
-                "get_col",
-                "cached_col",
-                "db_type",
-                "cast_db_type",
-                "db_type_parameters",
-                "rel_db_type",
-                "has_db_default",
-            ),
-        ).values()
+    (*_VALUE_FIELDS, *django_hooks(_FIELDS, _orm_schema.PREPARATION_METHODS).values())
+)
+_UPDATE_FIELD_HOOKS = _core._OrmGuard(
+    (
+        *_VALUE_FIELDS,
+        *django_hooks(
+            _UPDATE_OUTPUTS, ("__init__", "__new__", "__getattribute__", *_orm_schema.PREPARATION_METHODS)
+        ).values(),
     )
 )
 
@@ -334,7 +345,7 @@ def _target(qs, wrapper, filters, compiler):
         if (plan := plan.filter(models.Q, args, kwargs, False)) is None:
             return None
     adapters = _adapters(state.schema, plan, wrapper, compiler)
-    return (plan, adapters) if adapters is not None else None
+    return (plan, adapters, state.schema) if adapters is not None else None
 
 
 def _ordinary(field):
@@ -355,14 +366,15 @@ def _literal(value):
     return safe_value(value) and not hasattr(value, "resolve_expression")
 
 
-def _local(expr, fields):
+def _local(expr, fields, schema):
     # Django resolves every F() before preparing literal values. In particular,
     # a missing or joined field must raise before an invalid literal does.
     if expr[0] == "F":
-        return expr[1] == "pk" or expr[1] in fields
+        name = schema._pk.name if expr[1] == "pk" else expr[1]
+        return name in schema.write_fields and fields.get(name) is schema.write_fields[name]
     if expr[0] == "V":
         return True
-    return _local(expr[1], fields) and _local(expr[2], fields)
+    return _local(expr[1], fields, schema) and _local(expr[2], fields, schema)
 
 
 def compile_insert(model, fields, items, wrapper, options):
@@ -429,21 +441,23 @@ def compile_update(qs, wrapper, values, *, filters=None):
     target = _target(qs, wrapper, filters, _UPDATE)
     if target is None:
         return None
-    plan, adapters = target
+    plan, adapters, schema = target
     assignments = []
     checked = False
     fields = qs.model._meta._forward_fields_map
+    if type(fields) is not dict:
+        return None
     for name, value in values.items():
         field = fields.get(name)
-        if field is None or not field.concrete or not _ordinary(field):
+        if field is None or schema.write_fields.get(name) is not field or not field.concrete or not _ordinary(field):
             return None
         if _literal(value):
             assignments.append((field, None, value))
         else:
-            if not checked and not _orm_expressions.standard(wrapper):
+            if not checked and (not _UPDATE_FIELD_HOOKS.unchanged() or not _orm_expressions.standard(wrapper)):
                 return None
             checked = True
-            if (expr := _orm_expressions._scalar(value, 0)) is None or not _local(expr, fields):
+            if (expr := _orm_expressions._scalar(value, 0)) is None or not _local(expr, fields, schema):
                 return None
             assignments.append((field, expr, None))
     # As in add_update_values(), validate all names before preparing the first value.
@@ -461,7 +475,7 @@ def compile_bulk_update(qs, wrapper, items, fields, pks, keys):
     target = _target(qs, wrapper, {"pk__in": pks}, _UPDATE)
     if target is None:
         return None
-    plan, adapters = target
+    plan, adapters, schema = target
     columns = {}
     for field in fields:
         if (
@@ -481,7 +495,7 @@ def compile_bulk_update(qs, wrapper, items, fields, pks, keys):
                     return None
                 expressions = [None] * len(values)
             if (expr := _orm_expressions._scalar(value, 0)) is None or not _local(
-                expr, qs.model._meta._forward_fields_map
+                expr, qs.model._meta._forward_fields_map, schema
             ):
                 return None
             expressions[i] = expr
@@ -501,5 +515,5 @@ def compile_delete(qs, wrapper, *, filters=None):
     target = _target(qs, wrapper, filters, _DELETE)
     if target is None:
         return None
-    plan, adapters = target
+    plan, adapters, _ = target
     return plan.compile_delete(adapters)

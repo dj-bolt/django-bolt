@@ -111,6 +111,9 @@ class RelatedSchema:
             grouped.setdefault(self.tables[table], []).append((field, key))
         return grouped
 
+    def resolves_fields(self):
+        return all(table.resolves_fields() for table in self._schemas)
+
     def can_filter(self, lookups):
         return (
             _CHECKS.unchanged()

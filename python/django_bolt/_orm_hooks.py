@@ -5,8 +5,10 @@ from __future__ import annotations
 from functools import _lru_cache_wrapper, partial
 from types import FunctionType, MappingProxyType, MethodType
 
+from django import VERSION
 from django.db.models import ManyToManyField, Q, query
 from django.db.models.query_utils import class_or_instance_method
+from django.utils import tree
 from django.utils.functional import cached_property
 
 from . import _core
@@ -40,7 +42,9 @@ def stock(name, value):
     if name == "get_class_lookups" and type(value) is classmethod:
         cached = value.__func__
         value = vars(cached).get("__wrapped__") if type(cached) is _lru_cache_wrapper else None
-    elif name == "merge_dicts" and type(value) is staticmethod:
+    elif (name in ("_contains_aggregate", "_contains_over_clause") and type(value) is classmethod) or (
+        name == "merge_dicts" and type(value) is staticmethod
+    ):
         value = value.__func__
     elif name == "get_lookups" and type(value) is class_or_instance_method:
         value = value.instance_method
@@ -55,6 +59,10 @@ def stock(name, value):
             "reverse_path_infos",
             "name",
             "single_alias",
+            "contains_aggregate",
+            "contains_over_clause",
+            "output_field",
+            "identity",
         )
         and type(value) is cached_property
     ):
@@ -115,8 +123,13 @@ def original(owner, name, kind=FunctionType):
     value = vars(owner).get(name)
     if type(value) is not kind:
         return _UNSUPPORTED
-    method = value.__func__ if kind is classmethod else value.fget if kind is property else value
-    if stock(name, method) and method.__qualname__ == f"{owner.__qualname__}.{name}":
+    if kind is cached_property:
+        method = value.func
+    else:
+        method = value.__func__ if kind is classmethod else value.fget if kind is property else value
+    # WhereNode inherits its constructor and cloning helper from django.utils.
+    node = owner is tree.Node and type(method) is FunctionType and method.__globals__ is vars(tree)
+    if (node or stock(name, method)) and method.__qualname__ == f"{owner.__qualname__}.{name}":
         return value
     return _UNSUPPORTED
 
@@ -181,4 +194,34 @@ Q_HOOKS = (
     constants(vars(query), Q=Q),
     constants(vars(Q), ("__new__",), __init__=original(Q, "__init__"), __invert__=original(Q, "__invert__")),
 )
-standard_q = _core._OrmGuard(Q_HOOKS).unchanged
+
+
+def _connectors():
+    values = vars(Q).get("connectors")
+    if (
+        type(values) is tuple
+        and len(values) == 4
+        and values[0] is None
+        and all(type(value) is str for value in values[1:])
+        and values == (None, "AND", "OR", "XOR")
+    ):
+        return values
+    return object()
+
+
+# Q.__invert__ delegates to copy() and negate(). Django 6.1 also
+# validates connector names in both __init__ and create().
+_Q_CLASSMETHODS = ("create", "_check_connector")
+Q_CONSTRUCTION_HOOKS = (
+    constants(
+        vars(Q),
+        ("copy", "negate", "children", "connector", "negated", "__getattribute__", "__getattr__", "__setattr__"),
+        default="AND",
+        connectors=_connectors(),
+    ),
+    constants(vars(Q), **{name: original(Q, name, classmethod) for name in _Q_CLASSMETHODS})
+    if VERSION >= (6, 1)
+    else constants(vars(Q), _Q_CLASSMETHODS),
+    constants(vars(tree.Node), copy=original(tree.Node, "__copy__")),
+)
+standard_q = _core._OrmGuard((*Q_HOOKS, *Q_CONSTRUCTION_HOOKS)).unchanged

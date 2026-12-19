@@ -706,7 +706,7 @@ def row_shape(qs, schema, plan):
     shape = _orm_rows.native_shape(qs, names)
     related = None
     if model_rows and type(schema) is _orm_relations.RelatedSchema and schema.children:
-        related = _orm_rows.related_shape(qs, schema.names, schema.children)
+        related = _orm_rows.related_children(qs.model, schema.names, schema.children)
         if related is None or (plan.has_aggregates and any(not table._model._meta.managed for table in schema.tables)):
             return None
     if casts or extras:

@@ -8,9 +8,10 @@ import pytest
 from django.db import models
 
 from django_bolt import _orm_eligibility as eligibility
+from django_bolt import _orm_native, _orm_resolved, _orm_schema
 from django_bolt._orm_resolved_lookups import LOOKUP_GUARDS
 
-from .test_orm_differential import Item
+from .test_orm_differential import POSTGRES, Item
 
 
 @pytest.fixture(params=[False, True], ids=["query_and_rows", "sql_only"])
@@ -36,6 +37,30 @@ def test_query_walk_rechecks_live_instance_hooks(monkeypatch, eligible, kind):
         }[kind]
         monkeypatch.setitem(vars(target), "as_postgresql", object())
     assert not eligible(query)
+
+
+@pytest.mark.parametrize("part", ["join_field", "join_fields", "filtered_relation", "as_postgresql", "rhs"])
+def test_query_walk_rechecks_join_and_related_lookup_operands(monkeypatch, eligible, part):
+    query = Item.objects.filter(owner_id__in=[1, 2]).filter(owner__size=1).query
+    join = next(node for node in query.alias_map.values() if type(node) is eligibility.Join)
+    lookup = query.where.children[0]
+    assert eligible(query)
+    with monkeypatch.context() as patch:
+        if part == "rhs":
+            patch.setitem(vars(lookup), part, [1, object()])
+        else:
+            patch.setitem(vars(join), part, object())
+        assert not eligible(query)
+    assert eligible(query)
+
+
+@pytest.mark.parametrize("name", ["identity", "_constructor_args"])
+def test_sql_walk_checks_all_join_attributes(monkeypatch, name):
+    query = Item.objects.filter(owner__size=1).query
+    join = next(node for node in query.alias_map.values() if type(node) is eligibility.Join)
+    assert eligibility.can_compile_query(query, sql_only=True)
+    monkeypatch.setitem(vars(join), name, object())
+    assert not eligibility.can_compile_query(query, sql_only=True)
 
 
 @pytest.mark.parametrize("name", ["as_postgresql", "get_source_expressions", "process_rhs", "lhs"])
@@ -121,3 +146,61 @@ def test_projected_metadata_does_not_allow_a_bound_value(monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(LowercaseField, "select_format", lambda *_: ("broken", ()))
         assert not eligible(rows.query)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [
+        (models.expressions.Col, "__new__"),
+        (models.expressions.Expression, "__new__"),
+        (models.OrderBy, "__new__"),
+        (eligibility.PositionRef, "__new__"),
+        (models.expressions.Ref, "__new__"),
+        (eligibility.PositionRef, "refs"),
+        (models.expressions.Col, "alias"),
+        (models.expressions.Col, "target"),
+        (models.expressions.Col, "output_field"),
+        (models.expressions.Col, "identity"),
+        (models.expressions.Col, "_constructor_args"),
+        (models.Field, "column"),
+        (models.IntegerField, "column"),
+        (models.AutoField, "column"),
+        (eligibility.BaseTable, "table_name"),
+        (eligibility.BaseTable, "table_alias"),
+        (eligibility.WhereNode, "_contains_aggregate"),
+        (eligibility.WhereNode, "contains_over_clause"),
+        (models.lookups.IntegerFieldExact, "contains_aggregate"),
+        (models.lookups.IntegerFieldExact, "contains_over_clause"),
+    ],
+)
+def test_live_layout_descriptors_are_not_bound_on_either_path(monkeypatch, owner, name):
+    def unexpected(*args):
+        raise AssertionError("bound an application descriptor")
+
+    query = Item.objects.filter(size=1).query
+    schema = _orm_schema.schema_for(Item)
+    lookups = schema.plan.filter(models.Q, (), {"size": 1}, False).lookups()
+    assert schema.accepts(lookups)
+    assert eligibility.can_compile_query(query, sql_only=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, property(unexpected), raising=False)
+        assert not schema.accepts(lookups)
+        assert not eligibility.can_compile_query(query, sql_only=True)
+    assert schema.accepts(lookups)
+    assert eligibility.can_compile_query(query, sql_only=True)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_field_name_ordering_respects_late_order_by_hook(monkeypatch, explicit):
+    monkeypatch.setattr(_orm_native, "enabled", True)
+    query = (Item.objects.order_by("size") if explicit else Item.objects.all()).query
+    compiler = query.get_compiler(connection=POSTGRES)
+    assert _orm_resolved.compile_statement(compiler) is not None
+
+    def order(self, compiler, connection):
+        return "1 DESC", ()
+
+    monkeypatch.setattr(models.OrderBy, "as_postgresql", order, raising=False)
+    compiler = query.get_compiler(connection=POSTGRES)
+    assert _orm_resolved.compile_statement(compiler) is None
+    assert _orm_resolved.render(compiler)[0].endswith("ORDER BY 1 DESC")

@@ -14,6 +14,8 @@ Use --asgi for a Django ASGI application on Uvicorn. With --django the worker
 does not import Bolt. To reuse connections in this control, add --django-pool 4.
 Use --workload reads to compare regular Django with registering django_bolt.orm.
 Use --prebuilt to extend an unevaluated Django QuerySet created before startup.
+With --workload ranked, read the highest-ranked item in each group as of a
+fixed ID cutoff. Add --prebuilt to prepare the filter and ordering at startup.
 Use --server-binding to bind parameters on PostgreSQL. Set --prepare-threshold
 separately to measure prepared statements.
 Use --workload mixed for 3 point reads, 2 joins, 1 annotation, 1 grouped
@@ -287,6 +289,20 @@ def serve(dsn, args):
 
         operations.update(joined=joined, annotated=annotated, grouped=grouped, increment=update)
 
+        if args.workload == "ranked":
+            # Only the first five of eight batches existed at this cutoff.
+            def snapshot():
+                return items.filter(pk__lte=5 * ROWS).order_by("-rank")
+
+            prepared = snapshot() if args.prebuilt else None
+
+            async def ranked(pk: int):
+                source = prepared if prepared is not None else snapshot()
+                row = await source.filter(group_id=pk).afirst()
+                return {"id": row.pk, "group_id": row.group_id, "rank": row.rank}
+
+            operations["ranked"] = ranked
+
     def increment(row):
         value = int(row.name.split("-")[1]) + 1
         row.name = f"{row.pk}-{value}"
@@ -362,17 +378,22 @@ REQUESTS = [
 ]
 
 
-def workload_requests():
+def workload_requests(workload=None):
     """Build all request and response pairs outside the timed section."""
     pairs = {}
     for pk in range(1, ROWS + 1):
-        for op, expected in (
+        responses = (
             ("group", {"id": pk, "name": f"group-{pk}"}),
             ("joined", {"id": pk, "name": f"group-{pk}", "rank": pk}),
             ("annotated", {"id": pk, "score": pk + 1}),
             ("grouped", {"group_id": pk, "size": 8, "highest": pk + 7}),
             ("increment", {"id": pk, "updated": 1}),
-        ):
+        )
+        if workload == "ranked":
+            # The fifth batch wins. Dropping the cutoff returns the eighth,
+            # and dropping the ordering makes first() choose the first batch.
+            responses = (("ranked", {"id": pk + 4 * ROWS, "group_id": pk, "rank": pk + 4}),)
+        for op, expected in responses:
             if op == "group":
                 request = REQUESTS[pk - 1]
             else:
@@ -476,7 +497,7 @@ def total_pss(pids):
 
 async def measure(port, pids, parent, count, args, keys):
     sockets = []
-    pairs = workload_requests() if args.workload else None
+    pairs = workload_requests(args.workload) if args.workload else None
 
     async def batch(duration, samples):
         deadline = time.perf_counter() + duration
@@ -596,7 +617,7 @@ def main():
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument("--locked-update", action="store_true", help="Benchmark locked read, increment and save")
     operations.add_argument("--create", action="store_true", help="Benchmark one Group.acreate() per HTTP POST")
-    operations.add_argument("--workload", choices=("joined", "annotated", "grouped", "increment", *MIXES))
+    operations.add_argument("--workload", choices=("joined", "annotated", "grouped", "ranked", "increment", *MIXES))
     parser.add_argument("--duration", type=float, default=10, help="Timed seconds per concurrency level")
     parser.add_argument("--warmup", type=float, default=2, help="Warmup seconds per level")
     parser.add_argument("--concurrency", type=int, nargs="+", default=[64, 128, 256])

@@ -56,7 +56,7 @@ def configure(reads: bool, *, supported: bool) -> None:
             setattr(QuerySet, name, original)
 
 
-async def _writer(queryset: QuerySet) -> async_orm._Database | None:
+async def _writer(queryset: QuerySet, *, update: bool = False) -> async_orm._Database | None:
     # Set before routing, just as QuerySet.update() and bulk_create() do.
     queryset._for_write = True
     db = async_orm._query_database(queryset)
@@ -64,7 +64,11 @@ async def _writer(queryset: QuerySet) -> async_orm._Database | None:
         return None
     if db.pool.pg_version is None:
         await db.pool.prepare()
-    if not async_orm._prepare_wrapper(db.pool, db.wrapper) or not _safe_backend(db.wrapper):
+    if not async_orm._prepare_wrapper(db.pool, db.wrapper):
+        return None
+    # A local UPDATE validates backend and field hooks in its native compiler.
+    # Recheck the full backend before resolving a declined assignment in Django.
+    if not update and not _safe_backend(db.wrapper):
         return None
     return db
 
@@ -140,9 +144,12 @@ def _update_sql(
         if statement is not None:
             return statement
         # add_update_values() can invoke resolve_expression() before the
-        # compiler exists. Bulk CASEs were checked before constructing them.
+        # compiler exists. Recheck after inspecting operands, which can resolve
+        # more fields. Bulk CASEs were checked before constructing them.
         if not bulk and (
-            not _safe_assignments(queryset, kwargs, in_transaction=in_transaction) or not _safe_backend(wrapper)
+            not _safe_backend(wrapper)
+            or not _safe_assignments(queryset, kwargs, in_transaction=in_transaction)
+            or not _safe_backend(wrapper)
         ):
             return None
         # A pending plan has no Django Query to clone. Replay it directly
@@ -193,7 +200,7 @@ async def aupdate(self: QuerySet, **kwargs: Any) -> int:
     """Django resolves expressions and joins. Multi-table updates stay on a thread."""
     if not _can_update(self):
         return await _orm_transaction.fallback(_aupdate, self, **kwargs)
-    db = await _writer(self)
+    db = await _writer(self, update=True)
     if db is None:
         return await _worker_update(self, kwargs)
     try:
