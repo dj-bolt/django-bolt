@@ -57,5 +57,8 @@ class AdminRouteRegistrar:
             # clear_root_path=True because Django admin's URL patterns already
             # include the mount prefix (/admin/...), so path_info must equal the
             # full path rather than the subpath relative to the mount prefix.
-            self.api.mount_django(f"/{admin_prefix}", asgi_app, clear_root_path=True)
+            # include_in_schema=False: the admin is excluded from the document
+            # by default, also when the API opts in, because discovery would
+            # read ROOT_URLCONF rather than the admin site's own URLconf.
+            self.api.mount_django(f"/{admin_prefix}", asgi_app, clear_root_path=True, include_in_schema=False)
         self.api._admin_routes_registered = True

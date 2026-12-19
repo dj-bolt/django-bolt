@@ -64,7 +64,7 @@ Each other path under `/legacy` goes to Django.
 
 ## Mount Django views
 
-`api.mount_django(path, app=None, *, clear_root_path=False)` mounts Django's ASGI application.
+`api.mount_django(path, app=None, *, clear_root_path=False, include_in_schema=None, urlconf=None)` mounts Django's ASGI application.
 The default app is `django.core.asgi.get_asgi_application()`.
 Django runs its own `MIDDLEWARE` for each request, as under any ASGI server.
 
@@ -114,6 +114,41 @@ Mount Django at `/` to serve each path that has no Bolt route:
 ```python
 api.mount_django("/", clear_root_path=True)
 ```
+
+### OpenAPI discovery
+
+`mount_django()` can document the endpoints of the mounted Django URLconf:
+
+```python
+api.mount_django("/plugins", clear_root_path=True, include_in_schema=True)
+```
+
+`include_in_schema=None` is the default: the mount uses the value of the `BoltAPI`. A Django mount has no `True` default, so it stays hidden unless the mount or the API sets `True`. Bolt reads the URLconf during schema generation, and it does not import a schema from the mounted app. It applies the same `clear_root_path` rules as request dispatch. Discovery reads `urlconf` when it is given, and `settings.ROOT_URLCONF` otherwise. Pass `urlconf` when the mounted app serves another URLconf than the root one; it needs an explicit `app`, because the default `get_asgi_application()` serves `settings.ROOT_URLCONF`.
+
+The document lists every discovered URL, name and docstring. Protect the docs with `guards` when the URLconf has paths that are not public: `OpenAPIConfig(auth=[...])` authenticates a request, but without a guard the default permission classes apply, and their default allows everyone. For example, use `OpenAPIConfig(title="API", version="1.0.0", auth=[JWTAuthentication()], guards=[IsAuthenticated()])`.
+
+Bolt documents these facts:
+
+- paths from `path()` and `re_path()` patterns
+- path parameters from Django converters and named regex groups
+- methods from class-based views and `require_http_methods()`
+- summaries and descriptions from view docstrings or URL names
+- tags from URL namespaces
+- a `default` response with a description and no body schema, because the view decides the status
+
+A path is the URL that a client requests. The URLconf part is percent-encoded as on the wire: a literal `%` and a non-ASCII character are encoded. For example, a Django pattern `a%2Fb` is documented as `a%252Fb`. The mount prefix is used as it is configured.
+
+A class-based view gets the methods that Django dispatches, including `HEAD` as the fallback of `GET` and `OPTIONS`. A function view without a method decorator gets every method, because Django calls it for every method. A pattern that has no OpenAPI path form is skipped: a complex regular expression, an unanchored regular expression, a parameter that can span path segments such as `<path:...>` or `(?P<name>.+)`, a repeated parameter name, and an include whose regex has alternative branches. A group or an alternation gives one path for each form, up to 64 forms. An `i18n_patterns()` prefix becomes the `{locale}` parameter, with `LANGUAGES` as its enum; Django can omit the prefix of the default language. A pattern that an earlier pattern provably covers is skipped too, because Django serves the first match: an earlier catch-all prefix, or an earlier pattern that resolves the static path to another view. This is best effort: a shadowing pattern with a narrower expression can leave an unreachable operation documented. A skipped pattern is logged at debug level, and listed in the document under `x-django-openapi-skipped`. `strict=True` raises only for a contradiction, such as an operation that Django cannot serve or that another route shadows, not for a pattern that has no OpenAPI form.
+
+A custom converter's `to_python()` is not called: the converter regex decides. Django's built-in converters may run when Bolt resolves a sample URL. A URLconf that includes itself, or that expands past 10,000 patterns, documents no Django operations and reports why: a self-include is a strict-mode diagnostic, and the size limit is a debug-level skip.
+
+A path template is published when Bolt can be honest about it: with a witness, a concrete URL that Django resolves to the same view, or with `x-django-openapi-unverified: true` when it cannot build one, for example when a custom converter would have to run or when the path depends on the active language. Discovery resolves under `LANGUAGE_CODE`, so the document does not depend on the language of the request. A template that an earlier pattern provably covers is skipped instead.
+
+Input fields are not always in the URLconf, so Bolt adds `x-django-openapi-unknown-inputs: true` to each discovered operation, with a description note. It also adds `x-django-openapi-auth-unknown: true`: the URLconf does not describe access control, and Django middleware, decorators and permissions decide it. `POST`, `PUT`, `PATCH` and `DELETE` operations get an empty `requestBody` with a note. Bolt does not invent a parameter schema, and it does not call the Django view.
+
+A Bolt route takes precedence. The operation of the same method and path stays the Bolt one. Another routable method on the path is not documented, because Bolt answers it with a `405`. `TRACE` is not a Bolt method, so Bolt forwards it to the mount and the Django operation stays. An MCP mount takes its exact path, with at most one trailing slash. A static or media file scope, and a more specific ASGI mount, also take their paths; `strict=True` reports an operation that they hide. `OpenAPIConfig(exclude_paths=...)` also applies. `OpenAPIConfig(strict=True)` reports a shadowed or duplicate Django operation.
+
+Bolt's own URLconf entries are not documented: the reverse-only patterns of `django_bolt.urls` and `api.urls` exist for `reverse()`, and their view always raises `Http404`.
 
 ## Serve the Django admin
 

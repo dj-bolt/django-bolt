@@ -38,6 +38,7 @@ from django_bolt.api import (
 from django_bolt.concurrency import close_connections_and_pools
 from django_bolt.middleware.compression import compression_setting
 from django_bolt.middleware.middleware import refuse_unread_route_config
+from django_bolt.openapi.schema_generator import installed_file_scope_prefixes
 from django_bolt.workers import MIB, WORKER_BOOT_ERROR, WorkerSupervisor
 
 try:
@@ -1206,6 +1207,9 @@ class Command(BaseCommand):
         if source_lifespans:
 
             def server_fn():
+                # Lifespan startup may create or remove static/media roots. Take
+                # the snapshot after startup, immediately before native startup.
+                merged_api._installed_file_scope_prefixes = installed_file_scope_prefixes()
                 _core.start_server(
                     merged_api._dispatch,
                     options["host"],
@@ -1217,6 +1221,8 @@ class Command(BaseCommand):
             with contextlib.suppress(KeyboardInterrupt):
                 asyncio.run(serve_with_lifespan(source_lifespans, server_fn))
         else:
+            # With no lifespan, take the snapshot immediately before native startup.
+            merged_api._installed_file_scope_prefixes = installed_file_scope_prefixes()
             _core.start_server(
                 merged_api._dispatch,
                 options["host"],
@@ -1565,6 +1571,18 @@ class Command(BaseCommand):
                 route_map[asgi_key] = api_path
                 merged._asgi_mounts.append((asgi_prefix, asgi_app))
                 merged._asgi_mount_prefixes.add(asgi_prefix)
+                mount_meta = getattr(api, "_asgi_mount_openapi", {}).get(asgi_prefix)
+                if mount_meta is not None:
+                    merged._asgi_mount_openapi[asgi_prefix] = {
+                        **mount_meta,
+                        # The merged API is a new root: keep the value that the
+                        # mount inherited from its own API.
+                        "include_in_schema": (
+                            mount_meta["include_in_schema"]
+                            if mount_meta["include_in_schema"] is not None
+                            else api.include_in_schema
+                        ),
+                    }
 
             # Same key as a Python route, so a clash fails here, before
             # runbolt starts its worker processes.

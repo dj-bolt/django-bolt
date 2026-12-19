@@ -93,14 +93,4 @@ class PathItem(BaseSchemaObject):
 
     def to_schema(self) -> dict[str, Any]:
         """Convert PathItem to schema dict, including extensions."""
-        schema = super().to_schema()
-
-        # Add extensions with x- prefix
-        if self.extensions:
-            for key, value in self.extensions.items():
-                # Ensure key starts with x-
-                if not key.startswith("x-"):
-                    key = f"x-{key}"
-                schema[key] = value
-
-        return schema
+        return self._merge_extensions(super().to_schema())
