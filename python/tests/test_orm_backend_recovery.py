@@ -19,6 +19,7 @@ from django_bolt import (
     _orm_resolved_lookups,
 )
 
+from .test_models import Author, BlogPost
 from .test_orm_differential import Item
 from .test_orm_resolved_json import Document
 from .test_orm_resolved_tuples import Location
@@ -100,6 +101,38 @@ def test_join_template_respects_live_hooks(db_wrapper, monkeypatch, warm, hook):
             patch.setattr(type(field), "get_extra_restriction", lambda *_args: Value(False))
         changed = compiler().as_sql()
         assert original != changed
+        assert cache.compile(compiler()) == changed
+    assert cache.compile(compiler()) == original
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("hook", ["as_sql", "as_postgresql"])
+@pytest.mark.parametrize("table", ["base", "forward", "reverse"])
+def test_select_template_respects_table_sql_overrides(db_wrapper, monkeypatch, warm, hook, table):
+    if table == "reverse":
+        query = Author.objects.filter(posts__title="Loops").order_by("pk").query
+        alias = BlogPost._meta.db_table
+    else:
+        query = BlogPost.objects.filter(author__name="Ada").order_by("pk").query
+        alias = (BlogPost if table == "base" else Author)._meta.db_table
+    node = query.alias_map[alias]
+    render = node.as_sql
+    cache = _orm_compiler.SelectCache()
+
+    def compiler():
+        return query.clone().get_compiler(connection=db_wrapper)
+
+    def override(compiler, connection):
+        sql, params = render(compiler, connection)
+        return sql + " /* custom table */", params
+
+    original = compiler().as_sql()
+    if warm:
+        assert cache.compile(compiler()) == original
+    with monkeypatch.context() as patch:
+        patch.setattr(node, hook, override, raising=False)
+        changed = compiler().as_sql()
+        assert changed != original
         assert cache.compile(compiler()) == changed
     assert cache.compile(compiler()) == original
 

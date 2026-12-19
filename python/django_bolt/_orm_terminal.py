@@ -73,17 +73,6 @@ _JOIN_HOOKS = _core._OrmGuard(
 )
 
 
-def _pair(items, left, right):
-    return (
-        type(items) is tuple
-        and len(items) == 1
-        and type(pair := items[0]) is tuple
-        and len(pair) == 2
-        and pair[0] is left
-        and pair[1] is right
-    )
-
-
 def _joined(base, aliases, fields):
     """Replay Django's existing inner joins in alias order, before implicit joins."""
     if len(aliases) > 65 or not _SQL[Join].unchanged() or not _JOIN_HOOKS.unchanged():
@@ -122,8 +111,8 @@ def _joined(base, aliases, fields):
             or (table := _orm_relations._table(live[1]["model"])) is None
             or table._table is not alias
             or (j := table._checks.position(live[0])) is None
-            or not _pair(attrs.get("join_fields"), field, live[0])
-            or not _pair(attrs.get("join_cols"), column[2], table._fields[j][2][2])
+            or not _orm_relations.single_pair(attrs.get("join_fields"), field, live[0])
+            or not _orm_relations.single_pair(attrs.get("join_cols"), column[2], table._fields[j][2][2])
         ):
             return None
         path = prefix + column[0]

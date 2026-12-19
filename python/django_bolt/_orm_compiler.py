@@ -17,7 +17,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 
 from . import _orm_postgres, _orm_relations
-from ._orm_eligibility import _FIELD_HOOKS
+from ._orm_eligibility import _FIELD_HOOKS, _SQL, _SQL_HOOKS
 
 _LIMIT = 128
 _AS_SQL = SQLCompiler.as_sql
@@ -39,11 +39,17 @@ def _columns(opts: Any) -> tuple | None:
     return tuple(field.column for field in fields)
 
 
-def _relation(field: Any) -> tuple | None:
+def _relation(field: Any, join: Join | None = None) -> tuple | None:
     """Exclude custom joins, including custom FK restrictions in reverse."""
     rel = field.field if type(field) in (ManyToOneRel, OneToOneRel) else field
     if type(rel) not in (ForeignKey, OneToOneField):
         return None
+    if join is not None:
+        # Django builds ON from join_fields. The column names captured by
+        # Join.__init__ can stay unchanged when a Query replaces the fields.
+        lhs, rhs = (rel, rel.target_field) if field is rel else (rel.target_field, rel)
+        if not _orm_relations.single_pair(join.join_fields, lhs, rhs):
+            return None
     target = field.related_model
     columns = _columns(target._meta)
     if columns is None:
@@ -55,7 +61,7 @@ def _relation(field: Any) -> tuple | None:
         or (field is not rel and ("get_extra_restriction" in vars(field) or "get_joining_fields" in vars(field)))
     ):
         return None
-    return field, target, target._meta.db_table, columns, rel.null, rel.target_field.column
+    return field, target, target._meta.db_table, columns, rel.null, rel.column, rel.target_field.column
 
 
 def _joins(query: Query) -> tuple | None:
@@ -63,11 +69,16 @@ def _joins(query: Query) -> tuple | None:
     # alias when resolving ordering or select_related during compilation.
     joins = []
     for alias, join in query.alias_map.items():
-        if type(join) is BaseTable:
+        if type(join) is BaseTable and alias == query.model._meta.db_table:
             continue
-        if type(join) is not Join or join.filtered_relation is not None or alias != join.table_alias:
+        if (
+            type(join) is not Join
+            or not _SQL_HOOKS.isdisjoint(vars(join))
+            or join.filtered_relation is not None
+            or alias != join.table_alias
+        ):
             return None
-        relation = _relation(join.join_field)
+        relation = _relation(join.join_field, join)
         if relation is None:
             return None
         joins.append(
@@ -76,7 +87,7 @@ def _joins(query: Query) -> tuple | None:
                 join.parent_alias,
                 join.table_name,
                 join.join_type,
-                join.join_cols,
+                join.nullable,
                 bool(query.alias_refcount[alias]),
                 relation,
             )
@@ -144,11 +155,16 @@ def _shape(compiler: SQLCompiler, *, skip_annotations: bool = False) -> tuple | 
     opts = query.model._meta
     table = opts.db_table
     columns = _columns(opts)
-    if columns is None:
+    if columns is None or not _SQL[BaseTable].unchanged():
         return None
     if query.alias_map:
         base = query.alias_map.get(table)
-        if type(base) is not BaseTable or base.table_name != table or base.table_alias != table:
+        if (
+            type(base) is not BaseTable
+            or not _SQL_HOOKS.isdisjoint(vars(base))
+            or base.table_name != table
+            or base.table_alias != table
+        ):
             return None
     joins = _joins(query) if len(query.alias_map) > 1 else ()
     if joins is None:

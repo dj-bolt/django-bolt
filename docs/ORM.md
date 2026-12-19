@@ -179,9 +179,10 @@ A lazy text parameter can run application code during hashing.
 Use a new expression tree for each compiler in a differential test.
 A shallow query clone shares cached expression identities and can hide the first call.
 
-The Django compiler can reuse a separate cache of SELECT templates. An ON
-clause in a template depends on the current backend and the types of the
-joining fields. Recheck those hooks before storing or reusing a joined template.
+The Django compiler can reuse a separate cache of SELECT templates. Recheck
+the backend, the fields on both sides of each join and any table SQL hooks
+before storing or reusing a template. Django reads `join_fields` to build the
+ON clause. The column names in `join_cols` can outlive a change to those fields.
 PostgreSQL can also prepare a statement on a physical connection.
 The native compiler needs neither cache. None of these caches store query results.
 

@@ -163,8 +163,16 @@ _DECIMAL = vars(decimal).get("Decimal")
 
 
 _COLUMN_CLASS = tuple(django_hooks((expressions.Col,), ("__getattribute__",)).values())
+_ROW_HOOKS = tuple(
+    django_hooks(
+        (SQLCompiler,),
+        ("results_iter", "get_converters", "apply_converters", "has_composite_fields", "composite_fields_to_tuples"),
+    ).values()
+)
+standard_row_hooks = _core._OrmGuard(_ROW_HOOKS).unchanged
 _COMMON = (
     *_orm_postgres.SELECT_COMPILERS,
+    *_ROW_HOOKS,
     *_COLUMN_CLASS,
     *_ORDER_BY,
     *_COLUMN_CONSTRUCTION,
@@ -185,7 +193,6 @@ _COMMON = (
             "__setattr__",
             "compile",
             "get_select",
-            "get_converters",
             "get_order_by",
             "get_from_clause",
             "get_default_columns",

@@ -87,6 +87,7 @@ from ._orm_prefetch import prefetch
 from ._orm_queryset import has_routers, standard_queryset
 from ._orm_rows import ConvertedRows, ProjectedRows, RowShape, model_rows, native_rows, standard_iterator
 from ._orm_runtime import close_loop_connections as close_loop_connections
+from ._orm_schema import standard_row_hooks
 from ._orm_transaction import atomic as atomic
 from ._orm_transaction import on_commit as on_commit
 from ._orm_transaction import transaction as transaction
@@ -1978,7 +1979,9 @@ def _row_database(queryset: QuerySet) -> _Database | None:
         return None
     if type(queryset)._fetch_all is not _django_fetch_all or queryset._iterable_class.__module__ != _ITERABLES_MODULE:
         return None
-    if queryset.model in _models_on_threads:
+    # Django calls custom row hooks once for the entire result, even for
+    # an empty result or a cursor that returns several chunks.
+    if queryset.model in _models_on_threads or not standard_row_hooks():
         return None
     return _query_database(queryset)
 

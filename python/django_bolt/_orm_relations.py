@@ -54,6 +54,18 @@ _CHECKS = _core._OrmGuard(
 )
 
 
+def single_pair(items, left, right):
+    """Match the two sides of a single-column join without calling custom equality."""
+    return (
+        type(items) is tuple
+        and len(items) == 1
+        and type(pair := items[0]) is tuple
+        and len(pair) == 2
+        and pair[0] is left
+        and pair[1] is right
+    )
+
+
 class RelatedSchema:
     """Translate Rust's stable column numbers back to live Django fields."""
 

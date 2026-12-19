@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from django.db import connections, models
 from django.db.models.lookups import Exact
+from django.test import override_settings
 from django.test.utils import isolate_apps, register_lookup
 
 from django_bolt import BoltAPI
@@ -80,8 +81,9 @@ def test_joined_terminals_reread_prepared_rhs_and_only_resolve_new_lookups(on_lo
     check(api)
 
 
+@pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("mutation", ["fields", "restriction", "custom_sql"])
-def test_joined_terminals_observe_late_join_changes(on_loop, monkeypatch, mutation):
+def test_joined_terminals_observe_late_join_changes(on_loop, monkeypatch, mutation, native):
     posts = _posts()
     table = Author._meta.db_table
     name = Author._meta.get_field("name")
@@ -108,14 +110,17 @@ def test_joined_terminals_observe_late_join_changes(on_loop, monkeypatch, mutati
     with monkeypatch.context() as patch:
         change(patch, reference.query)
         changed = [_post(row) for row in reference]
-    assert changed != [_post(row) for row in _posts()]
+    original = [_post(row) for row in _posts()]
+    assert changed != original
     api = BoltAPI()
 
     @api.get("/read")
     async def read():
+        assert [_post(row) async for row in posts.all()] == original
         assert _post(await posts.aget(pk=2)) == expected
         with monkeypatch.context() as patch:
             change(patch, posts.query)
+            assert [_post(row) async for row in posts.all()] == changed
             assert _post(await posts.afirst()) == changed[0]
             assert _post(await posts.alast()) == changed[-1]
             if mutation == "fields":
@@ -124,9 +129,11 @@ def test_joined_terminals_observe_late_join_changes(on_loop, monkeypatch, mutati
                 with pytest.raises(BlogPost.DoesNotExist):
                     await posts.aget(pk=2)
         assert _post(await posts.aget(pk=2)) == expected
+        assert [_post(row) async for row in posts.all()] == original
         return {"ok": True}
 
-    check(api)
+    with override_settings(BOLT_ASYNC_ORM_NATIVE=native):
+        check(api)
 
 
 @isolate_apps("tests")
