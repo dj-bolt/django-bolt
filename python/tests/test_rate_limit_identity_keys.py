@@ -29,11 +29,11 @@ def bearer(user) -> dict[str, str]:
     return {"Authorization": f"Bearer {create_jwt_for_user(user, secret=SECRET)}"}
 
 
-def _make_api(key: str, auth, guards=()):
+def _make_api(key: str, auth, guards=(), authenticated=None):
     api = BoltAPI()
 
     @api.get("/limited", auth=auth, guards=list(guards))
-    @rate_limit(rps=RPS, burst=BURST, key=key)
+    @rate_limit(rps=RPS, burst=BURST, key=key, authenticated=authenticated)
     async def limited():
         return {"ok": True}
 
@@ -159,3 +159,46 @@ async def test_websocket_guard_rejects_before_counting_on_the_shared_bucket(user
     with pytest.raises(PermissionError) as excinfo:
         await connect(bearer(users[1]))
     assert "Rate limit exceeded" in str(excinfo.value)
+
+
+@pytest.mark.django_db
+def test_authenticated_limit_applies_to_a_caller_with_an_identity(users):
+    """A signed-in caller gets the authenticated limit, and nobody else does."""
+    api = _make_api("user", [JWTAuthentication(secret=SECRET)], authenticated={"rps": 2, "burst": 3})
+    with TestClient(api) as client:
+        # Each class has its own buckets, so the two runs do not refill each other.
+        assert _statuses(client, 4, headers=bearer(users[0])) == [200, 200, 200, 429]
+        assert _statuses(client, BURST + 1) == [200] * BURST + [429]
+
+
+@pytest.mark.django_db
+def test_a_429_gives_the_limit_that_applied(users):
+    """The headers name the authenticated limit, not the base limit of the route."""
+    api = BoltAPI()
+
+    @api.get("/limited", auth=[JWTAuthentication(secret=SECRET)])
+    @rate_limit(rps=1000, burst=1000, key="user", authenticated={"rps": 1, "burst": 1})
+    async def limited():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/limited", headers=bearer(users[0])).status_code == 200
+        rejected = client.get("/limited", headers=bearer(users[0]))
+        assert rejected.status_code == 429
+        assert rejected.headers["x-ratelimit-limit"] == "1"
+        assert rejected.headers["x-ratelimit-burst"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"key": "ip", "authenticated": {"rps": 2}}, ValueError, 'key="user" or key="api_key"'),
+        ({"key": "user", "authenticated": {}}, ValueError, '"rps" or "burst"'),
+        ({"key": "user", "authenticated": {"limit": 2}}, ValueError, 'only "rps" and "burst"'),
+        ({"key": "user", "authenticated": {"rps": 0}}, ValueError, "authenticated rps must be 1 or more"),
+        ({"key": "user", "authenticated": 5}, TypeError, "must be a dict"),
+    ],
+)
+def test_a_bad_authenticated_limit_raises(kwargs, error, match):
+    with pytest.raises(error, match=match):
+        rate_limit(rps=1, **kwargs)

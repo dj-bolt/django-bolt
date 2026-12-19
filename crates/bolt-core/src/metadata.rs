@@ -276,6 +276,16 @@ pub struct RateLimitConfig {
     pub rps: u32,
     pub burst: u32,
     pub key: RateLimitKey,
+    /// The limit for a caller with an identity, when the route gives one.
+    /// Only a `User` or `ApiKey` key can select it.
+    pub authenticated: Option<RateLimit>,
+}
+
+/// One requests-per-second limit with its burst capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
+    pub rps: u32,
+    pub burst: u32,
 }
 
 /// What a rate limit buckets on. Decided once at registration.
@@ -306,6 +316,7 @@ impl Default for RateLimitConfig {
             rps: 100,
             burst: 200,
             key: RateLimitKey::Ip,
+            authenticated: None,
         }
     }
 }
@@ -1195,6 +1206,41 @@ fn parse_rate_limit_config(
             "api_key" => RateLimitKey::ApiKey,
             header => RateLimitKey::Header(header.to_owned()),
         };
+    }
+
+    // The limit for a caller with an identity. Only an identity key selects it.
+    if let Some(auth_py) = dict.get("authenticated") {
+        let auth_py = auth_py.bind(py);
+        let auth: HashMap<String, Py<PyAny>> = auth_py.extract().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "rate_limit authenticated must be a dict, got {}",
+                describe(auth_py)
+            ))
+        })?;
+        if auth.is_empty() {
+            return Err(PyValueError::new_err(
+                "rate_limit authenticated must give \"rps\" or \"burst\"",
+            ));
+        }
+        if let Some(name) = auth
+            .keys()
+            .find(|name| name.as_str() != "rps" && name.as_str() != "burst")
+        {
+            return Err(PyValueError::new_err(format!(
+                "rate_limit authenticated holds only \"rps\" and \"burst\", got {name:?}"
+            )));
+        }
+        if !config.key.needs_identity() {
+            return Err(PyValueError::new_err(
+                "rate_limit authenticated needs key=\"user\" or key=\"api_key\"",
+            ));
+        }
+        let rps = rate_limit_count(&auth, "rps", py)?.unwrap_or(config.rps);
+        let burst = match rate_limit_count(&auth, "burst", py)? {
+            Some(burst) => burst,
+            None => rps.saturating_mul(2),
+        };
+        config.authenticated = Some(RateLimit { rps, burst });
     }
 
     Ok(config)
@@ -2304,6 +2350,54 @@ mod tests {
             rate_limit("{'key': 'X-Tenant-ID'}").key,
             RateLimitKey::Header("x-tenant-id".to_string())
         );
+    }
+
+    #[test]
+    fn a_rate_limit_takes_the_limit_of_a_caller_with_an_identity() {
+        let config = rate_limit(
+            "{'rps': 2, 'burst': 4, 'key': 'user', 'authenticated': {'rps': 20, 'burst': 40}}",
+        );
+        assert_eq!((config.rps, config.burst), (2, 4));
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 20, burst: 40 }));
+    }
+
+    #[test]
+    fn an_authenticated_limit_fills_its_missing_entries() {
+        // A missing rps is the base rps, and a missing burst is twice the rps.
+        let config = rate_limit("{'rps': 7, 'key': 'api_key', 'authenticated': {'burst': 5}}");
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 7, burst: 5 }));
+        let config = rate_limit("{'key': 'user', 'authenticated': {'rps': 5}}");
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 5, burst: 10 }));
+    }
+
+    #[test]
+    fn a_bad_authenticated_limit_is_an_error() {
+        for (code, message) in [
+            (
+                "{'authenticated': {'rps': 5}}",
+                "needs key=\"user\" or key=\"api_key\"",
+            ),
+            (
+                "{'key': 'ip', 'authenticated': {'rps': 5}}",
+                "needs key=\"user\" or key=\"api_key\"",
+            ),
+            (
+                "{'key': 'user', 'authenticated': {}}",
+                "must give \"rps\" or \"burst\"",
+            ),
+            (
+                "{'key': 'user', 'authenticated': {'rps': 0}}",
+                "must be an int of 1 or more",
+            ),
+            (
+                "{'key': 'user', 'authenticated': {'limit': 5}}",
+                "holds only \"rps\" and \"burst\"",
+            ),
+            ("{'key': 'user', 'authenticated': 5}", "must be a dict"),
+        ] {
+            let error = rate_limit_error(code);
+            assert!(error.contains(message), "{code}: {error}");
+        }
     }
 
     fn rate_limit_error(code: &str) -> String {
