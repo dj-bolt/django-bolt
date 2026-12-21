@@ -260,7 +260,7 @@ def test_runbolt_with_no_bolt_api_stops_with_an_error(make_server_project, proce
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Multiprocess smoke only runs on Linux.")
 def test_runbolt_processes_two_bind_failure_stops_with_exit_status_1(make_server_project):
-    """No worker can bind the port. The supervisor must stop and report the failure."""
+    """The port is taken. The supervisor binds it once, before any fork, and stops."""
     project = make_server_project(api_module=app_module("hello"))
 
     # Hold the port without SO_REUSEPORT, so the bind of each worker fails.
@@ -277,7 +277,8 @@ def test_runbolt_processes_two_bind_failure_stops_with_exit_status_1(make_server
             pytest.fail(f"runbolt kept running after the bind of port {port} failed\nstderr:\n{stderr}")
 
     assert process.returncode == 1, f"stdout:\n{stdout}\nstderr:\n{stderr}"
-    assert stderr.count("Address already in use") == 2, stderr
+    assert stderr.count("Address already in use") == 1, stderr
+    assert f"Cannot listen on {DEFAULT_HOST}:{port}" in stderr, stderr
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Multiprocess smoke only runs on Linux.")
@@ -306,5 +307,7 @@ def test_runbolt_respawn_failed_workers_stops_when_no_worker_can_start(make_serv
 
     assert process.returncode == 1, f"stdout:\n{stdout}\nstderr:\n{stderr}"
     assert "Address already in use" in stderr, stderr
-    assert "failed to start" in stdout, f"stdout:\n{stdout}\nstderr:\n{stderr}"
+    # The supervisor binds the port before the first fork, so no worker starts.
+    # A worker that fails to start is covered in test_worker_supervisor.py.
+    assert f"Cannot listen on {DEFAULT_HOST}:{port}" in stderr, stderr
     assert "respawning" not in stdout, f"stdout:\n{stdout}\nstderr:\n{stderr}"

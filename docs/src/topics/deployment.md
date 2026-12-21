@@ -41,7 +41,7 @@ Use processes for parallel work. Start with one process for each CPU core:
 python manage.py runbolt --host 127.0.0.1 --processes 8
 ```
 
-With more than 1 process, `runbolt` becomes a supervisor. It forks the workers, and each worker binds the same port with `SO_REUSEPORT`.
+With more than 1 process, `runbolt` becomes a supervisor. It binds one `SO_REUSEPORT` socket for each worker, and forks the workers.
 On Linux, the kernel spreads the connections across the workers.
 On macOS, the kernel sends each connection to one process, so more processes add no throughput there.
 
@@ -69,6 +69,7 @@ python manage.py runbolt --processes 4 \
 The supervisor starts the new worker first. The old worker then drains: it finishes its requests, and it closes each WebSocket with code `1012` (Service Restart).
 The port always has a worker that accepts connections.
 These options start the supervisor also with `--processes 1`.
+The old worker stops only when its replacement serves. The replacement accepts the connections that wait in the queue.
 See [runbolt](../ref/runbolt.md#worker-recycling).
 
 A WebSocket client must connect again after code `1012`. Keep the state of a connection in the database or in a cache, not in the worker.

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A worker recycle does not reset connections** - With `--max-rss` or `--workers-lifetime`, a recycle could reset connections. A proxy that does not retry answered them with a 502. Each worker had its own `SO_REUSEPORT` socket, and the supervisor stopped the old worker immediately after the fork of the new one. The kernel reset the connections in the queue of the closed socket. Actix dropped the connections that the worker had accepted but not started. Now the supervisor binds the socket of each worker slot and keeps it. The new worker serves the socket of the same slot. The supervisor stops the old worker only when the new worker serves. If the new worker exits or does not serve in 60 seconds, the old worker continues to serve and the supervisor tries again. Before each graceful stop, a worker stops accepting for 200 ms and serves the connections that it accepted. If the port is in use, `runbolt --processes N` now stops with one `Cannot listen on` error. See [runbolt](docs/src/ref/runbolt.md#worker-recycling).
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

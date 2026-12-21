@@ -826,14 +826,36 @@ pub fn start_server(
     let shutdown_timeout = env_non_negative_int(py, "DJANGO_BOLT_SHUTDOWN_TIMEOUT", 30u64)?;
     let use_reuse_port = env_flag(py, "DJANGO_BOLT_REUSE_PORT", false)?;
     let backlog = env_non_negative_int(py, "DJANGO_BOLT_BACKLOG", 1024i32)?;
+    // The runbolt supervisor binds one SO_REUSEPORT socket for each worker
+    // slot before the fork, and keeps it. A worker that stops closes only its
+    // own descriptor, so the connections in the queue of the slot stay for the
+    // replacement. When a worker owns the only descriptor, the kernel resets
+    // them.
+    let listen_fd = env_var(
+        py,
+        "DJANGO_BOLT_LISTEN_FD",
+        "an open socket descriptor",
+        |fd: &i32| *fd >= 0,
+    )?;
+    // The supervisor reads one byte from this pipe once the worker serves,
+    // and only then stops the worker that it replaces.
+    let ready_fd = env_var(
+        py,
+        "DJANGO_BOLT_READY_FD",
+        "an open pipe descriptor",
+        |fd: &i32| *fd >= 0,
+    )?;
 
     // Bind before the loop thread starts. If the bind fails after it starts,
     // the process exits while that thread can still attach to Python. An
     // attach after finalization panics, and the release build aborts. The
     // `runbolt --dev` supervisor reads that abort as a signal, not as a
     // failed first start, so it waits for changes and does not exit.
-    let listener = bind_listener(&host, port, use_reuse_port, backlog)
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Server error: {}", e)))?;
+    let listener = match listen_fd {
+        Some(fd) => inherited_listener(fd),
+        None => bind_listener(&host, port, use_reuse_port, backlog),
+    }
+    .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Server error: {}", e)))?;
     SERVER_LISTENING.store(true, Ordering::Relaxed);
 
     let mut runtime_builder = tokio::runtime::Builder::new_multi_thread();
@@ -1035,7 +1057,7 @@ pub fn start_server(
                     .shutdown_timeout(shutdown_timeout)
                     .workers(workers);
 
-                    let server = server
+                    let mut server = server
                         .listen(listener)
                         .map_err(std::io::Error::other)?
                         .run();
@@ -1082,10 +1104,36 @@ pub fn start_server(
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         }
+                        if graceful {
+                            // Stop accepting first, and let the workers take
+                            // the connections that the accept thread already
+                            // handed them. Actix drops those on a graceful
+                            // stop, with no response. The connections in the
+                            // queue of a slot socket stay for the replacement.
+                            handle.pause().await;
+                            tokio::time::sleep(PAUSE_BEFORE_STOP).await;
+                        }
                         handle.stop(graceful).await;
                     });
 
-                    let served = server.await;
+                    // Actix starts the workers and the accept thread on the
+                    // first poll of the server. Its first `Pending` means the
+                    // services are built, the socket is registered and the
+                    // accept thread runs: only then tell the supervisor that
+                    // this worker serves, so the worker it replaces stops.
+                    // A start that fails returns an error and signals nothing.
+                    use std::future::Future as _;
+                    let mut ready_fd = ready_fd;
+                    let served = std::future::poll_fn(|cx| {
+                        let polled = std::pin::Pin::new(&mut server).poll(cx);
+                        if polled.is_pending()
+                            && let Some(fd) = ready_fd.take()
+                        {
+                            signal_ready(fd);
+                        }
+                        polled
+                    })
+                    .await;
                     // The lanes close their database connections and stop
                     // before Python exits.
                     let busy = bolt_core::lane::shutdown();
@@ -1102,6 +1150,61 @@ pub fn start_server(
     .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Server error: {}", e)))?;
 
     Ok(())
+}
+
+/// The time between the end of accepting and a graceful stop. The accept
+/// thread handles the pause on its own thread, and a worker takes a handed
+/// connection on its next poll; both take far less than this.
+const PAUSE_BEFORE_STOP: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// A copy of the listening socket that the supervisor bound before the fork.
+///
+/// The process owns the copy. The supervisor keeps its own descriptor, so
+/// neither one closes the descriptor of the other.
+#[cfg(unix)]
+fn inherited_listener(fd: i32) -> std::io::Result<std::net::TcpListener> {
+    use std::os::fd::BorrowedFd;
+    // SAFETY: the worker of a slot inherits this descriptor open from the
+    // supervisor, and only this call uses it.
+    let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    let listener = std::net::TcpListener::from(owned);
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+#[cfg(not(unix))]
+fn inherited_listener(_fd: i32) -> std::io::Result<std::net::TcpListener> {
+    Err(std::io::Error::other(
+        "an inherited socket needs a Unix platform",
+    ))
+}
+
+/// Write one byte to the readiness pipe of the supervisor and close it. A
+/// failure only delays the stop of the replaced worker to the timeout of the
+/// supervisor, so it is reported and not raised.
+#[cfg(unix)]
+fn signal_ready(fd: i32) {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    // SAFETY: runbolt opened this pipe for this worker alone; the worker
+    // writes to it once, here, and closes it.
+    let mut pipe = unsafe { std::fs::File::from_raw_fd(fd) };
+    if let Err(err) = pipe.write_all(b"1") {
+        eprintln!("[django-bolt] Failed to tell the supervisor that the worker serves: {err}");
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_ready(_fd: i32) {}
+
+/// Bind one SO_REUSEPORT socket for a slot of `runbolt`'s supervisor, by the
+/// rules a worker that binds its own socket uses (`resolve_bind_addr`), and
+/// return its descriptor, which the caller owns.
+#[cfg(unix)]
+#[pyfunction]
+pub fn bind_slot_listener(host: &str, port: u16, backlog: i32) -> PyResult<i32> {
+    use std::os::fd::IntoRawFd;
+    Ok(bind_listener(host, port, true, backlog)?.into_raw_fd())
 }
 
 /// Bind the non-blocking server listener. socket2 gives control of the backlog.

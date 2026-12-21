@@ -9,6 +9,7 @@ import importlib.util
 import inspect
 import os
 import signal
+import socket
 import sys
 import time
 import traceback
@@ -585,6 +586,79 @@ _OPTION_RANGES: dict[str, tuple[int, int | None]] = {
 }
 
 
+def _bind_slot_listener(host: str, port: int, backlog: int) -> socket.socket:
+    """Bind and listen on the SO_REUSEPORT socket of one worker slot.
+
+    Bound by the server's own code, so ``--host`` resolves as for a worker
+    that binds its own socket: an IP as it is, ``[...]`` an IPv6 address only,
+    a name its first IPv4 address."""
+    listener = socket.socket(fileno=_core.bind_slot_listener(host, port, backlog))
+    listener.set_inheritable(True)
+    return listener
+
+
+class _ReadinessPipes:
+    """One pipe for each forked worker: the worker writes a byte once it serves.
+
+    The supervisor reads every worker's pipe on each pass until it reads
+    ready or its end of file, and then closes it; it closes it in any case
+    when it reaps the worker (``forget``). A worker closes the copies of the
+    other workers' read ends it inherits (``close_inherited``). Open pipes
+    never outnumber the workers not yet serving, and a new process that gets
+    the pid of a reaped one is never read as ready.
+    """
+
+    def __init__(self) -> None:
+        self._pipes: dict[int, int] = {}  # pid -> read end
+        self._ready: set[int] = set()
+
+    def open(self) -> tuple[int, int]:
+        return os.pipe()
+
+    def watch(self, pid: int, read_end: int, write_end: int) -> None:
+        os.close(write_end)
+        os.set_blocking(read_end, False)
+        self.forget(pid)
+        self._pipes[pid] = read_end
+
+    def is_ready(self, pid: int) -> bool:
+        if pid in self._ready:
+            return True
+        read_end = self._pipes.get(pid)
+        if read_end is None:
+            return False
+        try:
+            data = os.read(read_end, 1)
+        except BlockingIOError:
+            return False
+        # A byte: the worker serves. End of file: it exited before serving.
+        os.close(read_end)
+        del self._pipes[pid]
+        if data:
+            self._ready.add(pid)
+        return bool(data)
+
+    def forget(self, pid: int) -> None:
+        self._ready.discard(pid)
+        read_end = self._pipes.pop(pid, None)
+        if read_end is not None:
+            os.close(read_end)
+
+    def open_count(self) -> int:
+        return len(self._pipes)
+
+    def close_inherited(self) -> None:
+        """In a new worker: close the copies of the other workers' read ends.
+
+        A fork copies every read end the supervisor holds. A copy left open
+        keeps that pipe alive after the supervisor closes its own end, for as
+        long as this worker lives."""
+        for read_end in self._pipes.values():
+            os.close(read_end)
+        self._pipes.clear()
+        self._ready.clear()
+
+
 def _validate_option_ranges(options) -> None:
     """Raise CommandError for a number that the server cannot use.
 
@@ -726,7 +800,7 @@ class Command(BaseCommand):
             help=(
                 "Recycle a worker once its resident memory exceeds this many MiB "
                 "(0 = disabled). Guards long-running servers against slow Python "
-                "memory leaks; recycling is graceful (spawn-first, WebSockets "
+                "memory leaks; recycling is graceful (ready-first, WebSockets "
                 "closed with 1012 Service Restart)."
             ),
         )
@@ -833,12 +907,12 @@ class Command(BaseCommand):
             sys.exit(exit_code)
 
     def start_multiprocess(self, options):
-        """Start worker processes with SO_REUSEPORT under a supervisor.
+        """Start worker processes, one SO_REUSEPORT socket for each slot, under a supervisor.
 
         Prints the startup banner once from the parent process, then forks
         children that each run start_single_process (which skips the banner
         when process_id is set). The parent supervises the workers: it
-        recycles them on --max-rss / --workers-lifetime limits (spawn-first,
+        recycles them on --max-rss / --workers-lifetime limits (ready-first,
         graceful drain), respawns crashed workers when
         --respawn-failed-workers is set, and coordinates graceful shutdown
         on SIGTERM, SIGINT, SIGHUP and SIGQUIT. With --respawn-failed-workers,
@@ -866,6 +940,29 @@ class Command(BaseCommand):
         refuse_files_at_script_name(configure_script_prefix())
         self._print_multiprocess_banner(options, apis, merged_api)
 
+        # One SO_REUSEPORT socket for each slot, bound here before the first
+        # fork and kept open while the slot has a worker. The kernel spreads
+        # the connections across the slots as before. A worker that stops
+        # closes only its own copy, so the connections that wait in the queue
+        # of its slot stay there for the replacement, which serves the same
+        # socket. When a worker closed the only copy, the kernel reset them
+        # and a proxy answered them with a 502.
+        slot_listeners: dict[int, socket.socket] = {}
+        try:
+            for slot in range(processes):
+                slot_listeners[slot] = _bind_slot_listener(options["host"], options["port"], options["backlog"])
+        except OSError as exc:
+            for listener in slot_listeners.values():
+                listener.close()
+            raise CommandError(f"Cannot listen on {options['host']}:{options['port']}: {exc}") from exc
+        readiness = _ReadinessPipes()
+
+        def release_slot(slot: int) -> None:
+            # A slot with no worker left must not hold connections nobody accepts.
+            listener = slot_listeners.pop(slot, None)
+            if listener is not None:
+                listener.close()
+
         def spawn_worker(slot: int) -> int:
             # A forked worker inherits the sockets of the parent's open database
             # connections, and a connection pool keeps its idle connections open
@@ -875,17 +972,33 @@ class Command(BaseCommand):
             # fork. When a close fails, the error stops runbolt before the fork.
             # An at-fork hook cannot stop a fork: CPython reports its error and forks.
             close_connections_and_pools()
-            pid = os.fork()
+            ready_read, ready_write = readiness.open()
+            try:
+                pid = os.fork()
+            except BaseException:
+                os.close(ready_read)
+                os.close(ready_write)
+                raise
             if pid != 0:
+                readiness.watch(pid, ready_read, ready_write)
                 return pid
+            os.close(ready_read)
+            readiness.close_inherited()
+            # A worker holds the socket of its own slot only. A copy of another
+            # slot's socket would keep it open after the supervisor releases it.
+            for other_slot, listener in slot_listeners.items():
+                if other_slot != slot:
+                    listener.close()
             # Child: reset inherited handlers so only the supervising parent
             # reacts to terminal signals; the Rust server installs its own
             # SIGTERM/SIGINT/SIGQUIT handling for graceful drain.
             for signum in stop_signals:
                 signal.signal(signum, signal.SIG_DFL)
-            # Always enable SO_REUSEPORT: during recycling the replacement
-            # worker binds the port while the old worker is still draining.
-            os.environ["DJANGO_BOLT_REUSE_PORT"] = "1"
+            # The worker serves the socket of its slot, and tells the
+            # supervisor through the pipe once it does: the worker it replaces
+            # stops then.
+            os.environ["DJANGO_BOLT_LISTEN_FD"] = str(slot_listeners[slot].fileno())
+            os.environ["DJANGO_BOLT_READY_FD"] = str(ready_write)
             os.environ["DJANGO_BOLT_PROCESS_ID"] = str(slot)
             exit_code = 0
             try:
@@ -917,6 +1030,9 @@ class Command(BaseCommand):
             lifetime_seconds=float(options["workers_lifetime"]) if options["workers_lifetime"] else None,
             respawn_failed=options["respawn_failed_workers"],
             kill_timeout=float(kill_timeout),
+            is_ready=readiness.is_ready,
+            forget=readiness.forget,
+            release_slot=release_slot,
             log=self._runtime_log,
         )
 
@@ -926,7 +1042,11 @@ class Command(BaseCommand):
         for signum in stop_signals:
             signal.signal(signum, signal_handler)
 
-        exit_code = supervisor.run()
+        try:
+            exit_code = supervisor.run()
+        finally:
+            for listener in slot_listeners.values():
+                listener.close()
         if exit_code:
             sys.exit(exit_code)
 

@@ -390,7 +390,7 @@ django.core.exceptions.ImproperlyConfigured: DJANGO_BOLT_ORM_THREADS must be an 
 | `DJANGO_BOLT_KEEP_ALIVE` | int, 0 or more | `75` | Seconds that an idle connection stays open. `0` turns the timeout off. `--keep-alive` wins. |
 | `DJANGO_BOLT_CLIENT_REQUEST_TIMEOUT` | int, 0 or more | `5` | Seconds that a client has to send a complete request head. `0` turns the timeout off. `--client-request-timeout` wins. |
 | `DJANGO_BOLT_SHUTDOWN_TIMEOUT` | int, 0 or more | `30` | Seconds that the server drains after `SIGTERM`. Wins over `--workers-kill-timeout` for the drain. |
-| `DJANGO_BOLT_REUSE_PORT` | `1`, `0`, `true` or `false` | `false` | Bind with `SO_REUSEPORT`. `runbolt` sets it in each worker of a supervisor. |
+| `DJANGO_BOLT_REUSE_PORT` | `1`, `0`, `true` or `false` | `false` | Bind with `SO_REUSEPORT`. A worker of a supervisor serves the socket of its slot instead (`DJANGO_BOLT_LISTEN_FD`). |
 | `DJANGO_BOLT_PROCESS_ID` | int | not set | Set by `runbolt` in each worker of a supervisor: the slot of the worker. |
 | `DJANGO_BOLT_BLOCKING_THREADS` | int, 1 or more | `1024` | Largest number of blocking threads of the Tokio runtime in one process. |
 
