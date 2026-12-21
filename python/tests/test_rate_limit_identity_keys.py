@@ -14,6 +14,7 @@ from django.contrib.auth import get_user_model
 from django_bolt import BoltAPI, WebSocket
 from django_bolt.auth import APIKeyAuthentication, IsAuthenticated, JWTAuthentication, create_jwt_for_user
 from django_bolt.middleware import rate_limit
+from django_bolt.middleware.middleware import _checked_rate_limit_config
 from django_bolt.testing import TestClient, WebSocketTestClient
 
 SECRET = "rate-limit-identity-secret"
@@ -202,3 +203,9 @@ def test_a_429_gives_the_limit_that_applied(users):
 def test_a_bad_authenticated_limit_raises(kwargs, error, match):
     with pytest.raises(error, match=match):
         rate_limit(rps=1, **kwargs)
+
+
+def test_the_authenticated_default_burst_stays_in_a_u32():
+    """Rust keeps the limit in a u32, so a doubled rps saturates."""
+    config = _checked_rate_limit_config(1, None, "user", {"rps": 2**31})
+    assert config["authenticated"] == {"rps": 2**31, "burst": 2**32 - 1}

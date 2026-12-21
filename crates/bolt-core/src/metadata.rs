@@ -1209,14 +1209,22 @@ fn parse_rate_limit_config(
     }
 
     // The limit for a caller with an identity. Only an identity key selects it.
-    if let Some(auth_py) = dict.get("authenticated") {
+    // A None value is a missing value, as in the Python check.
+    if let Some(auth_py) = dict
+        .get("authenticated")
+        .filter(|value| !value.bind(py).is_none())
+    {
         let auth_py = auth_py.bind(py);
-        let auth: HashMap<String, Py<PyAny>> = auth_py.extract().map_err(|_| {
+        let raw: HashMap<String, Py<PyAny>> = auth_py.extract().map_err(|_| {
             PyTypeError::new_err(format!(
                 "rate_limit authenticated must be a dict, got {}",
                 describe(auth_py)
             ))
         })?;
+        let auth: HashMap<String, Py<PyAny>> = raw
+            .into_iter()
+            .filter(|(_, value)| !value.bind(py).is_none())
+            .collect();
         if auth.is_empty() {
             return Err(PyValueError::new_err(
                 "rate_limit authenticated must give \"rps\" or \"burst\"",
@@ -2367,6 +2375,15 @@ mod tests {
         let config = rate_limit("{'rps': 7, 'key': 'api_key', 'authenticated': {'burst': 5}}");
         assert_eq!(config.authenticated, Some(RateLimit { rps: 7, burst: 5 }));
         let config = rate_limit("{'key': 'user', 'authenticated': {'rps': 5}}");
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 5, burst: 10 }));
+    }
+
+    #[test]
+    fn a_none_authenticated_limit_is_an_omitted_option() {
+        // The dict middleware keeps a None value, as the Python check reads it.
+        let config = rate_limit("{'key': 'user', 'authenticated': None}");
+        assert_eq!(config.authenticated, None);
+        let config = rate_limit("{'key': 'user', 'authenticated': {'rps': 5, 'burst': None}}");
         assert_eq!(config.authenticated, Some(RateLimit { rps: 5, burst: 10 }));
     }
 
