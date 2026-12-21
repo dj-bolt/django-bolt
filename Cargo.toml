@@ -129,6 +129,7 @@ pyo3-async-runtimes = { workspace = true }
 regex = { workspace = true }
 serde_json = { workspace = true }
 socket2 = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 bolt-loop = { workspace = true }
 bolt-core = { workspace = true }

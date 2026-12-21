@@ -344,7 +344,7 @@ class OrmVisitor(ast.NodeVisitor):
         return isinstance(node, ast.Name) and node.id in self.request_param_names
 
     def _mark_request_component_attr(self, attr_name: str) -> None:
-        if attr_name == "body":
+        if attr_name in {"body", "body_path"}:
             self.analysis.request_needs_body = True
         elif attr_name == "query":
             self.analysis.request_needs_query = True

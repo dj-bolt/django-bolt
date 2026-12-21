@@ -273,6 +273,35 @@ async def mailer_webhook(request: Request) -> dict:
     return {"size": len(request.body)}
 ```
 
+### Read a large body
+
+By default, Bolt keeps the whole body in memory. To put a large body in a temporary file, set a threshold in bytes:
+
+```python
+BOLT_MAX_UPLOAD_SIZE = 200 * 1024 * 1024
+BOLT_BODY_SPOOL_THRESHOLD = 1024 * 1024
+```
+
+`request.body_path` is then the path of the file. It is `None` when the body is not longer than the threshold:
+
+```python
+import hashlib
+
+from django_bolt import Request
+
+
+@api.post("/backups")
+def upload_backup(request: Request) -> dict:
+    if request.body_path is None:
+        return {"sha256": hashlib.sha256(request.body).hexdigest()}
+    with open(request.body_path, "rb") as body:
+        return {"sha256": hashlib.file_digest(body, "sha256").hexdigest()}
+```
+
+Bolt deletes the file when the request ends. Copy the file if you need it later.
+`request.body` also gives the bytes of a body in a file, but it reads the whole file into memory.
+See [`BOLT_BODY_SPOOL_THRESHOLD`](../ref/settings.md#bolt_body_spool_threshold).
+
 ## Read headers
 
 Use `Header()`. Without an `alias`, Bolt reads the header with the argument name in lower case, with `-` for each `_`:

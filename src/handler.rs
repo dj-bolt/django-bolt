@@ -791,6 +791,82 @@ pub(crate) async fn read_body(
     Ok(body)
 }
 
+/// A body that `read_body_spooled` read: in memory, or in a temporary file.
+pub(crate) enum SpooledBody {
+    Memory(Vec<u8>),
+    Disk(tempfile::NamedTempFile),
+}
+
+/// Read the whole body as `read_body` does, but write it to a temporary file
+/// once it is longer than `threshold` bytes, so a large body is not held in
+/// memory. A Content-Length above the threshold starts the file at once.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the response to send, as for read_body; the path is cold"
+)]
+pub(crate) async fn read_body_spooled(
+    payload: &mut web::Payload,
+    max_payload_size: usize,
+    threshold: usize,
+    content_length: Option<usize>,
+) -> Result<SpooledBody, HttpResponse> {
+    use std::io::Write;
+
+    let spool_error = |e: std::io::Error| {
+        // The error names the path of the file, so it goes to the log only.
+        eprintln!("[django-bolt] Failed to store request body: {e}");
+        let response = HttpResponse::InternalServerError()
+            .content_type("application/json")
+            .body(r#"{"error": "Failed to store request body"}"#);
+        error::with_error_info(response, || {
+            error::ErrorInfo::core("internal_error", "Failed to store request body")
+        })
+    };
+    let mut body = Vec::new();
+    let mut file: Option<tempfile::NamedTempFile> = None;
+    if matches!(content_length, Some(len) if len > threshold) {
+        file = Some(tempfile::NamedTempFile::new().map_err(spool_error)?);
+    }
+    let mut size: usize = 0;
+    while let Some(chunk) = payload.next().await {
+        let data = match chunk {
+            Ok(data) => data,
+            Err(e) => {
+                let response = HttpResponse::BadRequest()
+                    .content_type("application/json")
+                    .body(format!(
+                        "{{\"error\": \"Failed to read request body: {}\"}}",
+                        e
+                    ));
+                return Err(error::with_error_info(response, || {
+                    error::ErrorInfo::core("bad_request", "Failed to read request body")
+                }));
+            }
+        };
+        if data.len() > max_payload_size - size {
+            return Err(responses::error_413());
+        }
+        size += data.len();
+        if file.is_none() && size > threshold {
+            let mut new_file = tempfile::NamedTempFile::new().map_err(spool_error)?;
+            new_file.write_all(&body).map_err(spool_error)?;
+            body = Vec::new();
+            file = Some(new_file);
+        }
+        match file.as_mut() {
+            Some(file) => file.write_all(&data).map_err(spool_error)?,
+            None => body.extend_from_slice(&data),
+        }
+    }
+    match file {
+        Some(mut file) => {
+            file.flush().map_err(spool_error)?;
+            Ok(SpooledBody::Disk(file))
+        }
+        None => Ok(SpooledBody::Memory(body)),
+    }
+}
+
 pub async fn handle_request<const ACCESS_LOG: bool>(
     req: HttpRequest,
     payload: web::Payload,
@@ -1621,8 +1697,30 @@ async fn route_request(
 
     // Read body from payload only when needed.
     // For multipart, we need the payload stream directly.
+    // A body above BOLT_BODY_SPOOL_THRESHOLD goes to this file, not to `body`.
+    let mut body_file: Option<tempfile::NamedTempFile> = None;
     let (body, form_result): (Vec<u8>, Option<FormParseResult>) = if !reads_body {
         (Vec::new(), None)
+    } else if let Some(threshold) = state
+        .body_spool_threshold
+        .filter(|_| !(needs_form_parsing && (is_multipart || is_urlencoded)))
+    {
+        // A route that parses a form reads its body as before.
+        match read_body_spooled(
+            &mut payload,
+            state.max_payload_size,
+            threshold,
+            content_length,
+        )
+        .await
+        {
+            Ok(SpooledBody::Memory(body)) => (body, None),
+            Ok(SpooledBody::Disk(file)) => {
+                body_file = Some(file);
+                (Vec::new(), None)
+            }
+            Err(response) => return response,
+        }
     } else if needs_form_parsing && is_multipart {
         // Multipart form parsing - uses the payload stream directly
         let empty_form_type_hints: HashMap<String, u8> = HashMap::new();
@@ -1835,6 +1933,7 @@ async fn route_request(
             method: method_static,
             path: request::client_path(state.script_name.as_deref(), path_owned),
             body,
+            body_file,
             path_params: path_params_py,
             query_params: query_params_py,
             query_string: query_string.map(str::to_owned).unwrap_or_default(),

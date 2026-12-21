@@ -72,6 +72,10 @@ pub struct PyRequest {
     /// is the path info.
     pub path: String,
     pub body: Vec<u8>,
+    /// The body, when it was longer than `BOLT_BODY_SPOOL_THRESHOLD`: a
+    /// temporary file that holds it, and `body` is empty. The file is removed
+    /// when the request is dropped.
+    pub body_file: Option<tempfile::NamedTempFile>,
     /// Path parameters - None when no path params (saves 1 PyDict alloc per request)
     pub path_params: Option<Py<PyDict>>,
     /// Query parameters - None when no query params (saves 1 PyDict alloc per request)
@@ -162,6 +166,19 @@ impl PyRequest {
         }
     }
 
+    /// The body as bytes. A body spooled to a file (`BOLT_BODY_SPOOL_THRESHOLD`)
+    /// is read from it, so the attribute and the mapping reads see the same
+    /// bytes. Like a body in memory, each read is a copy.
+    fn body_bytes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match &self.body_file {
+            Some(file) => {
+                let bytes = std::fs::read(file.path())?;
+                Ok(PyBytes::new(py, &bytes).into_any().unbind())
+            }
+            None => Ok(PyBytes::new(py, &self.body).into_any().unbind()),
+        }
+    }
+
     #[inline]
     fn dict_or_empty<'py>(value: &Option<Py<PyDict>>, py: Python<'py>) -> Py<PyDict> {
         match value {
@@ -196,8 +213,18 @@ impl PyRequest {
 
     #[getter]
     #[inline]
-    fn body<'py>(&self, py: Python<'py>) -> Py<PyAny> {
-        PyBytes::new(py, &self.body).into_any().unbind()
+    fn body<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        self.body_bytes(py)
+    }
+
+    /// The path of the temporary file that holds the body, or None when the
+    /// body is in memory (`BOLT_BODY_SPOOL_THRESHOLD`). The file exists until
+    /// the request ends. Read it to stream a large body without a copy in memory.
+    #[getter]
+    fn body_path(&self) -> Option<String> {
+        self.body_file
+            .as_ref()
+            .map(|file| file.path().to_string_lossy().into_owned())
     }
 
     #[getter]
@@ -583,11 +610,16 @@ impl PyRequest {
     }
 
     #[pyo3(signature = (key, /, default=None))]
-    fn get<'py>(&self, py: Python<'py>, key: &str, default: Option<Py<PyAny>>) -> Py<PyAny> {
-        match key {
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        Ok(match key {
             "method" => PyString::new(py, &self.method).into_any().unbind(),
             "path" => PyString::new(py, &self.path).into_any().unbind(),
-            "body" => PyBytes::new(py, &self.body).into_any().unbind(),
+            "body" => self.body_bytes(py)?,
             "params" => match &self.path_params {
                 Some(d) => d.clone_ref(py).into_any(),
                 None => PyDict::new(py).into_any().unbind(),
@@ -601,14 +633,14 @@ impl PyRequest {
                 None => default.unwrap_or_else(|| py.None()),
             },
             _ => default.unwrap_or_else(|| py.None()),
-        }
+        })
     }
 
     fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Py<PyAny>> {
         match key {
             "method" => Ok(PyString::new(py, &self.method).into_any().unbind()),
             "path" => Ok(PyString::new(py, &self.path).into_any().unbind()),
-            "body" => Ok(PyBytes::new(py, &self.body).into_any().unbind()),
+            "body" => self.body_bytes(py),
             "params" => Ok(match &self.path_params {
                 Some(d) => d.clone_ref(py).into_any(),
                 None => PyDict::new(py).into_any().unbind(),
@@ -635,7 +667,7 @@ impl PyRequest {
         if key == "state" {
             return Ok(self.get_or_init_state(py).into_any());
         }
-        Ok(self.get(py, key, default))
+        self.get(py, key, default)
     }
 
     fn __setitem__(&mut self, key: &str, value: Py<PyAny>) -> PyResult<()> {

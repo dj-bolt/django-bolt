@@ -315,6 +315,14 @@ class TestRequestComponentAnalysis:
         assert analysis.request_needs_headers is headers
         assert analysis.request_needs_cookies is cookies
 
+    def test_request_body_path_detection(self):
+        """request.body_path sets only the body flag, as request.body does."""
+
+        def handler(request):
+            return {"path": request.body_path}
+
+        self.assert_request_flags(analyze_handler(handler, request_param_names={"request"}), body=True)
+
     def test_direct_request_headers_detection(self):
         """Direct request.headers access sets only the headers flag."""
         analysis = analyze_handler(handler_reads_request_headers, request_param_names={"request"})
