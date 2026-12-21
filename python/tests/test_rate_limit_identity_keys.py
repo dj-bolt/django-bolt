@@ -198,6 +198,7 @@ def test_a_429_gives_the_limit_that_applied(users):
         ({"key": "user", "authenticated": {"limit": 2}}, ValueError, 'only "rps" and "burst"'),
         ({"key": "user", "authenticated": {"rps": 0}}, ValueError, "authenticated rps must be 1 or more"),
         ({"key": "user", "authenticated": 5}, TypeError, "must be a dict"),
+        ({"key": "user", "authenticated": {1: 2}}, TypeError, "keys must be str"),
     ],
 )
 def test_a_bad_authenticated_limit_raises(kwargs, error, match):
@@ -205,7 +206,16 @@ def test_a_bad_authenticated_limit_raises(kwargs, error, match):
         rate_limit(rps=1, **kwargs)
 
 
-def test_the_authenticated_default_burst_stays_in_a_u32():
-    """Rust keeps the limit in a u32, so a doubled rps saturates."""
+def test_a_default_burst_stays_in_a_u32():
+    """Rust keeps each count in a u32, so a doubled rps saturates."""
+    assert _checked_rate_limit_config(2**31, None, "ip")["burst"] == 2**32 - 1
     config = _checked_rate_limit_config(1, None, "user", {"rps": 2**31})
     assert config["authenticated"] == {"rps": 2**31, "burst": 2**32 - 1}
+
+
+def test_a_none_authenticated_value_is_a_missing_value():
+    """Rust drops a None value of the nested dict, so Python does too."""
+    config = _checked_rate_limit_config(7, None, "user", {"rps": None, "burst": 5})
+    assert config["authenticated"] == {"rps": 7, "burst": 5}
+    with pytest.raises(ValueError, match='"rps" or "burst"'):
+        rate_limit(key="user", authenticated={"burst": None})
