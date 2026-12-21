@@ -597,11 +597,11 @@ def _checked_authenticated_limit(authenticated: Any, key: str, rps: int) -> dict
     if key.lower() not in ("user", "api_key"):
         raise ValueError(f'rate_limit authenticated needs key="user" or key="api_key", got {key!r}')
     auth_rps = _rate_limit_count("authenticated rps", authenticated.get("rps", rps))
-    auth_burst = (
-        auth_rps * 2
-        if authenticated.get("burst") is None
-        else _rate_limit_count("authenticated burst", authenticated["burst"])
-    )
+    if authenticated.get("burst") is None:
+        # Rust keeps the limit in a u32, as it does for the base limit.
+        auth_burst = min(auth_rps * 2, 2**32 - 1)
+    else:
+        auth_burst = _rate_limit_count("authenticated burst", authenticated["burst"])
     return {"rps": auth_rps, "burst": auth_burst}
 
 
