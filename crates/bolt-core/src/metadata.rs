@@ -1221,6 +1221,15 @@ fn parse_rate_limit_config(
                 describe(auth_py)
             ))
         })?;
+        // An unknown key is an error before a None value is dropped, as in Python.
+        if let Some(name) = raw
+            .keys()
+            .find(|name| name.as_str() != "rps" && name.as_str() != "burst")
+        {
+            return Err(PyValueError::new_err(format!(
+                "rate_limit authenticated holds only \"rps\" and \"burst\", got {name:?}"
+            )));
+        }
         let auth: HashMap<String, Py<PyAny>> = raw
             .into_iter()
             .filter(|(_, value)| !value.bind(py).is_none())
@@ -1229,14 +1238,6 @@ fn parse_rate_limit_config(
             return Err(PyValueError::new_err(
                 "rate_limit authenticated must give \"rps\" or \"burst\"",
             ));
-        }
-        if let Some(name) = auth
-            .keys()
-            .find(|name| name.as_str() != "rps" && name.as_str() != "burst")
-        {
-            return Err(PyValueError::new_err(format!(
-                "rate_limit authenticated holds only \"rps\" and \"burst\", got {name:?}"
-            )));
         }
         if !config.key.needs_identity() {
             return Err(PyValueError::new_err(
@@ -2383,8 +2384,19 @@ mod tests {
         // The dict middleware keeps a None value, as the Python check reads it.
         let config = rate_limit("{'key': 'user', 'authenticated': None}");
         assert_eq!(config.authenticated, None);
-        let config = rate_limit("{'key': 'user', 'authenticated': {'rps': 5, 'burst': None}}");
-        assert_eq!(config.authenticated, Some(RateLimit { rps: 5, burst: 10 }));
+        // A None in the nested dict is a missing value too.
+        let config =
+            rate_limit("{'rps': 7, 'key': 'user', 'authenticated': {'rps': None, 'burst': 5}}");
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 7, burst: 5 }));
+        // A dict with only None values is empty.
+        let error = rate_limit_error("{'key': 'user', 'authenticated': {'burst': None}}");
+        assert!(error.contains("must give \"rps\" or \"burst\""), "{error}");
+        // An unknown key errors before the None value is dropped.
+        let error = rate_limit_error("{'key': 'user', 'authenticated': {'limit': None}}");
+        assert!(
+            error.contains("holds only \"rps\" and \"burst\""),
+            "{error}"
+        );
     }
 
     #[test]

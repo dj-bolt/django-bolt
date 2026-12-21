@@ -547,6 +547,9 @@ def middleware(*args, **kwargs):
 # The characters of a header name (RFC 9110, token).
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 
+# Rust keeps a rate limit count in a u32.
+_U32_MAX = 2**32 - 1
+
 
 def _rate_limit_count(name: str, value: Any) -> int:
     """Return a count of @rate_limit. Raise for a value that is not an int of 1 or more."""
@@ -563,7 +566,8 @@ def _checked_rate_limit_config(rps: Any, burst: Any, key: Any, authenticated: An
     @rate_limit and a rate_limit dict both use this check.
     """
     rps = _rate_limit_count("rps", rps)
-    burst = rps * 2 if burst is None else _rate_limit_count("burst", burst)
+    # Rust keeps each count in a u32, so a doubled rps saturates, as its own default does.
+    burst = min(rps * 2, _U32_MAX) if burst is None else _rate_limit_count("burst", burst)
     if not isinstance(key, str):
         raise TypeError(f"rate_limit key must be a str, got {type(key).__name__} {key!r}")
     if not key:
@@ -583,25 +587,29 @@ def _checked_authenticated_limit(authenticated: Any, key: str, rps: int) -> dict
     """Return the limit for a caller with an identity. Raise for a bad value.
 
     Only a key with an identity can select this limit, so another key is an error
-    and not a limit that never applies.
+    and not a limit that never applies. A None value is a missing value, as in Rust.
     """
     if not isinstance(authenticated, dict):
         raise TypeError(
             f"rate_limit authenticated must be a dict, got {type(authenticated).__name__} {authenticated!r}"
         )
+    for name in authenticated:
+        if not isinstance(name, str):
+            raise TypeError(f"rate_limit authenticated keys must be str, got {type(name).__name__} {name!r}")
     unknown = set(authenticated) - {"rps", "burst"}
     if unknown:
         raise ValueError(f'rate_limit authenticated holds only "rps" and "burst", got {sorted(unknown)!r}')
-    if not authenticated:
+    # Rust reads a None value as a missing value, before it checks for an empty dict.
+    values = {name: value for name, value in authenticated.items() if value is not None}
+    if not values:
         raise ValueError('rate_limit authenticated must give "rps" or "burst"')
     if key.lower() not in ("user", "api_key"):
         raise ValueError(f'rate_limit authenticated needs key="user" or key="api_key", got {key!r}')
-    auth_rps = _rate_limit_count("authenticated rps", authenticated.get("rps", rps))
-    if authenticated.get("burst") is None:
-        # Rust keeps the limit in a u32, as it does for the base limit.
-        auth_burst = min(auth_rps * 2, 2**32 - 1)
+    auth_rps = _rate_limit_count("authenticated rps", values.get("rps", rps))
+    if values.get("burst") is None:
+        auth_burst = min(auth_rps * 2, _U32_MAX)
     else:
-        auth_burst = _rate_limit_count("authenticated burst", authenticated["burst"])
+        auth_burst = _rate_limit_count("authenticated burst", values["burst"])
     return {"rps": auth_rps, "burst": auth_burst}
 
 
