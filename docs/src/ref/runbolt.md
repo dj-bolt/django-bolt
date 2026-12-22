@@ -63,7 +63,8 @@ The TCP port to bind.
 
 The number of worker processes.
 With more than 1, the `runbolt` process becomes a supervisor. It forks one worker for each process.
-Each worker binds the same port with `SO_REUSEPORT`, and the kernel spreads the connections across them.
+The supervisor binds one `SO_REUSEPORT` socket for each worker before the first fork. The kernel spreads the connections across the sockets.
+The supervisor keeps each socket open. Thus the connections in the queue of a socket stay there when a worker stops, and its replacement accepts them.
 
 This option needs `os.fork()`. On Windows, a value above 1 stops startup with `CommandError`.
 On macOS, the kernel sends each connection to one process, so more processes add no throughput there.
@@ -225,11 +226,15 @@ In a terminal, Ctrl+C sends `SIGINT` to the supervisor and to each worker, so th
 
 To recycle a worker, the supervisor does these steps:
 
-1. Fork the new worker. The new worker binds the port with `SO_REUSEPORT` while the old worker still serves.
-2. Send `SIGTERM` to the old worker. The old worker drains as in [Signals](#signals).
-3. Send `SIGKILL` to the old worker if it still runs after `--workers-kill-timeout` seconds.
+1. Fork the new worker. The old worker still serves.
+2. Wait until the new worker accepts connections. The new worker then writes one byte to a pipe of the supervisor.
+3. Send `SIGTERM` to the old worker. The old worker drains as in [Signals](#signals). The new worker accepts the connections in the queue of the same socket.
+4. Send `SIGKILL` to the old worker if it still runs after `--workers-kill-timeout` seconds.
 
-The supervisor recycles not more than one worker each second. Thus all workers do not restart at the same time.
+If the new worker exits or does not serve in 60 seconds, the supervisor stops it. The old worker continues to serve.
+The supervisor tries again after 1 second, and then after 2 seconds. After 3 failures, it waits 60 seconds before it recycles that worker again.
+
+The supervisor replaces one worker at a time, and not more than one each second. Thus all workers do not restart at the same time.
 It writes one line for each event:
 
 ```text
@@ -273,12 +278,13 @@ Set `BOLT_DEV_FORCE_POLLING = True` when file events do not arrive, for example 
 | Variable | Value |
 | --- | --- |
 | `DJANGO_BOLT_PROCESS_ID` | The slot of the worker, from `0` to `--processes` minus 1. Set only under a supervisor. A recycled worker keeps the slot. |
-| `DJANGO_BOLT_REUSE_PORT` | `1` under a supervisor. Set it yourself to bind with `SO_REUSEPORT` in one process. |
+| `DJANGO_BOLT_LISTEN_FD` | The descriptor of the socket that the supervisor bound for the slot. Set only under a supervisor. |
+| `DJANGO_BOLT_READY_FD` | The descriptor of the pipe that tells the supervisor that the worker serves. Set only under a supervisor. |
 | `DJANGO_BOLT_WORKERS` | The value of `--workers`. |
 | `DJANGO_BOLT_BACKLOG` | The value of `--backlog`. |
 
 !!! note "Two supervisors can share one port"
-    Each worker of a supervisor binds with `SO_REUSEPORT`. A second `runbolt --processes 2` on the same port and as the same user also starts, and the kernel splits the connections between the two.
+    The supervisor binds the sockets of its slots with `SO_REUSEPORT`. A second `runbolt --processes 2` on the same port and as the same user also starts, and the kernel splits the connections between the two.
 
 For the other `DJANGO_BOLT_*` variables, see [Settings](settings.md#environment-variables).
 

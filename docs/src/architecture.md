@@ -61,7 +61,7 @@ A route with Python or Django middleware is different: a 401, 403, 404 or 405 of
 
 `runbolt --processes N` starts N processes.
 Each process loads Django once and has its own Python interpreter.
-On Linux, all processes listen on the same port with `SO_REUSEPORT`, and the kernel spreads the connections.
+On Linux, the supervisor binds one `SO_REUSEPORT` socket for each process slot before the fork, and the kernel spreads the connections.
 
 Each process has one or more Actix worker threads (`--workers`).
 Each worker thread owns an asyncio event loop. An `async def` handler runs on the loop of the thread that received the request.

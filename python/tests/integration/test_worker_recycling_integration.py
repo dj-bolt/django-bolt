@@ -300,6 +300,40 @@ def test_max_rss_recycles_worker(make_server_project):
         assert new_pid != first_pid
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Multiprocess only runs on Linux.")
+def test_a_new_connection_is_refused_while_the_workers_drain(make_server_project):
+    """After SIGTERM, a new connection is refused at once, as with no server.
+
+    One worker drains a long request. The supervisor must not keep the
+    sockets of the slots open: a connection would then wait in a queue that
+    no worker reads, and get a reset only when runbolt exits.
+    """
+    project = make_server_project(api_module=app_module("shutdown_slow"))
+
+    with (
+        project.start(processes=2) as server,
+        socket.create_connection((server.host, server.port), timeout=5) as in_flight,
+    ):
+        in_flight.sendall(f"GET /slow?seconds=8 HTTP/1.1\r\nHost: {server.host}\r\n\r\n".encode())
+        time.sleep(1.0)
+        os.kill(server.process.pid, signal.SIGTERM)
+        # The pause before the stop of each worker is 200 ms.
+        time.sleep(1.5)
+        outcomes = []
+        for _ in range(10):
+            started = time.monotonic()
+            try:
+                with socket.create_connection((server.host, server.port), timeout=5):
+                    outcome = "accepted"
+            except OSError as exc:
+                outcome = type(exc).__name__
+            outcomes.append((outcome, time.monotonic() - started < 1.0))
+        server.process.wait(timeout=30)
+        server.stop()
+
+    assert outcomes == [("ConnectionRefusedError", True)] * 10, outcomes
+
+
 def test_workers_kill_timeout_is_the_sigkill_deadline_of_the_supervisor(make_server_project):
     """The supervisor sends SIGKILL to a worker that still runs after --workers-kill-timeout.
 

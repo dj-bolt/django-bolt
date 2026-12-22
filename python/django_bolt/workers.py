@@ -13,13 +13,22 @@ symptoms instead:
   exits with ``WORKER_BOOT_ERROR`` did not start to serve. A replacement
   fails the same way, so the supervisor stops all workers instead.
 
-Recycling is *graceful and spawn-first*: a replacement worker is forked and
-binds the same port via SO_REUSEPORT *before* the old worker receives
-SIGTERM, so the port is never left without an accepting process. On SIGTERM
-the worker stops accepting connections, closes WebSocket connections with
-code 1012 (Service Restart) so clients reconnect to a healthy worker,
-finishes in-flight requests, and exits. A worker that has not exited after
-``kill_timeout`` seconds is SIGKILLed.
+Recycling is *graceful and ready-first*: a replacement worker is forked, and
+the old worker receives SIGTERM only once the replacement serves
+(``is_ready``). A replacement that exits first, or is not seen serving within
+``ready_timeout`` seconds, is stopped, and the old worker keeps serving. The
+supervisor tries up to ``REPLACEMENT_ATTEMPTS`` replacements, with a pause
+before each, and then waits ``ready_timeout`` seconds.
+
+runbolt binds one SO_REUSEPORT socket for each slot, and the replacement
+serves the socket of its slot. Thus the connections in the queue of that
+socket are not reset when the old worker stops.
+
+On SIGTERM the worker stops accepting connections, serves the ones it
+accepted, closes WebSocket connections with code 1012 (Service Restart) so
+clients reconnect to a healthy worker, finishes in-flight requests, and
+exits. A worker that has not exited after ``kill_timeout`` seconds is
+SIGKILLed.
 
 All OS interactions (spawn, kill, waitpid, RSS reading, clock, sleep) are
 injectable for deterministic unit testing.
@@ -41,6 +50,11 @@ MIB = 1024 * 1024
 
 DEFAULT_KILL_TIMEOUT = 30.0
 DEFAULT_CHECK_INTERVAL = 1.0
+DEFAULT_READY_TIMEOUT = 60.0
+# Replacements tried for one recycle before the old worker is kept for a
+# while, and the pause before each new try (doubled each time).
+REPLACEMENT_ATTEMPTS = 3
+REPLACEMENT_RETRY_DELAY = 1.0
 
 # Exit status of a worker that stopped before it listened on the port.
 # gunicorn uses the same value for "Worker failed to boot".
@@ -82,6 +96,23 @@ class _Worker:
     slot: int
     pid: int
     started_at: float
+    # No recycle before this time: its replacements failed.
+    recycle_after: float = 0.0
+
+
+@dataclass
+class _Replacement:
+    """A recycle in progress: the worker that serves until a replacement does."""
+
+    incumbent: int
+    slot: int
+    reason: str
+    attempt: int = 0
+    # The replacement that boots, and its deadline to serve.
+    candidate: int | None = None
+    deadline: float = 0.0
+    # When no replacement boots: the time to try the next one.
+    retry_at: float = 0.0
 
 
 class WorkerSupervisor:
@@ -102,6 +133,10 @@ class WorkerSupervisor:
         lifetime_seconds: float | None = None,
         respawn_failed: bool = False,
         kill_timeout: float = DEFAULT_KILL_TIMEOUT,
+        is_ready: Callable[[int], bool] | None = None,
+        forget: Callable[[int], None] | None = None,
+        release_slot: Callable[[int], None] | None = None,
+        ready_timeout: float = DEFAULT_READY_TIMEOUT,
         check_interval: float = DEFAULT_CHECK_INTERVAL,
         kill: Callable[[int, int], None] = os.kill,
         waitpid: Callable[[int, int], tuple[int, int]] = os.waitpid,
@@ -114,9 +149,13 @@ class WorkerSupervisor:
         self.lifetime_seconds = lifetime_seconds
         self.respawn_failed = respawn_failed
         self.kill_timeout = kill_timeout
+        self.ready_timeout = ready_timeout
         self.check_interval = check_interval
 
         self._spawn = spawn
+        self._is_ready = is_ready
+        self._forget = forget
+        self._release_slot = release_slot
         self._kill = kill
         self._waitpid = waitpid
         self._rss_reader = rss_reader
@@ -125,6 +164,9 @@ class WorkerSupervisor:
 
         self._workers: dict[int, _Worker] = {}  # pid -> worker
         self._draining: dict[int, float] = {}  # pid -> SIGKILL deadline
+        # The one recycle in progress. The old worker stays in _workers and
+        # serves until its replacement does.
+        self._replacement: _Replacement | None = None
         self._shutdown_requested = False
         self._shutdown_signaled = False
         self._force_kill = False
@@ -179,17 +221,29 @@ class WorkerSupervisor:
 
     def _supervise(self) -> None:
         while self._workers or self._draining:
-            self._wakeup.wait(self.check_interval)
+            self._wakeup.wait(self._next_wait())
             self._wakeup.clear()
             self.tick()
+
+    def _next_wait(self) -> float:
+        """The check interval, cut short to wake at a replacement's deadline."""
+        replacement = self._replacement
+        if replacement is None or replacement.candidate is None:
+            return self.check_interval
+        until_deadline = replacement.deadline - self._clock()
+        return min(self.check_interval, max(until_deadline, 0.0))
 
     def tick(self) -> None:
         """One supervision pass: reap, then recycle/terminate as needed."""
         self._reap()
+        # Readiness is observed once per pass, before the clock is read: a
+        # decision then rests on what was seen by ``now``, never on a later read.
+        serving = self._read_readiness()
         now = self._clock()
         if self._shutdown_requested:
             self._begin_shutdown()
         else:
+            self._advance_replacement(now, serving)
             self._check_limits(now)
         self._enforce_deadlines(now)
 
@@ -210,9 +264,19 @@ class WorkerSupervisor:
     # Internals
     # ------------------------------------------------------------------
 
-    def _spawn_slot(self, slot: int) -> None:
+    def _read_readiness(self) -> frozenset[int]:
+        """Read once whether each worker serves: the pids seen serving.
+
+        Every worker is read, so that what it signals is consumed whether or
+        not a replacement waits for it."""
+        if self._is_ready is None:
+            return frozenset()
+        return frozenset(pid for pid in list(self._workers) if self._is_ready(pid))
+
+    def _spawn_slot(self, slot: int) -> int:
         pid = self._spawn(slot)
         self._workers[pid] = _Worker(slot=slot, pid=pid, started_at=self._clock())
+        return pid
 
     def _reap(self) -> None:
         """Collect exited children without blocking."""
@@ -230,6 +294,10 @@ class WorkerSupervisor:
             self._on_worker_exit(pid, status)
 
     def _on_worker_exit(self, pid: int, status: int) -> None:
+        # Whatever it was, its readiness state goes with it: a new process
+        # that gets the same pid starts with none.
+        if self._forget is not None:
+            self._forget(pid)
         if pid in self._draining:
             del self._draining[pid]
             return
@@ -237,6 +305,19 @@ class WorkerSupervisor:
         worker = self._workers.pop(pid, None)
         if worker is None:
             return
+
+        replacement = self._replacement
+        if replacement is not None and not self._shutdown_requested:
+            if pid == replacement.candidate:
+                code = os.waitstatus_to_exitcode(status)
+                self._replacement_failed(f"exited before it served (code {code})")
+                return
+            if pid == replacement.incumbent:
+                # The old worker is gone first: its replacement, if one boots,
+                # takes the slot as it is; else the slot is served again below.
+                self._replacement = None
+                if replacement.candidate is not None:
+                    return
 
         if self._shutdown_requested:
             return
@@ -257,13 +338,21 @@ class WorkerSupervisor:
         else:
             if exit_code != 0:
                 self._unreplaced_failure = True
+            if self._release_slot is not None:
+                self._release_slot(worker.slot)
             self._log(
                 f"Worker {pid} (slot {worker.slot}) exited unexpectedly (code {exit_code}); "
                 f"not respawning (enable with --respawn-failed-workers)"
             )
 
     def _check_limits(self, now: float) -> None:
+        if self._replacement is not None:
+            # One replacement at a time: capacity never drops by more than one
+            # worker, and a slow boot does not pile up forks.
+            return
         for worker in list(self._workers.values()):
+            if now < worker.recycle_after:
+                continue
             reason = self._limit_violation(worker, now)
             if reason is not None:
                 self._recycle(worker, reason)
@@ -283,13 +372,67 @@ class WorkerSupervisor:
 
     def _recycle(self, worker: _Worker, reason: str) -> None:
         self._log(f"Recycling worker {worker.pid} (slot {worker.slot}): {reason}")
-        # Spawn the replacement BEFORE stopping the old worker so the port
-        # always has an accepting process (SO_REUSEPORT allows the overlap).
-        # The old worker stays in _workers until the spawn returns, so a failed
-        # spawn still stops it.
-        self._spawn_slot(worker.slot)
-        del self._workers[worker.pid]
-        self._terminate(worker.pid)
+        if self._is_ready is None:
+            # No way to know when a replacement serves: spawn it, then stop
+            # the old worker (SO_REUSEPORT allows the overlap).
+            self._spawn_slot(worker.slot)
+            del self._workers[worker.pid]
+            self._terminate(worker.pid)
+            return
+        self._replacement = _Replacement(incumbent=worker.pid, slot=worker.slot, reason=reason)
+        self._spawn_candidate(self._replacement)
+
+    def _spawn_candidate(self, replacement: _Replacement) -> None:
+        replacement.attempt += 1
+        replacement.candidate = self._spawn_slot(replacement.slot)
+        replacement.deadline = self._clock() + self.ready_timeout
+
+    def _advance_replacement(self, now: float, serving: frozenset[int]) -> None:
+        """Stop the old worker once its replacement serves; stop a replacement
+        that is late; boot the next one when its pause is over."""
+        replacement = self._replacement
+        if replacement is None:
+            return
+        candidate = replacement.candidate
+        if candidate is None:
+            if now >= replacement.retry_at:
+                self._spawn_candidate(replacement)
+            return
+        # A replacement counts as serving only if it was seen serving by its
+        # deadline: ``serving`` was read before ``now``, so a byte that comes
+        # after this pass's read waits for the next pass and its later clock.
+        if now <= replacement.deadline and candidate in serving:
+            self._replacement = None
+            if replacement.incumbent in self._workers:
+                del self._workers[replacement.incumbent]
+                self._terminate(replacement.incumbent)
+            return
+        if now >= replacement.deadline:
+            # The late replacement stops; the old worker keeps serving.
+            del self._workers[candidate]
+            self._terminate(candidate)
+            self._replacement_failed(f"did not serve within {self.ready_timeout:.0f}s")
+
+    def _replacement_failed(self, why: str) -> None:
+        replacement = self._replacement
+        assert replacement is not None
+        self._log(
+            f"Replacement {replacement.candidate} of worker {replacement.incumbent} "
+            f"(slot {replacement.slot}) {why}; worker {replacement.incumbent} keeps serving"
+        )
+        replacement.candidate = None
+        now = self._clock()
+        if replacement.attempt < REPLACEMENT_ATTEMPTS:
+            replacement.retry_at = now + REPLACEMENT_RETRY_DELAY * 2 ** (replacement.attempt - 1)
+            return
+        self._replacement = None
+        incumbent = self._workers.get(replacement.incumbent)
+        if incumbent is not None:
+            incumbent.recycle_after = now + self.ready_timeout
+        self._log(
+            f"{REPLACEMENT_ATTEMPTS} replacements of worker {replacement.incumbent} failed; "
+            f"the next is tried in {self.ready_timeout:.0f}s"
+        )
 
     def _terminate(self, pid: int) -> None:
         self._draining[pid] = self._clock() + self.kill_timeout
@@ -306,6 +449,13 @@ class WorkerSupervisor:
             for pid in list(self._workers):
                 del self._workers[pid]
                 self._terminate(pid)
+            self._replacement = None
+            # A slot keeps its socket for a replacement. No replacement comes
+            # now, so close it: a new connection is refused while the workers
+            # drain, and does not wait in a queue that no worker reads.
+            if self._release_slot is not None:
+                for slot in range(self.processes):
+                    self._release_slot(slot)
         if self._force_kill:
             for pid in self._draining:
                 self._draining[pid] = 0.0

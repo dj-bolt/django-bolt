@@ -15,7 +15,14 @@ import sys
 
 import pytest
 
-from django_bolt.workers import WorkerSupervisor, get_rss_bytes
+from django_bolt.management.commands.runbolt import _bind_slot_listener, _ReadinessPipes
+from django_bolt.workers import (
+    REPLACEMENT_ATTEMPTS,
+    REPLACEMENT_RETRY_DELAY,
+    WORKER_BOOT_ERROR,
+    WorkerSupervisor,
+    get_rss_bytes,
+)
 
 MIB = 1024 * 1024
 
@@ -463,3 +470,469 @@ def test_a_failed_spawn_of_a_replacement_stops_the_old_worker():
 
     assert env.signals() == [(100, signal.SIGTERM)]
     assert not env.alive
+
+
+def test_a_replaced_worker_serves_until_its_replacement_does():
+    env = FakeWorkerEnv()
+    ready: set[int] = set()
+    supervisor = make_supervisor(env, lifetime_seconds=60.0, is_ready=ready.__contains__, ready_timeout=30.0)
+    supervisor.start()
+    old_pid = env.spawns()[0][1]
+
+    env.now = 61.0
+    supervisor.tick()
+    new_pid = env.spawns()[1][1]
+    env.now = 62.0
+    supervisor.tick()
+    # The replacement boots: the old worker still serves.
+    assert env.signals() == []
+
+    ready.add(new_pid)
+    supervisor.tick()
+    assert env.signals() == [(old_pid, signal.SIGTERM)]
+    assert supervisor.active_worker_count() == 1
+
+
+def test_a_replacement_that_stalls_is_stopped_and_the_old_worker_keeps_serving():
+    env = FakeWorkerEnv()
+    supervisor = make_supervisor(env, lifetime_seconds=60.0, is_ready=lambda _pid: False, ready_timeout=30.0)
+    supervisor.start()
+    old_pid = env.spawns()[0][1]
+
+    env.now = 61.0
+    supervisor.tick()
+    stalled = env.spawns()[1][1]
+    env.now = 90.0
+    supervisor.tick()
+    assert env.signals() == []
+    env.now = 91.0
+    supervisor.tick()
+    # The late replacement stops; the old worker is not signalled.
+    assert env.signals() == [(stalled, signal.SIGTERM)]
+    assert old_pid in env.alive
+
+
+def test_a_replacement_that_fails_to_boot_leaves_the_old_worker_serving():
+    env = FakeWorkerEnv()
+    supervisor = make_supervisor(
+        env, lifetime_seconds=60.0, is_ready=lambda _pid: False, respawn_failed=True, ready_timeout=30.0
+    )
+    supervisor.start()
+    old_pid = env.spawns()[0][1]
+
+    env.now = 61.0
+    supervisor.tick()
+    failed = env.spawns()[1][1]
+    # A boot error of a replacement does not stop the server: the old worker serves.
+    env.exit(failed, WORKER_BOOT_ERROR << 8)
+    supervisor.tick()
+    assert env.signals() == []
+    assert old_pid in env.alive
+    assert supervisor.active_worker_count() == 1
+
+
+def test_a_new_replacement_is_tried_before_the_old_worker_is_retired():
+    env = FakeWorkerEnv()
+    ready: set[int] = set()
+    supervisor = make_supervisor(env, lifetime_seconds=60.0, is_ready=ready.__contains__, ready_timeout=30.0)
+    supervisor.start()
+    old_pid = env.spawns()[0][1]
+
+    env.now = 61.0
+    supervisor.tick()
+    env.exit(env.spawns()[1][1], 1 << 8)
+    supervisor.tick()
+    # The pause before the next try.
+    assert len(env.spawns()) == 2
+    env.now = 61.0 + REPLACEMENT_RETRY_DELAY
+    supervisor.tick()
+    retry = env.spawns()[2][1]
+    assert env.spawns()[2][0] == 0
+    assert env.signals() == []
+
+    ready.add(retry)
+    supervisor.tick()
+    assert env.signals() == [(old_pid, signal.SIGTERM)]
+    assert supervisor.active_worker_count() == 1
+
+
+def test_replacements_are_bounded_then_the_old_worker_is_kept_for_a_while():
+    env = FakeWorkerEnv()
+    supervisor = make_supervisor(env, lifetime_seconds=60.0, is_ready=lambda _pid: False, ready_timeout=30.0)
+    supervisor.start()
+    old_pid = env.spawns()[0][1]
+
+    env.now = 61.0
+    supervisor.tick()
+    for attempt in range(REPLACEMENT_ATTEMPTS):
+        env.exit(env.spawns()[-1][1], 1 << 8)
+        supervisor.tick()
+        env.now += REPLACEMENT_RETRY_DELAY * 2**attempt
+        supervisor.tick()
+    assert len(env.spawns()) == 1 + REPLACEMENT_ATTEMPTS
+    # No more tries until ready_timeout has passed; the old worker serves.
+    for _ in range(5):
+        env.now += 1.0
+        supervisor.tick()
+    assert len(env.spawns()) == 1 + REPLACEMENT_ATTEMPTS
+    assert env.signals() == []
+    assert old_pid in env.alive
+    env.now += 30.0
+    supervisor.tick()
+    assert len(env.spawns()) == 2 + REPLACEMENT_ATTEMPTS
+
+
+def test_the_readiness_of_each_reaped_worker_is_forgotten():
+    """A pid the kernel gives again after a reap starts with no readiness."""
+    env = FakeWorkerEnv()
+    forgotten: list[int] = []
+    supervisor = make_supervisor(
+        env, lifetime_seconds=60.0, is_ready=lambda _pid: False, forget=forgotten.append, ready_timeout=30.0
+    )
+    supervisor.start()
+    env.now = 61.0
+    supervisor.tick()
+    failed = env.spawns()[1][1]
+    env.exit(failed, 1 << 8)
+    supervisor.tick()
+    assert forgotten == [failed]
+
+
+def test_one_replacement_at_a_time():
+    env = FakeWorkerEnv()
+    supervisor = make_supervisor(env, processes=2, lifetime_seconds=60.0, is_ready=lambda _pid: False)
+    supervisor.start()
+
+    env.now = 61.0
+    supervisor.tick()
+    supervisor.tick()
+    supervisor.tick()
+    # Both workers are past their lifetime, but the second waits for the first replacement.
+    assert len(env.spawns()) == 3
+
+
+def test_shutdown_stops_a_replaced_worker_that_still_serves():
+    env = FakeWorkerEnv()
+    supervisor = make_supervisor(env, lifetime_seconds=60.0, is_ready=lambda _pid: False)
+    supervisor.start()
+    old_pid = env.spawns()[0][1]
+    env.now = 61.0
+    supervisor.tick()
+    new_pid = env.spawns()[1][1]
+
+    supervisor.request_shutdown()
+    supervisor.tick()
+
+    assert sorted(env.signals()) == sorted([(old_pid, signal.SIGTERM), (new_pid, signal.SIGTERM)])
+    assert supervisor._replacement is None
+
+
+@pytest.mark.parametrize(
+    ("ready_at", "checked_at", "stopped"),
+    [
+        # Seen serving before its deadline (91): the old worker stops.
+        (90.9, 90.99, "incumbent"),
+        (91.0, 91.0, "incumbent"),
+        # Serving only after its deadline, whenever it is seen: it stops.
+        (91.1, 91.25, "candidate"),
+        (91.5, 92.0, "candidate"),
+        (92.0, 91.25, "candidate"),
+    ],
+)
+def test_a_replacement_must_be_seen_serving_by_its_deadline(ready_at, checked_at, stopped):
+    env = FakeWorkerEnv()
+    supervisor = make_supervisor(
+        env, lifetime_seconds=60.0, is_ready=lambda _pid: env.now >= ready_at, ready_timeout=30.0
+    )
+    supervisor.start()
+    env.now = 61.0
+    supervisor.tick()
+    incumbent, candidate = env.spawns()[0][1], env.spawns()[1][1]
+    env.now = 90.5
+    supervisor.tick()
+    assert env.signals() == []
+    env.now = checked_at
+    supervisor.tick()
+    expected = incumbent if stopped == "incumbent" else candidate
+    assert env.signals() == [(expected, signal.SIGTERM)]
+
+
+def test_the_supervisor_wakes_at_a_replacements_deadline():
+    env = FakeWorkerEnv()
+    supervisor = make_supervisor(
+        env, lifetime_seconds=60.0, is_ready=lambda _pid: False, ready_timeout=30.0, check_interval=1.0
+    )
+    supervisor.start()
+    assert supervisor._next_wait() == 1.0
+    env.now = 61.0
+    supervisor.tick()
+    env.now = 90.6
+    assert supervisor._next_wait() == pytest.approx(0.4)
+    env.now = 91.5
+    assert supervisor._next_wait() == 0.0
+
+
+def test_every_worker_is_read_for_readiness_on_each_pass():
+    """What an initial or respawned worker signals is consumed, not left in its pipe."""
+    env = FakeWorkerEnv()
+    asked: list[int] = []
+
+    def is_ready(pid: int) -> bool:
+        asked.append(pid)
+        return False
+
+    supervisor = make_supervisor(env, processes=2, is_ready=is_ready, respawn_failed=True)
+    supervisor.start()
+    supervisor.tick()
+    assert sorted(asked) == [100, 101]
+    env.exit(100, 1 << 8)
+    asked.clear()
+    supervisor.tick()
+    respawned = env.spawns()[-1][1]
+    supervisor.tick()
+    assert respawned in asked
+    assert 101 in asked
+    assert 100 not in asked
+
+
+def test_a_replacement_signalling_while_a_pass_crosses_its_deadline_stops():
+    """The pass reads no byte at 90.99. Then the supervisor loses the CPU, and
+    the replacement signals at 91.1, after its deadline (91). A pass reads
+    once, so that late byte does not retire the old worker."""
+    env = FakeWorkerEnv()
+    reads: list[tuple[int, float]] = []
+
+    def is_ready(pid: int) -> bool:
+        if pid != 101 or env.now < 90.99:
+            return False
+        reads.append((pid, env.now))
+        if len(reads) == 2:
+            env.now = 91.1
+            return True
+        return env.now >= 91.1
+
+    supervisor = make_supervisor(env, lifetime_seconds=60.0, is_ready=is_ready, ready_timeout=30.0)
+    supervisor.start()
+    env.now = 61.0
+    supervisor.tick()
+    incumbent, candidate = env.spawns()[0][1], env.spawns()[1][1]
+    env.now = 90.99
+    supervisor.tick()
+    assert reads == [(candidate, 90.99)]
+    assert env.signals() == []
+    env.now = 91.25
+    supervisor.tick()
+    assert env.signals() == [(candidate, signal.SIGTERM)]
+    assert incumbent in supervisor._workers
+
+
+@pytest.mark.parametrize("crosses", [False, True])
+def test_a_readiness_byte_counts_only_if_read_before_the_deadline(crosses):
+    """With a real pipe. In time: the byte is there at the pass's read and the
+    old worker retires. Crossing: the byte is written once the clock is past
+    the deadline, and the replacement stops."""
+    env = FakeWorkerEnv()
+    pipes = _ReadinessPipes()
+    read_end, write_end = pipes.open()
+    writer = os.dup(write_end)
+    pipes.watch(101, read_end, write_end)
+    reads: list[tuple[int, float]] = []
+
+    def observe(pid: int) -> bool:
+        if pid == 101 and env.now >= 90.99:
+            reads.append((pid, env.now))
+            if not crosses and len(reads) == 1:
+                os.write(writer, b"1")
+            if crosses and len(reads) == 2:
+                env.now = 91.1
+                os.write(writer, b"1")
+        return pipes.is_ready(pid)
+
+    try:
+        supervisor = make_supervisor(env, lifetime_seconds=60.0, is_ready=observe, ready_timeout=30.0)
+        supervisor.start()
+        env.now = 61.0
+        supervisor.tick()
+        incumbent, candidate = env.spawns()[0][1], env.spawns()[1][1]
+        env.now = 90.99
+        supervisor.tick()
+        if crosses:
+            env.now = 91.25
+            supervisor.tick()
+        expected = candidate if crosses else incumbent
+        assert env.signals() == [(expected, signal.SIGTERM)]
+    finally:
+        os.close(writer)
+        pipes.forget(101)
+    assert pipes.open_count() == 0
+
+
+def test_each_worker_is_read_once_per_pass():
+    env = FakeWorkerEnv()
+    asked: list[int] = []
+
+    def is_ready(pid: int) -> bool:
+        asked.append(pid)
+        return False
+
+    supervisor = make_supervisor(env, processes=2, lifetime_seconds=60.0, is_ready=is_ready, ready_timeout=30.0)
+    supervisor.start()
+    env.now = 61.0
+    supervisor.tick()
+    asked.clear()
+    env.now = 62.0
+    supervisor.tick()
+    assert sorted(asked) == sorted(set(asked))
+    assert len(asked) == len(supervisor._workers)
+
+
+def test_a_forked_worker_closes_the_read_ends_it_inherits():
+    pipes = _ReadinessPipes()
+    writers = []
+    for pid in (100, 101, 102):
+        read_end, write_end = pipes.open()
+        writers.append(os.dup(write_end))
+        pipes.watch(pid, read_end, write_end)
+    inherited = list(pipes._pipes.values())
+    child = os.fork()
+    if child == 0:
+        pipes.close_inherited()
+        still_open = 0
+        for fd in inherited:
+            try:
+                os.fstat(fd)
+                still_open += 1
+            except OSError:
+                pass
+        os._exit(still_open)
+    _, status = os.waitpid(child, 0)
+    assert os.waitstatus_to_exitcode(status) == 0
+    # The supervisor's own read ends are untouched.
+    assert pipes.open_count() == 3
+    for writer in writers:
+        os.close(writer)
+    for pid in (100, 101, 102):
+        pipes.forget(pid)
+
+
+def test_readiness_pipes_tell_a_serving_worker_from_one_that_exited():
+    pipes = _ReadinessPipes()
+    serving_read, serving_write = pipes.open()
+    serving_writer = os.dup(serving_write)
+    pipes.watch(1, serving_read, serving_write)
+    exited_read, exited_write = pipes.open()
+    pipes.watch(2, exited_read, exited_write)
+
+    assert pipes.is_ready(1) is False
+    os.write(serving_writer, b"1")
+    os.close(serving_writer)
+    assert pipes.is_ready(1) is True
+    assert pipes.is_ready(1) is True
+    # Every write end is closed and no byte came: the worker exited first.
+    assert pipes.is_ready(2) is False
+    assert pipes.is_ready(3) is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Counts descriptors in /proc.")
+def test_readiness_pipes_forget_a_reaped_pid_and_stay_bounded():
+    pipes = _ReadinessPipes()
+    fds_before = len(os.listdir("/proc/self/fd"))
+    for _cycle in range(200):
+        read_end, write_end = pipes.open()
+        writer = os.dup(write_end)
+        pipes.watch(7, read_end, write_end)
+        os.write(writer, b"1")
+        os.close(writer)
+        assert pipes.is_ready(7) is True
+        pipes.forget(7)
+        # The same pid again, from a new process that has not served yet.
+        read_end, write_end = pipes.open()
+        writer = os.dup(write_end)
+        pipes.watch(7, read_end, write_end)
+        assert pipes.is_ready(7) is False
+        os.close(writer)
+        pipes.forget(7)
+    # Initial workers that are never polled: closed when reaped.
+    for pid in range(100, 110):
+        pipes.watch(pid, *pipes.open())
+    assert pipes.open_count() == 10
+    for pid in range(100, 110):
+        pipes.forget(pid)
+    assert pipes.open_count() == 0
+    assert len(os.listdir("/proc/self/fd")) == fds_before
+
+
+@pytest.mark.parametrize(
+    ("host", "family", "address"),
+    [
+        ("127.0.0.1", "AF_INET", "127.0.0.1"),
+        ("localhost", "AF_INET", "127.0.0.1"),
+        ("[::1]", "AF_INET6", "::1"),
+        ("::1", "AF_INET6", "::1"),
+    ],
+)
+def test_a_slot_socket_binds_the_host_as_a_worker_does(host, family, address):
+    try:
+        listener = _bind_slot_listener(host, 0, 16)
+    except OSError as exc:
+        if family == "AF_INET6":
+            pytest.skip(f"no IPv6 here: {exc}")
+        raise
+    try:
+        assert listener.family.name == family
+        assert listener.getsockname()[0] == address
+        assert listener.get_inheritable()
+    finally:
+        listener.close()
+
+
+@pytest.mark.parametrize("host", ["[localhost]", "[127.0.0.1]", "no-such-host.invalid"])
+def test_a_slot_socket_refuses_a_host_a_worker_refuses(host):
+    with pytest.raises(OSError, match="cannot resolve host"):
+        _bind_slot_listener(host, 0, 16)
+
+
+def test_a_slot_left_without_a_worker_is_released():
+    env = FakeWorkerEnv()
+    released: list[int] = []
+    supervisor = make_supervisor(env, processes=2, release_slot=released.append)
+    supervisor.start()
+    first, second = (pid for _slot, pid in env.spawns())
+
+    env.exit(second, 1 << 8)
+    supervisor.tick()
+
+    assert released == [1]
+
+
+def test_shutdown_releases_the_socket_of_each_slot():
+    env = FakeWorkerEnv()
+    released: list[int] = []
+    supervisor = make_supervisor(env, processes=3, release_slot=released.append)
+    supervisor.start()
+
+    supervisor.request_shutdown()
+    supervisor.tick()
+    supervisor.tick()
+
+    assert sorted(released) == [0, 1, 2]
+
+
+def test_a_slot_whose_worker_is_replaced_keeps_its_socket():
+    env = FakeWorkerEnv()
+    released: list[int] = []
+    supervisor = make_supervisor(
+        env, lifetime_seconds=60.0, respawn_failed=True, is_ready=lambda _pid: True, release_slot=released.append
+    )
+    supervisor.start()
+    old_pid = env.spawns()[0][1]
+
+    env.now = 61.0
+    supervisor.tick()
+    supervisor.tick()
+    env.exit(old_pid)
+    supervisor.tick()
+    env.exit(env.spawns()[1][1], 1 << 8)
+    supervisor.tick()
+
+    assert released == []
