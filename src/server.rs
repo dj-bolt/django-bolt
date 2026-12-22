@@ -236,6 +236,7 @@ pub(crate) struct ServerConfig {
     /// actix-http apply, and Bolt checks no header size.
     pub max_header_size: Option<usize>,
     pub max_payload_size: usize,
+    pub body_spool_threshold: Option<usize>,
     pub max_param_length: usize,
     pub asgi_mount_timeout: Duration,
     pub native_route_timeout: Duration,
@@ -269,6 +270,8 @@ impl ServerConfig {
         let debug = settings.truth_flag("DEBUG", false)?;
         let max_header_size = settings.optional_non_negative_int("BOLT_MAX_HEADER_SIZE")?;
         let max_payload_size = settings.non_negative_int("BOLT_MAX_UPLOAD_SIZE", 1024 * 1024)?; // Default 1MB
+        let body_spool_threshold =
+            settings.optional_non_negative_int("BOLT_BODY_SPOOL_THRESHOLD")?;
         let asgi_mount_timeout =
             settings.positive_seconds("BOLT_ASGI_MOUNT_TIMEOUT", Duration::from_secs(30))?; // Default 30s
         let native_route_timeout =
@@ -301,6 +304,7 @@ impl ServerConfig {
             debug,
             max_header_size,
             max_payload_size,
+            body_spool_threshold,
             max_param_length,
             asgi_mount_timeout,
             native_route_timeout,
@@ -922,6 +926,7 @@ pub fn start_server(
         dispatch,
         debug: config.debug,
         max_payload_size: config.max_payload_size,
+        body_spool_threshold: config.body_spool_threshold,
         max_param_length: config.max_param_length,
         asgi_mount_timeout: config.asgi_mount_timeout,
         native_route_timeout: config.native_route_timeout,

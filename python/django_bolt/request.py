@@ -53,6 +53,14 @@ class Request(Protocol):
         ...
 
     @property
+    def body_path(self) -> str | None:
+        """Path of the temporary file that holds the body, or None when the body is in memory.
+
+        See BOLT_BODY_SPOOL_THRESHOLD.
+        """
+        ...
+
+    @property
     def headers(self) -> dict[str, str]:
         """Request headers"""
         ...

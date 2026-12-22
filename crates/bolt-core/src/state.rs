@@ -134,6 +134,10 @@ pub struct AppState {
     pub dispatch: Py<PyAny>,
     pub debug: bool,
     pub max_payload_size: usize,
+    /// `BOLT_BODY_SPOOL_THRESHOLD`. A body longer than this many bytes goes to
+    /// a temporary file as it arrives, not to memory. None: every body is read
+    /// into memory.
+    pub body_spool_threshold: Option<usize>,
     /// Max byte length for path/query/form/header/cookie parameter values.
     /// Resolved once at startup from DJANGO_BOLT_MAX_PARAM_LENGTH (see
     /// `type_coercion::resolve_max_param_length`); read directly on the hot path.

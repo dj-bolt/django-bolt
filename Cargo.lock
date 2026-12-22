@@ -960,6 +960,7 @@ dependencies = [
  "regex",
  "serde_json",
  "socket2",
+ "tempfile",
  "tikv-jemallocator",
  "tokio",
 ]

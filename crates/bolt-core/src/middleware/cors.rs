@@ -281,6 +281,7 @@ mod tests {
                 dispatch: py.None(),
                 debug: false,
                 max_payload_size: 1024 * 1024,
+                body_spool_threshold: None,
                 max_param_length: 4096,
                 asgi_mount_timeout: Duration::from_secs(30),
                 native_route_timeout: Duration::from_secs(30),

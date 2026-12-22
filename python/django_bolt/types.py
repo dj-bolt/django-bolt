@@ -284,6 +284,15 @@ class Request(Protocol):
         ...
 
     @property
+    def body_path(self) -> str | None:
+        """
+        Path of the temporary file that holds the body, or None when the body
+        is in memory. See ``BOLT_BODY_SPOOL_THRESHOLD``. The file exists until
+        the request ends. A read of ``body`` copies the file to memory.
+        """
+        ...
+
+    @property
     def body(self) -> bytes:
         """
         Raw request body.

@@ -51,6 +51,7 @@ All attributes are read-only, except `user` and `auser`.
 | `path` | `str` | The path, with no query string. With `FORCE_SCRIPT_NAME`, the script name comes first, as in Django. |
 | `path_info` | `str` | The path without the script name. The router matches it. Without `FORCE_SCRIPT_NAME`, it is the same as `path`. |
 | `body` | `bytes` | The raw body. |
+| `body_path` | `str \| None` | The path of the temporary file that holds the body. `None` when the body is in memory. See [`BOLT_BODY_SPOOL_THRESHOLD`](settings.md#bolt_body_spool_threshold). |
 | `headers` | `dict[str, Any]` | The headers, with lower-case names. A typed `Header()` argument replaces its value with the converted value. |
 | `cookies` | `dict[str, Any]` | The cookies. A typed `Cookie()` argument replaces its value with the converted value. |
 | `raw_cookies` | `dict[str, str]` | The cookies as they arrived, as strings. Each read gives a new `dict`. |

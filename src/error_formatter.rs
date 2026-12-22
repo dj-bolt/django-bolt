@@ -247,6 +247,7 @@ fn error_request(py: Python<'_>, req: &HttpRequest, state: &AppState) -> PyResul
         method: req.method().as_str().to_owned().into(),
         path: client_path(state.script_name.as_deref(), req.path().to_owned()),
         body: Vec::new(),
+        body_file: None,
         path_params: None,
         query_params: None,
         query_string: req.query_string().to_owned(),

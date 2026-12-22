@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`BOLT_BODY_SPOOL_THRESHOLD`: a large request body goes to a temporary file** - Before, Bolt kept each body in memory, up to `BOLT_MAX_UPLOAD_SIZE`. With the setting, a body longer than the threshold goes to a temporary file while it arrives. The new `request.body_path` gives the path of the file. `request.body`, `request["body"]`, `request.get("body")` and typed bodies read the file. Bolt deletes the file when the request ends, also after a 413 or a disconnect. The setting is off by default. It does not change forms that Bolt parses, ASGI mounts, MCP servers or native routes. See [Read a large body](docs/src/topics/requests.md#read-a-large-body).
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.
