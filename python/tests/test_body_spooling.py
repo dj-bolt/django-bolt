@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 
 import msgspec
+import pytest
 
 from django_bolt import BoltAPI, Request
+from django_bolt.responses import FileResponse
 from django_bolt.testing import TestClient
 
 
@@ -205,6 +207,37 @@ def test_a_handler_that_reads_only_body_path_gets_the_file(settings):
         response = client.post("/size", content=b"x" * 64)
 
     assert response.json() == {"size": 64}
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_file_response_can_send_the_spooled_body(settings, tmp_path, monkeypatch, is_async):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    settings.BOLT_BODY_SPOOL_THRESHOLD = 8
+    api = BoltAPI()
+
+    if is_async:
+
+        @api.post("/echo")
+        async def echo(request: Request):
+            return FileResponse(request.body_path)
+
+    else:
+
+        @api.post("/echo")
+        def echo(request: Request):
+            return FileResponse(request.body_path)
+
+    with TestClient(api) as client:
+        response = client.post("/echo", content=b"0123456789abcdef")
+
+    # The file lives until Bolt opens it for the response.
+    assert response.status_code == 200
+    assert response.content == b"0123456789abcdef"
+    assert _spool_files(tmp_path) == []
+
+
+def test_the_request_protocol_has_body_path():
+    assert isinstance(Request.__dict__.get("body_path"), property)
 
 
 def test_a_body_that_cannot_be_spooled_is_a_500_and_reaches_no_handler(settings, tmp_path, monkeypatch):

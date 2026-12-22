@@ -74,8 +74,9 @@ pub struct PyRequest {
     pub body: Vec<u8>,
     /// The body, when it was longer than `BOLT_BODY_SPOOL_THRESHOLD`: a
     /// temporary file that holds it, and `body` is empty. The file is removed
-    /// when the request is dropped.
-    pub body_file: Option<tempfile::NamedTempFile>,
+    /// when the last owner drops it: the request, or the server after it opens
+    /// a file response.
+    pub body_file: Option<std::sync::Arc<tempfile::NamedTempFile>>,
     /// Path parameters - None when no path params (saves 1 PyDict alloc per request)
     pub path_params: Option<Py<PyDict>>,
     /// Query parameters - None when no query params (saves 1 PyDict alloc per request)
@@ -172,7 +173,9 @@ impl PyRequest {
     fn body_bytes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match &self.body_file {
             Some(file) => {
-                let bytes = std::fs::read(file.path())?;
+                // Other Python threads run while the file is read.
+                let path = file.path();
+                let bytes = py.detach(|| std::fs::read(path))?;
                 Ok(PyBytes::new(py, &bytes).into_any().unbind())
             }
             None => Ok(PyBytes::new(py, &self.body).into_any().unbind()),

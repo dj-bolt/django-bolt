@@ -299,7 +299,9 @@ def upload_backup(request: Request) -> dict:
 ```
 
 Bolt deletes the file when the request ends. Copy the file if you need it later.
+`FileResponse(request.body_path)` sends the file back. Bolt opens the file before it deletes it.
 `request.body` also gives the bytes of a body in a file, but it reads the whole file into memory.
+On a route with Django middleware, the Django request also reads the whole body into memory.
 See [`BOLT_BODY_SPOOL_THRESHOLD`](../ref/settings.md#bolt_body_spool_threshold).
 
 ## Read headers

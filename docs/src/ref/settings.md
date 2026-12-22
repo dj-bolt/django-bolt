@@ -80,12 +80,14 @@ Without the setting, each body is in memory, up to `BOLT_MAX_UPLOAD_SIZE`.
 
 - A body with a longer `Content-Length` goes to the file from the start. A chunked body moves to the file when it becomes longer.
 - `BOLT_MAX_UPLOAD_SIZE` still applies. A larger body gets `413`.
-- Bolt deletes the file when the request ends.
+- Bolt deletes the file when the request ends. If your code keeps the request object after the response, the file stays until Python deletes the request object.
+- `FileResponse(request.body_path)` sends the file. Bolt opens the file before it deletes it.
 - The file is in the temporary directory of the system. If Bolt cannot write the file, the client gets a `500`.
 - On some systems, `/tmp` is in memory (`tmpfs`). Then set `TMPDIR` to a directory on a disk.
 
 The setting has no effect on a form that Bolt parses for `Form()` or `File()`. For uploaded files, see `BOLT_MEMORY_SPOOL_THRESHOLD`.
 It also has no effect on ASGI mounts, MCP servers and native routes.
+On a route with Django middleware (`BoltAPI(django_middleware=True)`), the Django request reads the whole body into memory. Thus, the setting does not decrease the memory use of that route.
 See [Read a large body](../topics/requests.md#read-a-large-body).
 
 ### BOLT_MAX_HEADER_SIZE

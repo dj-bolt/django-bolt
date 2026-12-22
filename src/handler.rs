@@ -1698,7 +1698,7 @@ async fn route_request(
     // Read body from payload only when needed.
     // For multipart, we need the payload stream directly.
     // A body above BOLT_BODY_SPOOL_THRESHOLD goes to this file, not to `body`.
-    let mut body_file: Option<tempfile::NamedTempFile> = None;
+    let mut body_file: Option<std::sync::Arc<tempfile::NamedTempFile>> = None;
     let (body, form_result): (Vec<u8>, Option<FormParseResult>) = if !reads_body {
         (Vec::new(), None)
     } else if let Some(threshold) = state
@@ -1716,7 +1716,7 @@ async fn route_request(
         {
             Ok(SpooledBody::Memory(body)) => (body, None),
             Ok(SpooledBody::Disk(file)) => {
-                body_file = Some(file);
+                body_file = Some(std::sync::Arc::new(file));
                 (Vec::new(), None)
             }
             Err(response) => return response,
@@ -1811,6 +1811,11 @@ async fn route_request(
         },
         None => None,
     };
+
+    // The handler can return `FileResponse(request.body_path)`. Python can drop
+    // the request before the server opens that file, so keep the file until
+    // this function returns. The response then holds the open file.
+    let _body_file_until_response = body_file.clone();
 
     // Unified GIL block: build request + dispatch (sync or async).
     // OPTIMIZATION: The ONLY GIL acquisition on the happy path. Dispatch goes
