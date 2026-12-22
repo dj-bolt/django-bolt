@@ -450,6 +450,12 @@ class WorkerSupervisor:
                 del self._workers[pid]
                 self._terminate(pid)
             self._replacement = None
+            # A slot keeps its socket for a replacement. No replacement comes
+            # now, so close it: a new connection is refused while the workers
+            # drain, and does not wait in a queue that no worker reads.
+            if self._release_slot is not None:
+                for slot in range(self.processes):
+                    self._release_slot(slot)
         if self._force_kill:
             for pid in self._draining:
                 self._draining[pid] = 0.0

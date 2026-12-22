@@ -996,8 +996,9 @@ class Command(BaseCommand):
                 signal.signal(signum, signal.SIG_DFL)
             # The worker serves the socket of its slot, and tells the
             # supervisor through the pipe once it does: the worker it replaces
-            # stops then.
-            os.environ["DJANGO_BOLT_LISTEN_FD"] = str(slot_listeners[slot].fileno())
+            # stops then. The server owns the descriptor and closes it when it
+            # stops, so no copy stays open in this process while it drains.
+            os.environ["DJANGO_BOLT_LISTEN_FD"] = str(slot_listeners.pop(slot).detach())
             os.environ["DJANGO_BOLT_READY_FD"] = str(ready_write)
             os.environ["DJANGO_BOLT_PROCESS_ID"] = str(slot)
             exit_code = 0

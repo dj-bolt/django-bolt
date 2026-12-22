@@ -905,6 +905,19 @@ def test_a_slot_left_without_a_worker_is_released():
     assert released == [1]
 
 
+def test_shutdown_releases_the_socket_of_each_slot():
+    env = FakeWorkerEnv()
+    released: list[int] = []
+    supervisor = make_supervisor(env, processes=3, release_slot=released.append)
+    supervisor.start()
+
+    supervisor.request_shutdown()
+    supervisor.tick()
+    supervisor.tick()
+
+    assert sorted(released) == [0, 1, 2]
+
+
 def test_a_slot_whose_worker_is_replaced_keeps_its_socket():
     env = FakeWorkerEnv()
     released: list[int] = []

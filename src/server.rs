@@ -1163,10 +1163,10 @@ const PAUSE_BEFORE_STOP: std::time::Duration = std::time::Duration::from_millis(
 /// neither one closes the descriptor of the other.
 #[cfg(unix)]
 fn inherited_listener(fd: i32) -> std::io::Result<std::net::TcpListener> {
-    use std::os::fd::BorrowedFd;
-    // SAFETY: the worker of a slot inherits this descriptor open from the
-    // supervisor, and only this call uses it.
-    let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: runbolt detaches this descriptor from its Python socket before it
+    // starts the server, so the server is its only owner and closes it once.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
     let listener = std::net::TcpListener::from(owned);
     listener.set_nonblocking(true)?;
     Ok(listener)
