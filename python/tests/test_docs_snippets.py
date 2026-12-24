@@ -91,7 +91,10 @@ def test_the_check_reads_utf8_in_any_locale():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("declaration", ["__all__ = ['Lazy']", "__all__: tuple[str, ...] = ('Lazy',)"])
+@pytest.mark.parametrize(
+    "declaration",
+    ["__all__ = ['Lazy']", "__all__: tuple[str, ...] = ('Lazy',)", "__all__ = ['Regular']\n__all__ += ['Lazy']"],
+)
 def test_lazy_exports_and_regular_imports_are_checked_without_importing_the_package(tmp_path, monkeypatch, declaration):
     package = tmp_path / "docs_lazy_pkg"
     package.mkdir()
@@ -114,9 +117,10 @@ def test_lazy_exports_and_regular_imports_are_checked_without_importing_the_pack
     assert check_doc_snippets.missing_imports(tree) == [(1, f"{package.name}.Decimal"), (1, f"{package.name}.Missing")]
 
 
-def test_dynamic_exports_without_a_static_list_stay_unchecked(tmp_path, monkeypatch):
+@pytest.mark.parametrize("declaration", ["", "__all__ = ['Lazy']\n__all__ += names()\n", "__all__ += ['Lazy']\n"])
+def test_dynamic_exports_without_a_static_list_stay_unchecked(tmp_path, monkeypatch, declaration):
     module = tmp_path / "docs_dynamic.py"
-    module.write_text("def __getattr__(name): return name\n", encoding="utf-8")
+    module.write_text(f"def __getattr__(name): return name\n{declaration}", encoding="utf-8")
     monkeypatch.setitem(check_doc_snippets.SOURCE_ROOTS, module.stem, tmp_path)
     check_doc_snippets.module_names.cache_clear()
     assert check_doc_snippets.module_names(module.stem) is check_doc_snippets.ANY_NAME

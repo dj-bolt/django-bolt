@@ -132,7 +132,12 @@ def module_names(module: str) -> frozenset[str] | None:
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
             names.update(_target_names(node.target))
             if isinstance(node.target, ast.Name) and node.target.id == "__all__":
-                exports = node.value if isinstance(node, ast.AnnAssign) else None
+                if isinstance(node, ast.AnnAssign):
+                    exports = node.value
+                elif all(isinstance(value, (ast.List, ast.Tuple)) for value in (exports, node.value)):
+                    exports = ast.List(elts=[*exports.elts, *node.value.elts])
+                else:
+                    exports = None
         elif isinstance(node, ast.Import):
             names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
