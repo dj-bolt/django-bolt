@@ -422,22 +422,24 @@ jobs:
           args=()
           if [[ "${{ matrix.python-version }}" == "${{ needs.python-versions.outputs.oldest-version }}" ]]; then
             args+=(--extended)
+            reports="$RUNNER_TEMP/orm-reports"
+            mkdir "$reports"
             parity=(uv run --no-sync python scripts/django_orm_parity.py --standalone --compiler --writes --require-native)
             for suite in native models extra extended additional postgres transactions; do
-              "${parity[@]}" "--$suite" --server-binding --report "$RUNNER_TEMP/$suite-loop.json"
+              "${parity[@]}" "--$suite" --server-binding --report "$reports/$suite-loop.json"
             done
             # Keep stock TestCase transactions and client-side binding in the second pass.
             for suite in models extra extended additional postgres connections; do
-              "${parity[@]}" "--$suite" --owned --report "$RUNNER_TEMP/$suite-owned.json"
+              "${parity[@]}" "--$suite" --owned --report "$reports/$suite-owned.json"
             done
             # Exercise Django's original runner, including fixture SQL.
-            uv run --no-sync python scripts/django_orm_suite.py --report "$RUNNER_TEMP/orm-suite.json" \
+            uv run --no-sync python scripts/django_orm_suite.py --report "$reports/orm-suite.json" \
               async.test_async_queryset flatpages_tests.test_templatetags \
               migrations.test_commands.MigrateTests.test_sqlmigrate_for_non_transactional_databases \
               schema.tests.SchemaTests.test_alter_auto_field_quoted_db_column \
               schema.tests.SchemaTests.test_alter_primary_key_quoted_db_table
             uv run --no-sync python scripts/django_orm_combinations.py \
-              "$RUNNER_TEMP/orm.json" --server-binding --require-native
+              "$reports/orm.json" --server-binding --require-native
           fi
           uv run --no-sync python scripts/django_orm_parity.py "${args[@]}"
           uv run --no-sync python scripts/django_orm_parity.py "${args[@]}" --server-binding --writes
@@ -445,6 +447,14 @@ jobs:
           uv run --no-sync python scripts/django_orm_parity.py --standalone --compiler --server-binding --writes --require-native
           uv run --no-sync python scripts/django_orm_parity.py --native
           uv run --no-sync python scripts/django_orm_parity.py --native --standalone --compiler --server-binding
+
+      # Keep the reports of the suites that finished before a failure.
+      - name: Upload the ORM test reports
+        if: ${{ !cancelled() && matrix.python-version == needs.python-versions.outputs.oldest-version }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orm-test-reports
+          path: ${{ runner.temp }}/orm-reports
 
       # Each test starts its own server on a free port, and each PostgreSQL
       # test makes its own database, so the tests run in parallel.
