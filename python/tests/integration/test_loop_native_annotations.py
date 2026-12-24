@@ -178,6 +178,30 @@ def test_decimal_expressions_with_integer_powers_keep_the_output_type(on_loop):
     check(api)
 
 
+def test_float_expressions_convert_numeric_results(on_loop):
+    # psycopg can bind a float as a numeric literal. PostgreSQL then returns a numeric.
+    def rows():
+        posts = pg._posts().filter(pk__gte=1).order_by("pk")
+        return (
+            posts.annotate(half=F("pk") / 2.5, more=F("pk") * 0.1).values_list("half", "more"),
+            posts.values("pk").annotate(rate=Value(2.5)).values_list("rate", "pk"),
+            posts.order_by().values("published").annotate(total=Sum(F("pk") * 2.5), low=Min(F("pk") / 2.5)),
+        )
+
+    expected = [list(query) for query in rows()]
+    assert all(type(value) is float for value in expected[0][0])
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for query, result in zip(rows(), expected, strict=True):
+            found = [row async for row in query]
+            assert repr(found) == repr(result)
+        return {"ok": True}
+
+    check(api)
+
+
 class Stock(models.Model):
     quantity = models.PositiveIntegerField(null=True)
 

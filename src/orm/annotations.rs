@@ -157,6 +157,8 @@ impl Annotation {
             (Some(Function::Count), _) => None,
             (Some(Function::Average), kind) if kind.is_integer() => Some("float"),
             (Some(Function::Sum), Kind::Int8 | Kind::Positive8) => Some("int"),
+            // The driver can bind a float literal as a numeric.
+            (_, Kind::Float) if source.field.is_none() => Some("float"),
             // Integer powers can promote a decimal expression to double precision.
             (_, Kind::Decimal) if source.field.is_none() => Some("decimal"),
             // A combined integer expression can produce double precision
