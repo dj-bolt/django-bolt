@@ -19,7 +19,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db import connections
 from django.db.models import DecimalField, FloatField, IntegerField, Q, QuerySet, sql
 from django.db.models import query as django_query
-from django.db.models.expressions import BaseExpression, Col, CombinedExpression, Value
+from django.db.models.expressions import Col, CombinedExpression, Value
 from django.db.models.query import ModelIterable
 from django.db.models.sql import query as sql_query
 from django.db.models.sql.query import Query
@@ -293,7 +293,7 @@ def _same_attrs(obj, original, *, expression=False, output=None):
             continue
         elif name not in ("contains_aggregate", "contains_over_clause") or value is not False:
             return False
-    return remaining == 0 and (output is None or _stock_output(current, output))
+    return remaining == 0 and (output is None or _orm_expressions.stock_output(current, output))
 
 
 def _same_lookup_state(checks):
@@ -315,30 +315,6 @@ def _same_lookup_state(checks):
 
 
 _OUTPUT_FIELDS = {"int": IntegerField, "float": FloatField, "decimal": DecimalField}
-
-
-def _stock_output(data, expected):
-    # Django may fill either cache while compiling a sibling. Validate
-    # only existing values. Reading output_field can construct a Field.
-    if "output_field" not in data:
-        return "convert_value" not in data
-    field = data["output_field"]
-    if type(field) is not expected or not _orm_expressions._SCALAR_HOOKS.unchanged():
-        return False
-    attrs = _orm_aggregates._attributes(field)
-    if attrs is None or "instance_lookups" in attrs or not _orm_aggregates._FIELD_HOOKS.isdisjoint(attrs):
-        return False
-    if "convert_value" not in data:
-        return True
-    converter = data["convert_value"]
-    if type(converter) is not FunctionType or converter.__closure__ is not None:
-        return False
-    # Use the guarded class method with an already populated field. Never
-    # invoke or bind a converter supplied by the caller.
-    probe = object.__new__(BaseExpression)
-    vars(probe)["output_field"] = field
-    stock = vars(BaseExpression)["convert_value"].func(probe)
-    return converter.__globals__ is stock.__globals__ and converter.__code__ is stock.__code__
 
 
 def _annotation_state(annotations, plan):

@@ -5,11 +5,13 @@ from __future__ import annotations
 from decimal import Decimal
 from functools import lru_cache
 from itertools import chain
+from types import FunctionType
 
 import django
+from django.core.exceptions import FieldError
 from django.db.models import Avg, BooleanField, Count, F, FloatField, IntegerField, Q, Sum, Value
 from django.db.models.aggregates import Aggregate
-from django.db.models.expressions import BaseExpression, CombinedExpression, Star
+from django.db.models.expressions import BaseExpression, Col, CombinedExpression, Star
 from django.db.models.lookups import Lookup
 from django.db.models.options import Options
 from django.db.models.query import ModelIterable, NamedValuesListIterable, ValuesIterable, ValuesListIterable
@@ -35,6 +37,14 @@ if django.VERSION >= (6, 0):
 _OPERATORS = frozenset(("+", "-", "*", "/", "%%", "^"))
 _CASTS = {"int": int, "float": float, "decimal": Decimal}
 _COMBINED = frozenset(("_constructor_args", "lhs", "rhs", "connector"))
+# Django caches these flags on a field's shared column and on each operand.
+_QUERY_FLAGS = ("contains_aggregate", "contains_over_clause", "contains_subquery", "possibly_multivalued")
+_STATE = frozenset(("_constructor_args", "output_field", "identity", *_QUERY_FLAGS))
+_RESOLVED = {
+    Col: _STATE | {"alias", "target"},
+    Value: _STATE | {"convert_value", "is_summary", "value", "for_save"},
+    CombinedExpression: _STATE | {"convert_value", "is_summary", "lhs", "rhs", "connector"},
+}
 _ATTRIBUTES = frozenset(
     (
         "lhs",
@@ -444,6 +454,116 @@ def _tree_fields(tree):
     elif tree[0] != "V":
         yield from _tree_fields(tree[1])
         yield from _tree_fields(tree[2])
+
+
+def stock_output(data, expected):
+    # Django may fill either cache while compiling a sibling. Validate
+    # only existing values. Reading output_field can construct a Field.
+    if "output_field" not in data:
+        return "convert_value" not in data
+    field = data["output_field"]
+    if type(field) is not expected or not _SCALAR_HOOKS.unchanged():
+        return False
+    attrs = _attributes(field)
+    if attrs is None or "instance_lookups" in attrs or not _FIELD_HOOKS.isdisjoint(attrs):
+        return False
+    if "convert_value" not in data:
+        return True
+    converter = data["convert_value"]
+    if type(converter) is not FunctionType or converter.__closure__ is not None:
+        return False
+    # Use the guarded class method with an already populated field. Never
+    # invoke or bind a converter supplied by the caller.
+    probe = object.__new__(BaseExpression)
+    vars(probe)["output_field"] = field
+    stock = vars(BaseExpression)["convert_value"].func(probe)
+    return converter.__globals__ is stock.__globals__ and converter.__code__ is stock.__code__
+
+
+def _resolved(expr, schema, depth=0):
+    """Read a resolved operand from its live attributes. Accept only what Django itself resolves."""
+    cls = type(expr)
+    if depth > 12 or cls not in _RESOLVED or (data := _attributes(expr)) is None:
+        return None
+    if cls is Col:
+        if (i := schema._checks.position(data.get("target"))) is None or i in schema._targets:
+            return None
+        field, _, column, _ = schema._fields[i]
+        if (
+            not data.keys() <= _RESOLVED[Col]
+            or data.get("alias") is not schema._table
+            or data.get("output_field") is not field
+            or vars(field).get("cached_col") is not expr
+        ):
+            return None
+    elif not data.keys() <= _RESOLVED[cls] or data.get("is_summary") is not False:
+        return None
+    if any(data.get(flag, False) is not False for flag in _QUERY_FLAGS):
+        return None
+    if cls is Col:
+        return "F", column[1]
+    if cls is Value:
+        value = data.get("value")
+        output = IntegerField if type(value) is int else FloatField if type(value) is float else None
+        if output is None or data.get("for_save") is not False or not stock_output(data, output):
+            return None
+        return "V", value
+    connector = data.get("connector")
+    if (
+        type(connector) is not str
+        or connector not in _OPERATORS
+        or (lhs := _resolved(data.get("lhs"), schema, depth + 1)) is None
+        or (rhs := _resolved(data.get("rhs"), schema, depth + 1)) is None
+    ):
+        return None
+    if "output_field" in data or "convert_value" in data:
+        # The operands are valid, so Django can infer their stock output type again.
+        probe = object.__new__(CombinedExpression)
+        vars(probe).update(lhs=data["lhs"], rhs=data["rhs"], connector=connector)
+        try:
+            output = type(probe._resolve_output_field())
+        except FieldError:
+            return None
+        if not stock_output(data, output):
+            return None
+    return connector, lhs, rhs
+
+
+def _plain_identity(expr, data):
+    """ORDER BY hashes each selected expression. Do not skip the hash of a custom argument."""
+    key = data.get("identity", (type(expr),))
+    return (
+        # A key that starts with its own class can never match an ordered column.
+        type(key) is tuple
+        and len(key) > 0
+        and key[0] is type(expr)
+        and type(arguments := data.get("_constructor_args")) is tuple
+        and len(arguments) == 2
+        and type(arguments[1]) is dict
+        and not arguments[1]
+        and type(arguments[0]) is tuple
+        and all(
+            type(arg) in (str, int, float)
+            or type(arg) in (F, Value, CombinedExpression)
+            and (inner := _attributes(arg)) is not None
+            and _plain_identity(arg, inner)
+            for arg in arguments[0]
+        )
+    )
+
+
+def resolved(annotations, schema, ordered):
+    """Describe Django's resolved arithmetic on the base table as inputs for a new plan."""
+    if not _ANNOTATION_HOOKS.unchanged():
+        return None
+    inputs = []
+    for alias, expr in annotations.items():
+        if type(alias) is not str or type(expr) is not CombinedExpression:
+            return None
+        if (tree := _resolved(expr, schema)) is None or (ordered and not _plain_identity(expr, vars(expr))):
+            return None
+        inputs.append((alias, None, tree, False, None))
+    return tuple(inputs)
 
 
 def fields(inputs):

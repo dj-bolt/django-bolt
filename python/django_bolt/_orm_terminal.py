@@ -20,7 +20,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_projection, _orm_relations, _orm_root, _orm_schema
+from . import _core, _orm_expressions, _orm_projection, _orm_relations, _orm_root, _orm_schema
 from ._orm_eligibility import _COMPILERS, _ORDER_HOOKS, _SQL, standard_compiler
 from ._orm_hooks import constants, django_hooks, original
 
@@ -234,7 +234,16 @@ def _selection(tree):
 def lower(qs, terminal):
     """Read a concrete query once. Public iteration also checks which aliases it retains."""
     if (
-        (data := _orm_root.read_state(qs._query, qs.model, filtered=True, projected=qs._fields is not None)) is None
+        (
+            data := _orm_root.read_state(
+                qs._query,
+                qs.model,
+                filtered=True,
+                projected=qs._fields is not None,
+                annotated=terminal not in ("aggregate", "write"),
+            )
+        )
+        is None
         or not standard_compiler()
         or not _HOOKS.unchanged()
         or not _orm_root.standard_filter()
@@ -289,6 +298,10 @@ def lower(qs, terminal):
         or not base.resolves_fields()
     ):
         return None
+    annotations = data["annotations"]
+    # Django can give a joined or distinct annotation its own alias or subquery.
+    if annotations and (active or distinct is not None or data.get("select_related", False) is not False):
+        return None
     schema = base
     bindings = None
     if active:
@@ -305,7 +318,7 @@ def lower(qs, terminal):
     plan = schema.plan
     if order or not default:
         for key in order:
-            if type(key) is not str:
+            if type(key) is not str or key.removeprefix("-") in annotations:
                 return None
         # Resolve the ordering against the same graph as a fresh query.
         # A concrete query with existing joins may reuse a different alias.
@@ -340,10 +353,15 @@ def lower(qs, terminal):
         )
         if plan is None:
             return None
-    if qs._fields is not None:
-        if not _orm_projection.matches(qs, data, base, ordered):
+    if annotations:
+        if schema is not base or (inputs := _orm_expressions.resolved(annotations, base, ordered)) is None:
             return None
-        if (plan := plan.project(qs._fields)) is None:
+        if (plan := plan.annotate(Q, inputs, True)) is None:
+            return None
+    if qs._fields is not None:
+        if (names := _orm_projection.matches(qs, data, base, ordered)) is None:
+            return None
+        if (plan := plan.project(names)) is None:
             return None
     elif ordered and not _ordered_columns(base):
         return None

@@ -83,6 +83,12 @@ membership tests joined by AND.
 preserves ordering, limits and repeated predicates. The caller can share and
 mutate a lookup between calls, so the plan belongs to one execution.
 
+`lower()` also accepts resolved `annotate()` arithmetic on the base table.
+`_orm_expressions.resolved()` reads the live operands and rebuilds the inputs for a new plan.
+It checks each column, literal, operator and cached output converter.
+Bolt leaves aggregates, joins, `alias()`, and filters or ordering on an annotation
+to the resolved compiler. Public iteration also uses the resolved compiler.
+
 Public iteration can use the same plan if the compiler would keep all the
 existing aliases. Preserve the base table and the lookup properties that
 Django populates on its shared expressions. An ordering by a foreign key

@@ -324,7 +324,7 @@ def possible_root(query, *, filtered=False):
     )
 
 
-def read_state(query, model, *, filtered=False, projected=False, sticky=False):
+def read_state(query, model, *, filtered=False, projected=False, sticky=False, annotated=False):
     """Recognize only stock SELECT state and a plain AND root."""
     if type(query) is not Query or model is None or not _ORIGINAL.unchanged():
         return None
@@ -345,7 +345,9 @@ def read_state(query, model, *, filtered=False, projected=False, sticky=False):
     ):
         return None
     for name in _MAPS:
-        if type(mapping := data.get(name)) is not dict or (mapping and (not filtered or name not in _TABLES)):
+        if type(mapping := data.get(name)) is not dict or (
+            mapping and (not filtered or name not in _TABLES) and not (annotated and name == "annotations")
+        ):
             return None
     attrs = vars(where)
     if type(attrs) is not dict:

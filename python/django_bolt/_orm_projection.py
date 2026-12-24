@@ -73,10 +73,42 @@ def ordered_column(col, table, field, output=None):
     return key[2][1] is not None
 
 
+def _with_annotations(fields, data):
+    """Separate the model columns. An annotate() after values() appends its own names."""
+    selected, mask = data.get("selected"), data.get("annotation_select_mask")
+    if not fields or type(selected) is not dict or type(mask) is not set:
+        return None
+    for name, index in selected.items():
+        if type(name) is not str or (type(index) is str and (index != name or name not in data["annotations"])):
+            return None
+    columns = {name: index for name, index in selected.items() if type(index) is not str}
+    names = tuple(selected)
+    if (
+        any(type(name) is not str for name in (*fields, *mask))
+        or names[: len(fields)] != fields
+        or any(name in columns for name in names[len(fields) :])
+        or mask != selected.keys() - columns.keys()
+    ):
+        return None
+    return names, columns
+
+
 def matches(qs, data, schema, ordered):
-    """The iterator's names, SQL aliases, and resolved expressions must still agree."""
-    fields = qs._fields
-    names = fields or schema.names
+    """Return the selected names if the iterator, SQL aliases, and resolved expressions still agree."""
+    names = fields = qs._fields
+    selected = data.get("selected")
+    if data["annotations"]:
+        if (split := _with_annotations(fields, data)) is None:
+            return None
+        names, selected = split
+        fields = tuple(selected)
+    elif "annotation_select_mask" in data and (type(mask := data["annotation_select_mask"]) is not set or mask):
+        return None
+    return names if _columns_match(qs, data, schema, ordered, fields, selected) else None
+
+
+def _columns_match(qs, data, schema, ordered, fields, selected):
+    names = fields if data["annotations"] else fields or schema.names
     if (
         not _HOOKS.unchanged()
         or not _orm_root.standard_projection()
@@ -94,11 +126,9 @@ def matches(qs, data, schema, ordered):
         or not len(columns) == len(values) == len(names)
     ):
         return False
-    for mask in ("extra_select_mask", "annotation_select_mask"):
-        if mask in data and (type(data[mask]) is not set or data[mask]):
-            return False
-    selected = data.get("selected")
-    if fields:
+    if "extra_select_mask" in data and (type(mask := data["extra_select_mask"]) is not set or mask):
+        return False
+    if fields or data["annotations"]:
         if type(selected) is not dict or len(aliases := tuple(selected.items())) != len(fields):
             return False
         for i, (name, index) in enumerate(aliases):
