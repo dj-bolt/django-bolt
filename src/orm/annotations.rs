@@ -128,6 +128,16 @@ impl Annotation {
         })
     }
 
+    /// The SQL of an annotation that only renames a column.
+    pub fn column<'a>(&self, schema: &'a Schema) -> Option<&'a str> {
+        let field = self
+            .source
+            .as_ref()
+            .filter(|_| self.function.is_none())?
+            .field?;
+        schema.columns.get(field).map(String::as_str)
+    }
+
     pub fn group_key(&self) -> bool {
         self.function.is_none() && self.source.as_ref().is_some_and(|s| !s.literal_only())
     }
@@ -253,6 +263,40 @@ impl Annotations {
 
     pub fn visible(&self, field: usize) -> bool {
         self.selected & (1 << (field - ALIAS)) != 0
+    }
+
+    pub fn width(&self) -> usize {
+        self.selected.count_ones() as usize
+    }
+
+    /// The selected annotations in the order of a model row.
+    pub fn visible_columns(&self) -> Vec<(usize, &str)> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.selected & (1 << i) != 0)
+            .map(|(i, item)| (ALIAS + i, item.alias.as_str()))
+            .collect()
+    }
+
+    /// Select a column under an alias that Django generates. It has no lookups.
+    pub fn add_column(&mut self, schema: &Schema, field: usize, alias: &str) -> Option<()> {
+        if self.items.len() >= 64 || self.find(alias).is_some() {
+            return None;
+        }
+        let source = Expression::column(schema, field)?;
+        self.selected |= 1 << self.items.len();
+        self.items.push(Arc::new(Annotation {
+            lookup: None,
+            alias: alias.into(),
+            function: None,
+            kind: source.kind?,
+            source: Some(source),
+            distinct: false,
+            snapshot: None,
+            filter: None,
+        }));
+        Some(())
     }
 
     pub fn mask(&mut self, schema: &Schema, fields: &[usize], was_model: bool) {

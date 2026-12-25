@@ -356,7 +356,10 @@ def lower(qs, terminal):
         or not _SQL[WhereNode].unchanged()
         or type(low := data.get("low_mark", 0)) is not int
         or not 0 <= low <= sys.maxsize
-        or ((high := data.get("high_mark")) is not None and (type(high) is not int or not low < high <= sys.maxsize))
+        or (
+            (high := data.get("high_mark")) is not None
+            and (type(high) is not int or not low <= high <= sys.maxsize or (low == high and terminal != "operand"))
+        )
         or type(order := data.get("order_by", ())) is not tuple
         or type(extra := data.get("extra_order_by", ())) is not tuple
         or extra
@@ -406,8 +409,13 @@ def lower(qs, terminal):
     ):
         return None
     children = vars(data["where"])["children"]
+    # A combined query must still render an operand that has no rows.
+    none = terminal == "operand" and any(type(child) is NothingNode for child in children)
+    if none:
+        children = [child for child in children if type(child) is not NothingNode]
     if (
-        not children
+        terminal != "operand"
+        and not children
         and loading is None
         and qs._fields is None
         and distinct is None
@@ -425,9 +433,20 @@ def lower(qs, terminal):
             (cls is In or cls is RelatedIn) and type(vars(child).get("rhs")) is Query
         ):
             return None
+    base = _orm_schema.schema_for(qs.model)
+    graph = None
+    if base is None:
+        # Meta.ordering can follow a relation.
+        if terminal == "write" or (graph := _orm_relations.ordered_schema_for(qs.model)) is None:
+            return None
+        base = graph.base
+        # A set operation restores this ordering for its result.
+        if terminal != "operand" and (order or not default):
+            graph = None
+        elif fields is not None or len(data["alias_map"]) > 1:
+            return None
     if (
-        (base := _orm_schema.schema_for(qs.model)) is None
-        or (not qs._fields and not base.names)
+        (not qs._fields and not base.names)
         or (active := _tables(data, base._table, children)) is None
         or not base.resolves_fields()
     ):
@@ -435,7 +454,7 @@ def lower(qs, terminal):
     # Django can give a distinct annotation its own subquery.
     if annotations and (distinct is not None or data.get("select_related", False) is not False):
         return None
-    schema = base
+    schema = graph or base
     bindings = kinds = None
     sources = {base._table: ("", base)}
     if active or (fields is not None and len(data["alias_map"]) > 1):
@@ -467,6 +486,8 @@ def lower(qs, terminal):
         plan = _annotate(plan, inputs, group, data.get("annotation_select_mask"), qs._fields)
         if plan is None:
             return None
+    if order and not default and terminal == "operand" and (plan := plan.order_by(())) is None:
+        return None
     if order or not default:
         if any(type(key) is not str for key in order):
             return None
@@ -523,4 +544,4 @@ def lower(qs, terminal):
         return None
     if sliced and (plan := plan.slice(low, high)) is None:
         return None
-    return schema, plan
+    return schema, plan.none() if none else plan

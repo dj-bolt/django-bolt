@@ -104,6 +104,15 @@ Django combines and validates the names there. `count()` and `exists()` ignore t
 `_orm_scalar` builds the final query of `count()` and `exists()` for the other shapes.
 Django resolves the same constant expression again for each of these calls.
 
+`_orm_combined.lower()` reads `union()`, `intersection()` and `difference()`. It lowers each operand
+with the same live checks and joins the plans in one `Combine` step. Operands can be filtered,
+projected, ordered, sliced, empty or nested. A query has at most 64 operands and eight levels.
+Django adds an ORDER BY column that is not selected to the operands. Such a column makes the row
+wider than the model, so the loop removes it before Django builds the row.
+Django can write that column to state that other clones share, and a later compile then fails.
+Leave those shapes to Django: hidden columns in nested, grouped or distinct operands.
+Also leave expression orderings and operands with `select_related()` columns to the resolved compiler.
+
 Public iteration can use the same plan, but the caller keeps the query. `_retain()` leaves the state
 that Django's compiler leaves: the base table, the joins of `select_related()` and the lookup properties
 of the shared expressions. An ordering by a foreign key can create a new alias even when its final

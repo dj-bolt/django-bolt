@@ -957,7 +957,7 @@ class AnnotationRows:
         return result
 
 
-def row_shape(qs, schema, plan):
+def row_shape(qs, schema, plan, hidden=False):
     names, casts = plan.annotation_shape()
     model_rows = qs._iterable_class is ModelIterable
     if (qs._fields is None) != model_rows or (not qs._fields and not schema.names):
@@ -979,7 +979,7 @@ def row_shape(qs, schema, plan):
         shape = AnnotationRows(shape, casts, schema.names, extras, related)
     elif related is not None:
         shape = related
-    if plan.distinct_fields == ():
+    if hidden or plan.distinct_fields == ():
         shape = _orm_rows.ProjectedRows(shape, names, schema.children if related is not None else ())
     if related is not None and schema.conversions:
         # SQLCompiler selects annotations between the root and its related columns.

@@ -389,6 +389,19 @@ pub(super) struct Select {
     pub(super) reversed: bool,
     pub(super) low: usize,
     pub(super) high: Option<usize>,
+    /// Django put a node that matches no rows in the WHERE clause.
+    pub(super) empty: bool,
+    /// An operand of a combined query names every column.
+    pub(super) operand: bool,
+    /// Render WHERE 0 = 1 instead of no statement.
+    pub(super) keep_empty: bool,
+}
+
+/// The position of the alias col1, col2, ... that Django gives to an unnamed column.
+pub(super) fn implicit_position(name: &str, width: usize) -> Option<usize> {
+    let suffix = name.strip_prefix("col")?;
+    let index = suffix.parse::<usize>().ok()?.checked_sub(1)?;
+    (!suffix.starts_with(['0', '+']) && index < width).then_some(index)
 }
 
 impl Select {
@@ -434,6 +447,10 @@ impl Select {
         }
         self.ordering = Some(schema.orders(keys, self.annotations.as_deref())?.into());
         Some(())
+    }
+
+    pub fn set_ordering(&mut self, order: Vec<Order>) {
+        self.ordering = Some(order.into());
     }
 
     pub fn distinct(&mut self, schema: &Schema, names: Vec<String>) -> Option<()> {
@@ -496,6 +513,11 @@ impl Select {
                 || !self.grouped() && !schema.ordering.is_empty(),
                 |order| !order.is_empty() || schema.features.respect_cleared_ordering,
             )
+    }
+
+    /// Tell if Django does not send a statement, before it checks the lookups.
+    pub fn is_empty(&self) -> bool {
+        self.empty || self.high == Some(self.low)
     }
 
     pub fn is_sliced(&self) -> bool {

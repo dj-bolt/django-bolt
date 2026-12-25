@@ -28,6 +28,7 @@ from django.db.models.sql.where import WhereNode
 from . import (
     _core,
     _orm_aggregates,
+    _orm_combined,
     _orm_expressions,
     _orm_postgres,
     _orm_projection,
@@ -460,6 +461,14 @@ def _share(qs):
     return source
 
 
+def _share_operand(qs):
+    """A set operation refers to the query of its operand, which all() copied from another QuerySet."""
+    state = _share(qs)
+    if state.sharing.cloned and not state.combinator:
+        qs._query = state = state._replace(sharing=_Sharing(state.sharing.parts))
+    return state
+
+
 class _Pending(NamedTuple):
     """Immutable operations, with an optional reference to shared operands."""
 
@@ -690,18 +699,24 @@ def is_plan(qs):
     return enabled and (type(qs) is QuerySet or standard_queryset(qs)) and type(qs._query) is _Pending
 
 
+def _accepted(state):
+    return (
+        state.schema.accepts(state.plan.lookups())
+        and (not state.plan.has_annotations or _orm_expressions.unchanged(state.plan))
+        and all(_accepted(part) for part in (state.sharing.parts if state.combinator else ()))
+    )
+
+
 def direct(qs, rows):
     """Check a sync_to_async call before it leaves the Django executor path."""
     state = pending(qs)
-    if state is None or not state.schema.accepts(state.plan.lookups()):
+    if state is None or not _accepted(state):
         return False
     if state.subqueries and _orm_subqueries.lookups(state.subqueries) is None:
         return False
     if state.plan.has_annotations:
         # Django can call a property setter when assigning an annotation.
-        return _orm_expressions.unchanged(state.plan) and (
-            not rows or _orm_expressions.row_shape(qs, state.schema, state.plan) is not None
-        )
+        return not rows or _orm_expressions.row_shape(qs, state.schema, state.plan) is not None
     if not rows:
         return True
     schema = state.schema
@@ -963,37 +978,35 @@ def _operator(original, connector):
 
 
 def _combine(qs, combinator, others, include_all=False):
-    # Django checks isinstance(qs, EmptyQuerySet) via qs.query. A pending
-    # plan has no NothingNode. Leave .none(), custom QuerySets and mixed
-    # schemas to the original methods, including their empty-set shortcuts.
+    # Leave .none() and custom QuerySets to the original methods.
     if not others or type(include_all) is not bool or (state := pending(qs)) is None:
         return None
     parts = [state]
-    schema = state.schema
     for other in others:
-        if (part := pending(other)) is None or part.model is not state.model:
+        if (part := pending(other)) is None:
             return None
-        # A related filter can extend the shared model graph. with_joins()
-        # validates all prior column numbers before reusing the widest graph.
-        if type(part.schema) is _orm_relations.RelatedSchema and (
-            type(schema) is not _orm_relations.RelatedSchema or len(part.schema.tables) > len(schema.tables)
-        ):
-            schema = part.schema
         parts.append(part)
-    plans = []
-    for part in parts:
-        if part.sharing is not None and part.sharing.cloned and not part.combinator:
-            return None
-        if part.schema is not schema and (part := _expand(part, schema)) is None:
-            return None
-        plans.append(part.plan)
-    if (plan := plans[0].combine_queries(combinator, plans[1:], include_all)) is None:
+    # A slice of no rows is an EmptyQuerySet. Django can return an operand without a set operation.
+    if combinator == "union":
+        if state.plan.is_empty:
+            others = [other for other, part in zip(others, parts[1:], strict=True) if not part.plan.is_empty]
+            if len(others) < 2:
+                return others[0] if others else qs
+            return _combine(others[0], combinator, others[1:], include_all)
+    else:
+        for operand, part in zip((qs, *others), parts, strict=True):
+            if part.plan.is_empty:
+                return operand
+            if combinator == "difference":
+                break
+    # Each operand keeps its own schema. The result has the columns of the first operand.
+    if (plan := state.plan.combine_queries(combinator, [part.plan for part in parts[1:]], include_all)) is None:
         return None
     subqueries = tuple(operand for part in parts for operand in part.subqueries)
     # Link only successful set operations. Never change the cached empty
     # plan, even when the same queryset appears more than once.
-    sources = tuple(_share(operand) for operand in (qs, *others))
-    state = state._replace(schema=schema, combinator=combinator, subqueries=subqueries)
+    sources = tuple(_share_operand(operand) for operand in (qs, *others))
+    state = state._replace(combinator=combinator, subqueries=subqueries)
     return _copy(qs, state, plan, _Sharing(sources))
 
 
@@ -1026,7 +1039,9 @@ def _expand(state, schema):
         return None
     plan = state.plan.with_joins(schema.plan)
     if plan is not None:
-        return _Pending(state.model, schema, plan, False, state.combinator, state.subqueries)
+        # The operands of a set operation keep their own graphs.
+        sharing = state.sharing if state.combinator else None
+        return _Pending(state.model, schema, plan, False, state.combinator, state.subqueries, sharing)
     return None
 
 
@@ -1265,11 +1280,22 @@ def filtered_plan(qs, terminal):
     """Use a concrete query for one terminal operation and leave it attached to its owner."""
     if not plain_read(qs, terminal=terminal) or (qs._for_write and terminal != "write"):
         return None
+    if _orm_combined.is_combined(qs._query):
+        lowered = _orm_combined.lower(qs, terminal)
+        return None if lowered is None else _combined_state(qs.model, lowered)
     lowered = _orm_terminal.lower(qs, terminal)
     if lowered is None:
         return None
     schema, plan = lowered
     return _Pending(qs.model, schema, plan)
+
+
+def _combined_state(model, lowered):
+    schema, plan, combinator, parts = lowered
+    if combinator is None:
+        return _Pending(model, schema, plan)
+    sharing = _Sharing(tuple(_combined_state(None, part) for part in parts))
+    return _Pending(model, schema, plan, combinator=combinator, sharing=sharing)
 
 
 def _scalar_keywords(kwargs):
@@ -1316,10 +1342,13 @@ def _stable_rows(qs, schema):
     # aliases are trimmed. No local column below can reactivate them.
     if not schema.names:
         return False
-    # Django ignores Meta.ordering on a group.
     order = data.get("order_by", ())
-    if not order and data.get("default_ordering", True) and data.get("group_by") is None:
-        order = schema._ordering
+    if not order and data.get("default_ordering", True):
+        if data.get("group_by") is None:
+            order = schema._ordering
+        elif _orm_schema.schema_for(qs.model) is None:
+            # Django does not sort a group by Meta.ordering, but it adds the joins.
+            return False
     for key in order:
         name = key.removeprefix("-")
         if name in data["annotations"]:
@@ -1349,13 +1378,100 @@ def _retain(qs, schema=None):
                 for path in schema.paths:
                     query.setup_joins(path.split("__"), qs.model._meta, alias)
             query.reset_refcounts(counts)
+    # DISTINCT ON and an unused Meta.ordering of a group resolve their names from the base table.
+    if qs._fields is None or (
+        query.combinator is None
+        and (
+            query.distinct_fields
+            or (
+                query.group_by is not None and not query.order_by and query.default_ordering and qs.model._meta.ordering
+            )
+        )
+    ):
         _ = query.base_table
     if query.annotations:
         _ = query.annotation_select
     # The resolved compiler copies the WHERE container but shares its
     # simple leaves and keeps the model selection's base alias.
+    _retain_lookups(query)
+
+
+def _retain_lookups(query):
     for lookup in query.where.children:
         _ = lookup.contains_aggregate, lookup.contains_over_clause
+    for part in query.combined_queries:
+        _retain_lookups(part)
+
+
+def _stable_operands(qs, state):
+    """Check the query of a set operation and each operand that Django compiles in place."""
+    return _stable_rows(qs, state.schema) and (
+        not state.combinator
+        # The plan of an operand has the joins of a related Meta.ordering, even if Django does not add them.
+        or _orm_schema.schema_for(qs.model) is not None
+        and all(
+            # Django compiles the operands of a nested intersection or difference only up to an empty one.
+            part.combinator in (None, "union") and _stable_operands(view, part)
+            for view, part in _live_operands(qs, state)
+        )
+    )
+
+
+def _live_operands(qs, state):
+    # values() on the result applies to a clone of an operand without its own columns.
+    for view, part in zip(_orm_combined.operands(qs._query), state.sharing.parts, strict=True):
+        if not qs._fields or view._fields:
+            yield view, part
+
+
+def _retain_operands(qs, state, sql):
+    if state.combinator in ("intersection", "difference") and not sql:
+        # Django stopped at an empty operand. It did not prepare the others.
+        return False
+    _retain(qs, state.schema)
+    if state.combinator:
+        for view, part in _live_operands(qs, state):
+            _retain_operands(view, part, True)
+    return True
+
+
+def _adapters(state, plan, wrapper, checked=None):
+    """Check the live lookups, fields and backend of a plan. Return the adapters and the expression lookups."""
+    schema = state.schema
+    if plan.loaded is not None and not _orm_projection.standard_loading():
+        return None
+    lookups = plan.lookups()
+    expressions = plan.expression_lookups() if plan.has_annotations else None
+    checks = lookups
+    if state.combinator:
+        if any(
+            _adapters(part, part.plan, wrapper, part.plan if checked else None) is None for part in state.sharing.parts
+        ):
+            return None
+    elif state.subqueries:
+        nested = _orm_subqueries.lookups(state.subqueries, wrapper)
+        if nested is None:
+            return None
+        checks += nested
+    if expressions:
+        checks += tuple((0, name) for _, name in expressions)
+    adapters = _orm_postgres.integer_adapters(wrapper, checks)
+    # A different plan or a pending QuerySet needs the full schema check.
+    if adapters is None or (plan is not checked and not schema.accepts(lookups)):
+        return None
+    # A terminal operation can add a join after lowering a concrete Query.
+    # Subquery operands retain their own graphs, even on a local outer query.
+    joined = type(schema) is _orm_relations.RelatedSchema
+    nested_join = state.subqueries and any(
+        type(inner.schema) is _orm_relations.RelatedSchema and inner.schema.paths for inner, _ in state.subqueries
+    )
+    if ((joined and schema.paths) or nested_join) and not _orm_postgres.supports_joins(wrapper):
+        return None
+    if state.combinator and not _orm_postgres.supports_combinations(wrapper):
+        return None
+    if expressions is not None and not _orm_expressions.backend_ok(plan, wrapper, expressions):
+        return None
+    return adapters, expressions
 
 
 def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False):
@@ -1370,18 +1486,18 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
         public = terminal == "all" and not private
         if terminal in _EMPTY_TERMINALS and plain_read(qs, terminal=terminal) and _orm_terminal.empty(qs):
             if public:
+                if not _stable_rows(qs, _orm_schema.schema_for(qs.model)):
+                    return None
                 _retain(qs)
             return "", (), None
         state = filtered_plan(qs, terminal)
-        if state is None or (public and not _stable_rows(qs, state.schema)):
+        if state is None or (public and not _stable_operands(qs, state)):
             return None
         checked = state.plan
         concrete_schema = state.schema
     plan = state.plan
     # A summary of a group needs Django's subquery layout.
     if terminal == "aggregate" and plan.has_aggregates:
-        return None
-    if plan.loaded is not None and not _orm_projection.standard_loading():
         return None
     if terminal in ("earliest", "latest"):
         if not _orm_root.standard_order():
@@ -1419,46 +1535,27 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     # ON clause. Let Django resolve any new paths against existing aliases.
     if concrete_schema is not None and schema is not concrete_schema and len(qs._query.alias_map) > 1:
         return None
-    lookups = plan.lookups()
-    expressions = plan.expression_lookups() if plan.has_annotations else None
-    checks = lookups
-    if state.subqueries:
-        nested = _orm_subqueries.lookups(state.subqueries, wrapper)
-        if nested is None:
-            return None
-        checks += nested
-    if expressions:
-        checks += tuple((0, name) for _, name in expressions)
-    adapters = _orm_postgres.integer_adapters(wrapper, checks)
-    # A different plan or a pending QuerySet needs the full schema check.
-    if adapters is None or (plan is not checked and not schema.accepts(lookups)):
+    if (ready := _adapters(state, plan, wrapper, checked)) is None:
         return None
-    # A terminal operation can add a join after lowering a concrete Query.
-    # Subquery operands retain their own graphs, even on a local outer query.
+    adapters, expressions = ready
     joined = type(schema) is _orm_relations.RelatedSchema
-    nested_join = state.subqueries and any(
-        type(inner.schema) is _orm_relations.RelatedSchema and inner.schema.paths for inner, _ in state.subqueries
-    )
-    if ((joined and schema.paths) or nested_join) and not _orm_postgres.supports_joins(wrapper):
-        return None
-    if state.combinator and not _orm_postgres.supports_combinations(wrapper):
-        return None
+    # Django's ValuesListIterable exposes extra combined ORDER BY columns.
+    # Models and dictionaries take only their own columns from those same rows.
+    hidden = state.combinator is not None and qs._iterable_class in (ModelIterable, django_query.ValuesIterable)
     if expressions is not None:
-        if not _orm_expressions.backend_ok(plan, wrapper, expressions):
-            return None
         if terminal == "aggregate":
             columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
             return plan.compile_summary(columns, adapters) if columns is not None else None
         shape = None
         if terminal not in ("count", "exists"):
-            shape = _orm_expressions.row_shape(qs, schema, plan)
+            shape = _orm_expressions.row_shape(qs, schema, plan, hidden)
             if shape is None:
                 return None
         statement = plan.compile(terminal, adapters)
         if statement is None:
             return None
-        if terminal == "all" and checked is not None and not private:
-            _retain(qs, schema)
+        if terminal == "all" and checked is not None and not private and not _retain_operands(qs, state, statement[0]):
+            return None
         return *statement, shape
     if terminal == "aggregate":
         if plan.is_sliced and plan.distinct_fields != ():
@@ -1484,16 +1581,12 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
             return None
     else:
         shape = native_shape(qs, names) if names is not None else None
-    # Django's ValuesListIterable exposes extra combined ORDER BY columns.
-    # ValuesIterable takes only the requested keys, even on those same rows.
-    if names is not None and (
-        plan.distinct_fields == () or state.combinator and qs._iterable_class is django_query.ValuesIterable
-    ):
+    if names is not None and (hidden or plan.distinct_fields == ()):
         shape = ProjectedRows(shape, names, related or ())
     if names is not None and schema.conversions:
         shape = with_converters(shape, schema.related_names if related else names, schema.conversions)
-    if terminal == "all" and checked is not None and not private:
-        _retain(qs, schema)
+    if terminal == "all" and checked is not None and not private and not _retain_operands(qs, state, statement[0]):
+        return None
     return *statement, shape
 
 

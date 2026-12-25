@@ -406,6 +406,8 @@ You can also iterate over a filtered QuerySet or one of its slices. For
 example, a filter on `author__name` can reuse an existing inner join whether
 or not you select the author with `select_related("author")`. Bolt reads the
 current filter values and checks the joining fields before each execution.
+You can also build a `union()`, `intersection()` or `difference()` in a helper and
+read it later. Bolt reads the current state of each operand on every execution.
 An evaluated QuerySet returns its cached rows on a second iteration. Use
 `.all()` to get a new QuerySet when you want fresh results.
 
