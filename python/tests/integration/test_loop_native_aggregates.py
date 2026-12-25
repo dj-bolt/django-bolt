@@ -11,7 +11,7 @@ from django.db import connections, models
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.sql.subqueries import AggregateQuery
 
-from django_bolt import BoltAPI, async_orm
+from django_bolt import BoltAPI, _orm_native, async_orm
 from tests.test_models import BlogPost
 
 from . import test_async_orm_on_loop_postgres as pg
@@ -340,6 +340,33 @@ def test_native_decimal_duration_and_time_aggregates(on_loop, metrics, loop_sele
             assert typed(await metrics.filter(pk__in=[]).aaggregate(*metric_expressions())) == nulls
         assert [alias for alias, _ in loop_selects] == [pg.ALIAS] * 2
         assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_resolved_groups_infer_the_output_of_each_column(on_loop, metrics):
+    """Django caches a field and a converter on each resolved aggregate. Bolt must find the same class again."""
+    groups = metrics.annotate(double=F("id") * 2, half=F("id") / 2.0).order_by("id").values("id", "double", "half")
+    groups = groups.annotate(*metric_expressions(), units=Avg("id"), most=Max("double"), rate=Avg("half"))
+    expected = [typed(row) for row in groups]
+    assert groups.count() == 4
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        await metrics.acount()
+        # The first read fills the caches. The second read checks them.
+        for _ in range(2):
+            assert _orm_native.compile_select(groups.all(), connections[pg.ALIAS], "all") is not None
+            assert [typed(row) async for row in groups.all()] == expected
+        sample = groups.query.annotations["amount__avg"]
+        good = vars(sample)["output_field"]
+        for wrong in (models.FloatField(), models.IntegerField(), type("Money", (models.DecimalField,), {})()):
+            sample.output_field = wrong
+            assert _orm_native.compile_select(groups.all(), connections[pg.ALIAS], "all") is None
+        sample.output_field = good
+        assert _orm_native.compile_select(groups.all(), connections[pg.ALIAS], "all") is not None
         return {"ok": True}
 
     check(api)
