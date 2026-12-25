@@ -1341,10 +1341,13 @@ def _stable_rows(qs, schema):
     # aliases are trimmed. No local column below can reactivate them.
     if not schema.names:
         return False
-    # Django ignores Meta.ordering on a group.
     order = data.get("order_by", ())
-    if not order and data.get("default_ordering", True) and data.get("group_by") is None:
-        order = schema._ordering
+    if not order and data.get("default_ordering", True):
+        if data.get("group_by") is None:
+            order = schema._ordering
+        elif _orm_schema.schema_for(qs.model) is None:
+            # Django does not sort a group by Meta.ordering, but it adds the joins.
+            return False
     for key in order:
         name = key.removeprefix("-")
         if name in data["annotations"]:
@@ -1521,13 +1524,16 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
         return None
     adapters, expressions = ready
     joined = type(schema) is _orm_relations.RelatedSchema
+    # Django's ValuesListIterable exposes extra combined ORDER BY columns.
+    # Models and dictionaries take only their own columns from those same rows.
+    hidden = state.combinator is not None and qs._iterable_class in (ModelIterable, django_query.ValuesIterable)
     if expressions is not None:
         if terminal == "aggregate":
             columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
             return plan.compile_summary(columns, adapters) if columns is not None else None
         shape = None
         if terminal not in ("count", "exists"):
-            shape = _orm_expressions.row_shape(qs, schema, plan)
+            shape = _orm_expressions.row_shape(qs, schema, plan, hidden)
             if shape is None:
                 return None
         statement = plan.compile(terminal, adapters)
@@ -1560,11 +1566,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
             return None
     else:
         shape = native_shape(qs, names) if names is not None else None
-    # Django's ValuesListIterable exposes extra combined ORDER BY columns.
-    # ValuesIterable takes only the requested keys, even on those same rows.
-    if names is not None and (
-        plan.distinct_fields == () or state.combinator and qs._iterable_class is django_query.ValuesIterable
-    ):
+    if names is not None and (hidden or plan.distinct_fields == ()):
         shape = ProjectedRows(shape, names, related or ())
     if names is not None and schema.conversions:
         shape = with_converters(shape, schema.related_names if related else names, schema.conversions)

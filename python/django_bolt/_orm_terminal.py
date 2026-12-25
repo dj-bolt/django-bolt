@@ -441,9 +441,9 @@ def lower(qs, terminal):
             return None
         base = graph.base
         # A set operation restores this ordering for its result.
-        if terminal != "operand" and (order or not default or data.get("group_by") is not None):
+        if terminal != "operand" and (order or not default):
             graph = None
-        elif annotations or fields is not None or len(data["alias_map"]) > 1:
+        elif fields is not None or len(data["alias_map"]) > 1:
             return None
     if (
         (not qs._fields and not base.names)
