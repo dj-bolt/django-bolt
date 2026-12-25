@@ -6,8 +6,11 @@ import pytest
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist, FieldError
 from django.db import connections
 from django.db.models import Avg, Count, F, FloatField, Max, Min, Q, Sum, Value
+from django.db.models.functions import Lower
+from django.db.models.lookups import Exact
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import NothingNode, WhereNode
+from django.test.utils import register_lookup
 
 from django_bolt import BoltAPI, _orm_native, _orm_scalar
 from tests.test_models import Author, BlogPost
@@ -441,6 +444,50 @@ def test_a_read_by_django_keeps_the_native_plan(on_loop, monkeypatch):
         return {"ok": True}
 
     check(api)
+
+
+def test_plain_conditions_become_a_query_without_the_django_filter(on_loop):
+    def shapes():
+        authors = Author.objects.using(pg.ALIAS)
+        return [
+            authors.filter(name="Ada", email__contains="a", pk__gte=1),
+            authors.filter(name__in=["Ada", "Bob"], bio__isnull=False).filter(pk__lte=9, name__gt="A").order_by("-pk"),
+        ]
+
+    expected = [rows.annotate(low=Lower("name")) for rows in shapes()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls(Author) as calls:
+            found = [rows.annotate(low=Lower("name")) for rows in shapes()]
+        assert calls["Query.add_q"] == 0
+        for rows, want in zip(found, expected, strict=True):
+            assert type(rows._query) is Query
+            assert rows.query.sql_with_params() == want.query.sql_with_params()
+            assert rows.query.used_aliases == want.query.used_aliases
+            assert rows.query.alias_refcount == want.query.alias_refcount
+            assert [type(node) for node in rows.query.where.children] == [
+                type(node) for node in want.query.where.children
+            ]
+            assert [row.low async for row in rows]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_group_is_native_after_a_field_loses_its_own_lookup(on_loop):
+    class Same(Exact):
+        lookup_name = "same"
+
+    title = BlogPost._meta.get_field("title")
+    posts = BlogPost.objects.using(pg.ALIAS).order_by().values("author_id").annotate(last=Max("title"))
+    assert posts.query.annotations["last"].output_field is title
+    with register_lookup(title, Same):
+        assert compile_rows(posts) is None
+    # Django keeps the empty registry on the field.
+    assert vars(title)["instance_lookups"] == {}
+    check_sql([posts], ("all",))
 
 
 def test_empty_query_sends_no_statement(on_loop, loop_selects, monkeypatch):

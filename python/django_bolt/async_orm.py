@@ -2375,7 +2375,7 @@ async def _fetch_all(queryset: QuerySet, database: _Database, *, private=False) 
     alias = pool.alias
     # A private terminal clone can discard compiler metadata. For public
     # iteration try only reads that can retain it on the original Query.
-    if _orm_native.can_iterate(queryset, pool.pg_version is not None, private):
+    if _orm_native.can_iterate(queryset, pool.pg_version is not None):
         items = await _native_select(queryset, database, "all", private=private)
         if items is not _MISSING:
             if queryset._prefetch_related_lookups:

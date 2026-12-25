@@ -467,7 +467,12 @@ def stock_output(data, expected):
     if type(field) is not expected or not _SCALAR_HOOKS.unchanged():
         return False
     attrs = _attributes(field)
-    if attrs is None or "instance_lookups" in attrs or not _FIELD_HOOKS.isdisjoint(attrs):
+    # Django keeps an empty registry after it removes the last lookup of a field.
+    if (
+        attrs is None
+        or not _FIELD_HOOKS.isdisjoint(attrs)
+        or (type(lookups := attrs.get("instance_lookups", {})) is not dict or lookups)
+    ):
         return False
     if "convert_value" not in data:
         return True

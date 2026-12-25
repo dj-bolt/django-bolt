@@ -10,7 +10,9 @@ from __future__ import annotations
 import sys
 
 from django.db.models import ForeignKey, ForeignObject, OneToOneField, Q, expressions
-from django.db.models.expressions import Col
+from django.db.models.expressions import Col, Exists
+from django.db.models.fields.related_lookups import RelatedIn
+from django.db.models.lookups import In
 from django.db.models.options import Options
 from django.db.models.sql import query as sql_query
 from django.db.models.sql import where
@@ -417,6 +419,12 @@ def lower(qs, terminal):
     # test keeps the original columns only to slice distinct rows.
     if terminal in ("count", "aggregate") or (terminal == "exists" and (distinct is None or not sliced)):
         fields = None
+    # Only a compiler can render a subquery.
+    for child in children:
+        if (cls := type(child)) is Exists or (
+            (cls is In or cls is RelatedIn) and type(vars(child).get("rhs")) is Query
+        ):
+            return None
     if (
         (base := _orm_schema.schema_for(qs.model)) is None
         or (not qs._fields and not base.names)

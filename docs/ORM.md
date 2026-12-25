@@ -92,6 +92,7 @@ A filter, an ordering or `alias()` can use an annotation. A group can have HAVIN
 It checks each column, literal, operator and cached output converter.
 Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
 arithmetic on the right side of a lookup, and an annotation after an aggregate.
+Reject a shape that only a compiler can render, such as a subquery, before you read its schema.
 `aggregate()` ignores the annotations that it does not use. A group, a slice or distinct rows
 need Django's subquery.
 

@@ -591,16 +591,18 @@ class _Pending(NamedTuple):
             else:
                 if operation == "expression":
                     kwargs = {key: _orm_expressions.restore(tree) for key, tree in kwargs.items()}
-                if operation == "filter" and not args and len(kwargs) == 1 and not changed and not query.annotations:
-                    # Use the same local lookup as get(). A relation or Q can
-                    # require Django's regular join and negation rules.
-                    key, value = next(iter(kwargs.items()))
-                    name, _, lookup = key.partition("__")
-                    opts = self.model._meta
-                    field = opts.pk if name == "pk" else opts.get_field(name)
-                    if not field.is_relation and not self.subqueries and _originals.unchanged():
+                if (
+                    operation == "filter"
+                    and not args
+                    and not changed
+                    and not query.annotations
+                    and not self.subqueries
+                    and (conditions := _local_conditions(self.model._meta, kwargs)) is not None
+                    and _originals.unchanged()
+                ):
+                    for field, value, lookup in conditions:
                         add_local_lookup(query, field, value, lookup)
-                        continue
+                    continue
                 # This step already used Django's standard Q semantics. Rebuild
                 # its children directly if an application replaced the constructor.
                 condition = Q.create(
@@ -626,6 +628,18 @@ class _Pending(NamedTuple):
 
     def __reduce__(self):
         return _unpickle, (self.resolve(),)
+
+
+def _local_conditions(opts, kwargs):
+    """Resolve lookups on plain columns in Django's order. A relation or Q can require its join and negation rules."""
+    conditions = []
+    for key, value in sorted(kwargs.items()):
+        name, _, lookup = key.partition("__")
+        field = opts.pk if name == "pk" else opts.get_field(name)
+        if field.is_relation:
+            return None
+        conditions.append((field, value, lookup))
+    return conditions
 
 
 def _get_query(self):
@@ -771,7 +785,9 @@ def can_derive(qs, warm):
         return False
     query = qs._query
     return type(query) is _Pending or (
-        type(qs) is QuerySet and _orm_root.possible_root(query, filtered=warm) and (warm or can_branch(qs))
+        type(qs) is QuerySet
+        and _orm_root.possible_root(query, filtered=warm)
+        and (_annotations_lower(query) if warm else can_branch(qs))
     )
 
 
@@ -1267,7 +1283,17 @@ def _scalar_keywords(kwargs):
     return True
 
 
-def can_iterate(qs, warm, private):
+def _annotations_lower(query):
+    """Reject an expression that only a compiler can render, before the other checks of the state."""
+    data = object.__getattribute__(query, "__dict__")
+    for key in data:
+        if type(key) is not str:
+            return False
+    annotations = data.get("annotations")
+    return type(annotations) is dict and (not annotations or _orm_expressions.may_lower(annotations))
+
+
+def can_iterate(qs, warm):
     """Cheap rejection only. The terminal still validates the live query and every shared lookup."""
     if not enabled or (type(qs) is not QuerySet and not standard_queryset(qs)):
         return False
@@ -1275,14 +1301,7 @@ def can_iterate(qs, warm, private):
         return True
     if not warm or type(qs) is not QuerySet or not _orm_root.possible_root(query, filtered=True):
         return False
-    if private:
-        return True
-    data = object.__getattribute__(query, "__dict__")
-    for key in data:
-        if type(key) is not str:
-            return False
-    annotations = data.get("annotations")
-    return type(annotations) is dict and (not annotations or _orm_expressions.may_lower(annotations))
+    return _annotations_lower(query)
 
 
 def _stable_rows(qs, schema):
@@ -1358,6 +1377,9 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
         checked = state.plan
         concrete_schema = state.schema
     plan = state.plan
+    # A summary of a group needs Django's subquery layout.
+    if terminal == "aggregate" and plan.has_aggregates:
+        return None
     if plan.loaded is not None and not _orm_projection.standard_loading():
         return None
     if terminal in ("earliest", "latest"):
