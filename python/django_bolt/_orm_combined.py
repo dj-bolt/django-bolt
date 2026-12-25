@@ -104,8 +104,12 @@ def _same_annotations(data, first):
 
 def _same(data, first, name):
     value, other = data.get(name), first.get(name)
-    # Query.clone() copies only the mask.
-    return value is other or (type(value) is set and type(other) is set and value == other)
+    if value is other:
+        return True
+    # Query.clone() copies only the mask and the tree of select_related().
+    if name == "select_related":
+        return (paths := _orm_terminal._selection(value)) is not None and paths == _orm_terminal._selection(other)
+    return type(value) is set and type(other) is set and value == other
 
 
 def _projected(qs, data, schema, plan):

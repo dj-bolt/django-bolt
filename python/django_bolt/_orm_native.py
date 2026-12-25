@@ -1377,15 +1377,29 @@ def _retain(qs, schema=None):
                 for path in schema.paths:
                     query.setup_joins(path.split("__"), qs.model._meta, alias)
             query.reset_refcounts(counts)
-    # DISTINCT ON resolves its names from the base table.
-    if qs._fields is None or (query.distinct_fields and query.combinator is None):
+    # DISTINCT ON and an unused Meta.ordering of a group resolve their names from the base table.
+    if qs._fields is None or (
+        query.combinator is None
+        and (
+            query.distinct_fields
+            or (
+                query.group_by is not None and not query.order_by and query.default_ordering and qs.model._meta.ordering
+            )
+        )
+    ):
         _ = query.base_table
     if query.annotations:
         _ = query.annotation_select
     # The resolved compiler copies the WHERE container but shares its
     # simple leaves and keeps the model selection's base alias.
+    _retain_lookups(query)
+
+
+def _retain_lookups(query):
     for lookup in query.where.children:
         _ = lookup.contains_aggregate, lookup.contains_over_clause
+    for part in query.combined_queries:
+        _retain_lookups(part)
 
 
 def _stable_operands(qs, state):
