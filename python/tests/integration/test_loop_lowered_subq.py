@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import pytest
-from django.db.models import Exists, F, OuterRef, Q, Subquery, Value
+from django.db.models import BooleanField, CharField, Count, Exists, F, FloatField, Model, OuterRef, Q, Subquery, Value
+from django.db.models.expressions import Col, NegatedExpression
 from django.db.models.fields.related_lookups import RelatedIn
 from django.db.models.lookups import Exact, In
 from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
+from django.test.utils import register_lookup
 
 from django_bolt import BoltAPI, _orm_terminal
 from tests.test_models import Author, BlogPost
@@ -92,16 +95,66 @@ def correlated():
     ]
 
 
-@pytest.mark.parametrize("shapes", [operands, correlated])
+def _values(rows):
+    """Compare the annotations too. Two rows of a model are equal if they have the same key."""
+    return [
+        {name: value for name, value in vars(row).items() if name != "_state"} if isinstance(row, Model) else row
+        for row in rows
+    ]
+
+
+def _latest(name):
+    return Subquery(_written().order_by("-title").values(name)[:1])
+
+
+def selected():
+    """A subquery as an annotation, then a filter, an ordering or a projection on it."""
+    authors, posts = _authors(), BlogPost.objects.using(pg.ALIAS)
+    written = _written()
+    writer = Author.objects.filter(pk=OuterRef("author"))
+    return [
+        authors.annotate(latest=_latest("title")),
+        authors.annotate(latest=_latest("pk")).order_by("-latest", "name"),
+        authors.annotate(latest=_latest("title")).filter(latest="Pools"),
+        authors.annotate(latest=_latest("title")).filter(latest__gt="A", name__lt="B").order_by("latest"),
+        authors.annotate(latest=_latest("id")).filter(Q(latest__gte=1) | Q(name="Cy")).exclude(latest=0),
+        authors.annotate(latest=_latest("created_at")).values("name", "latest").order_by("name"),
+        authors.annotate(latest=_latest("title")).values_list("latest"),
+        authors.annotate(author=_latest("author")).values_list("author", "name").order_by("name"),
+        authors.annotate(live=_latest("published")).filter(live=True),
+        authors.alias(latest=_latest("title")).filter(latest="Pools"),
+        authors.alias(latest=_latest("title")).order_by("latest", "pk"),
+        authors.annotate(has=Exists(written)).order_by("has", "name"),
+        authors.annotate(has=Exists(written)).filter(has=True),
+        authors.annotate(has=Exists(written)).filter(has=False),
+        authors.annotate(has=~Exists(written)).filter(has=True),
+        authors.annotate(has=~Exists(written)).filter(Q(has=False) | Q(name="Cy")).order_by("-name"),
+        authors.annotate(has=Exists(written.filter(published=True))).values("name", "has").order_by("name"),
+        authors.annotate(has=Exists(BlogPost.objects.all())),
+        authors.annotate(has=Exists(written), latest=_latest("title")).filter(name__gt="A", has=True, latest="Pools"),
+        authors.filter(Exists(written)).annotate(latest=_latest("title")).filter(latest__lt="Z"),
+        authors.annotate(size=Count("posts")).filter(Exists(written)),
+        authors.annotate(size=Count("posts")).filter(Exists(written), size__gt=1),
+        posts.annotate(writer=Subquery(writer.values("name")[:1])).order_by("writer", "title"),
+        posts.filter(author__name="Ada").annotate(writer=Subquery(writer.values("name")[:1])),
+        posts.annotate(writer=Subquery(writer.values("name")[:1], output_field=CharField())),
+        posts.annotate(known=Exists(writer.filter(Exists(BlogPost.objects.filter(author=OuterRef("pk")))))),
+    ]
+
+
+SHAPES = [operands, correlated, selected]
+
+
+@pytest.mark.parametrize("shapes", SHAPES)
 def test_prebuilt_subqueries_keep_django_sql(on_loop, shapes):
     check_sql(shapes())
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
-@pytest.mark.parametrize("shapes", [operands, correlated])
+@pytest.mark.parametrize("shapes", SHAPES)
 def test_new_and_prebuilt_subqueries_return_django_rows(on_loop, shapes):
     prepared = shapes()
-    expected = [(rows.count(), rows.exists(), list(rows)) for rows in shapes()]
+    expected = [(rows.count(), rows.exists(), _values(rows)) for rows in shapes()]
     for rows in prepared:
         _ = rows.query
     api = BoltAPI()
@@ -112,29 +165,29 @@ def test_new_and_prebuilt_subqueries_return_django_rows(on_loop, shapes):
             for i, (rows, want) in enumerate(zip(shapes(), expected, strict=True)):
                 # Exists() builds the Query of its operand when the caller makes it.
                 calls.clear()
-                assert (await rows.acount(), await rows.aexists(), [row async for row in rows]) == want, i
+                assert (await rows.acount(), await rows.aexists(), _values([row async for row in rows])) == want, i
                 assert not calls, (i, calls)
         for i, (rows, want) in enumerate(zip(prepared, expected, strict=True)):
-            assert (await rows.acount(), await rows.aexists(), [row async for row in rows]) == want, i
+            assert (await rows.acount(), await rows.aexists(), _values([row async for row in rows])) == want, i
         for i, (rows, (_, _, want)) in enumerate(zip(shapes(), expected, strict=True)):
             # The replay leaves a Query that Django can compile.
             _ = rows.query
-            assert [row async for row in rows.all()] == want, i
+            assert _values([row async for row in rows.all()]) == want, i
         return {"ok": True}
 
     check(api)
 
 
-@pytest.mark.parametrize("shapes", [operands, correlated])
+@pytest.mark.parametrize("shapes", SHAPES)
 def test_a_second_read_follows_django(on_loop, shapes):
     """Django's compiler writes caches into the operand that all clones share."""
     prepared = shapes()
-    expected = [list(rows) for rows in prepared]
+    expected = [_values(rows) for rows in prepared]
     fresh = [rows.all() for rows in prepared]
     for rows in fresh:
         assert rows.query.get_compiler(using=pg.ALIAS).as_sql()[0]
     check_sql([rows.all() for rows in fresh], ("all",))
-    assert [list(rows.all()) for rows in fresh] == expected
+    assert [_values(rows.all()) for rows in fresh] == expected
 
 
 def test_operands_are_read_when_the_query_runs(on_loop):
@@ -197,7 +250,7 @@ def declined():
     template = authors.filter(Exists(written))
     template.query.where.children[0].lhs.template = "(EXISTS(%(subquery)s))"
     patched = authors.filter(Exists(written))
-    vars(patched.query.where.children[0].lhs)["as_sql"] = lambda *args: ("TRUE", ())
+    vars(patched.query.where.children[0].lhs)["as_sql"] = lambda *_: ("TRUE", ())
     return [
         custom,
         template,
@@ -208,6 +261,13 @@ def declined():
         authors.filter(Exists(written.filter(title__icontains=OuterRef("name")))),
         authors.filter(Exists(written.union(BlogPost.objects.filter(pk=1)))),
         posts.filter(title__gt=Subquery(posts.values("title")[:1])),
+        authors.annotate(latest=Subquery(written.values("pk")[:1], output_field=FloatField())),
+        authors.annotate(latest=Subquery(written.none().values("pk")[:1])),
+        authors.annotate(has=Exists(written.filter(pk__in=[]))),
+        authors.annotate(has=Exists(written)).filter(has__in=[True]),
+        authors.annotate(latest=_latest("title")).filter(latest__icontains="p"),
+        authors.annotate(latest=_latest("pk")).annotate(size=Count("posts")),
+        authors.annotate(latest=Subquery(written.values("pk")[:1], template="(%(subquery)s)::text")),
         posts.filter(author__in=authors.filter(name="Ada").values("pk").union(authors.filter(name="Bob").values("pk"))),
     ]
 
@@ -324,6 +384,164 @@ def test_a_custom_exact_lookup_renders_its_own_operand(on_loop):
     @api.get("/read")
     async def read():
         assert [row async for row in rows.all()] == expected
+        return {"ok": True}
+
+    check(api)
+
+
+def test_other_terminals_match_django(on_loop):
+    def shapes():
+        return [
+            _authors().annotate(latest=_latest("title"), has=Exists(_written())).order_by("name"),
+            _authors().annotate(latest=_latest("title")).filter(latest="Pools").order_by("name"),
+            _authors().filter(Exists(_written())).order_by("name"),
+            BlogPost.objects.using(pg.ALIAS).filter(author__in=_authors().filter(name="Ada")).order_by("title"),
+        ]
+
+    expected = [
+        (
+            _values([rows.first(), rows.last(), rows.latest("pk")]),
+            rows.aggregate(size=Count("pk")),
+            _values(rows[1:3]),
+            sorted(rows.in_bulk()),
+            _values(rows.filter(pk=rows[0].pk)),
+        )
+        for rows in shapes()
+    ]
+    prepared = shapes()
+    for rows in prepared:
+        _ = rows.query
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for i, (rows, want) in enumerate(zip(shapes() + prepared, expected * 2, strict=True)):
+            assert (
+                _values([await rows.afirst(), await rows.alast(), await rows.alatest("pk")]),
+                await rows.aaggregate(size=Count("pk")),
+                _values([row async for row in rows[1:3]]),
+                sorted(await rows.ain_bulk()),
+                _values([await rows.aget(pk=want[4][0]["id"])]),
+            ) == want, i
+        return {"ok": True}
+
+    check(api)
+
+
+def test_combined_queries_keep_their_subqueries(on_loop):
+    def combined():
+        authors = _authors()
+        return [
+            authors.filter(Exists(_written())).union(authors.filter(~Exists(_written()))).order_by("name"),
+            authors.filter(Exists(_written().filter(title="Pools")))
+            .values_list("name", flat=True)
+            .union(authors.filter(pk__in=_authors().filter(name="Cy")).values_list("name", flat=True))
+            .order_by("name"),
+            authors.annotate(has=Exists(_written()))
+            .values_list("name", "has")
+            .union(authors.annotate(has=~Exists(_written())).values_list("name", "has"))
+            .order_by("name", "has"),
+        ]
+
+    expected = [list(rows) for rows in combined()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert [[row async for row in rows] for rows in combined()] == expected
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_custom_lookup_on_the_inner_column_applies(on_loop):
+    calls = []
+
+    class Loud(Exact):
+        def as_sql(self, compiler, connection):
+            calls.append(self.lookup_name)
+            return super().as_sql(compiler, connection)
+
+    titles = [author.name for author in _authors().annotate(latest=_latest("title")).filter(latest="Pools")]
+    writers = list(_authors().filter(Exists(_written())).values_list("name", flat=True))
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        early = _authors().annotate(latest=_latest("title"))
+        for owner in (CharField, BlogPost._meta.get_field("title")):
+            calls.clear()
+            with register_lookup(owner, Loud, lookup_name="exact"):
+                for source in (early, _authors().annotate(latest=_latest("title"))):
+                    rows = source.filter(latest="Pools")
+                    assert [row.name async for row in rows] == titles
+            assert calls
+        with register_lookup(BooleanField, Loud, lookup_name="exact"):
+            calls.clear()
+            rows = _authors().annotate(has=Exists(_written())).filter(has=True)
+            kept = _authors().filter(Exists(_written()))
+            assert [row.name async for row in rows] == writers
+            assert calls
+        # Django chose the class of the lookup in filter().
+        calls.clear()
+        assert [row.name async for row in kept] == writers
+        assert calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_custom_converter_of_an_annotation_applies(on_loop):
+    rows = _authors().annotate(has=Exists(_written())).order_by("name")
+    vars(rows.query.annotations["has"])["convert_value"] = lambda value, *_: "yes" if value else "no"
+    expected = _values(rows.all())
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert compile_rows(rows) is None
+        assert _values([row async for row in rows.all()]) == expected
+        assert {row["has"] for row in expected} == {"yes", "no"}
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize(
+    ("owner", "name"),
+    [
+        (Exists, "conditional"),
+        (Exists, "contains_over_clause"),
+        (Exists, "convert_value"),
+        (Exists, "copy"),
+        (Exists, "get_db_converters"),
+        (Subquery, "copy"),
+        (NegatedExpression, "contains_aggregate"),
+        (NegatedExpression, "copy"),
+        (Query, "bump_prefix"),
+        (Query, "contains_aggregate"),
+        (Query, "convert_value"),
+        (Query, "get_db_converters"),
+        (Query, "output_field"),
+        (Col, "_identity"),
+        (WhereNode, "_resolve_leaf"),
+        (WhereNode, "_resolve_node"),
+    ],
+)
+def test_a_replaced_method_of_a_subquery_goes_to_django(on_loop, monkeypatch, owner, name):
+    rows = _authors().annotate(has=~Exists(_written()), latest=_latest("title")).filter(Exists(_written()))
+    _ = rows.query
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert compile_rows(rows.all()) is not None
+        prepared = rows.all()
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, property(lambda _: None), raising=False)
+            compiled = compile_rows(prepared)
+        assert compiled is None
+        assert compile_rows(prepared) is not None
         return {"ok": True}
 
     check(api)

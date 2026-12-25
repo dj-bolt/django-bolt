@@ -9,28 +9,81 @@ from __future__ import annotations
 
 from django.db.models import BooleanField, FloatField, IntegerField, Q, Value
 from django.db.models.base import ModelBase
-from django.db.models.expressions import Col, CombinedExpression, Exists, NegatedExpression, ResolvedOuterRef, Subquery
-from django.db.models.lookups import Exact
+from django.db.models.expressions import (
+    BaseExpression,
+    Col,
+    CombinedExpression,
+    Exists,
+    NegatedExpression,
+    ResolvedOuterRef,
+    Subquery,
+)
+from django.db.models.fields.related_lookups import RelatedIn
+from django.db.models.lookups import Exact, In
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
+from django.utils.functional import cached_property
 
 from . import _core, _orm_expressions, _orm_relations, _orm_root, _orm_schema
 from ._orm_aggregates import _FIELD_HOOKS, _attributes
 from ._orm_eligibility import _COMPILERS, _ORDER_HOOKS, _SQL, standard_compiler
-from ._orm_hooks import constants, original
+from ._orm_hooks import constants, original, stock
 
 _PREFIXES = "UVWX"
 _CLASSES = (Exists, Subquery, NegatedExpression, Query, _COMPILERS[Query], WhereNode, Col, Join, Value)
 _TEMPLATE = "EXISTS(%(subquery)s)"
+_SCALAR = "(%(subquery)s)"
 _template = vars(Exists).get("template")
 if type(_template) is not str or _template != _TEMPLATE:
     _template = object()
+_scalar = vars(Subquery).get("template")
+if type(_scalar) is not str or _scalar != _SCALAR:
+    _scalar = object()
 _OUTPUT = vars(Exists).get("output_field")
+# Django calls these methods when it copies, resolves or converts a subquery.
+_METHODS = (
+    "_convert_value_noop",
+    "_identity",
+    "_output_field_or_none",
+    "bump_prefix",
+    "conditional",
+    "contains_aggregate",
+    "contains_over_clause",
+    "convert_value",
+    "copy",
+    "get_db_converters",
+    "output_field",
+)
+
+
+def _function(value):
+    cls = type(value)
+    if cls is property:
+        return value.fget
+    if cls is cached_property:
+        return value.func
+    return value.__func__ if cls is staticmethod or cls is classmethod else value
+
+
+def _methods(classes, names):
+    """Keep each definition of these names. Reject one that an application installed before Bolt."""
+    for base in {base for cls in classes for base in cls.__mro__[:-1]}:
+        attrs = vars(base)
+        present = {name: attrs[name] for name in names if name in attrs}
+        for name, value in present.items():
+            if type(value) is not bool and value is not _OUTPUT and not stock(name, _function(value)):
+                present[name] = object()
+        yield constants(base, set(names).difference(present), **present)
+
+
 _GUARD = _core._OrmGuard(
     (
         constants(Exists, template=_template, output_field=_OUTPUT),
+        constants(Subquery, template=_scalar),
         constants(ResolvedOuterRef, resolve_expression=original(ResolvedOuterRef, "resolve_expression")),
+        *_methods((Exists, Subquery, NegatedExpression, Query, Value, Col), _METHODS),
+        *_methods((WhereNode,), ("_resolve_leaf", "_resolve_node")),
     )
 )
 _COLUMN = _orm_expressions._RESOLVED[Col] | {"is_summary"}
@@ -38,12 +91,48 @@ _CONSTANT = _orm_expressions._RESOLVED[Value]
 _EXISTS = _orm_expressions._STATE | {"query", "extra", "template", "is_summary", "convert_value"}
 _NEGATED = _orm_expressions._STATE | {"expression", "is_summary", "convert_value"}
 _REFERENCE = frozenset(("name", "_constructor_args", "possibly_multivalued"))
+_SUBQUERY = _EXISTS
+SUBQUERIES = (Exists, NegatedExpression, Subquery, Query)
+_NOOP = vars(BaseExpression).get("_convert_value_noop")
+_COMPARISONS = ("exact", "gt", "gte", "lt", "lte", "isnull", "in")
 _AGGREGATE_FLAGS = ("contains_aggregate", "contains_over_clause")
 
 
+def is_subquery(value):
+    return type(cls := type(value)) is type and cls in SUBQUERIES
+
+
 def standard():
-    """Check the Django methods that render a subquery."""
-    return standard_compiler() and _GUARD.unchanged() and all(_SQL[cls].unchanged() for cls in _CLASSES)
+    """Check the Django methods that render a subquery, and the lookup that compares EXISTS with True."""
+    return (
+        standard_compiler()
+        and _GUARD.unchanged()
+        and all(_SQL[cls].unchanged() for cls in _CLASSES)
+        and (exact := _orm_schema._LOOKUP_CLASSES[Exact]) is not None
+        and exact.unchanged()
+        and _orm_schema._registered(_OUTPUT, "exact") is Exact
+    )
+
+
+def _member(expr, name):
+    return data.get(name) if type(data := vars(expr)) is dict else None
+
+
+def may_lower(children, annotations):
+    """Reject an inner query with a lock, a group or a set operation before the other checks."""
+    for expr in (*children, *annotations.values()):
+        if type(expr) is Exact:
+            expr = _member(expr, "lhs")
+        elif type(expr) is In or type(expr) is RelatedIn:
+            expr = _member(expr, "rhs")
+        if type(expr) is Exists or type(expr) is Subquery:
+            expr = _member(expr, "query")
+        if type(expr) is Query and (
+            type(data := vars(expr)) is not dict
+            or any(type(key) is not str or key not in _orm_root._NESTED for key in data)
+        ):
+            return False
+    return True
 
 
 def resolves_path(nodes):
@@ -89,6 +178,46 @@ def _boolean(field):
     )
 
 
+def _same_value(data):
+    """Tell if Django gives the value of the driver to the caller."""
+    return "convert_value" not in data or (
+        type(_NOOP) is staticmethod and data["convert_value"] is _NOOP.__func__ and _orm_expressions.standard_scalars()
+    )
+
+
+def _result(data, sources, output, converters):
+    """Return the field and the lookups of the one column of a query."""
+    field = vars(data["select"][0])["target"]
+    prefix, table = sources[vars(data["select"][0])["alias"]]
+    i = table._checks.position(field)
+    column = table._fields[i][2]
+    if table.conversions and column[1] in table.conversions:
+        return None
+    if output is not None and output is not field and type(output) is not type(field):
+        return None
+    for source in (field, output):
+        if source is not None and not _orm_expressions.stock_output({"output_field": source}, type(source)):
+            return None
+    for attrs in converters:
+        if "convert_value" in attrs and not (
+            _same_value(attrs)
+            or _orm_expressions.stock_output(
+                {"output_field": field, "convert_value": attrs["convert_value"]}, type(field)
+            )
+        ):
+            return None
+    result = field, table._fields[i][3]
+    return result if stock_result(result) else None
+
+
+def stock_result(result):
+    """Check the lookups that a filter on this annotation can use."""
+    field, allowed = result
+    return type(field) in _orm_schema._REGISTRIES and all(
+        name in allowed and _orm_schema._registered(field, name) is allowed[name] for name in _COMPARISONS
+    )
+
+
 def _constant(annotations):
     """Exists() replaces the selection of its query with the number one."""
     if len(annotations) != 1 or type(value := annotations.get("a")) is not Value:
@@ -102,6 +231,20 @@ def _constant(annotations):
         and data.get("for_save") is False
         and _orm_expressions.stock_output(data, IntegerField)
     )
+
+
+def retain(annotations):
+    """Leave the state of Django's compiler on each Exists() that a public query selects."""
+    for expr in annotations.values():
+        if type(expr) is NegatedExpression:
+            expr = expr.expression
+        if type(expr) is Exists:
+            query = expr.query
+            _ = query.annotation_select
+            if not query.alias_map:
+                counts = query.alias_refcount.copy()
+                query.get_initial_alias()
+                query.reset_refcounts(counts)
 
 
 def _aliases(data, base):
@@ -145,10 +288,12 @@ class Scope:
         """Describe a deferred plan. It has paths, but no aliases yet."""
         return cls(dict(enumerate(_orm_relations.forward_tables(schema))), [], None, False)
 
-    def snapshot(self, expr):
+    def snapshot(self, expr, *, annotation=False):
         """Read a new Exists(). Replay a copy, because the caller can keep the expression."""
         cls = type(expr)
-        if (cls is not Exists and cls is not NegatedExpression) or not standard():
+        if cls is not Exists and cls is not NegatedExpression and not (annotation and cls is Subquery):
+            return None
+        if not standard():
             return None
         if cls is NegatedExpression:
             if type(data := vars(expr)) is not dict or type(inner := data.get("expression")) is not Exists:
@@ -157,15 +302,51 @@ class Scope:
             clone.expression = inner.copy()
         else:
             clone = expr.copy()
-        return self.exists(clone, clone)
+        return self.annotation(clone, clone) if annotation else self.exists(clone, clone)
+
+    def annotation(self, expr, snapshot=None):
+        """Read a subquery that gives a column to the outer query."""
+        cls = type(expr)
+        if cls is Exists or cls is NegatedExpression:
+            data = _attributes(expr)
+            if data is None or not _same_value(data):
+                return None
+            return self.exists(expr, snapshot)
+        if cls is Query and snapshot is None:
+            # Django 6.0 replaces a resolved Subquery() with its query.
+            return self.operand(expr, "scalar", None)
+        if (
+            cls is not Subquery
+            or (data := _attributes(expr)) is None
+            or not data.keys() <= _SUBQUERY
+            or any(data.get(name, False) is not False for name in _AGGREGATE_FLAGS)
+            or type(extra := data.get("extra")) is not dict
+            or extra
+            or type(template := data.get("template", _SCALAR)) is not str
+            or template != _SCALAR
+        ):
+            return None
+        return self.operand(data.get("query"), "scalar", snapshot, data)
+
+    def annotations(self, items):
+        """Replace each subquery with its operand. The other annotations stay the same."""
+        result = {}
+        for alias, expr in items.items():
+            if is_subquery(expr) and (expr := self.annotation(expr)) is None:
+                return None
+            result[alias] = expr
+        return result
 
     def __call__(self, node, lookup, negated):
         """Read one operand of a resolved lookup, or a lookup without a column."""
         if not lookup:
-            data = _attributes(node)
-            if type(node) is not Exact or type(flag := data["rhs"]) is not bool:
+            if (
+                type(node) is not Exact
+                or (data := _attributes(node)) is None
+                or type(flag := data.get("rhs")) is not bool
+            ):
                 return None
-            return self.exists(data["lhs"], None, flag)
+            return self.exists(data.get("lhs"), None, flag)
         if type(node) is Query:
             if lookup not in ("in", "exact"):
                 return None
@@ -202,11 +383,12 @@ class Scope:
             return None
         return self.operand(data.get("query"), "exists" if flag and not negated else "not exists", snapshot)
 
-    def operand(self, query, form, snapshot):
+    def operand(self, query, form, snapshot, wrapper=None):
         """Build the plan of a nested query, and record it for the checks before each read."""
         if self.depth >= len(_PREFIXES) - 1 or len(self.operands) >= 64 or not standard():
             return None
         exists = form in ("exists", "not exists")
+        scalar = form == "scalar"
         if type(query) is not Query or type(vars(query)) is not dict or type(vars(query).get("model")) is not ModelBase:
             return None
         data = _orm_root.read_state(query, query.model, filtered=True, nested=True)
@@ -215,6 +397,9 @@ class Scope:
             or (base := _orm_schema.schema_for(query.model)) is None
             or not base.resolves_fields()
             or (names := _aliases(data, base)) is None
+            or any(data.get(name, False) is not False for name in _AGGREGATE_FLAGS)
+            or type(data.get("contains_subquery", False)) is not bool
+            or ("convert_value" in data and not scalar)
         ):
             return None
         prefix, aliased, resolved = names
@@ -254,10 +439,16 @@ class Scope:
             return None
         operand = plan.as_subquery(snapshot, form, _PREFIXES.index(prefix))
         if operand is not None:
-            if data.get("order_by") or (data.get("default_ordering", True) and base._ordering):
+            if not scalar and (data.get("order_by") or (data.get("default_ordering", True) and base._ordering)):
                 # Django caches this name for ORDER BY. All clones share the operand.
                 _ = query.base_table
-            self.operands.append((query.model, schema, plan, data.get("_db")))
+            output = None
+            if scalar:
+                explicit = None if wrapper is None else wrapper.get("output_field")
+                output = _result(data, sources, explicit, (data, wrapper or {}))
+                if output is None:
+                    return None
+            self.operands.append((query.model, schema, plan, data.get("_db"), output))
         return operand
 
     @staticmethod
@@ -265,6 +456,14 @@ class Scope:
         """Check the state that Exists() or a lookup leaves on its query."""
         annotations = data["annotations"]
         mask = data.get("annotation_select_mask")
+        # The compiler caches the selected annotations of a query in SELECT.
+        cache = data.get("_annotation_select_cache")
+        if cache is not None and (
+            type(cache) is not dict
+            or cache.keys() != annotations.keys()
+            or any(cache[name] is not value for name, value in annotations.items())
+        ):
+            return False
         if data.get("select_related", False) is not False or type(data.get("select", ())) is not tuple:
             return False
         if not exists:

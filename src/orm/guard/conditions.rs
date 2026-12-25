@@ -362,13 +362,18 @@ impl SchemaGuard {
                     .find_map(|(alias, expr)| expr.is(&left).then_some(alias))
             })
         {
-            // The plan has the same expression under this alias. Only a
-            // number has one meaning for each lookup class of its field.
+            // The plan has the same expression under this alias. Rust checks
+            // the type of a string or a boolean against its field.
             let op = name.to_str()?;
-            if (depth != 0 && aggregates)
-                || !(rhs.is_exact_instance_of::<PyInt>() || rhs.is_exact_instance_of::<PyFloat>())
-                || !matches!(op, "exact" | "gt" | "gte" | "lt" | "lte")
-            {
+            let supported = if rhs.is_exact_instance_of::<PyBool>() {
+                op == "exact"
+            } else {
+                (rhs.is_exact_instance_of::<PyInt>()
+                    || rhs.is_exact_instance_of::<PyFloat>()
+                    || rhs.is_exact_instance_of::<PyString>())
+                    && matches!(op, "exact" | "gt" | "gte" | "lt" | "lte")
+            };
+            if (depth != 0 && aggregates) || !supported {
                 return Ok(None);
             }
             let alias = alias.cast_exact::<PyString>()?.to_str()?;

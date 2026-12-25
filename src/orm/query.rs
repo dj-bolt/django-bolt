@@ -496,11 +496,7 @@ impl Query {
             .filter(|t| t.target.is_none())
             .map(|t| (Some(t.kind == Kind::Float), t.lookup))
             .collect();
-        lookups.extend(
-            self.filters()
-                .flat_map(Filter::expression_lookups)
-                .map(|&(floating, lookup)| (Some(floating), lookup)),
-        );
+        lookups.extend(self.filters().flat_map(Filter::expression_lookups).copied());
         // Explicit Lookups bypass field lookup registries.
         if let Some(annotations) = &self.select.annotations {
             lookups.extend(

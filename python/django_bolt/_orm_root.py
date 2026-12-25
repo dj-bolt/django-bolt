@@ -61,6 +61,8 @@ _NESTED = _PROJECTED | {
     "_db",
     "contains_aggregate",
     "contains_over_clause",
+    "contains_subquery",
+    "convert_value",
 }
 _PREDICATE = ("children", "connector", "negated")
 
@@ -359,7 +361,7 @@ def read_state(query, model, *, filtered=False, projected=False, sticky=False, a
     if (
         data.get("model") is not model
         or data.get("alias_cols") is not True
-        or (data.get("_annotation_select_cache") is not None and not annotated)
+        or (data.get("_annotation_select_cache") is not None and not annotated and not nested)
         or data.get("filter_is_sticky", False) is not sticky
         or type(data.get("used_aliases")) is not set
         or type(where := data.get("where")) is not WhereNode

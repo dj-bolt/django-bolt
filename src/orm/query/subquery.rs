@@ -9,7 +9,7 @@ use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use super::super::plan::{Op, Projection};
+use super::super::plan::{Kind, Op, Projection};
 use super::super::scope;
 use super::super::sql::{Clause, Statement};
 use super::{Filter, Predicate, Query, Schema, Step, Terminal, sql};
@@ -20,6 +20,8 @@ pub(in crate::orm) enum Form {
     Exact,
     Exists,
     NotExists,
+    /// One column in an annotation. Django keeps the ordering of its query.
+    Scalar,
 }
 
 impl Form {
@@ -29,6 +31,7 @@ impl Form {
             "exact" => Some(Self::Exact),
             "exists" => Some(Self::Exists),
             "not exists" => Some(Self::NotExists),
+            "scalar" => Some(Self::Scalar),
             _ => None,
         }
     }
@@ -55,6 +58,8 @@ pub(in crate::orm) struct Subquery {
     pub(in crate::orm) statement: Arc<Statement>,
     /// The number of nested queries below this one. It selects the alias prefix.
     level: usize,
+    /// The type of the result, and if a filter can compare it with a value.
+    output: (Kind, bool),
 }
 
 /// EXISTS as a condition of its own.
@@ -141,6 +146,7 @@ impl Subquery {
                 }
                 Terminal::All
             }
+            Form::Scalar => Terminal::All,
             // A bad limit is a construction-time ValueError in Django.
             Form::Exact => {
                 if select.high?.checked_sub(select.low)? != 1 {
@@ -164,6 +170,16 @@ impl Subquery {
                 select.loaded = Some([pk].into());
             }
         }
+        let output = match (form, &select.projection) {
+            (Form::Exists | Form::NotExists, _) => (Kind::Bool, true),
+            (_, Some(projection)) => {
+                let field = plan.schema.fields.get(*projection.fields.first()?)?;
+                let supported = field.kind.is_integer()
+                    || matches!(field.kind, Kind::Float | Kind::Text | Kind::Bool);
+                (field.kind, supported && field.name == field.attname)
+            }
+            _ => return None,
+        };
         // DISTINCT adds a hidden column for each other ORDER BY term.
         if select.distinct.is_some() && !select.orders(&plan.schema, terminal)?.is_empty() {
             return None;
@@ -211,7 +227,31 @@ impl Subquery {
             form,
             statement: Arc::new(statement),
             level: nested,
+            output,
         })
+    }
+
+    /// The type of the result as a column, if it has a known type.
+    pub(in crate::orm) fn kind(&self) -> Option<Kind> {
+        (self.output.0 != Kind::Other && self.form.operator().is_none()).then_some(self.output.0)
+    }
+
+    /// Tell if a filter can compare the result with a number, a string or a boolean.
+    pub(in crate::orm) fn is_comparable(&self) -> bool {
+        self.output.1
+    }
+
+    /// Render the operand as an expression of its outer query.
+    pub(in crate::orm) fn expression(&self, schema: &Schema) -> Option<String> {
+        let mut sql = String::new();
+        sql.push_str(match self.form {
+            Form::Exists => "EXISTS(",
+            Form::NotExists => "NOT EXISTS(",
+            _ => "(",
+        });
+        scope::embed(&self.statement.sql, schema, &mut sql)?;
+        sql.push(')');
+        Some(sql)
     }
 
     /// EXISTS selects a constant, which is its first parameter.
@@ -244,12 +284,21 @@ impl Subquery {
 
     pub(in crate::orm) fn replay<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let snapshot = self.snapshot.bind(py);
-        if self.form.is_exists() {
+        if self.form.operator().is_none() {
             // Django resolves a copy of an expression.
             return Ok(snapshot.clone());
         }
         // Resolve a fresh clone without touching the original QuerySet.
         snapshot.call_method0("all")
+    }
+}
+
+#[pymethods]
+impl Subquery {
+    /// The expression that an annotation resolves again.
+    #[getter]
+    fn source<'py>(&self, py: Python<'py>) -> &Bound<'py, PyAny> {
+        self.snapshot.bind(py)
     }
 }
 

@@ -3,6 +3,7 @@
 
 use super::plan::{Kind, Schema};
 use super::predicate::Filter;
+use super::query::Subquery;
 use super::scope;
 use super::sql::Statement;
 use super::value::{Scalar, string};
@@ -16,6 +17,7 @@ use std::sync::Arc;
 enum Parameter {
     Literal(Arc<Scalar>),
     Filter(Arc<Filter>, usize),
+    Subquery(Arc<Py<Subquery>>, usize),
 }
 
 impl Eq for Parameter {}
@@ -25,6 +27,7 @@ impl PartialEq for Parameter {
         match (self, other) {
             (Self::Literal(a), Self::Literal(b)) => a == b,
             (Self::Filter(a, i), Self::Filter(b, j)) => i == j && Arc::ptr_eq(a, b),
+            (Self::Subquery(a, i), Self::Subquery(b, j)) => i == j && Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -185,6 +188,24 @@ impl Expression {
         })
     }
 
+    /// A subquery of an annotation. No other expression can contain it.
+    pub fn subquery(operand: &Bound<'_, Subquery>, schema: &Schema) -> Option<Arc<Self>> {
+        let inner = operand.get();
+        let source = Arc::new(operand.clone().unbind());
+        let params = 0..inner.parameters();
+        Some(Arc::new(Self {
+            sql: inner.expression(schema)?,
+            params: params
+                .map(|index| Parameter::Subquery(source.clone(), index))
+                .collect(),
+            groups: None,
+            kind: Some(inner.kind()?),
+            field: None,
+            paths: scope::paths(&inner.statement.sql, schema)?,
+            nodes: 2,
+        }))
+    }
+
     pub fn literal_only(&self) -> bool {
         self.nodes == 1 && self.field.is_none() && self.groups.is_none()
     }
@@ -275,6 +296,9 @@ impl Expression {
             // Django Value(int) uses IntegerField, regardless of the LHS.
             Parameter::Literal(value) => value.bind(Kind::Int4, integers),
             Parameter::Filter(filter, index) => filter.bind(*index, integers),
+            Parameter::Subquery(inner, index) => {
+                inner.bind(integers.py()).get().bind(*index, integers)
+            }
         }
     }
 

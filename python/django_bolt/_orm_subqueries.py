@@ -288,9 +288,9 @@ def _pending_query(state, model):
     # filter_plan() records each embedded snapshot, including descendants.
     # Its own database alias stays attached for Django's cross-database check.
     for operand in state.subqueries:
-        if type(operand) is not tuple or len(operand) != 2:
+        if type(operand) is not tuple or len(operand) != 3:
             return None
-        child, alias = operand
+        child, alias, _ = operand
         if (
             type(alias) not in (str, NoneType)
             or type(child) is not _orm_native._Pending
@@ -334,7 +334,22 @@ def nested(operands):
     """Keep the plan and the database alias of each operand for the checks before a read."""
     from . import _orm_native  # noqa: PLC0415
 
-    return tuple((_orm_native._Pending(*operand), alias) for *operand, alias in operands)
+    return tuple((_orm_native._Pending(*operand), alias, output) for *operand, alias, output in operands)
+
+
+def annotations(state, kwargs):
+    """Snapshot the subqueries that become columns. The other values stay the same."""
+    if not any(map(_orm_correlated.is_subquery, kwargs.values())):
+        return state, kwargs
+    scope = _orm_correlated.Scope.outer(state.schema)
+    values = {}
+    for name, value in kwargs.items():
+        if _orm_correlated.is_subquery(value) and (value := scope.snapshot(value, annotation=True)) is None:
+            return state, None
+        values[name] = value
+    if len(scope.operands) + len(state.subqueries) > 64:
+        return state, None
+    return state._replace(subqueries=state.subqueries + nested(scope.operands)), values
 
 
 def filter_plan(state, args, kwargs, negate, pending, joined=False):
@@ -364,7 +379,7 @@ def filter_plan(state, args, kwargs, negate, pending, joined=False):
         if (operand := inner.plan.as_subquery(snapshot, "in" if membership else "exact")) is None:
             return value
         operands.extend(inner.subqueries)
-        operands.append((inner, value._db))
+        operands.append((inner, value._db, None))
         return operand
 
     mapped = _orm_expressions.map_filter(args, kwargs, replace)
@@ -389,8 +404,11 @@ def lookups(operands, wrapper=None):
     if operands and not (_GUARD.unchanged() and _orm_correlated.standard()):
         return None
     checks = []
-    for inner, alias in operands:
+    for inner, alias, output in operands:
         if wrapper is not None and alias is not None and alias != wrapper.alias:
+            return None
+        # A column of an annotation uses the lookups of its own field.
+        if output is not None and not _orm_correlated.stock_result(output):
             return None
         keys = inner.plan.lookups()
         if not inner.schema.accepts(keys):

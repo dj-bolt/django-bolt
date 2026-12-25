@@ -136,7 +136,8 @@ struct AliasInputs {
     split: having::Split,
     operands: bool,
     fields: u64,
-    lookups: Vec<(bool, &'static str)>,
+    /// The type of the output, or None for a stock lookup of any type.
+    lookups: Vec<(Option<bool>, &'static str)>,
 }
 
 // Python sequence indices never exceed isize::MAX. Reserve the top
@@ -231,6 +232,19 @@ impl Inputs {
                 let &(lookup, op) = LOOKUPS.iter().find(|(name, _)| *name == suffix)?;
                 (lookup, op, output, Some(transform))
             };
+        // Only exact renders a boolean expression without an operator. Text
+        // has other lookups that cast or escape one of the two sides.
+        if field >= ALIAS
+            && match kind {
+                Kind::Bool => op != Op::Eq || !value.is_exact_instance_of::<PyBool>(),
+                Kind::Text => {
+                    op.comparison().is_none() || !value.is_exact_instance_of::<PyString>()
+                }
+                _ => false,
+            }
+        {
+            return None;
+        }
         // PostgreSQL casts the column to text for these lookups. Django
         // leaves their RHS alone, even on an integer or temporal column.
         let input_kind = if field < ALIAS
@@ -328,6 +342,8 @@ impl Inputs {
                 self.binds.push((leaf, CURRENT_ZONE));
             }
         }
+        // The lookup of a subquery comes from its inner column.
+        let explicit = matches!(kind, Kind::Bool | Kind::Text);
         let mut check_lookup = |lookup| {
             if let Some(target) = lookup_field {
                 self.lookups.push((target, lookup));
@@ -336,7 +352,7 @@ impl Inputs {
                     .as_mut()
                     .unwrap()
                     .lookups
-                    .push((kind == Kind::Float, lookup));
+                    .push(((!explicit).then_some(kind == Kind::Float), lookup));
             }
         };
         check_lookup(lookup);
@@ -494,7 +510,7 @@ impl Inputs {
                 self.lookups.push((field, "isnull"));
             }
         } else {
-            aliases.lookups.push((kind == Kind::Float, lookup));
+            aliases.lookups.push((Some(kind == Kind::Float), lookup));
         }
         if negated && let Some(rhs) = operand.nullable_rhs(schema) {
             self.lookups.push((rhs, "isnull"));
@@ -669,8 +685,7 @@ impl Filter {
         if let (Some(aliases), Some(annotations)) = (&mut inputs.aliases, annotations) {
             aliases.split = having::partition(&predicate, annotations);
             // Django groups by the outer columns of a subquery in HAVING.
-            if !matches!(aliases.split, having::Split::Where) && Self::contains_subquery(&predicate)
-            {
+            if Self::contains_subquery(aliases.split.clause(&predicate, true)) {
                 return Ok(None);
             }
         }
@@ -721,7 +736,7 @@ impl Filter {
         self.inputs.aliases.as_ref().is_some_and(|a| a.operands)
     }
 
-    pub(super) fn expression_lookups(&self) -> &[(bool, &'static str)] {
+    pub(super) fn expression_lookups(&self) -> &[(Option<bool>, &'static str)] {
         self.inputs
             .aliases
             .as_ref()

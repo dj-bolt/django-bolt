@@ -28,6 +28,7 @@ from django.db.models.sql.where import WhereNode
 from . import (
     _core,
     _orm_aggregates,
+    _orm_correlated,
     _orm_expressions,
     _orm_postgres,
     _orm_projection,
@@ -1104,6 +1105,8 @@ def filter_rows(self, negate, args, kwargs):
             plan is not None
             and state.schema.can_filter(plan.lookups(True))
             and (not plan.has_annotations or _orm_expressions.unchanged(plan))
+            # Django chooses the lookup of an annotation when filter() runs.
+            and (not state.subqueries or _orm_subqueries.lookups(state.subqueries) is not None)
         ):
             return _copy(self, state, plan)
         if not state.plan.is_sliced:
@@ -1194,16 +1197,19 @@ def _reverse_rows(self):
 def _annotation_plan(state, args, kwargs, select):
     if not _orm_root.standard_path():
         return state, None
+    original = state
+    if type(kwargs) is dict:
+        state, kwargs = _orm_subqueries.annotations(state, kwargs)
     inputs = _orm_expressions.bindings(state, args, kwargs, select)
     if inputs is None:
-        return state, None
+        return original, None
     plan = _orm_expressions.plan_for(state, inputs, select)
     if plan is None:
         schema = _orm_relations.for_fields(state.schema, _orm_expressions.fields(inputs))
         if (extended := _expand(state, schema)) is not None:
             state = extended
             plan = _orm_expressions.plan_for(state, inputs, select)
-    return state, plan
+    return (state, plan) if plan is not None else (original, None)
 
 
 @wraps(_annotate)
@@ -1353,7 +1359,7 @@ def _retain(qs, schema=None):
             query.reset_refcounts(counts)
         _ = query.base_table
     if query.annotations:
-        _ = query.annotation_select
+        _orm_correlated.retain(query.annotation_select)
     # The resolved compiler copies the WHERE container but shares its
     # simple leaves and keeps the model selection's base alias.
     for lookup in query.where.children:
@@ -1439,7 +1445,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     # Subquery operands retain their own graphs, even on a local outer query.
     joined = type(schema) is _orm_relations.RelatedSchema
     nested_join = state.subqueries and any(
-        type(inner.schema) is _orm_relations.RelatedSchema and inner.schema.paths for inner, _ in state.subqueries
+        type(inner.schema) is _orm_relations.RelatedSchema and inner.schema.paths for inner, *_ in state.subqueries
     )
     if ((joined and schema.paths) or nested_join) and not _orm_postgres.supports_joins(wrapper):
         return None

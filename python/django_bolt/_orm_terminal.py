@@ -394,7 +394,8 @@ def lower(qs, terminal):
     if terminal in ("count", "aggregate") or (terminal == "exists" and (distinct is None or not sliced)):
         fields = None
     if (
-        (base := _orm_schema.schema_for(qs.model)) is None
+        not _orm_correlated.may_lower(children, annotations)
+        or (base := _orm_schema.schema_for(qs.model)) is None
         or (not qs._fields and not base.names)
         or (active := _tables(data, base._table, _orm_correlated.resolves_path(children))) is None
         or not base.resolves_fields()
@@ -418,10 +419,15 @@ def lower(qs, terminal):
     if ordered and not _ORDER_HOOKS.unchanged():
         return None
     plan = schema.plan
+    operands = []
+    scope = _orm_correlated.Scope(sources, operands)
     names = None
     if annotations:
         group = data.get("group_by")
-        inputs = _orm_expressions.resolved(annotations, sources, base, ordered or group is not None)
+        described = scope.annotations(annotations)
+        if described is None:
+            return None
+        inputs = _orm_expressions.resolved(described, sources, base, ordered or group is not None)
         if inputs is None or not _selected_annotations(data):
             return None
         if group is not None:
@@ -463,7 +469,6 @@ def lower(qs, terminal):
         return None
     if fields is not None and (plan := plan.select_related(fields)) is None:
         return None
-    operands = []
     if children:
         # Read live operands on the table that supplied each lookup, even
         # if a new lookup registration now overrides its original class.
@@ -475,7 +480,7 @@ def lower(qs, terminal):
             base._targets,
             bindings,
             annotations or None,
-            _orm_correlated.Scope(sources, operands),
+            scope,
         )
         if plan is None:
             return None
