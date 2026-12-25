@@ -43,7 +43,7 @@ pub(super) struct Annotation {
     distinct: bool,
     snapshot: Option<Py<PyTuple>>,
     pub filter: Option<Condition>,
-    kind: Kind,
+    pub kind: Kind,
     /// Set for a subquery. The value tells if a filter can compare its result.
     nested: Option<bool>,
 }
@@ -158,6 +158,10 @@ impl Annotation {
             .filter(|_| self.function.is_none())?
             .field?;
         schema.columns.get(field).map(String::as_str)
+    }
+
+    pub fn is_subquery(&self) -> bool {
+        self.nested.is_some()
     }
 
     pub fn group_key(&self) -> bool {
@@ -288,6 +292,8 @@ pub(super) struct Annotations {
     // The minimum GROUP BY at the time an aggregate was added. A later
     // values() may hide one of these columns without removing a group key.
     pub groups: Option<Vec<usize>>,
+    /// The group keys that Django resolved to the alias of an annotation.
+    pub group_references: u64,
     pub comparison_paths: u64,
     pub comparison_required: u64,
     /// Joins of earlier filters that the condition of an annotation makes OUTER.
@@ -349,6 +355,10 @@ impl Annotations {
         Some(())
     }
 
+    pub fn group_reference(&self, field: usize) -> bool {
+        field >= ALIAS && self.group_references & (1 << (field - ALIAS)) != 0
+    }
+
     pub fn mask(&mut self, schema: &Schema, fields: &[usize], was_model: bool) {
         if !fields.is_empty() {
             self.selected = 0;
@@ -357,6 +367,7 @@ impl Annotations {
                     self.selected |= 1 << i;
                 }
             }
+            self.group_references &= self.selected;
         }
         if was_model && self.groups.is_some() {
             self.model_groups(schema);
@@ -372,6 +383,7 @@ impl Annotations {
             (self.selected & (1 << i) != 0 && a.group_key()).then_some(ALIAS + i)
         }));
         self.groups = Some(groups);
+        self.group_references = 0;
     }
 
     pub fn output<'a>(
@@ -487,8 +499,12 @@ impl Annotations {
                         .copied()
                         .filter(|&field| self.get(field).is_none_or(Annotation::group_key)),
                 );
-                // Django groups by the model columns before the annotations.
-                groups.sort_by_key(|&field| field >= ALIAS);
+                // Query.set_group_by() lists the columns before the annotations.
+                groups.sort_by_key(|&field| if field < ALIAS { 0 } else { field });
+                self.group_references = groups
+                    .iter()
+                    .filter_map(|field| field.checked_sub(ALIAS))
+                    .fold(0, |mask, index| mask | 1 << index);
                 self.groups = Some(groups);
             } else {
                 self.model_groups(schema);

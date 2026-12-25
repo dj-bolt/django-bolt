@@ -296,11 +296,8 @@ def test_aggregate_ignores_unused_annotations(on_loop, loop_selects):
             BlogPost.objects.using(pg.ALIAS).annotate(writer=F("author__name")).filter(author__name="Ada"),
         ]
 
-    # Django needs a subquery, or the name of the annotation.
+    # The name of the annotation has another meaning in the aggregate.
     others = [
-        authors.values("name").annotate(size=Count("posts")),
-        authors.annotate(size=Count("posts")),
-        authors.annotate(score=F("pk") + 1).order_by("pk")[:2],
         authors.annotate(top=F("pk")),
         authors.values("id").annotate(name=F("email")),
     ]

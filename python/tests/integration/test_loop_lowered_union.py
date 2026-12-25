@@ -6,7 +6,8 @@ import django
 import pytest
 from django.contrib.auth.models import Permission
 from django.db import DatabaseError, NotSupportedError, connections
-from django.db.models import Count, F, OrderBy, Q, Value
+from django.db.models import Case, Count, Exists, F, OrderBy, OuterRef, Q, Subquery, Value, When
+from django.db.models.functions import Lower
 from django.db.models.query import EmptyQuerySet
 from django.db.models.sql.compiler import SQLCompiler
 from django.db.models.sql.query import Query
@@ -131,6 +132,33 @@ def wide():
     ]
 
 
+def nested():
+    """Each operand has a function, a condition or a subquery of its own."""
+
+    def level(rows, title):
+        return rows.annotate(level=Case(When(title__gt=title, then=Value("high")), default=Lower("title")))
+
+    def written():
+        return BlogPost.objects.filter(author=OuterRef("pk"))
+
+    def first(rows):
+        return rows.annotate(first=Subquery(written().order_by("title").values("title")[:1]))
+
+    def ids(name):
+        return posts().filter(author__in=authors().filter(name=name))
+
+    return [
+        level(posts(), "M").union(level(posts(), "P")).order_by("-level", "id"),
+        level(posts(), "M").values("level").union(level(posts(), "P").values("level"), all=True).order_by("level"),
+        left().filter(Exists(written())).union(right().filter(~Exists(written()))).order_by("name"),
+        left().filter(Exists(written())).difference(right()),
+        first(left()).union(first(right())).order_by("name"),
+        first(left()).values("name", "first").union(first(right()).values("name", "first")).order_by("first", "name"),
+        ids("Ada").union(ids("Bob")).order_by("title")[:2],
+        ids("Ada").difference(ids("Bob")),
+    ]
+
+
 def hidden():
     """Each operand selects a column only to sort the result."""
     return [
@@ -191,7 +219,7 @@ def check_shapes(shapes, terminals=TERMINALS):
     check(api)
 
 
-@pytest.mark.parametrize("shapes", [simple, sliced, wide, hidden])
+@pytest.mark.parametrize("shapes", [simple, sliced, wide, nested, hidden])
 def test_combined_sql(on_loop, shapes):
     check_shapes(shapes)
 
@@ -236,7 +264,7 @@ def plain(row):
     return type(row), {k: v for k, v in vars(row).items() if k != "_state"}, row._state.db, cached
 
 
-@pytest.mark.parametrize("shapes", [simple, sliced, wide, hidden])
+@pytest.mark.parametrize("shapes", [simple, sliced, wide, nested, hidden])
 def test_combined_rows(on_loop, loop_selects, shapes):
     def ordered(rows, items):
         items = [repr(plain(row)) for row in items]

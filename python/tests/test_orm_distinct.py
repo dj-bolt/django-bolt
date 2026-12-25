@@ -63,7 +63,7 @@ def test_distinct_keeps_parent_and_preserves_unsupported_operations_for_django()
     for key in (Custom("live"), "live__invalid", 'live" OR', object()):
         assert root.distinct((key,)) is None
     assert on.compile_delete(ADAPTERS) is None
-    assert on.compile_summary((("n", "COUNT", "*", False),), ADAPTERS) is None
+    assert on.summary(Q, (("n", "COUNT", None, False, None, None),)) is None
     annotations = plan_for(pending(), (), {"n": Count("pk")}, True)
     assert annotations.distinct(("uid",)).compile("all", ADAPTERS) is None
 

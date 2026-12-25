@@ -16,6 +16,7 @@ from django.db.models import (
     Case,
     CharField,
     Count,
+    DecimalField,
     F,
     FloatField,
     IntegerField,
@@ -25,6 +26,7 @@ from django.db.models import (
     Value,
     When,
 )
+from django.db.models import expressions as django_expressions
 from django.db.models.aggregates import Aggregate
 from django.db.models.expressions import (
     BaseExpression,
@@ -126,6 +128,9 @@ _SCALAR_HOOKS = _core._OrmGuard(_SCALAR_CHECKS)
 
 
 _COMPARISONS = {_orm_schema._PLAIN[name]: name for name in ("exact", "gt", "gte", "lt", "lte")}
+_CONVERT_VALUE = vars(BaseExpression)["convert_value"].func
+# The code of the converter for each internal type of a field.
+_CONVERTERS = {}
 _LOOKUP_KEYS = frozenset(("_constructor_args", "lhs", "rhs", "bilateral_transforms"))
 
 
@@ -403,7 +408,6 @@ def _aggregate(expr):
         or (distinct and type(expr) not in (Count, Avg, Sum))
         or type(data["extra"]) is not dict
         or data["extra"]
-        or data["default"] is not None
         or data.get("order_by") is not None
         or type(sources := data["source_expressions"]) is not list
         or len(items := tuple(sources)) != 1
@@ -411,7 +415,8 @@ def _aggregate(expr):
         return None
     options = options.copy()
     if (
-        any(type(key) is not str or key not in ("distinct", "filter") for key in options)
+        any(type(key) is not str or key not in ("distinct", "filter", "default") for key in options)
+        or options.get("default") is not data["default"]
         or options.get("distinct", False) is not distinct
         or not _condition(data["filter"], condition := options.get("filter"))
     ):
@@ -437,7 +442,7 @@ def _aggregate(expr):
                 return None
         elif source is not original_arg:
             return None
-    return _FUNCTIONS[expr_type], tree, distinct, condition
+    return _FUNCTIONS[expr_type], tree, distinct, condition, data["default"]
 
 
 def _standard_aggregates():
@@ -501,7 +506,9 @@ def bindings(state, args, kwargs, select):
                 checked = True
             if (aggregate := _aggregate(expr)) is None:
                 return None
-            function, tree, distinct, condition = aggregate
+            function, tree, distinct, condition, default = aggregate
+            if default is not None:
+                return None
             if alias is None:
                 if condition is not None or tree is None or tree[0] != "F":
                     return None
@@ -554,26 +561,47 @@ def stock_output(data, expected):
     converter = data["convert_value"]
     if type(converter) is not FunctionType or converter.__closure__ is not None:
         return False
-    # Use the guarded class method with an already populated field. Never
-    # invoke or bind a converter supplied by the caller.
-    probe = object.__new__(BaseExpression)
-    vars(probe)["output_field"] = field
-    stock = vars(BaseExpression)["convert_value"].func(probe)
-    return converter.__globals__ is stock.__globals__ and converter.__code__ is stock.__code__
+    kind = field.get_internal_type()
+    if (code := _CONVERTERS.get(kind)) is None:
+        # Use the guarded class method with an already populated field. Never
+        # invoke or bind a converter supplied by the caller.
+        probe = object.__new__(BaseExpression)
+        vars(probe)["output_field"] = field
+        code = _CONVERTERS[kind] = _CONVERT_VALUE(probe).__code__
+    return converter.__globals__ is vars(django_expressions) and converter.__code__ is code
 
 
-def _cached_output(data, probe):
+def _cached_output(data, expr, source=None):
     """Django may fill two caches. Accept only the values that it would find again."""
     if "output_field" not in data and "convert_value" not in data:
         return True
-    if type(probe) is Count:
+    cls = type(expr)
+    if cls is Count:
         # Django keeps the output field of Count on the class, not on the instance.
         return stock_output({"output_field": _COUNT_OUTPUT, **data}, IntegerField)
-    try:
-        output = probe._resolve_output_field()
-    except FieldError:
-        return False
-    return output is not None and stock_output(data, type(output))
+    # _resolve_output_field() infers a class. Do not build a field only to read its class.
+    if cls is CombinedExpression:
+        output = django_expressions._resolve_combined_type(
+            data["connector"], type(data["lhs"]._output_field_or_none), type(data["rhs"]._output_field_or_none)
+        )
+    elif source is None:
+        # A function or a Case accepts several operands.
+        try:
+            output = expr._resolve_output_field()
+        except FieldError:
+            return False
+        if output is not None:
+            output = type(output)
+    elif (field := source._output_field_or_none) is None:
+        output = None
+    else:
+        output = type(field)
+        if cls is Avg:
+            if issubclass(output, DecimalField):
+                output = DecimalField
+            elif issubclass(output, IntegerField):
+                output = FloatField
+    return output is not None and stock_output(data, output)
 
 
 def column_name(data, sources, expr):
@@ -642,7 +670,12 @@ def _resolved(expr, sources, base, joins, depth=0):
     if depth > 12 or allowed is None or (data := _attributes(expr)) is None or not data.keys() <= allowed:
         return None
     # OuterRef() sets possibly_multivalued on the shared column of a field.
-    if any(data.get(flag, False) is not False for flag in _QUERY_FLAGS[: 3 if cls is Col else None]):
+    if (
+        data.get("contains_aggregate", False) is not False
+        or data.get("contains_over_clause", False) is not False
+        or data.get("contains_subquery", False) is not False
+        or (cls is not Col and data.get("possibly_multivalued", False) is not False)
+    ):
         return None
     if cls is Col:
         if (found := column_name(data, sources, expr)) is None:
@@ -663,9 +696,7 @@ def _resolved(expr, sources, base, joins, depth=0):
     ):
         return None
     # The operands are valid, so Django can infer their stock output type again.
-    probe = object.__new__(CombinedExpression)
-    vars(probe).update(lhs=data["lhs"], rhs=data["rhs"], connector=connector)
-    return (connector, lhs, rhs) if _cached_output(data, probe) else None
+    return (connector, lhs, rhs) if _cached_output(data, expr) else None
 
 
 def _resolved_filter(node, base):
@@ -697,7 +728,9 @@ def _resolved_aggregate(expr, sources, base, joins):
         or not data.keys() <= _RESOLVED_AGGREGATE
         or data.get("is_summary") is not False
         or data.get("contains_aggregate", True) is not True
-        or any(data.get(flag, False) is not False for flag in _QUERY_FLAGS[1:])
+        or data.get("contains_over_clause", False) is not False
+        or data.get("contains_subquery", False) is not False
+        or data.get("possibly_multivalued", False) is not False
         or type(distinct := data.get("distinct")) is not bool
         or type(extra := data.get("extra")) is not dict
         or extra
@@ -715,9 +748,7 @@ def _resolved_aggregate(expr, sources, base, joins):
         tree = None
     elif (tree := _resolved(source, sources, base, joins)) is None:
         return None
-    probe = object.__new__(type(expr))
-    vars(probe).update(source_expressions=[source], filter=None)
-    if not _cached_output(data, probe):
+    if not _cached_output(data, expr, source):
         return None
     return _FUNCTIONS[type(expr)], tree, distinct, condition
 

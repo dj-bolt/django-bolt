@@ -11,18 +11,15 @@ pub(super) use subquery::{Existence, Subquery};
 use std::ops::Range;
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
 use super::annotated_sql;
-use super::annotations::{ALIAS, Comparison, Input, Right};
+use super::annotations::{ALIAS, Annotations, Comparison, Input, Right};
 use super::joins::{JoinStep, Link};
-use super::plan::Predicate;
-use super::plan::{
-    Aggregate, AggregateInput, Field, Function, Kind, Projection, Schema, Select, Terminal,
-};
+use super::plan::{Field, Kind, Predicate, Projection, Schema, Select, Terminal};
 use super::predicate::Filter;
+use super::summary::Summary;
 use super::{sql, writes};
 
 enum Step {
@@ -814,30 +811,22 @@ impl Query {
         writes::bulk_update(&self.schema, &filters, integers, keys, batches)
     }
 
+    /// Resolve the arguments of aggregate() against the live columns and annotations.
+    fn summary(
+        &self,
+        q_cls: &Bound<'_, PyType>,
+        inputs: &Bound<'_, PyTuple>,
+    ) -> PyResult<Option<Summary>> {
+        Summary::parse(&self.schema, &self.select, q_cls, inputs)
+    }
+
+    /// Compile a summary of this same plan.
     fn compile_summary<'py>(
         &self,
-        columns: Vec<AggregateInput>,
+        summary: &Bound<'py, Summary>,
         integers: &Bound<'py, PyTuple>,
-    ) -> PyResult<Option<CompiledSummary<'py>>> {
-        // An annotation can have the name of a column that values() dropped.
-        if self.select.annotations.as_ref().is_some_and(|annotations| {
-            columns.iter().any(|(alias, _, name, _)| {
-                annotations.find(alias).is_some() || annotations.find(name).is_some()
-            })
-        }) {
-            return Ok(None);
-        }
-        let Some(items) = self.schema.aggregates(columns) else {
-            return Ok(None);
-        };
-        let Some((sql, params)) = self.statement(Terminal::Summary(&items), integers)? else {
-            return Ok(None);
-        };
-        let summary = Summary {
-            schema: self.schema.clone(),
-            items,
-        };
-        Ok(Some((sql, params, summary)))
+    ) -> PyResult<Option<(String, Bound<'py, PyTuple>)>> {
+        self.statement(Terminal::Summary(summary.get()), integers)
     }
 }
 
@@ -866,7 +855,12 @@ impl Query {
             return combined.statement(self, terminal, integers);
         }
         let filters: Vec<_> = self.filters().collect();
-        if let Some(annotations) = &self.select.annotations {
+        let empty = Annotations::default();
+        let annotations = match &self.select.annotations {
+            None if matches!(terminal, Terminal::Summary(_)) => Some(&empty),
+            annotations => annotations.as_deref(),
+        };
+        if let Some(annotations) = annotations {
             let comparisons: Vec<_> = self.comparisons().collect();
             return annotated_sql::compile(
                 &self.schema,
@@ -891,60 +885,6 @@ impl Query {
             params.push(filters[filter].bind(value, integers)?);
         }
         Ok(Some((statement.sql, PyTuple::new(integers.py(), params)?)))
-    }
-}
-
-type CompiledSummary<'py> = (String, Bound<'py, PyTuple>, Summary);
-
-#[pyclass(frozen, name = "_OrmSummary", module = "django_bolt._core")]
-struct Summary {
-    schema: Arc<Schema>,
-    items: Vec<Aggregate>,
-}
-
-#[pymethods]
-impl Summary {
-    /// PostgreSQL returns numeric for AVG(integer) and SUM(bigint).
-    /// Django converts sums of BigIntegerField to int but leaves BigAutoField as Decimal.
-    fn result<'py>(
-        &self,
-        py: Python<'py>,
-        row: Option<&Bound<'py, PyTuple>>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        if row.is_some_and(|r| r.len() != self.items.len()) {
-            return Err(PyValueError::new_err(
-                "Unexpected number of aggregate columns",
-            ));
-        }
-        let result = PyDict::new(py);
-        for (i, item) in self.items.iter().enumerate() {
-            let Some(row) = row else {
-                // Django short-circuits a predicate which cannot match.
-                if item.function == Function::Count {
-                    result.set_item(&item.alias, 0)?;
-                } else {
-                    result.set_item(&item.alias, py.None())?;
-                }
-                continue;
-            };
-            let value = row.get_borrowed_item(i)?;
-            if !value.is_none()
-                && let Some(field) = item.field
-            {
-                let kind = self.schema.fields[field].kind;
-                let cast = match (item.function, kind) {
-                    (Function::Average, _) if kind.is_integer() => Some(py.get_type::<PyFloat>()),
-                    (Function::Sum, Kind::Int8 | Kind::Positive8) => Some(py.get_type::<PyInt>()),
-                    _ => None,
-                };
-                if let Some(cast) = cast {
-                    result.set_item(&item.alias, cast.call1((value,))?)?;
-                    continue;
-                }
-            }
-            result.set_item(&item.alias, value)?;
-        }
-        Ok(result)
     }
 }
 

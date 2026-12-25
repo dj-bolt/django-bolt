@@ -38,6 +38,7 @@ from . import (
     _orm_runtime,
     _orm_schema,
     _orm_subqueries,
+    _orm_summary,
     _orm_terminal,
 )
 from ._orm_hooks import Q_HOOKS, constants, django_hooks, stock
@@ -1281,8 +1282,8 @@ def _slice(self, k):
     return _getitem(self, k)
 
 
-# These reads of none() need no columns. aggregate() still computes its defaults.
-_EMPTY_TERMINALS = frozenset(("all", "count", "exists"))
+# These reads of none() need no columns. aggregate() returns its defaults.
+_EMPTY_TERMINALS = frozenset(("aggregate", "all", "count", "exists"))
 
 
 def filtered_plan(qs, terminal):
@@ -1445,7 +1446,7 @@ def _retain_operands(qs, state, sql):
     return True
 
 
-def _adapters(state, plan, wrapper, checked=None):
+def _adapters(state, plan, wrapper, checked=None, summary=None):
     """Check the live lookups, fields and backend of a plan. Return the adapters and the expression lookups."""
     schema = state.schema
     if plan.loaded is not None and not _orm_projection.standard_loading():
@@ -1465,6 +1466,8 @@ def _adapters(state, plan, wrapper, checked=None):
         checks += nested
     if expressions:
         checks += tuple((0, name) for _, name in expressions)
+    if summary is not None:
+        checks += summary.lookups + tuple((0, name) for _, name in summary.expression_lookups)
     adapters = _orm_postgres.integer_adapters(wrapper, checks)
     # A different plan or a pending QuerySet needs the full schema check.
     if adapters is None or (plan is not checked and not schema.accepts(lookups)):
@@ -1484,9 +1487,29 @@ def _adapters(state, plan, wrapper, checked=None):
     return adapters, expressions
 
 
+def _summary_plan(state, columns):
+    summary = _orm_summary.resolve(state.schema, state.plan, columns)
+    if summary is None:
+        schema = _orm_relations.for_fields(state.schema, _orm_summary.paths(columns))
+        if (extended := _expand(state, schema)) is not None:
+            state = extended
+            summary = _orm_summary.resolve(state.schema, state.plan, columns)
+    return state, summary
+
+
+def _compile_summary(plan, summary, columns, wrapper, adapters):
+    if not _orm_summary.supported(plan, summary, columns, wrapper):
+        return None
+    statement = plan.compile_summary(summary, adapters)
+    return (*statement, summary) if statement is not None else None
+
+
 def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False):
     """Return SQL, fresh parameters and result metadata. A miss leaves the query untouched."""
     if not enabled or not _orm_root.standard_terminal(terminal):
+        return None
+    summary = None
+    if terminal == "aggregate" and (columns := _orm_summary.inputs(qs.model, args, kwargs)) is None:
         return None
     checked = concrete_schema = None
     state = pending(qs) if terminal == "all" else _branch(qs)
@@ -1499,16 +1522,15 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
                 if not _stable_rows(qs, _orm_schema.schema_for(qs.model)):
                     return None
                 _retain(qs)
-            return "", (), None
+            if terminal == "aggregate" and (summary := _orm_summary.empty(qs, columns)) is None:
+                return None
+            return "", (), summary
         state = filtered_plan(qs, terminal)
         if state is None or (public and not _stable_operands(qs, state)):
             return None
         checked = state.plan
         concrete_schema = state.schema
     plan = state.plan
-    # A summary of a group needs Django's subquery layout.
-    if terminal == "aggregate" and plan.has_aggregates:
-        return None
     if terminal in ("earliest", "latest"):
         if not _orm_root.standard_order():
             return None
@@ -1540,12 +1562,17 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
                 if not state.schema.can_filter(plan.lookups(True)):
                     return None
                 checked = plan
+    elif terminal == "aggregate":
+        state, summary = _summary_plan(state, columns)
+        if summary is None:
+            return None
+        plan = state.plan
     schema = state.schema
     # A terminal filter or ordering can reuse a trimmed join with its own
     # ON clause. Let Django resolve any new paths against existing aliases.
     if concrete_schema is not None and schema is not concrete_schema and len(qs._query.alias_map) > 1:
         return None
-    if (ready := _adapters(state, plan, wrapper, checked)) is None:
+    if (ready := _adapters(state, plan, wrapper, checked, summary)) is None:
         return None
     adapters, expressions = ready
     joined = type(schema) is _orm_relations.RelatedSchema
@@ -1553,9 +1580,8 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     # Models and dictionaries take only their own columns from those same rows.
     hidden = state.combinator is not None and qs._iterable_class in (ModelIterable, django_query.ValuesIterable)
     if expressions is not None:
-        if terminal == "aggregate":
-            columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
-            return plan.compile_summary(columns, adapters) if columns is not None else None
+        if summary is not None:
+            return _compile_summary(plan, summary, columns, wrapper, adapters)
         shape = None
         if terminal not in ("count", "exists"):
             shape = _orm_expressions.row_shape(qs, schema, plan, hidden)
@@ -1567,11 +1593,8 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
         if terminal == "all" and checked is not None and not private and not _retain_operands(qs, state, statement[0]):
             return None
         return *statement, shape
-    if terminal == "aggregate":
-        if plan.is_sliced and plan.distinct_fields != ():
-            return None
-        columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
-        return plan.compile_summary(columns, adapters) if columns is not None else None
+    if summary is not None:
+        return _compile_summary(plan, summary, columns, wrapper, adapters)
     names = None
     related = False
     if terminal not in ("count", "exists"):

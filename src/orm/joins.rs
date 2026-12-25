@@ -839,10 +839,8 @@ impl Joins {
                 used |= self.path(field);
             }
         }
-        if let Terminal::Summary(items) = terminal {
-            for index in items.iter().filter_map(|item| item.field) {
-                used |= self.paths.get(index)?;
-            }
+        if let Terminal::Summary(summary) = terminal {
+            used |= summary.paths;
         }
         // Django resolves filters and annotations while constructing the query.
         // Only the SQL compiler adds select_related() and ordering-only joins.

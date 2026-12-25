@@ -1,13 +1,15 @@
 //! PostgreSQL SELECT with annotations. Emit parameters as each clause is
 //! rendered. An alias expanded in ORDER BY or HAVING binds its values again.
 
-use super::annotations::{ALIAS, Annotations, Comparison, Output, Right};
+use super::annotations::{ALIAS, Annotation, Annotations, Comparison, Output, Right};
 use super::expressions::Expression;
 use super::joins::Exclusion;
 use super::operand::Rhs;
 use super::plan::{Order, Predicate, Schema, Select, Terminal, implicit_position};
 use super::predicate::Filter;
-use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction, limits, summary};
+use super::sql::{
+    AliasColumn, Clause, Statement, annotated_conjunction, hide_order_columns, limits,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyTuple};
 use std::borrow::Cow;
@@ -69,8 +71,10 @@ impl<'a, 'py> Compiler<'a, 'py> {
     ) -> PyResult<()> {
         if terminal == Terminal::Count && !subquery {
             self.sql.push_str(r#"COUNT(*) AS "__count""#);
-        } else if let Terminal::Summary(items) = terminal {
-            summary(self.schema, &mut self.sql, items, None);
+        } else if let Terminal::Summary(summary) = terminal
+            && !subquery
+        {
+            summary.render(&mut self.sql, &mut self.params, self.integers)?;
         } else {
             for i in 0..self.columns.len() {
                 if i > 0 {
@@ -395,7 +399,13 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(true)
     }
 
-    fn ordering(&mut self, select: &Select, order: &[Order], reverse: bool) -> PyResult<bool> {
+    fn ordering(
+        &mut self,
+        select: &Select,
+        order: &[Order],
+        reverse: bool,
+        subquery: bool,
+    ) -> PyResult<bool> {
         let mut seen: Vec<(usize, Option<usize>)> = Vec::new();
         for key in order {
             let position = self
@@ -403,8 +413,11 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 .iter()
                 .position(|col| col.aliased && Some(col.name) == key.name.as_deref())
                 .or_else(|| {
-                    let width = self.columns.iter().filter(|c| !c.aliased).count();
-                    implicit_position(key.name.as_deref()?, if select.operand { width } else { 0 })
+                    // Django gives the names col1, col2 and so on to the other columns.
+                    let name = key.name.as_deref().filter(|_| select.operand || subquery)?;
+                    let index = implicit_position(name, self.columns.len())?;
+                    let mut unnamed = self.columns.iter().enumerate().filter(|(_, c)| !c.aliased);
+                    Some(unnamed.nth(index)?.0)
                 })
                 .map(|index| select.order_position(self.schema, key, index));
             if seen.contains(&(key.field, position)) {
@@ -458,44 +471,48 @@ pub(super) fn compile<'py>(
     {
         return Ok(None);
     }
-    // An aggregate of a group, a slice or distinct rows needs Django's subquery.
-    if matches!(terminal, Terminal::Summary(_))
-        && (annotations.groups.is_some() || select.is_sliced() || select.distinct.is_some())
-        || (select.distinct_on() && annotations.groups.is_some())
-    {
+    if select.distinct_on() && annotations.groups.is_some() {
         return Ok(None);
     }
     let Some(order) = select.orders(schema, terminal) else {
         return Ok(None);
     };
-    // SQLCompiler resolves a grouped query's default ordering, then suppresses it.
-    // Its joins stay. With DISTINCT, its hidden columns also affect the group keys.
-    let suppressed_order = annotations.groups.is_some()
+    // SQLCompiler resolves a grouped query's default ordering before it
+    // suppresses the clause. The joins stay, and so do the hidden columns of
+    // DISTINCT, which affect the group keys.
+    let suppressed = annotations.groups.is_some()
         && !select.explicit_ordering()
         && (terminal == Terminal::All
-            || (select.is_sliced() && matches!(terminal, Terminal::Count | Terminal::Get)));
-    let implicit_order = suppressed_order && select.distinct.is_some();
-    let resolved = if suppressed_order {
-        &schema.ordering[..]
-    } else {
-        order
+            || (select.is_sliced()
+                && matches!(
+                    terminal,
+                    Terminal::Count | Terminal::Get | Terminal::Summary(_)
+                )));
+    let implicit_order = suppressed && select.distinct.is_some();
+    let expand = |order| {
+        let joins = schema.joins.as_ref()?;
+        joins.expand_order(select, order)
     };
-    let expanded = schema
-        .joins
-        .as_ref()
-        .and_then(|joins| joins.expand_order(select, resolved));
-    let resolved = expanded.as_deref().unwrap_or(resolved);
-    let order = if suppressed_order && !implicit_order {
-        &[]
+    let default = &schema.ordering[..];
+    let expanded_default = suppressed.then(|| expand(default)).flatten();
+    let default = expanded_default.as_deref().unwrap_or(default);
+    let expanded = expand(order);
+    let order = if implicit_order {
+        default
     } else {
-        resolved
+        expanded.as_deref().unwrap_or(order)
     };
     if select.is_empty() && !select.keep_empty {
         return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
     }
 
-    let subquery = terminal == Terminal::Count
-        && (annotations.groups.is_some() || select.is_sliced() || select.distinct.is_some());
+    let summary = match terminal {
+        Terminal::Summary(summary) => Some(summary),
+        _ => None,
+    };
+    let subquery = summary.is_some_and(|s| s.nested)
+        || terminal == Terminal::Count
+            && (annotations.groups.is_some() || select.is_sliced() || select.distinct.is_some());
     let mut columns = annotations.output(schema, select.projection.as_deref());
     if terminal == Terminal::Exists {
         if select.keep_columns(terminal) {
@@ -505,16 +522,30 @@ pub(super) fn compile<'py>(
             columns.clear();
         }
     } else if subquery && select.distinct.is_none() {
-        let selected_expression = columns
-            .iter()
-            .any(|column| annotations.get(column.field).is_some_and(|a| a.group_key()));
+        let used = |field| {
+            annotations.get(field).is_some_and(Annotation::group_key)
+                || summary.is_some_and(|s| s.refers_to(field))
+        };
+        let selected_expression = summary.is_some_and(|s| !s.columns.is_empty())
+            || columns.iter().any(|column| used(column.field));
         columns.retain(|column| {
-            if let Some(item) = annotations.get(column.field) {
-                return item.group_key();
+            if column.field >= ALIAS {
+                return used(column.field);
             }
             select.projection.is_some()
                 || (!selected_expression && column.field == schema.pk_order.field)
         });
+    }
+    if let Some(summary) = summary.filter(|s| s.nested) {
+        if columns.is_empty() && select.projection.is_some() && !summary.columns.is_empty() {
+            // Django loses the operands of a values() list that selects no other column.
+            return Ok(None);
+        }
+        columns.extend(summary.columns.iter().map(|(name, field)| Output {
+            field: *field,
+            name,
+            aliased: true,
+        }));
     }
     if select.distinct.as_ref().is_some_and(|fields| {
         fields.iter().any(|&field| {
@@ -546,8 +577,14 @@ pub(super) fn compile<'py>(
         alias_params: Vec::new(),
     };
     if subquery {
-        compiler.sql.push_str("SELECT COUNT(*) FROM (");
+        compiler.sql.push_str("SELECT ");
+        match summary {
+            Some(summary) => summary.render(&mut compiler.sql, &mut compiler.params, integers)?,
+            None => compiler.sql.push_str("COUNT(*)"),
+        }
+        compiler.sql.push_str(" FROM (");
     }
+    let start = compiler.sql.len();
     let related = schema
         .joins
         .as_deref()
@@ -571,7 +608,13 @@ pub(super) fn compile<'py>(
     if let Some(joins) = &schema.joins {
         let predicates: Vec<_> = filters.iter().map(|f| &f.predicate).collect();
         if joins
-            .append(&mut compiler.sql, select, &predicates, resolved, terminal)
+            .append(
+                &mut compiler.sql,
+                select,
+                &predicates,
+                if suppressed { default } else { order },
+                terminal,
+            )
             .is_none()
         {
             return Ok(None);
@@ -628,12 +671,17 @@ pub(super) fn compile<'py>(
             select,
             order,
             select.reversed ^ (terminal == Terminal::Last),
+            subquery,
         )?
     {
         return Ok(None);
     }
     limits(select, terminal, &mut compiler.sql);
     if subquery {
+        if !extra.is_empty() {
+            let names = compiler.columns.iter().map(|c| c.aliased.then_some(c.name));
+            hide_order_columns(&mut compiler.sql, start, names);
+        }
         compiler.sql.push_str(") subquery");
     }
     Ok(Some((

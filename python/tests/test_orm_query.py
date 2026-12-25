@@ -130,6 +130,16 @@ def test_latest_filter_checks_only_its_own_lookups():
     assert plan.lookups(True) == ((1, "exact"),)
 
 
+def summarize(plan, columns):
+    inputs = tuple(
+        (alias, function, None if name == "*" else ("F", name), distinct, None, None)
+        for alias, function, name, distinct in columns
+    )
+    if (summary := plan.summary(Q, inputs)) is None:
+        return None
+    return *plan.compile_summary(summary, ADAPTERS), summary
+
+
 def test_summary_compiles_typed_columns_and_reuses_the_filtered_plan():
     plan = root().filter(Q, (), {"size__gte": 0}, False).order_by(("pk",))
     columns = (
@@ -140,7 +150,7 @@ def test_summary_compiles_typed_columns_and_reuses_the_filtered_plan():
         ("first", "MIN", "title", False),
         ("last", "MAX", "pk", False),
     )
-    sql, params, summary = plan.compile_summary(columns, ADAPTERS)
+    sql, params, summary = summarize(plan, columns)
     assert sql == (
         'SELECT COUNT(*) AS "n", COUNT(DISTINCT "inventory"."item") AS "titles", '
         'AVG("inventory"."size") AS "mean", SUM("inventory"."size") AS "size__sum", '
@@ -159,22 +169,33 @@ def test_summary_compiles_typed_columns_and_reuses_the_filtered_plan():
     assert type(summary.result((1, 0, Decimal("1"), 1, None, 1))["mean"]) is float
     assert plan.compile("all", ADAPTERS)[0].endswith('ORDER BY "inventory"."item key" ASC')
     projected = plan.project(("pk",))
-    assert projected.compile_summary(columns, ADAPTERS)[:2] == (sql, params)
+    assert summarize(projected, columns)[:2] == (sql, params)
     assert projected.compile("all", ADAPTERS) == (
         'SELECT "inventory"."item key" AS "pk" FROM "inventory" WHERE "inventory"."size" >= %s ORDER BY 1 ASC',
         params,
     )
     empty = plan.filter(Q, (), {"pk__in": []}, False)
-    sql, params, aggregate = empty.compile_summary(columns, ADAPTERS)
+    sql, params, aggregate = summarize(empty, columns)
     assert (sql, params) == ("", ())
     assert list(aggregate.result(None).values()) == [0, 0, None, None, None, None]
-    assert plan.slice(1, 4).compile_summary(columns, ADAPTERS) is None
-    assert projected.slice(1, 4).compile_summary(columns, ADAPTERS) is None
+    outer = (
+        'SELECT COUNT(*), COUNT(DISTINCT "__col1"), AVG("__col2"), SUM("__col2"), MIN("__col1"), MAX("__col3") FROM '
+    )
+    inner = (
+        '"inventory"."item" AS "__col1", "inventory"."size" AS "__col2", "inventory"."item key" AS "__col3" '
+        'FROM "inventory" WHERE "inventory"."size" >= %s ORDER BY '
+    )
+    sql, params, _ = summarize(plan.slice(1, 4), columns)
+    assert sql == f'{outer}(SELECT {inner}"inventory"."item key" ASC LIMIT 3 OFFSET 1) subquery'
+    assert params == (0,) and type(params[0]) is Int4
+    sql = summarize(projected.slice(1, 4), columns)[0]
+    assert sql == f'{outer}(SELECT "inventory"."item key" AS "pk", {inner}1 ASC LIMIT 3 OFFSET 1) subquery'
+    assert summarize(plan.distinct(("title",)), columns) is None
 
 
 def test_sum_of_bigint_retains_unbounded_integer_precision():
     plan = _core._orm_query("stock", (("qty", "qty", "qty", "int8", False),), 0, (), django.VERSION[:2])
-    _, _, summary = plan.compile_summary((("total", "SUM", "qty", False),), ADAPTERS)
+    _, _, summary = summarize(plan, (("total", "SUM", "qty", False),))
     total = 2**80 + 1
     result = summary.result((Decimal(total),))
     assert result == {"total": total} and type(result["total"]) is int
@@ -198,12 +219,12 @@ def test_sum_of_bigint_retains_unbounded_integer_precision():
     ],
 )
 def test_summary_defers_unresolved_aggregates_to_django(columns):
-    assert root().compile_summary(columns, ADAPTERS) is None
+    assert summarize(root(), columns) is None
 
 
 def test_sum_of_big_auto_keeps_postgres_numeric():
     plan = _core._orm_query("stock", (("id", "id", "id", "bigauto", False),), 0, (), django.VERSION[:2])
-    _, _, summary = plan.compile_summary((("total", "SUM", "pk", False),), ADAPTERS)
+    _, _, summary = summarize(plan, (("total", "SUM", "pk", False),))
     total = Decimal(2**80 + 1)
     assert summary.result((total,))["total"] is total
 
@@ -219,6 +240,6 @@ def test_sum_of_big_auto_keeps_postgres_numeric():
 def test_aggregate_preserves_postgres_numeric_and_interval_types(kind, average):
     columns = (*COLUMNS, ("cost", "cost", "cost", kind, True))
     plan = _core._orm_query("stock", columns, 0, (), django.VERSION[:2])
-    _, _, summary = plan.compile_summary((("mean", "AVG", "cost", False),), ADAPTERS)
+    _, _, summary = summarize(plan, (("mean", "AVG", "cost", False),))
     assert summary.result((average,))["mean"] is average
     assert summary.result(None) == {"mean": None}

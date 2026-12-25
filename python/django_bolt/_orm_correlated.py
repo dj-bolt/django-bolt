@@ -540,12 +540,9 @@ class Scope:
             or (rhs := self.tree(data.get("rhs"), negated, depth + 1)) is None
         ):
             return None
-        if "output_field" in data:
-            # The operands are resolved if Django found their output type.
-            probe = object.__new__(CombinedExpression)
-            vars(probe).update(lhs=data["lhs"], rhs=data["rhs"], connector=connector)
-            if not _orm_expressions._cached_output(data, probe):
-                return None
+        # The operands are resolved if Django found their output type.
+        if "output_field" in data and not _orm_expressions._cached_output(data, expr):
+            return None
         return connector, lhs, rhs
 
 

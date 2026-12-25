@@ -4,9 +4,7 @@ use std::fmt::Write;
 use std::ops::Range;
 
 use super::annotations::ALIAS;
-use super::plan::{
-    Aggregate, Connector, Op, Order, Predicate, Schema, Select, Terminal, implicit_position,
-};
+use super::plan::{Connector, Op, Order, Predicate, Schema, Select, Terminal, implicit_position};
 use super::temporal::Transform;
 
 #[derive(Debug, Default)]
@@ -475,7 +473,7 @@ impl Select {
                     .position(|alias| alias == name)
                     .map(|index| self.order_position(schema, key, index));
             }
-            if !self.operand && !matches!(terminal, Terminal::Count | Terminal::Summary(_)) {
+            if !self.operand && terminal != Terminal::Count {
                 return None;
             }
             // A sliced count adds col1, col2, ... to an unaliased SELECT.
@@ -508,41 +506,6 @@ impl Select {
             } else {
                 " ASC"
             });
-        }
-    }
-}
-
-pub(super) fn summary(
-    schema: &Schema,
-    sql: &mut String,
-    items: &[Aggregate],
-    mut inner: Option<&mut Vec<usize>>,
-) {
-    for (i, item) in items.iter().enumerate() {
-        if i != 0 {
-            sql.push_str(", ");
-        }
-        sql.push_str(item.function.sql());
-        sql.push('(');
-        if item.distinct {
-            sql.push_str("DISTINCT ");
-        }
-        if let Some(fields) = &mut inner {
-            // Django adds each referenced column to the inner SELECT once.
-            // Even a field outside values() affects which rows are distinct.
-            if let Some(field) = item.field {
-                let index = fields.iter().position(|&n| n == field).unwrap_or_else(|| {
-                    fields.push(field);
-                    fields.len() - 1
-                });
-                write!(sql, r#""__col{}""#, index + 1).unwrap();
-            } else {
-                sql.push('*');
-            }
-            sql.push(')');
-        } else {
-            sql.push_str(item.field.map_or("*", |field| &schema.columns[field]));
-            write!(sql, r#") AS "{}""#, item.alias).unwrap();
         }
     }
 }
@@ -665,12 +628,38 @@ pub(super) fn limits(select: &Select, terminal: Terminal, sql: &mut String) {
     }
 }
 
+/// Django selects the columns of a DISTINCT subquery again if ORDER BY added others.
+pub(super) fn hide_order_columns(
+    sql: &mut String,
+    start: usize,
+    names: impl Iterator<Item = Option<impl AsRef<str>>>,
+) {
+    let mut outer = String::from("SELECT ");
+    for (i, name) in names.enumerate() {
+        if i != 0 {
+            outer.push_str(", ");
+        }
+        match name {
+            Some(name) => write!(outer, r#""subquery"."{}""#, name.as_ref()),
+            None => write!(outer, r#""subquery"."col{}""#, i + 1),
+        }
+        .unwrap();
+    }
+    outer.push_str(" FROM (");
+    sql.insert_str(start, &outer);
+    sql.push_str(") subquery");
+}
+
 pub(super) fn compile(
     schema: &Schema,
     select: &Select,
     filters: &[&Predicate],
     terminal: Terminal,
 ) -> Option<Statement> {
+    // annotated_sql compiles each summary.
+    if matches!(terminal, Terminal::Summary(_)) {
+        return None;
+    }
     let sliced = select.is_sliced();
     let order = select.orders(schema, terminal)?;
     let expanded = schema
@@ -686,25 +675,16 @@ pub(super) fn compile(
         binds: Vec::new(),
     };
     let sql = &mut result.sql;
-    let mut inner = Vec::new();
-    let subquery = match terminal {
-        Terminal::Count if sliced || select.distinct.is_some() => {
-            sql.push_str("SELECT COUNT(*) FROM (");
-            true
-        }
-        Terminal::Summary(items) if select.distinct.is_some() => {
-            sql.push_str("SELECT ");
-            summary(schema, sql, items, Some(&mut inner));
-            sql.push_str(" FROM (");
-            true
-        }
-        _ => false,
-    };
+    let subquery = terminal == Terminal::Count && (sliced || select.distinct.is_some());
+    if subquery {
+        sql.push_str("SELECT COUNT(*) FROM (");
+    }
+    let start = sql.len();
+    let mut hidden = false;
     select.select_prefix(schema, sql);
     match terminal {
         Terminal::Count if !subquery => sql.push_str(r#"COUNT(*) AS "__count""#),
         Terminal::Exists if !select.keep_columns(terminal) => sql.push_str(r#"%s AS "a""#),
-        Terminal::Summary(items) if !subquery => summary(schema, sql, items, None),
         _ => {
             select.columns(schema, sql, subquery, terminal == Terminal::Exists);
             if terminal == Terminal::Exists {
@@ -720,17 +700,12 @@ pub(super) fn compile(
                     sql.push_str(&joins.related_columns);
                 }
             }
-            for (i, &field) in inner.iter().enumerate() {
-                write!(sql, r#", {} AS "__col{}""#, schema.columns[field], i + 1).unwrap();
-            }
-            let selected = |field| {
-                inner.contains(&field)
-                    || match &select.projection {
-                        Some(p) if !p.names.is_empty() => p.fields.contains(&field),
-                        _ => field < schema.width(),
-                    }
+            let selected = |field| match &select.projection {
+                Some(p) if !p.names.is_empty() => p.fields.contains(&field),
+                _ => field < schema.width(),
             };
             for field in select.extra_order_columns(schema, terminal, order, selected) {
+                hidden = true;
                 sql.push_str(", ");
                 sql.push_str(&schema.columns[field]);
             }
@@ -753,6 +728,14 @@ pub(super) fn compile(
     select.ordering(schema, sql, order, terminal);
     limits(select, terminal, sql);
     if subquery {
+        if hidden {
+            match &select.projection {
+                Some(p) if !p.names.is_empty() => {
+                    hide_order_columns(sql, start, p.names.iter().map(Some));
+                }
+                _ => hide_order_columns(sql, start, (0..schema.width()).map(|_| None::<&str>)),
+            }
+        }
         sql.push_str(") subquery");
     }
     Some(result)
@@ -844,23 +827,6 @@ mod tests {
                 .sql,
             r#"SELECT "item"."code" AS "id", "item"."name" AS "title", "item"."owner_id" AS "owner" FROM "item" ORDER BY "item"."code" DESC, 2 ASC, "item"."owner_id" DESC LIMIT 1"#
         );
-    }
-
-    #[test]
-    fn summary_replaces_local_projection_but_respects_slicing() {
-        let schema = schema(&["-title"]);
-        let mut select = Select::default();
-        select.project(&schema, vec!["id".into()]).unwrap();
-        let items = schema
-            .aggregates(vec![("last".into(), "MAX".into(), "title".into(), false)])
-            .unwrap();
-        let terminal = Terminal::Summary(&items);
-        assert_eq!(
-            compile(&schema, &select, &[], terminal).unwrap().sql,
-            r#"SELECT MAX("item"."name") AS "last" FROM "item""#
-        );
-        select.slice(0, Some(1)).unwrap();
-        assert!(compile(&schema, &select, &[], terminal).is_none());
     }
 
     #[test]
