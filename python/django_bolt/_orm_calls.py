@@ -136,6 +136,18 @@ _SQL = {
 }
 
 
+_OWNERS = {base for cls in (*NAMES, Case, When) for base in cls.__mro__[:-1]} - set(BaseExpression.__mro__)
+_REGISTRIES = tuple(cls for cls in _OWNERS if issubclass(cls, Transform))
+
+
+def _no_lookups():
+    """Django leaves an empty registry on a class that loses its last lookup."""
+    return all(
+        (lookups := vars(cls).get("class_lookups")) is None or (type(lookups) is dict and not lookups)
+        for cls in _REGISTRIES
+    )
+
+
 def _guard():
     for cls, name in NAMES.items():
         arguments = "%(expressions)s AS %(db_type)s" if cls is functions.Cast else "%(expressions)s"
@@ -151,10 +163,10 @@ def _guard():
         Expression: {"identity": original(Expression, "identity", cached_property)},
         functions.Length: {"output_field": LENGTH_OUTPUT},
     }
-    owners = {base for cls in (*NAMES, Case, When) for base in cls.__mro__[:-1]} - set(BaseExpression.__mro__)
-    for owner in owners:
+    for owner in _OWNERS:
         values = present.get(owner, {})
-        checks.append(constants(owner, _INHERITED.difference(values), **values))
+        absent = _INHERITED.difference(values)
+        checks.append(constants(owner, absent - {"class_lookups"} if owner in _REGISTRIES else absent, **values))
         checks.extend(_orm_functions.guards(owner))
     checks.append(constants(functions.Round, arity=None))
     checks.append(constants(Transform, arity=1, bilateral=False))
@@ -172,6 +184,7 @@ def standard():
     return (
         _HOOKS is not None
         and _HOOKS.unchanged()
+        and _no_lookups()
         and type(LENGTH_OUTPUT) is IntegerField
         and _FIELD_HOOKS.isdisjoint(vars(LENGTH_OUTPUT))
         and "instance_lookups" not in vars(LENGTH_OUTPUT)

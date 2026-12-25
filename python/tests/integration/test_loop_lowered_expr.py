@@ -458,6 +458,19 @@ def test_registered_lookups_of_the_output_field(on_loop):
     check(api)
 
 
+def test_a_function_is_native_after_it_loses_its_own_lookup(on_loop):
+    """Django leaves an empty registry on the class."""
+
+    class Same(Exact):
+        lookup_name = "same"
+
+    rows = authors().annotate(x=Lower("name")).filter(x="ada")
+    with register_lookup(Lower, Same):
+        assert compile_rows(rows) is None
+    assert vars(Lower)["class_lookups"] == {}
+    check_sql([rows])
+
+
 def test_errors_come_from_django(on_loop):
     def shapes():
         return [
