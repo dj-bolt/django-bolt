@@ -55,6 +55,8 @@ def operands():
         posts.filter(author__in=ada, title__in=posts.filter(published=False).values("title")),
         posts.exclude(author__in=authors.filter(pk__in=[])),
         posts.filter(author__name="Ada", author__in=ada),
+        # The operand can also be the Query itself.
+        posts.filter(author__in=authors.filter(name="Ada").values("pk").query).distinct(),
     ]
 
 

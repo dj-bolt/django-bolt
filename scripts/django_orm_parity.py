@@ -763,7 +763,7 @@ if NATIVE:
     native_sync_cases = {
         "many_to_many.tests.ManyToManyTests": {"selects": 12},
         "many_to_one.tests.ManyToOneTests": {
-            "selects": 12 if django.VERSION >= (6, 1) else 13,
+            "selects": 13 if django.VERSION >= (6, 1) else 14,
             "reverse_selects": 19,
         },
         # These tests also fetch the related objects used by __str__().
