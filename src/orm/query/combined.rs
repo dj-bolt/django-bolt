@@ -504,6 +504,10 @@ impl Combined {
         let Some(order) = self.ordering(query, terminal) else {
             return Ok(None);
         };
+        // Django adds the columns of a nested ordering to the outer selection too.
+        if select.operand && !order.hidden.is_empty() {
+            return Ok(None);
+        }
         // Django resolves the ordering before it finds that there are no rows.
         // The ordering of a nested combination can also be invalid.
         if select.is_empty() {

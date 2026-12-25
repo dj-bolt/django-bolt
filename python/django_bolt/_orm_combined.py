@@ -17,7 +17,7 @@ from ._orm_eligibility import _ORDER_HOOKS, standard_compiler
 from ._orm_hooks import constants, django_hooks, original
 
 _OPERATORS = ("union", "intersection", "difference")
-# The fields and the depth of a statement have a limit. The plan also limits the total number of operands.
+# Bound the work for each read. The plan has the same limit for the operands.
 _MAX_OPERANDS = 64
 _MAX_DEPTH = 8
 _HOOKS = _core._OrmGuard(
@@ -130,9 +130,14 @@ def _projected(qs, data, schema, plan):
     return schema, plan
 
 
-def lower(qs, terminal, depth=0):
+def lower(qs, terminal, depth=0, budget=None):
     """Read a combined query and its operands once. Return None if Django must compile it."""
     if terminal in ("write", "aggregate") or depth == _MAX_DEPTH or (views := operands(qs._query)) is None:
+        return None
+    if budget is None:
+        budget = [_MAX_OPERANDS - 1]
+    budget[0] -= len(views) - 1
+    if budget[0] < 0:
         return None
     data = _orm_root.read_state(qs._query, qs.model, filtered=True, annotated=True, combined=True)
     if (
@@ -158,7 +163,7 @@ def lower(qs, terminal, depth=0):
     parts = []
     for view in views:
         combined = vars(view._query).get("combinator") is not None
-        part = lower(view, "operand", depth + 1) if combined else _orm_terminal.lower(view, "operand")
+        part = lower(view, "operand", depth + 1, budget) if combined else _orm_terminal.lower(view, "operand")
         if part is None:
             return None
         parts.append(part if combined else Lowered(*part))

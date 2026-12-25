@@ -559,6 +559,34 @@ def test_errors_come_from_django(on_loop):
     check(api)
 
 
+def test_the_number_of_operands_has_a_limit(on_loop):
+    def shapes():
+        nested = left().union(right())
+        for _ in range(9):
+            nested = nested.union(right())
+        wide = [left().union(*[right() for _ in range(9)]) for _ in range(8)]
+        return [
+            left().union(*[right() for _ in range(63)]),
+            left().union(*[right() for _ in range(64)]),
+            nested,
+            wide[0].union(*wide[1:]),
+        ]
+
+    prepared = shapes()
+    for rows in prepared:
+        assert rows.query
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert [compile_rows(rows) is not None for rows in prepared] == [True, False, False, False]
+        for rows in (*prepared, *shapes()):
+            assert sorted([row.name async for row in rows]) == ["Ada", "Bob", "Cy"]
+        return {"ok": True}
+
+    check(api)
+
+
 def test_an_unselected_sort_column_of_model_rows(on_loop):
     # Django 6.1 can add the column. Earlier versions raise TypeError.
     def shapes():
