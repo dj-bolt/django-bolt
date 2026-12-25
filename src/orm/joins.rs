@@ -649,6 +649,48 @@ impl Joins {
             })
     }
 
+    /// The columns of select_related(), in the order of the statement.
+    pub fn related_fields(&self) -> impl Iterator<Item = usize> {
+        self.selected.iter().flat_map(|&index| {
+            let table = &self.tables[index - 1];
+            table.offset..table.offset + table.link.child.fields.len()
+        })
+    }
+
+    /// Name the columns of select_related() after `width` other unnamed columns.
+    pub fn named_related_columns(&self, width: usize) -> String {
+        let mut sql = String::with_capacity(self.related_columns.len() * 2);
+        let columns = self.selected.iter().flat_map(|&index| {
+            let table = &self.tables[index - 1];
+            let fields = &table.link.child.fields;
+            fields.iter().map(|field| (&table.alias, &field.column))
+        });
+        for (i, (alias, column)) in columns.enumerate() {
+            write!(sql, r#", {alias}."{column}" AS "col{}""#, width + i + 1).unwrap();
+        }
+        sql
+    }
+
+    /// Tell if Django joins the path of a new annotation after all existing tables.
+    pub fn can_append<'a>(
+        &self,
+        select: &Select,
+        filters: impl Iterator<Item = &'a Predicate>,
+        field: usize,
+    ) -> bool {
+        let path = self.path(field);
+        if path == 0 {
+            return true;
+        }
+        let Some((used, _)) = self.existing(select, filters) else {
+            return false;
+        };
+        let new = path & !used;
+        self.aliases.is_none()
+            && path & self.many == 0
+            && (new == 0 || used >> new.trailing_zeros() == 0)
+    }
+
     pub fn includes_related(&self, field: usize) -> bool {
         self.path(field) & !self.related == 0
     }

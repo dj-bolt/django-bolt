@@ -233,18 +233,30 @@ impl Query {
         Subquery::new(self, snapshot, membership)
     }
 
+    #[pyo3(signature = (operation, others, all, resolved=false))]
     fn combine_queries(
         &self,
         py: Python<'_>,
         operation: &str,
         others: Vec<Py<Query>>,
         all: bool,
+        resolved: bool,
     ) -> Option<Self> {
-        self.combine(py, operation, others, all)
+        self.combine(py, operation, others, all, resolved)
+    }
+
+    /// Match no rows, as `Query.set_empty()`. Only a live query has this state.
+    fn none(&self) -> Self {
+        let mut query = self.clone();
+        query.select.empty = true;
+        query
     }
 
     fn with_joins(&self, expanded: &Self) -> Option<Self> {
-        if self.combined().is_some() || self.select.loaded.is_some() {
+        if self.combined().is_some() {
+            return self.join_combined(expanded);
+        }
+        if self.select.loaded.is_some() {
             return None;
         }
         // A new path can expose a column named like an earlier aggregate,
@@ -302,6 +314,10 @@ impl Query {
     #[getter]
     fn loaded(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.select.loaded.as_ref()?;
+        // The columns of a combined query are those of its first operand.
+        if let Some(combined) = self.combined() {
+            return combined.first().loaded(py);
+        }
         self.steps.iter().rev().find_map(|step| match &**step {
             Step::Load(_, _, attributes) => Some(attributes.clone_ref(py)),
             _ => None,
@@ -526,12 +542,21 @@ impl Query {
         self.select.is_sliced()
     }
 
+    /// Tell if Django adds a node that matches no rows. A slice of no rows has one.
+    #[getter]
+    fn is_empty(&self) -> bool {
+        self.select.is_empty()
+    }
+
     #[getter]
     fn first_from_cache(&self) -> bool {
         self.select.first_from_cache(&self.schema)
     }
 
     fn order_by(&self, keys: &Bound<'_, PyTuple>) -> Option<Self> {
+        if self.combined().is_some() {
+            return self.order_combined(keys, names(keys)?);
+        }
         let mut select = self.select.clone();
         select.order_by(&self.schema, names(keys)?)?;
         self.push(select, Step::Order(keys.clone().unbind()))
@@ -546,6 +571,9 @@ impl Query {
     #[getter]
     fn distinct_fields(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
         self.select.distinct.as_ref()?;
+        if let Some(combined) = self.combined() {
+            return combined.first().distinct_fields(py);
+        }
         self.steps.iter().rev().find_map(|step| match &**step {
             Step::Distinct(keys) => Some(keys.clone_ref(py)),
             _ => None,
@@ -603,11 +631,6 @@ impl Query {
                 }
                 _ => Ok(PyTuple::empty(py)),
             };
-        }
-        if let Some(combined) = self.combined() {
-            let mut keys = Vec::new();
-            combined.lookups(&mut keys);
-            return PyTuple::new(py, keys.into_iter().map(logical));
         }
         let mut filters = self.filters();
         let Some(first) = filters.next() else {

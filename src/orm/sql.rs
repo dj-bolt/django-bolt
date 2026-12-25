@@ -4,7 +4,9 @@ use std::fmt::Write;
 use std::ops::Range;
 
 use super::annotations::ALIAS;
-use super::plan::{Aggregate, Connector, Op, Order, Predicate, Schema, Select, Terminal};
+use super::plan::{
+    Aggregate, Connector, Op, Order, Predicate, Schema, Select, Terminal, implicit_position,
+};
 use super::temporal::Transform;
 
 #[derive(Debug, Default)]
@@ -407,6 +409,18 @@ impl Select {
                     sql.push_str(", ");
                 }
             }
+            _ if self.operand => {
+                let all: Vec<_> = (0..schema.width()).collect();
+                for (i, &field) in self.loaded.as_deref().unwrap_or(&all).iter().enumerate() {
+                    if i != 0 {
+                        sql.push_str(", ");
+                    }
+                    write!(sql, r#"{} AS "col{}""#, schema.columns[field], i + 1).unwrap();
+                }
+                if exists {
+                    sql.push_str(", ");
+                }
+            }
             _ if !subquery => {
                 if let Some(fields) = &self.loaded {
                     for (i, &field) in fields.iter().enumerate() {
@@ -440,6 +454,13 @@ impl Select {
         }
     }
 
+    /// The number of columns of a model row that have no name of their own.
+    pub(super) fn unnamed_width(&self, schema: &Schema) -> usize {
+        self.loaded
+            .as_ref()
+            .map_or_else(|| schema.width(), |fields| fields.len())
+    }
+
     fn ordering(&self, schema: &Schema, sql: &mut String, order: &[Order], terminal: Terminal) {
         let reverse = self.reversed ^ (terminal == Terminal::Last);
         let position = |key: &Order| {
@@ -453,19 +474,19 @@ impl Select {
                     .position(|alias| alias == name)
                     .map(|index| self.order_position(schema, key, index));
             }
-            if !matches!(terminal, Terminal::Count | Terminal::Summary(_)) {
+            if !self.operand && !matches!(terminal, Terminal::Count | Terminal::Summary(_)) {
                 return None;
             }
             // A sliced count adds col1, col2, ... to an unaliased SELECT.
             // Django gives these aliases priority over model field names.
-            let suffix = name.strip_prefix("col")?;
-            let index = suffix.parse::<usize>().ok()?.checked_sub(1)?;
-            let width = if self.projection.is_some() || self.distinct.is_some() {
+            let width = if self.operand {
+                self.unnamed_width(schema)
+            } else if self.projection.is_some() || self.distinct.is_some() {
                 schema.width()
             } else {
                 1
             };
-            (!suffix.starts_with('0') && index < width).then_some(index)
+            implicit_position(name, width)
         };
         for (i, key) in order.iter().enumerate() {
             let ordinal = position(key);
@@ -556,6 +577,16 @@ pub(super) fn annotated_conjunction<'p>(
     )
 }
 
+impl Select {
+    /// Django cannot skip an operand that limits the combined rows.
+    pub(super) fn no_rows(&self, sql: &mut String) -> bool {
+        if self.keep_empty {
+            sql.push_str(" WHERE 0 = 1");
+        }
+        self.keep_empty
+    }
+}
+
 /// Return false if Django would skip execution for an empty result.
 pub(super) fn where_clause(
     schema: &Schema,
@@ -577,10 +608,11 @@ pub(super) fn where_clause(
 pub(super) fn limits(select: &Select, terminal: Terminal, sql: &mut String) {
     let remaining = select.high.map(|high| high - select.low);
     let limit = match terminal {
-        Terminal::First | Terminal::Last | Terminal::Exists => Some(1),
+        Terminal::First | Terminal::Last | Terminal::Exists if !select.operand => Some(1),
         // Django uses MAX_GET_RESULTS to detect MultipleObjectsReturned.
         Terminal::Get => Some(remaining.unwrap_or(21).min(21)),
-        _ => remaining,
+        // Django omits a limit of no rows, because it already has a false WHERE.
+        _ => remaining.filter(|&limit| limit != 0),
     };
     if let Some(limit) = limit {
         write!(sql, " LIMIT {limit}").unwrap();
@@ -603,7 +635,7 @@ pub(super) fn compile(
         .as_ref()
         .and_then(|joins| joins.expand_order(select, order));
     let order = expanded.as_deref().unwrap_or(order);
-    if select.high == Some(select.low) {
+    if select.is_empty() && !select.keep_empty {
         return Some(Statement::default());
     }
     let mut result = Statement {
@@ -639,7 +671,11 @@ pub(super) fn compile(
                 && !subquery
                 && let Some(joins) = &schema.joins
             {
-                sql.push_str(&joins.related_columns);
+                if select.operand {
+                    sql.push_str(&joins.named_related_columns(schema.width()));
+                } else {
+                    sql.push_str(&joins.related_columns);
+                }
             }
             for (i, &field) in inner.iter().enumerate() {
                 write!(sql, r#", {} AS "__col{}""#, schema.columns[field], i + 1).unwrap();
@@ -662,8 +698,13 @@ pub(super) fn compile(
         joins.append(sql, select, filters, order, terminal)?;
     }
 
-    if !where_clause(schema, filters, &mut result)? {
-        return Some(Statement::default());
+    let end = result.sql.len();
+    if select.is_empty() || !where_clause(schema, filters, &mut result)? {
+        result.sql.truncate(end);
+        result.binds.clear();
+        if !select.no_rows(&mut result.sql) {
+            return Some(Statement::default());
+        }
     }
     let sql = &mut result.sql;
     select.ordering(schema, sql, order, terminal);

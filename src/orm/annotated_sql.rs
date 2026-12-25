@@ -5,11 +5,12 @@ use super::annotations::{ALIAS, Annotations, Comparison, Output, Right};
 use super::expressions::Expression;
 use super::joins::Exclusion;
 use super::operand::Rhs;
-use super::plan::{Order, Predicate, Schema, Select, Terminal};
+use super::plan::{Order, Predicate, Schema, Select, Terminal, implicit_position};
 use super::predicate::Filter;
 use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction, limits, summary};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyTuple};
+use std::borrow::Cow;
 use std::fmt::Write;
 
 #[derive(Clone, Copy)]
@@ -45,6 +46,8 @@ struct Compiler<'a, 'py> {
     aliases: Vec<AliasColumn>,
     alias_params: Vec<Bound<'py, PyAny>>,
     integers: &'a Bound<'py, PyTuple>,
+    /// The unnamed columns get the aliases col1, col2, ...
+    named: bool,
 }
 
 impl<'a, 'py> Compiler<'a, 'py> {
@@ -77,7 +80,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 let column = &self.columns[i];
                 if column.aliased {
                     write!(self.sql, r#" AS "{}""#, column.name).unwrap();
-                } else if subquery {
+                } else if self.named {
                     write!(self.sql, r#" AS "col{}""#, i + 1).unwrap();
                 }
             }
@@ -326,7 +329,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
             let position = self
                 .columns
                 .iter()
-                .rposition(|c| (c.aliased || subquery) && self.group_key(c.field) == Some(key));
+                .rposition(|c| (c.aliased || self.named) && self.group_key(c.field) == Some(key));
             if let Some(position) = position {
                 write!(self.sql, "{}", position + 1).unwrap();
             } else {
@@ -370,6 +373,10 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 .columns
                 .iter()
                 .position(|col| col.aliased && Some(col.name) == key.name.as_deref())
+                .or_else(|| {
+                    let width = self.columns.iter().filter(|c| !c.aliased).count();
+                    implicit_position(key.name.as_deref()?, if select.operand { width } else { 0 })
+                })
                 .map(|index| select.order_position(self.schema, key, index));
             if seen.contains(&(key.field, position)) {
                 continue;
@@ -436,7 +443,7 @@ pub(super) fn compile<'py>(
         .as_ref()
         .and_then(|joins| joins.expand_order(select, order));
     let order = expanded.as_deref().unwrap_or(order);
-    if select.high == Some(select.low) {
+    if select.is_empty() && !select.keep_empty {
         return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
     }
 
@@ -485,6 +492,7 @@ pub(super) fn compile<'py>(
         annotations,
         columns,
         integers,
+        named: subquery || select.operand,
         sql: String::with_capacity(schema.all.len() + 128),
         params: Vec::new(),
         aliases: Vec::new(),
@@ -504,7 +512,13 @@ pub(super) fn compile<'py>(
     compiler.select(
         terminal,
         subquery,
-        related.map_or("", |j| &j.related_columns),
+        &related.map_or(Cow::default(), |joins| {
+            if select.operand {
+                joins.named_related_columns(schema.width()).into()
+            } else {
+                joins.related_columns.as_str().into()
+            }
+        }),
         &extra,
     )?;
     if let Some(joins) = &schema.joins {
@@ -520,10 +534,20 @@ pub(super) fn compile<'py>(
         .iter()
         .fold(0, |fields, filter| fields | filter.alias_fields());
     compiler.filter_aliases(aliases)?;
-    match compiler.conditions(filters, comparisons, false)? {
+    let (end, binds) = (compiler.sql.len(), compiler.params.len());
+    let clause = if select.is_empty() {
+        Some(Clause::Constant(false))
+    } else {
+        compiler.conditions(filters, comparisons, false)?
+    };
+    match clause {
         None => return Ok(None),
         Some(Clause::Constant(false)) => {
-            return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
+            compiler.sql.truncate(end);
+            compiler.params.truncate(binds);
+            if !select.no_rows(&mut compiler.sql) {
+                return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
+            }
         }
         _ => (),
     }
