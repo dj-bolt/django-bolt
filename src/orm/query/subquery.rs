@@ -175,7 +175,10 @@ impl Subquery {
             (_, Some(projection)) => {
                 let field = plan.schema.fields.get(*projection.fields.first()?)?;
                 let supported = field.kind.is_integer()
-                    || matches!(field.kind, Kind::Float | Kind::Text | Kind::Bool);
+                    || matches!(
+                        field.kind,
+                        Kind::Float | Kind::Text | Kind::LongText | Kind::Bool
+                    );
                 (field.kind, supported && field.name == field.attname)
             }
             _ => return None,

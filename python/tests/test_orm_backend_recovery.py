@@ -158,7 +158,7 @@ def test_combined_expression(exercise, db_wrapper):
 
 
 def test_grouping(exercise, db_wrapper):
-    plan = SimpleNamespace(has_aggregates=True)
+    plan = SimpleNamespace(has_aggregates=True, has_functions=False)
     exercise(
         _orm_expressions._features,
         type(db_wrapper.features),

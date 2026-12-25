@@ -447,7 +447,7 @@ def lower(qs, terminal):
         described = scope.annotations(annotations)
         if described is None:
             return None
-        inputs = _orm_expressions.resolved(described, sources, base, ordered or group is not None)
+        inputs = _orm_expressions.resolved(described, sources, base, ordered or group is not None, bindings)
         if inputs is None or not _selected_annotations(data):
             return None
         if group is not None:

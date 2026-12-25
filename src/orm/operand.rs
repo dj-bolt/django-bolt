@@ -2,7 +2,7 @@
 //! Python expression is replayed from its immutable constructor snapshot.
 
 use super::annotations::ALIAS;
-use super::expressions::Expression;
+use super::expressions::{Context, Expression};
 use super::plan::Schema;
 use super::scope;
 use super::sql::{AliasColumn, Clause, Statement};
@@ -33,9 +33,13 @@ impl Snapshot {
         schema: &Schema,
         py: Python<'_>,
     ) -> Option<(Arc<Expression>, Py<PyTuple>)> {
-        let expr = Expression::parse(self.tree.bind(py), &|name| {
-            Expression::column(schema, schema.find(name)?)
-        })?;
+        let context = Context {
+            schema,
+            q_cls: None,
+            functions: false,
+            resolve: &|name| Expression::column(schema, schema.find(name)?),
+        };
+        let expr = Expression::parse(self.tree.bind(py), &context)?;
         // A local column could need its own join or null test.
         (scope::is_open(&expr.sql) && expr.paths == 0).then(|| (expr, self.tree.clone_ref(py)))
     }

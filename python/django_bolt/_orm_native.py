@@ -594,7 +594,7 @@ class _Pending(NamedTuple):
                     ),
                 )
             elif operation == "compare":
-                _orm_expressions.replay_comparison(query, kwargs)
+                _orm_expressions.replay_comparison(query, kwargs, changed or changed_expressions)
             elif operation == "select_related":
                 if args == (None,):
                     query.select_related = False
@@ -1400,6 +1400,7 @@ def _retain(qs, schema=None):
         _ = query.base_table
     if query.annotations:
         _orm_correlated.retain(query.annotation_select)
+        _orm_expressions.retain(query)
     # The resolved compiler copies the WHERE container but shares its
     # simple leaves and keeps the model selection's base alias.
     _retain_lookups(query)

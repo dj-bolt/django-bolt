@@ -279,7 +279,7 @@ impl Scalar {
                 .extract()
                 .ok()
                 .map(Self::Date),
-            Kind::Text => Some(Self::Text(string(value)?.to_owned())),
+            text if text.is_text() => Some(Self::Text(string(value)?.to_owned())),
             Kind::Bool => Some(Self::Bool(value.cast_exact::<PyBool>().ok()?.is_true())),
             Kind::Float => {
                 let n = value.cast_exact::<PyFloat>().ok()?.value();

@@ -2,7 +2,7 @@
 //! Builders validate operations as they arrive. Terminals use a read-only view
 //! of the same plan, so a count or first never changes a shared QuerySet.
 
-use super::annotations::Annotations;
+use super::annotations::{ALIAS, Annotations};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -21,6 +21,13 @@ pub(super) enum Kind {
     Positive4,
     Positive8,
     Text,
+    /// A TextField is not a CharField. Django checks this for mixed types.
+    LongText,
+    Slug,
+    Email,
+    Url,
+    /// Text that a file field stores.
+    File,
     Bool,
     Float,
     Decimal,
@@ -34,30 +41,66 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    const NAMES: [(&'static str, Self); 25] = [
+        ("int2", Self::Int2),
+        ("int4", Self::Int4),
+        ("int8", Self::Int8),
+        ("smallauto", Self::SmallAuto),
+        ("auto", Self::Auto),
+        ("bigauto", Self::BigAuto),
+        ("positive2", Self::Positive2),
+        ("positive4", Self::Positive4),
+        ("positive8", Self::Positive8),
+        ("text", Self::Text),
+        ("longtext", Self::LongText),
+        ("slug", Self::Slug),
+        ("email", Self::Email),
+        ("url", Self::Url),
+        ("file", Self::File),
+        ("bool", Self::Bool),
+        ("float", Self::Float),
+        ("decimal", Self::Decimal),
+        ("time", Self::Time),
+        ("duration", Self::Duration),
+        ("date", Self::Date),
+        ("datetime", Self::DateTime),
+        ("naive_datetime", Self::NaiveDateTime),
+        ("uuid", Self::Uuid),
+        ("other", Self::Other),
+    ];
+
+    /// Read the name that Python gives to a field class.
     pub(super) fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "int2" => Self::Int2,
-            "int4" => Self::Int4,
-            "int8" => Self::Int8,
-            "positive2" => Self::Positive2,
-            "positive4" => Self::Positive4,
-            "positive8" => Self::Positive8,
-            "smallauto" => Self::SmallAuto,
-            "auto" => Self::Auto,
-            "bigauto" => Self::BigAuto,
-            "text" => Self::Text,
-            "bool" => Self::Bool,
-            "float" => Self::Float,
-            "uuid" => Self::Uuid,
-            "decimal" => Self::Decimal,
-            "time" => Self::Time,
-            "duration" => Self::Duration,
-            "date" => Self::Date,
-            "datetime" => Self::DateTime,
-            "naive_datetime" => Self::NaiveDateTime,
-            "other" => Self::Other,
-            _ => return None,
-        })
+        let (_, kind) = Self::NAMES.iter().find(|(key, _)| *key == name)?;
+        Some(*kind)
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        let (name, _) = Self::NAMES
+            .iter()
+            .find(|(_, kind)| *kind == self)
+            .expect("each kind has a name");
+        name
+    }
+
+    /// The name of the output field that has the same lookups.
+    pub(super) fn lookup_name(self) -> &'static str {
+        if self.is_integer() && self != Self::Int8 {
+            Self::Int4.name()
+        } else {
+            self.name()
+        }
+    }
+
+    pub(super) fn is_text(self) -> bool {
+        matches!(
+            self,
+            Self::Text | Self::LongText | Self::Slug | Self::Email | Self::Url | Self::File
+        )
+    }
+
+    pub(super) fn is_auto(self) -> bool {
+        matches!(self, Self::Auto | Self::SmallAuto | Self::BigAuto)
     }
 
     pub(super) fn is_integer(self) -> bool {
@@ -77,12 +120,8 @@ impl Kind {
 
     pub(super) fn supports(self, function: Function) -> bool {
         match self {
-            Self::Text | Self::Date | Self::DateTime | Self::NaiveDateTime => {
-                matches!(
-                    function,
-                    Function::Count | Function::Minimum | Function::Maximum
-                )
-            }
+            Self::Date | Self::DateTime | Self::NaiveDateTime => function.compares(),
+            text if text.is_text() => function.compares(),
             Self::Bool | Self::Uuid | Self::Other => function == Function::Count,
             Self::Float | Self::Decimal | Self::Time | Self::Duration => true,
             integer => integer.is_integer(),
@@ -193,6 +232,12 @@ impl Function {
             _ => None,
         }
     }
+
+    /// These functions accept each type that has an order.
+    fn compares(self) -> bool {
+        matches!(self, Self::Count | Self::Minimum | Self::Maximum)
+    }
+
     pub fn sql(self) -> &'static str {
         match self {
             Self::Count => "COUNT",
@@ -609,7 +654,11 @@ impl Select {
                         .as_ref()
                         .and_then(|a| a.groups.as_ref())
                         .is_some_and(|groups| {
-                            order.iter().any(|key| !groups.contains(&key.field))
+                            // Django groups by a reference to an annotation. This is
+                            // not the annotation that the ordering resolves to.
+                            order
+                                .iter()
+                                .any(|key| key.field >= ALIAS || !groups.contains(&key.field))
                         }) =>
             {
                 Some(order)

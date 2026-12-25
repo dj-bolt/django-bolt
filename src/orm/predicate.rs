@@ -136,8 +136,7 @@ struct AliasInputs {
     split: having::Split,
     operands: bool,
     fields: u64,
-    /// The type of the output, or None for a stock lookup of any type.
-    lookups: Vec<(Option<bool>, &'static str)>,
+    lookups: Vec<(Kind, &'static str)>,
 }
 
 // Python sequence indices never exceed isize::MAX. Reserve the top
@@ -232,19 +231,6 @@ impl Inputs {
                 let &(lookup, op) = LOOKUPS.iter().find(|(name, _)| *name == suffix)?;
                 (lookup, op, output, Some(transform))
             };
-        // Only exact renders a boolean expression without an operator. Text
-        // has other lookups that cast or escape one of the two sides.
-        if field >= ALIAS
-            && match kind {
-                Kind::Bool => op != Op::Eq || !value.is_exact_instance_of::<PyBool>(),
-                Kind::Text => {
-                    op.comparison().is_none() || !value.is_exact_instance_of::<PyString>()
-                }
-                _ => false,
-            }
-        {
-            return None;
-        }
         // PostgreSQL casts the column to text for these lookups. Django
         // leaves their RHS alone, even on an integer or temporal column.
         let input_kind = if field < ALIAS
@@ -342,17 +328,11 @@ impl Inputs {
                 self.binds.push((leaf, CURRENT_ZONE));
             }
         }
-        // The lookup of a subquery comes from its inner column.
-        let explicit = matches!(kind, Kind::Bool | Kind::Text);
         let mut check_lookup = |lookup| {
             if let Some(target) = lookup_field {
                 self.lookups.push((target, lookup));
             } else {
-                self.aliases
-                    .as_mut()
-                    .unwrap()
-                    .lookups
-                    .push(((!explicit).then_some(kind == Kind::Float), lookup));
+                self.aliases.as_mut().unwrap().lookups.push((kind, lookup));
             }
         };
         check_lookup(lookup);
@@ -413,7 +393,7 @@ impl Inputs {
                 self.binds.extend([(leaf, 0), (leaf, 1)]);
             }
             (_, Op::Eq | Op::Gt | Op::Gte | Op::Lt | Op::Lte) => self.binds.push((leaf, 0)),
-            (_, _) if input_kind == Kind::Text && !relation => self.binds.push((leaf, 0)),
+            (_, _) if input_kind.is_text() && !relation => self.binds.push((leaf, 0)),
             _ => return None,
         }
         if negated && nullable && !matches!(op, Op::IsNull | Op::IsNotNull) {
@@ -510,7 +490,7 @@ impl Inputs {
                 self.lookups.push((field, "isnull"));
             }
         } else {
-            aliases.lookups.push((Some(kind == Kind::Float), lookup));
+            aliases.lookups.push((kind, lookup));
         }
         if negated && let Some(rhs) = operand.nullable_rhs(schema) {
             self.lookups.push((rhs, "isnull"));
@@ -736,7 +716,7 @@ impl Filter {
         self.inputs.aliases.as_ref().is_some_and(|a| a.operands)
     }
 
-    pub(super) fn expression_lookups(&self) -> &[(Option<bool>, &'static str)] {
+    pub(super) fn expression_lookups(&self) -> &[(Kind, &'static str)] {
         self.inputs
             .aliases
             .as_ref()

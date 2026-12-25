@@ -61,12 +61,13 @@ impl Joins {
                     }
                 }
                 JoinStep::Annotate(range) => {
-                    let annotations = &select.annotations.as_ref()?.items;
-                    for annotation in annotations.get(range.clone())? {
+                    let annotations = select.annotations.as_ref()?;
+                    for index in range.clone() {
+                        let annotation = annotations.items.get(index)?;
                         if let Some(source) = &annotation.source {
                             self.reserve_expression(&mut scope, source);
                         }
-                        if let Some((filter, _)) = &annotation.filter {
+                        for filter in annotations.conditions(index) {
                             self.reserve_prior(&mut scope, &filter.predicate);
                         }
                     }

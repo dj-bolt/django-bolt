@@ -588,6 +588,48 @@ impl Select {
     }
 }
 
+/// Render the only Q of a WHEN or an aggregate FILTER. The flag tells if Django
+/// adds parentheses when it resolves this condition again.
+pub(super) fn condition(
+    schema: &Schema,
+    predicate: &Predicate,
+) -> Option<(Statement, Clause, bool)> {
+    let mut statement = Statement::default();
+    let clause = conjunction(schema, &[predicate], &mut statement, false)?;
+    let Predicate::Group { children, .. } = predicate else {
+        return None;
+    };
+    let [
+        Predicate::Group {
+            negated,
+            connector,
+            children,
+        },
+    ] = children.as_slice()
+    else {
+        return None;
+    };
+    let or = *connector == Connector::Or;
+    let single = !negated
+        && (*connector == Connector::Xor
+            || matches!(
+                Conditions {
+                    schema,
+                    statement: &mut Statement::default(),
+                    aliases: &[],
+                }
+                .group(
+                    Conditions::indexed(0, children),
+                    or,
+                    false,
+                    Some(or),
+                    false
+                )?,
+                Clause::Terms(1)
+            ));
+    Some((statement, clause, single))
+}
+
 /// Return false if Django would skip execution for an empty result.
 pub(super) fn where_clause(
     schema: &Schema,

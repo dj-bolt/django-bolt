@@ -8,7 +8,7 @@ import pytest
 from django.core.exceptions import FieldError
 from django.db import connections, models
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
-from django.db.models.functions import Lower
+from django.db.models.functions import Reverse
 from django.db.models.lookups import Exact
 from django.db.models.signals import post_init
 from django.test.utils import register_lookup
@@ -258,8 +258,8 @@ def test_unsupported_extensions_replay_private_snapshots(on_loop):
             assert await groups.aget(published=True) == {"published": True, "n": 2}
         assert not calls, calls
         # A Django-only expression resolves the original clone's inputs.
-        lower = base.annotate(normalized=Lower("title"))
-        assert [(p.next_id, p.normalized) async for p in lower] == [(2, "loops"), (3, "lanes"), (4, "pools")]
+        lower = base.annotate(normalized=Reverse("title"))
+        assert [(p.next_id, p.normalized) async for p in lower] == [(2, "spooL"), (3, "senaL"), (4, "slooP")]
         assert [r async for r in groups.order_by("published").distinct()] == [{"published": True, "n": 2}]
         assert [r async for r in groups.all()] == [{"published": True, "n": 2}]
         with pytest.raises(ValueError, match="conflicts"):
@@ -286,8 +286,8 @@ def test_fallback_clones_share_scalar_annotations_but_keep_their_own_mapping(on_
     @api.get("/read")
     async def read():
         source = pg._posts().annotate(step=F("id") + 1).order_by("pk")
-        child = source.annotate(normalized=Lower("title"))
-        assert [(p.step, p.normalized) async for p in child] == [(2, "loops"), (3, "lanes"), (4, "pools")]
+        child = source.annotate(normalized=Reverse("title"))
+        assert [(p.step, p.normalized) async for p in child] == [(2, "spooL"), (3, "senaL"), (4, "slooP")]
         # Query.clone() copies the mapping, retaining the expressions inside.
         shared = child.query.annotations.pop("step")
         with django_calls() as calls:
@@ -314,7 +314,7 @@ def test_fallback_clone_keeps_fields_lazy_and_honors_late_converters(on_loop, mo
 
         with monkeypatch.context() as patch:
             patch.setattr(models.CharField, "__init__", premature)
-            child = source.annotate(normalized=Lower("title"))
+            child = source.annotate(normalized=Reverse("title"))
         shared = child.query.annotations["step"]
         delta = 80
         shared.convert_value = lambda value, _expression, _connection: value + delta

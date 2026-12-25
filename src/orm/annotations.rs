@@ -1,11 +1,11 @@
 //! Resolve annotations as they are added. The model schema stays immutable.
 //! Annotation IDs stay stable when later operations add joined model columns.
 
-use super::expressions::Expression;
+use super::expressions::{Context, Expression};
 use super::plan::{Function, Kind, Projection, Schema, Select};
 use super::predicate::Filter;
 use super::query::Subquery;
-use super::sql::{Statement, where_clause};
+use super::sql::{Clause, Statement, condition};
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple, PyType};
@@ -27,6 +27,14 @@ fn comparison_operator(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// The FILTER of an aggregate.
+pub(super) struct Condition {
+    pub filter: Arc<Filter>,
+    pub statement: Statement,
+    /// Django adds parentheses when it resolves the aggregate again.
+    single: bool,
+}
+
 pub(super) struct Annotation {
     pub lookup: Option<&'static str>,
     pub alias: String,
@@ -34,7 +42,7 @@ pub(super) struct Annotation {
     pub source: Option<Arc<Expression>>,
     distinct: bool,
     snapshot: Option<Py<PyTuple>>,
-    pub filter: Option<(Arc<Filter>, Statement)>,
+    pub filter: Option<Condition>,
     kind: Kind,
     /// Set for a subquery. The value tells if a filter can compare its result.
     nested: Option<bool>,
@@ -44,6 +52,7 @@ impl Annotation {
     fn parse(
         schema: &Schema,
         existing: &Annotations,
+        q_cls: &Bound<'_, PyType>,
         input: &Bound<'_, PyTuple>,
         filter: Option<Filter>,
     ) -> Option<Self> {
@@ -97,13 +106,14 @@ impl Annotation {
                 let operand = |i| {
                     existing.expression(
                         schema,
+                        None,
                         tree.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?,
                         false,
                     )
                 };
                 Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
             } else {
-                existing.expression(schema, &tree, false)?
+                existing.expression(schema, Some(q_cls), &tree, false)?
             };
             let input_kind = expr.kind?;
             let output = match function {
@@ -115,13 +125,15 @@ impl Annotation {
             (Some(expr), Some(tree.unbind()), output)
         };
         let filter = if let Some(filter) = filter {
-            let mut statement = Statement::default();
-            if !where_clause(schema, &[&filter.predicate], &mut statement)?
-                || statement.sql.is_empty()
-            {
+            let (statement, Clause::Terms(_), single) = condition(schema, &filter.predicate)?
+            else {
                 return None;
-            }
-            Some((Arc::new(filter), statement))
+            };
+            Some(Condition {
+                filter: Arc::new(filter),
+                statement,
+                single,
+            })
         } else {
             None
         };
@@ -160,7 +172,7 @@ impl Annotation {
         }
         let target = self.source.as_ref().and_then(|source| {
             (self.function != Some(Function::Count) && source.kind == Some(self.kind))
-                .then_some(source.field)
+                .then_some(source.output)
                 .flatten()
         });
         if let Some(index) = target {
@@ -168,7 +180,10 @@ impl Annotation {
             if field.name != field.attname || self.kind == Kind::Other {
                 return None;
             }
-        } else if !matches!(self.kind, Kind::Int4 | Kind::Float) {
+        } else if !matches!(
+            self.kind,
+            Kind::Int4 | Kind::Int8 | Kind::Float | Kind::Text | Kind::LongText | Kind::Bool
+        ) {
             return None;
         }
         Some((self.kind, target))
@@ -190,8 +205,11 @@ impl Annotation {
             (_, Kind::Decimal) if source.field.is_none() => Some("decimal"),
             // A combined integer expression can produce double precision
             // (PostgreSQL exponentiation) or numeric (SUM of a bigint).
-            (_, Kind::Int4 | Kind::Positive4)
-                if source.field.is_none() && !source.literal_only() =>
+            (_, kind)
+                if kind.is_integer()
+                    && !kind.is_auto()
+                    && source.field.is_none()
+                    && !source.literal_only() =>
             {
                 Some("int")
             }
@@ -208,26 +226,28 @@ impl Annotation {
             }
         }
         if let Some(source) = &self.source {
-            sql.push_str(&source.sql);
+            sql.push_str(if selected {
+                &source.sql
+            } else {
+                source.resolved_sql()
+            });
         } else {
             sql.push('*');
         }
         if self.function.is_some() {
             sql.push(')');
         }
-        if let Some((_, statement)) = &self.filter {
-            let condition = statement.sql.trim_start_matches(" WHERE ");
+        if let Some(condition) = &self.filter {
             // Resolving a referenced aggregate again marks its WhereNode as a
             // resolved condition, even if it has only one child.
-            if selected || condition.starts_with('(') || condition.starts_with("NOT (") {
-                sql.push_str(" FILTER (WHERE ");
-                sql.push_str(condition);
-                sql.push(')');
+            let (open, close) = if condition.single && !selected {
+                (" FILTER (WHERE (", "))")
             } else {
-                sql.push_str(" FILTER (WHERE (");
-                sql.push_str(condition);
-                sql.push_str("))");
-            }
+                (" FILTER (WHERE ", ")")
+            };
+            sql.push_str(open);
+            sql.push_str(&condition.statement.sql);
+            sql.push_str(close);
         }
     }
 
@@ -242,7 +262,10 @@ impl Annotation {
         if let Some(source) = &self.source {
             source.bind(integers, params)?;
         }
-        if let Some((filter, statement)) = &self.filter {
+        if let Some(Condition {
+            filter, statement, ..
+        }) = &self.filter
+        {
             for &(_, value) in &statement.binds {
                 params.push(filter.bind(value, integers)?);
             }
@@ -267,6 +290,8 @@ pub(super) struct Annotations {
     pub groups: Option<Vec<usize>>,
     pub comparison_paths: u64,
     pub comparison_required: u64,
+    /// Joins of earlier filters that the condition of an annotation makes OUTER.
+    pub promoted: u64,
 }
 
 impl Annotations {
@@ -276,6 +301,13 @@ impl Annotations {
 
     pub fn find(&self, name: &str) -> Option<usize> {
         Some(ALIAS + self.items.iter().position(|a| a.alias == name)?)
+    }
+
+    /// The conditions in this annotation: its FILTER and those of each CASE.
+    pub fn conditions(&self, index: usize) -> impl Iterator<Item = &Arc<Filter>> {
+        let item = &self.items[index];
+        let nested = item.source.iter().flat_map(|source| &source.filters);
+        nested.chain(item.filter.iter().map(|condition| &condition.filter))
     }
 
     pub fn visible(&self, field: usize) -> bool {
@@ -429,7 +461,7 @@ impl Annotations {
                 };
                 Some(filter)
             };
-            let Some(item) = Annotation::parse(schema, self, input, filter) else {
+            let Some(item) = Annotation::parse(schema, self, q_cls, input, filter) else {
                 return Ok(None);
             };
             if select {
@@ -455,6 +487,8 @@ impl Annotations {
                         .copied()
                         .filter(|&field| self.get(field).is_none_or(Annotation::group_key)),
                 );
+                // Django groups by the model columns before the annotations.
+                groups.sort_by_key(|&field| field >= ALIAS);
                 self.groups = Some(groups);
             } else {
                 self.model_groups(schema);
@@ -484,7 +518,7 @@ impl Annotations {
         let bindings = PyList::empty(py);
         for item in &self.items[range] {
             let condition = match &item.filter {
-                Some((filter, _)) => Some(filter.replay(q_cls)?.0.get_item(0)?),
+                Some(Condition { filter, .. }) => Some(filter.replay(q_cls)?.0.get_item(0)?),
                 None => None,
             };
             bindings.append((
@@ -501,10 +535,11 @@ impl Annotations {
     fn expression(
         &self,
         schema: &Schema,
+        q_cls: Option<&Bound<'_, PyType>>,
         tree: &Bound<'_, PyTuple>,
         allow_aggregates: bool,
     ) -> Option<Arc<Expression>> {
-        Expression::parse(tree, &|name| {
+        let resolve = |name: &str| {
             if let Some(field) = schema.find(name) {
                 return Expression::column(schema, field);
             }
@@ -526,7 +561,16 @@ impl Annotations {
                 return None;
             }
             reference.source.clone()
-        })
+        };
+        Expression::parse(
+            tree,
+            &Context {
+                schema,
+                q_cls,
+                functions: q_cls.is_some(),
+                resolve: &resolve,
+            },
+        )
     }
 
     pub fn scalar_comparison(
@@ -584,8 +628,11 @@ impl Annotations {
                 Right::Scalar(Scalar::read(value_kind, value)?)
             }
             Input::Expression(tree) => {
-                let expr = self.expression(schema, tree, true)?;
-                if expr.literal_only() || expr.kind.is_none() {
+                let expr = self.expression(schema, None, tree, true)?;
+                if expr.literal_only()
+                    || expr.kind.is_none()
+                    || (field >= ALIAS && kind == Kind::Bool)
+                {
                     return None;
                 }
                 having |= expr.contains_aggregate();
