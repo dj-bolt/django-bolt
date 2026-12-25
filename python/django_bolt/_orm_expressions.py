@@ -575,33 +575,35 @@ def _cached_output(data, expr, source=None):
     """Django may fill two caches. Accept only the values that it would find again."""
     if "output_field" not in data and "convert_value" not in data:
         return True
-    cls = type(expr)
-    if cls is Count:
+    if type(expr) is Count:
         # Django keeps the output field of Count on the class, not on the instance.
         return stock_output({"output_field": _COUNT_OUTPUT, **data}, IntegerField)
-    # _resolve_output_field() infers a class. Do not build a field only to read its class.
+    try:
+        output = _inferred_output(data, expr, source)
+    except FieldError:
+        # Django infers no type if the expression has an explicit output field.
+        return False
+    return output is not None and stock_output(data, output)
+
+
+def _inferred_output(data, expr, source):
+    """Infer the class of _resolve_output_field(). Do not build a field only to read its class."""
+    cls = type(expr)
     if cls is CombinedExpression:
-        output = django_expressions._resolve_combined_type(
+        return django_expressions._resolve_combined_type(
             data["connector"], type(data["lhs"]._output_field_or_none), type(data["rhs"]._output_field_or_none)
         )
-    elif source is None:
-        # A function or a Case accepts several operands.
-        try:
-            output = expr._resolve_output_field()
-        except FieldError:
-            return False
-        if output is not None:
-            output = type(output)
-    elif (field := source._output_field_or_none) is None:
-        output = None
-    else:
-        output = type(field)
-        if cls is Avg:
-            if issubclass(output, DecimalField):
-                output = DecimalField
-            elif issubclass(output, IntegerField):
-                output = FloatField
-    return output is not None and stock_output(data, output)
+    # A function or a Case accepts several operands.
+    field = expr._resolve_output_field() if source is None else source._output_field_or_none
+    if field is None:
+        return None
+    output = type(field)
+    if cls is Avg:
+        if issubclass(output, DecimalField):
+            return DecimalField
+        if issubclass(output, IntegerField):
+            return FloatField
+    return output
 
 
 def column_name(data, sources, expr):

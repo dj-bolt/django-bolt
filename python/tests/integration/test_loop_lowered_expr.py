@@ -9,6 +9,7 @@ import pytest
 from django.core.exceptions import FieldError
 from django.db import connections, models
 from django.db.models import (
+    Avg,
     BigIntegerField,
     Case,
     CharField,
@@ -25,6 +26,7 @@ from django.db.models import (
     Value,
     When,
 )
+from django.db.models.expressions import CombinedExpression
 from django.db.models.functions import (
     Abs,
     Cast,
@@ -469,6 +471,38 @@ def test_a_function_is_native_after_it_loses_its_own_lookup(on_loop):
         assert compile_rows(rows) is None
     assert vars(Lower)["class_lookups"] == {}
     check_sql([rows])
+
+
+def test_an_explicit_output_field_needs_no_inferred_type(on_loop):
+    """Django cannot infer a type for these operands, but it does not try."""
+
+    def shapes():
+        mixed = F("id") + 0.5 + Decimal("1.5")
+        total = CombinedExpression(F("id") + 0.5, "+", Value(Decimal("1.5")), output_field=FloatField())
+        return [
+            posts().values("author_id").annotate(x=Sum(mixed, output_field=FloatField())).order_by("author_id"),
+            posts().annotate(x=Avg(mixed, output_field=FloatField())).order_by("id"),
+            posts().annotate(x=total).order_by("id"),
+            posts().annotate(x=Sum(total, output_field=FloatField())).order_by("id"),
+            posts().annotate(x=Abs(total, output_field=FloatField())).order_by("id"),
+        ]
+
+    def values(rows):
+        return [row["x"] if type(row) is dict else row.x for row in rows]
+
+    prepared = shapes()
+    expected = [values(rows.all()) for rows in prepared]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for i, (new, old, want) in enumerate(zip(shapes(), prepared, expected, strict=True)):
+            # The first read fills the caches of the expression.
+            for rows in (new, old, old):
+                assert values([row async for row in rows.all()]) == want, i
+        return {"ok": True}
+
+    check(api)
 
 
 def test_errors_come_from_django(on_loop):
