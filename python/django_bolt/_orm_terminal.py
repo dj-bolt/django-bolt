@@ -33,17 +33,17 @@ _HOOKS = _core._OrmGuard(
         *django_hooks((_COMPILER,), ("collapse_group_by",)).values(),
         *django_hooks((NothingNode,), ("as_sql", "__getattribute__")).values(),
         *(
-            constants(vars(owner), ("query", "connection", "quote_cache", "select", "elide_empty"))
+            constants(owner, ("query", "connection", "quote_cache", "select", "elide_empty"))
             for owner in _COMPILER.__mro__[:-1]
         ),
         *django_hooks((Col, PositionRef), ("__init__", "__eq__", "__setattr__")).values(),
         constants(
-            vars(ForeignObject),
+            ForeignObject,
             foreign_related_fields=original(ForeignObject, "foreign_related_fields", cached_property),
         ),
-        *(constants(vars(owner), ("foreign_related_fields",)) for owner in (ForeignKey, OneToOneField)),
+        *(constants(owner, ("foreign_related_fields",)) for owner in (ForeignKey, OneToOneField)),
         constants(
-            vars(Options),
+            Options,
             ("db_table", "model", "ordering", "local_fields", "pk"),
             label=original(Options, "label", property),
             concrete_fields=original(Options, "concrete_fields", cached_property),

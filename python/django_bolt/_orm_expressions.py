@@ -88,8 +88,8 @@ _EXPRESSION_METHODS = (
 _SCALAR_CHECKS = (
     *_expression_checks(),
     *django_hooks((F, Value, CombinedExpression), _EXPRESSION_METHODS).values(),
-    constants(vars(Value), _ATTRIBUTES),
-    constants(vars(CombinedExpression), _ATTRIBUTES),
+    constants(Value, _ATTRIBUTES),
+    constants(CombinedExpression, _ATTRIBUTES),
     constants(vars(F), ("name",)),
 )
 _SCALAR_HOOKS = _core._OrmGuard(_SCALAR_CHECKS)
@@ -111,11 +111,11 @@ def _lookup_guard():
         *(_orm_schema._FIELD_CLASSES[base] for base in fields),
         *django_hooks((BooleanField,), ("__new__", "__init__")).values(),
         constants(vars(output), func=output.func),
-        constants(vars(Lookup), attributes - {"output_field"}, output_field=output),
+        constants(Lookup, attributes - {"output_field"}, output_field=output),
     ]
     for cls in hooks:
         if cls is not BaseExpression and cls is not Lookup:
-            checks.append(constants(vars(cls), attributes))
+            checks.append(constants(cls, attributes))
     return _core._OrmGuard(tuple(checks))
 
 
@@ -263,9 +263,7 @@ def _annotation_guard():
         if type(template) is not str or template != " FILTER (WHERE %(expressions)s)":
             template = object()
         checks.append(
-            constants(
-                vars(AggregateFilter), template=template, condition=original(AggregateFilter, "condition", property)
-            )
+            constants(AggregateFilter, template=template, condition=original(AggregateFilter, "condition", property))
         )
     return _core._OrmGuard((*_SCALAR_CHECKS, *checks))
 
@@ -292,12 +290,12 @@ def _features(cls):
         (
             *django_hooks((cls,), ("allows_group_by_selected_pks_on_model",)).values(),
             constants(
-                vars(cls),
+                cls,
                 ("allows_group_by_select_index",),
                 allows_group_by_selected_pks=True,
                 supports_aggregate_filter_clause=True,
             ),
-            constants(vars(cls.__base__), allows_group_by_select_index=True),
+            constants(cls.__base__, allows_group_by_select_index=True),
         )
     )
 
@@ -488,6 +486,9 @@ def _cached_output(data, probe):
     """Django may fill two caches. Accept only the values that it would find again."""
     if "output_field" not in data and "convert_value" not in data:
         return True
+    if type(probe) is Count:
+        # Django keeps the output field of Count on the class, not on the instance.
+        return stock_output({"output_field": _COUNT_OUTPUT, **data}, IntegerField)
     try:
         output = probe._resolve_output_field()
     except FieldError:
@@ -646,6 +647,7 @@ def resolved(annotations, sources, base, hashed):
     if not _ANNOTATION_HOOKS.unchanged():
         return None
     inputs = []
+    checked = False
     for alias, expr in annotations.items():
         # Count("id") has the default alias id__count. Do not accept an alias
         # that can also be the key of a lookup or the path of a joined column.
@@ -654,7 +656,9 @@ def resolved(annotations, sources, base, hashed):
         ):
             return None
         if type(expr) in _FUNCTIONS:
-            if not _standard_aggregates() or (item := _resolved_aggregate(expr, sources, base)) is None:
+            if not (checked or (checked := _standard_aggregates())):
+                return None
+            if (item := _resolved_aggregate(expr, sources, base)) is None:
                 return None
             function, tree, distinct, condition = item
         elif (tree := _resolved(expr, sources)) is None:

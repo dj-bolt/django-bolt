@@ -255,9 +255,9 @@ _manager_hooks = _core._OrmGuard(
             (QuerySet,), ("_add_hints", "using", "_avoid_cloning", "_enable_cloning", "_disable_cloning")
         ).values(),
         constants(vars(related_descriptors), connections=connections),
-        constants(vars(ForeignKey), ("foreign_related_fields",)),
+        constants(ForeignKey, ("foreign_related_fields",)),
         constants(
-            vars(ForeignObject),
+            ForeignObject,
             foreign_related_fields=original(ForeignObject, "foreign_related_fields", cached_property),
         ),
     )

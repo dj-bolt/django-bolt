@@ -104,9 +104,9 @@ def _db_default_guard(cls):
         checks.append(_orm_hooks.constants(vars(descriptor), func=descriptor.func))
     for base in cls.__mro__:
         if base is Field:
-            checks.append(_orm_hooks.constants(vars(base), **expected))
+            checks.append(_orm_hooks.constants(base, **expected))
             break
-        checks.append(_orm_hooks.constants(vars(base), expected))
+        checks.append(_orm_hooks.constants(base, expected))
     return _core._OrmGuard(tuple(checks))
 
 

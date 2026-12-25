@@ -127,7 +127,7 @@ def _guard(encoder):
             return None
         methods[name] = value
     checks = (
-        constants(vars(_BASE), _OPTIONS, **methods),
+        constants(_BASE, _OPTIONS, **methods),
         constants(
             vars(_ENCODER_MODULE),
             JSONEncoder=_BASE,
@@ -184,7 +184,7 @@ def _guard(encoder):
                 Promise=Promise,
             ),
             constants(vars(uuid), UUID=_UUID),
-            constants(vars(_UUID), ("__getattribute__",), __str__=stringify),
+            constants(_UUID, ("__getattribute__",), __str__=stringify),
             constants(vars(duration), _get_duration_components=components),
         )
     )
@@ -214,7 +214,7 @@ def _decoder_guard():
         parser[name] = method
     return _core._OrmGuard(
         (
-            constants(vars(_DECODER), _DECODER_OPTIONS, **methods),
+            constants(_DECODER, _DECODER_OPTIONS, **methods),
             constants(vars(json), decoder=_DECODER_MODULE, JSONDecoder=_DECODER, loads=_LOADS, dumps=_DUMPS),
             constants(
                 vars(_DECODER_MODULE),
@@ -223,7 +223,7 @@ def _decoder_guard():
                 scanner=_SCANNER,
                 **parser,
             ),
-            constants(vars(_SCANNER), make_scanner=_accelerator("make_scanner", _SCANNER)),
+            constants(_SCANNER, make_scanner=_accelerator("make_scanner", _SCANNER)),
         )
     )
 

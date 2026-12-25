@@ -68,13 +68,13 @@ def _state_checks():
         descriptor = attrs.get(name)
         members[name] = descriptor if type(descriptor) is cls else object()
         yield constants(cls, ("__set__", "__delete__"), __get__=original(cls, "__get__"))
-    yield constants(attrs, ("__init__", "__new__", "__setattr__", "__getattribute__"), **members)
+    yield constants(ModelState, ("__init__", "__new__", "__setattr__", "__getattribute__"), **members)
 
 
 _model_guard = _core._OrmGuard(
     (
         constants(
-            vars(Model),
+            Model,
             ("__new__", "__setattr__", "__getattribute__", "_state"),
             __init__=original(Model, "__init__"),
             from_db=_from_db,
@@ -149,9 +149,7 @@ def _named_checks():
             constants(vars(utils), create_namedtuple_class=_row_factory, namedtuple=namedtuple),
             constants(vars(_row_factory), __wrapped__=wrapped),
             constants(NamedValuesListIterable, ("__init__", "__new__")),
-            constants(
-                vars(ValuesListIterable), ("__init__", "__new__"), __iter__=original(ValuesListIterable, "__iter__")
-            ),
+            constants(ValuesListIterable, ("__init__", "__new__"), __iter__=original(ValuesListIterable, "__iter__")),
             constants(BaseIterable, ("__new__",), __init__=original(BaseIterable, "__init__")),
         )
     )

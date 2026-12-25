@@ -630,7 +630,7 @@ if NATIVE:
         "or_lookups.tests.OrLookupsTests": {
             "filter_or": 4,
             "stages": 2,
-            "complex_filter": 1,
+            "complex_filter": 2,
             "pk_q": 2,
             "pk_in": 3,
             "q_negated": 3,

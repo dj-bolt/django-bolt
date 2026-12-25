@@ -120,8 +120,8 @@ def _empty_executor_context():
         return None
 
     checks = [
-        constants(vars(AsyncToSync), executors=executors),
-        constants(vars(local.Local), ("current", "_storage", "__getattribute__")),
+        constants(AsyncToSync, executors=executors),
+        constants(local.Local, ("current", "_storage", "__getattribute__")),
         constants(attrs, ("current",), _storage=storage),
         constants(state, ("current", "_storage"), _data=data),
     ]
@@ -132,7 +132,7 @@ def _empty_executor_context():
         methods = {name: vars(cls).get(name) for name in names}
         if any(type(fn) is not FunctionType or fn.__globals__ is not vars(local) for fn in methods.values()):
             return None
-        checks.append(constants(vars(cls), ("current", slot, "__getattribute__"), **methods))
+        checks.append(constants(cls, ("current", slot, "__getattribute__"), **methods))
     unchanged = _core._OrmGuard(tuple(checks)).unchanged
     missing = object()
 

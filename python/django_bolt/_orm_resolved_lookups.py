@@ -135,12 +135,12 @@ def _backend(wrapper, operations):
     escape = attrs.get("pattern_esc")
     if type(escape) is not str or escape != _ESCAPE:
         return None
-    checks.append(constants(attrs, pattern_esc=escape))
+    checks.append(constants(wrapper, pattern_esc=escape))
     for name, expected in (("operators", _OPERATORS), ("pattern_ops", _PATTERNS)):
         table = attrs.get(name)
         if type(table) is not dict or any(type(table.get(k)) is not str or table[k] != v for k, v in expected.items()):
             return None
-        checks.append(constants(attrs, **{name: table}))
+        checks.append(constants(wrapper, **{name: table}))
         checks.append(constants(table, **{k: table[k] for k in expected}))
     return _core._OrmGuard(checks)
 

@@ -199,9 +199,7 @@ _QUERY_GUARDS = {
                 ),
             ).values(),
             constants(Join, identity=original(Join, "identity", property)),
-            constants(
-                vars(BaseTable), ("table_name", "table_alias"), identity=original(BaseTable, "identity", property)
-            ),
+            constants(BaseTable, ("table_name", "table_alias"), identity=original(BaseTable, "identity", property)),
             # Even an implicit SELECT can read Field.column. Recheck each
             # built-in class once, independently of the projection width.
             *_COLUMN_TYPE_HOOKS,
@@ -725,7 +723,7 @@ _ORDER_BY = (
         if _orm_functions.standard_template(expressions.OrderBy)
         else object(),
     ),
-    *(constants(vars(owner), ("refs", "source", "ordinal", "__new__")) for owner in (PositionRef, expressions.Ref)),
+    *(constants(owner, ("refs", "source", "ordinal", "__new__")) for owner in (PositionRef, expressions.Ref)),
 )
 _ORDER_HOOKS = _core._OrmGuard(
     (
@@ -860,7 +858,7 @@ _ORDER_INPUT_GUARDS = {
 _OUTER_REF = _core._OrmGuard(
     (
         *django_hooks((expressions.ResolvedOuterRef,), ("__getattribute__", "resolve_expression")).values(),
-        constants(vars(expressions.ResolvedOuterRef), ("name",)),
+        constants(expressions.ResolvedOuterRef, ("name",)),
     )
 )
 

@@ -78,7 +78,7 @@ def _members(classes, names):
                 )
             ):
                 expected[name] = value
-        yield constants(attrs, set(names).difference(expected), **expected)
+        yield constants(owner, set(names).difference(expected), **expected)
 
 
 _EXPRESSION_METHODS = (
@@ -164,7 +164,7 @@ _REPLAY = _core._OrmGuard(
         ),
         *_members((Q,), ("_check_connector", "create", "resolve_expression")),
         *_members((JoinPromoter,), ("__init__", "add_votes", "update_join_types")),
-        constants(vars(MultiJoin), __init__=original(MultiJoin, "__init__")),
+        constants(MultiJoin, __init__=original(MultiJoin, "__init__")),
         *_members((BooleanField,), ("__init__",)),
         *_members(
             (*_orm_schema._KINDS, *_orm_schema._RELATIONS), ("__eq__", "db_type", "db_type_parameters", "rel_db_type")

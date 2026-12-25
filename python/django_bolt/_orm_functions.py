@@ -94,7 +94,7 @@ def guards(cls):
         attrs = vars(owner)
         # Reject descriptors even when installed before Bolt was imported.
         present = {name: attrs[name] for name in _CONTEXT.intersection(attrs) if type(attrs[name]) in (str, NoneType)}
-        yield constants(attrs, _STORED | _CONTEXT.difference(present), **present)
+        yield constants(owner, _STORED | _CONTEXT.difference(present), **present)
 
 
 def constructor_options(data, extra):

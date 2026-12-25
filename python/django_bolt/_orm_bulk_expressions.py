@@ -71,9 +71,7 @@ _base = class_hooks(In, (*_IN_HOOKS, *_IN_METHODS), lookup_name="in")
 IN_GUARD = (
     _core._OrmGuard(
         (
-            constants(
-                vars(_PreparedIn), (*_IN_METHODS, "lookup_name"), **{key: vars(_PreparedIn)[key] for key in _IN_HOOKS}
-            ),
+            constants(_PreparedIn, (*_IN_METHODS, "lookup_name"), **{key: vars(_PreparedIn)[key] for key in _IN_HOOKS}),
             *_base,
         )
     )
@@ -82,8 +80,8 @@ IN_GUARD = (
 )
 _CASE_GUARD = _core._OrmGuard(
     (
-        constants(vars(_LiteralCase), ("as_postgresql", "resolve_expression"), as_sql=_LiteralCase.as_sql),
-        constants(vars(_LiteralCast), ("as_sql", "as_postgresql"), resolve_expression=_LiteralCast.resolve_expression),
+        constants(_LiteralCase, ("as_postgresql", "resolve_expression"), as_sql=_LiteralCase.as_sql),
+        constants(_LiteralCast, ("as_sql", "as_postgresql"), resolve_expression=_LiteralCast.resolve_expression),
         *django_hooks((Cast, Expression), ("as_sql", "as_postgresql", "resolve_expression")).values(),
     )
 )

@@ -68,11 +68,11 @@ def _guard(name, cls):
             *checks,
             *django_hooks((Query,), ("try_transform",)).values(),
             *django_hooks((expressions.Col,), ("get_transform",)).values(),
-            constants(vars(cls), ("lhs", "__new__") if cls is owner else ("lhs", "__new__", "output_field")),
-            constants(vars(base), ("lhs", "__new__")),
-            constants(vars(owner), output_field=OUTPUTS[name][0]),
-            constants(vars(dt.TimezoneMixin), ("lhs", "__new__")),
-            constants(vars(models.Transform), ("__new__",), lhs=original(models.Transform, "lhs", property)),
+            constants(cls, ("lhs", "__new__") if cls is owner else ("lhs", "__new__", "output_field")),
+            constants(base, ("lhs", "__new__")),
+            constants(owner, output_field=OUTPUTS[name][0]),
+            constants(dt.TimezoneMixin, ("lhs", "__new__")),
+            constants(models.Transform, ("__new__",), lhs=original(models.Transform, "lhs", property)),
         )
     )
 
@@ -115,7 +115,7 @@ _TEMPORAL_NODES = tuple(
 _RESOLVED = _core._OrmGuard(
     (
         *django_hooks(_TEMPORAL_NODES, ("get_tzname", "get_source_expressions", "as_sql", "as_postgresql")).values(),
-        constants(vars(models.Transform), lhs=original(models.Transform, "lhs", property)),
+        constants(models.Transform, lhs=original(models.Transform, "lhs", property)),
     )
 )
 

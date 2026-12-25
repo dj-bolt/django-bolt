@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist, FieldError
 from django.db import connections
-from django.db.models import Avg, Count, F, Max, Q, Sum, Value
+from django.db.models import Avg, Count, F, FloatField, Max, Min, Q, Sum, Value
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import NothingNode, WhereNode
 
@@ -395,6 +395,49 @@ def test_public_iteration_keeps_the_state_of_django(on_loop):
             found = [row async for row in rows]
             assert sorted(map(repr, found)) == sorted(map(repr, items))
             assert state(rows) == want, i
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_read_by_django_keeps_the_native_plan(on_loop, monkeypatch):
+    authors = Author.objects.using(pg.ALIAS).filter(pk__gt=0)
+
+    def shapes():
+        return [
+            authors.annotate(score=F("pk") + 1),
+            authors.values("name").annotate(size=Count("id"), top=Max("pk"), low=Min("pk")),
+            authors.values("name").annotate(total=Sum("pk"), mean=Avg("pk")).order_by("name"),
+            authors.annotate(size=Count("posts")).filter(size__gt=0),
+            authors.values("name").annotate(size=Count("*")),
+        ]
+
+    # A sync view, or the first request of a cold pool, reads the same QuerySet with Django.
+    prepared = shapes()
+    expected = [list(rows.all()) for rows in prepared]
+    for rows in prepared:
+        assert rows.query
+        assert rows.count() and rows.exists() and list(rows.values_list())
+    size = prepared[1].query.annotations["size"]
+    assert "convert_value" in vars(size) and "output_field" not in vars(size)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for i, (rows, want) in enumerate(zip(prepared, expected, strict=True)):
+            for terminal in ("all", "get", "exists"):
+                assert _orm_native.filtered_plan(rows, terminal) is not None, (i, terminal)
+            found = [row async for row in rows]
+            assert sorted(map(repr, found)) == sorted(map(repr, want))
+        # A converter or an output field of the application stays with Django.
+        for name, value in (("convert_value", lambda value, _expression, _connection: value), ("output_field", None)):
+            with monkeypatch.context() as patch:
+                patch.setitem(vars(size), name, value)
+                assert _orm_native.filtered_plan(prepared[1].all(), "all") is None
+        with monkeypatch.context() as patch:
+            patch.setattr(Count, "output_field", FloatField())
+            assert _orm_native.filtered_plan(prepared[1].all(), "all") is None
+        assert _orm_native.filtered_plan(prepared[1].all(), "all") is not None
         return {"ok": True}
 
     check(api)

@@ -38,7 +38,7 @@ _CHECKS = _core._OrmGuard(
         *django_hooks((ForeignKey,), _FIELD).values(),
         *django_hooks((Model,), ("_prepare_related_fields_for_save", "_is_pk_set", "get_deferred_fields")).values(),
         constants(QuerySet, aupdate=_orm_writes.aupdate),
-        constants(vars(Model), __eq__=original(Model, "__eq__"), __hash__=original(Model, "__hash__")),
+        constants(Model, __eq__=original(Model, "__eq__"), __hash__=original(Model, "__hash__")),
     )
 ).unchanged
 

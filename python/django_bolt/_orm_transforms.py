@@ -121,7 +121,7 @@ def _guard(cls):
             ):
                 return None
             expected["output_field"] = output
-        checks.append(constants(attrs, _ATTRIBUTES - expected.keys(), **expected))
+        checks.append(constants(base, _ATTRIBUTES - expected.keys(), **expected))
     # Use the same exact Query.as_sql replacement as the SQL eligibility
     # walk. Installing Bolt's worker bridge must not hide a subquery's field.
     return _core._OrmGuard(tuple(checks), replacement=_orm_nested.REPLACEMENT if cls is Query else None)

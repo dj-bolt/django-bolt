@@ -196,7 +196,7 @@ def _backend(cls):
             constants(ops, ("integer_field_ranges",), compiler_module=compiler, integerfield_type_map=mapping),
             constants(ops.__base__, integer_field_ranges=ranges),
             constants(features, _FEATURES, **_PG_FEATURES),
-            constants(vars(features.__base__), **_FEATURES),
+            constants(features.__base__, **_FEATURES),
             constants(vars(database), types=types),
             constants(vars(types), numeric=numeric),
             constants(vars(numeric), **adapters),

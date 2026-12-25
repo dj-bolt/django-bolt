@@ -83,7 +83,7 @@ def _expression_checks():
     checks = list(django_hooks((Query,), ("check_alias", "resolve_ref")).values())
     checks.append(
         constants(
-            vars(models.QuerySet),
+            models.QuerySet,
             _validate_values_are_expressions=_static_method(models.QuerySet, "_validate_values_are_expressions"),
         )
     )
@@ -114,7 +114,7 @@ def _expression_checks():
             checks.append(constants(vars(value), func=value.func))
         else:
             expected[name] = _MISSING
-    checks.append(constants(attrs, _STATIC.difference(expected), **expected))
+    checks.append(constants(owner, _STATIC.difference(expected), **expected))
     return checks
 
 
@@ -147,7 +147,6 @@ def _summary_checks(aggregates=_AGGREGATES):
     checks = list(methods.values())
     checks.extend(django_hooks((Query,), ("get_aggregation",)).values())
     for owner in methods:
-        attrs = vars(owner)
         expected = {}
         if owner in _FUNCTIONS:
             expected["function"] = _text(owner, "function", _FUNCTIONS[owner])
@@ -169,7 +168,7 @@ def _summary_checks(aggregates=_AGGREGATES):
             expected.update(function=None, template=_text(owner, "template", "%(function)s(%(expressions)s)"))
         elif owner is BaseExpression:
             continue
-        checks.append(constants(attrs, _STATIC.difference(expected), **expected))
+        checks.append(constants(owner, _STATIC.difference(expected), **expected))
     return tuple(checks)
 
 

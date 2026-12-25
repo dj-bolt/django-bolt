@@ -49,7 +49,7 @@ _CHECKS = _core._OrmGuard(
         *django_hooks((Join,), ("__init__", "as_sql", "as_postgresql")).values(),
         *django_hooks((Query,), ("setup_joins", "trim_joins", "join", "names_to_path", "add_select_related")).values(),
         *django_hooks((SQLCompiler,), ("get_related_selections", "find_ordering_name")).values(),
-        constants(vars(Query), max_depth=5),
+        constants(Query, max_depth=5),
     )
 )
 
@@ -479,14 +479,14 @@ _INSTANCE_CHECKS = _core._OrmGuard(
         *django_hooks((models.Model,), _INSTANCE_HOOKS).values(),
         constants(vars(models.Q), ("__new__", "__getattribute__"), __init__=original(models.Q, "__init__")),
         constants(
-            vars(tree.Node),
+            tree.Node,
             ("__new__", "__getattribute__"),
             __init__=tree.Node.__init__
             if type(vars(tree.Node).get("__init__")) is FunctionType and tree.Node.__init__.__globals__ is vars(tree)
             else None,
         ),
         *django_hooks((Query,), ("resolve_lookup_value", "check_related_objects", "check_query_object_type")).values(),
-        constants(vars(DeferredAttribute), ("__set__", "__delete__")),
+        constants(DeferredAttribute, ("__set__", "__delete__")),
         constants(
             vars(related_lookups),
             get_normalized_value=related_lookups.get_normalized_value
@@ -500,13 +500,11 @@ _INSTANCE_CHECKS = _core._OrmGuard(
 _FK_KEY_CHECKS = _core._OrmGuard(
     (
         constants(
-            vars(ForeignKeyDeferredAttribute),
+            ForeignKeyDeferredAttribute,
             ("__get__", "__delete__", "__getattribute__", "field"),
             __set__=original(ForeignKeyDeferredAttribute, "__set__"),
         ),
-        constants(
-            vars(DeferredAttribute), ("__getattribute__", "field"), __get__=original(DeferredAttribute, "__get__")
-        ),
+        constants(DeferredAttribute, ("__getattribute__", "field"), __get__=original(DeferredAttribute, "__get__")),
     )
 )
 
@@ -657,7 +655,7 @@ def _composite_guard():
                 __get__=original(descriptor, "__get__"),
                 attnames=original(descriptor, "attnames", property),
             ),
-            constants(vars(models.CompositePrimaryKey), fields=fields, descriptor_class=descriptor),
+            constants(models.CompositePrimaryKey, fields=fields, descriptor_class=descriptor),
             constants(vars(fields), func=fields.func),
             *django_hooks((models.ForeignObject, ForeignObjectRel), ("path_infos", "get_path_info")).values(),
         )

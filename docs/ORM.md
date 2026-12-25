@@ -46,6 +46,9 @@ keeps a frequently changed attribute such as `Field.creation_counter`
 from invalidating every class on every join. A separate counter detects
 edits during the live checks themselves.
 
+Give `constants()` the class, not `vars(cls)`. A guard cannot find the class of a mapping proxy.
+It then compares each of those rows on every read.
+
 Always inspect modules, instance dictionaries, late arrivals and mappings
 with nonstandard keys. Keep the original checks when no watcher slot is
 available or the runtime lacks the API. CPython delivers notifications
