@@ -11,7 +11,16 @@ import django
 from django.core.exceptions import FieldError
 from django.db.models import Avg, BooleanField, Count, F, FloatField, IntegerField, Q, Sum, Value
 from django.db.models.aggregates import Aggregate
-from django.db.models.expressions import BaseExpression, Col, CombinedExpression, Ref, Star
+from django.db.models.expressions import (
+    BaseExpression,
+    Col,
+    CombinedExpression,
+    Exists,
+    NegatedExpression,
+    Ref,
+    Star,
+    Subquery,
+)
 from django.db.models.lookups import Lookup
 from django.db.models.options import Options
 from django.db.models.query import ModelIterable, NamedValuesListIterable, ValuesIterable, ValuesListIterable
@@ -47,6 +56,7 @@ _RESOLVED = {
     CombinedExpression: _STATE | {"convert_value", "is_summary", "lhs", "rhs", "connector"},
 }
 _RESOLVED_AGGREGATE = _STATE | _AGGREGATE_ATTRS | {"convert_value", "is_summary"}
+_SUBQUERIES = (Exists, NegatedExpression, Subquery, Query)
 _STAR = _STATE | {"is_summary"}
 _RESOLVED_REF = _STATE | {"refs", "source"}
 _ATTRIBUTES = frozenset(
@@ -144,6 +154,10 @@ def _standard_ops(wrapper):
 def standard(wrapper) -> bool:
     """Check the backend after the PostgreSQL adapter guard validates its class."""
     return _standard_ops(wrapper) and _SCALAR_HOOKS.unchanged()
+
+
+def standard_scalars() -> bool:
+    return _SCALAR_HOOKS.unchanged()
 
 
 def _inputs(expr):
@@ -435,6 +449,8 @@ def bindings(state, args, kwargs, select):
                 if condition is not None or tree is None or tree[0] != "F":
                     return None
                 alias = f"{tree[1]}__{function.lower()}"
+        elif cls is _core._OrmSubquery and alias is not None:
+            function, tree, distinct, condition = None, ("S", expr), False, None
         else:
             tree = _lookup(expr) if type(cls) is type and cls in _COMPARISONS else _scalar(expr, 0)
             if alias is None or tree is None:
@@ -453,7 +469,7 @@ def bindings(state, args, kwargs, select):
 def _tree_fields(tree):
     if tree[0] == "F":
         yield tree[1]
-    elif tree[0] != "V":
+    elif tree[0] != "V" and tree[0] != "S":
         yield from _tree_fields(tree[1])
         yield from _tree_fields(tree[2])
 
@@ -523,7 +539,8 @@ def _resolved(expr, sources, depth=0):
     cls = type(expr)
     if depth > 12 or cls not in _RESOLVED or (data := _attributes(expr)) is None or not data.keys() <= _RESOLVED[cls]:
         return None
-    if any(data.get(flag, False) is not False for flag in _QUERY_FLAGS):
+    # OuterRef() sets possibly_multivalued on the shared column of a field.
+    if any(data.get(flag, False) is not False for flag in _QUERY_FLAGS[: 3 if cls is Col else None]):
         return None
     if cls is Col:
         if (found := column_name(data, sources, expr)) is None:
@@ -643,7 +660,8 @@ def _plain_identity(expr, data):
 def may_lower(annotations):
     """Reject an unsupported expression before any other check of its query."""
     return all(
-        type(cls := type(expr)) is type and (cls in _RESOLVED or cls in _FUNCTIONS) for expr in annotations.values()
+        type(cls := type(expr)) is type and (cls in _RESOLVED or cls in _FUNCTIONS or cls in _SUBQUERIES)
+        for expr in annotations.values()
     )
 
 
@@ -666,6 +684,9 @@ def resolved(annotations, sources, base, hashed):
             if (item := _resolved_aggregate(expr, sources, base)) is None:
                 return None
             function, tree, distinct, condition = item
+        elif type(expr) is _core._OrmSubquery:
+            inputs.append((alias, None, ("S", expr), False, None))
+            continue
         elif (tree := _resolved(expr, sources)) is None:
             return None
         else:
@@ -729,7 +750,10 @@ def plan_for(state, inputs, select):
 
 
 def map_filter(args, kwargs, replace):
-    """Copy a standard Q tree, replacing only leaf values. Never mutate callers' Qs."""
+    """Copy a standard Q tree, replacing only leaf values. Never mutate callers' Qs.
+
+    A leaf that is an expression has no key.
+    """
     if type(args) is not tuple or type(kwargs) is not dict or any(type(key) is not str for key in kwargs):
         return None
 
@@ -752,7 +776,7 @@ def map_filter(args, kwargs, replace):
                 vars(clone).update(children=children, connector=connector, negated=negated)
                 result.append(clone)
             else:
-                return None
+                result.append(replace(None, node))
         return tuple(result) if depth == 0 else result
 
     if (args := visit(args, 0)) is None:
@@ -765,7 +789,7 @@ def restore_filter(condition, restore_value):
     for index, child in enumerate(condition.children):
         if type(child) is Q:
             restore_filter(child, restore_value)
-        else:
+        elif type(child) is tuple:
             key, value = child
             condition.children[index] = key, restore_value(value)
 
@@ -837,6 +861,8 @@ def restore(tree):
         return F(tree[1])
     if tree[0] == "V":
         return Value(tree[1])
+    if tree[0] == "S":
+        return tree[1].source
     if tree[0] in _orm_schema._PLAIN:
         return _orm_schema._PLAIN[tree[0]](restore(tree[1]), restore(tree[2]))
     return CombinedExpression(restore(tree[1]), tree[0], restore(tree[2]))

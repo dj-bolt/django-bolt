@@ -106,6 +106,7 @@ impl Joins {
                 self.reserve_column(scope, test.field);
             }
             Predicate::Exists(test) => self.reserve_column(scope, test.outer),
+            Predicate::Subquery(test) => self.allocate(scope, test.paths),
         }
     }
 
@@ -207,6 +208,7 @@ impl Joins {
                 scope.reusable |= path | test.rhs_paths();
             }
             Predicate::Exists(_) => {}
+            Predicate::Subquery(test) => self.allocate(scope, test.paths),
         }
         Some(())
     }

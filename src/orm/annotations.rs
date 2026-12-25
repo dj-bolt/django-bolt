@@ -4,6 +4,7 @@
 use super::expressions::Expression;
 use super::plan::{Function, Kind, Projection, Schema, Select};
 use super::predicate::Filter;
+use super::query::Subquery;
 use super::sql::{Statement, where_clause};
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
@@ -35,6 +36,8 @@ pub(super) struct Annotation {
     snapshot: Option<Py<PyTuple>>,
     pub filter: Option<(Arc<Filter>, Statement)>,
     kind: Kind,
+    /// Set for a subquery. The value tells if a filter can compare its result.
+    nested: Option<bool>,
 }
 
 impl Annotation {
@@ -72,6 +75,7 @@ impl Annotation {
         };
         let raw = input.get_item(2).ok()?;
         let mut lookup = None;
+        let mut nested = None;
         let (source, snapshot, kind) = if raw.is_none() {
             if function != Some(Function::Count) || distinct || filter.is_some() {
                 return None;
@@ -79,23 +83,28 @@ impl Annotation {
             (None, None, Kind::Int4)
         } else {
             let tree = raw.cast_into_exact::<PyTuple>().ok()?;
-            let expr =
-                if let Some((name, op)) = comparison_operator(string(&tree.get_item(0).ok()?)?) {
-                    if function.is_some() || tree.len() != 3 {
-                        return None;
-                    }
-                    lookup = Some(name);
-                    let operand = |i| {
-                        existing.expression(
-                            schema,
-                            tree.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?,
-                            false,
-                        )
-                    };
-                    Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
-                } else {
-                    existing.expression(schema, &tree, false)?
+            let expr = if let Ok(operand) = tree.get_item(1).ok()?.cast_exact::<Subquery>() {
+                if function.is_some() || tree.len() != 2 {
+                    return None;
+                }
+                nested = Some(operand.get().is_comparable());
+                Expression::subquery(operand, schema)?
+            } else if let Some((name, op)) = comparison_operator(string(&tree.get_item(0).ok()?)?) {
+                if function.is_some() || tree.len() != 3 {
+                    return None;
+                }
+                lookup = Some(name);
+                let operand = |i| {
+                    existing.expression(
+                        schema,
+                        tree.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?,
+                        false,
+                    )
                 };
+                Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
+            } else {
+                existing.expression(schema, &tree, false)?
+            };
             let input_kind = expr.kind?;
             let output = match function {
                 Some(f) if !input_kind.supports(f) => return None,
@@ -125,6 +134,7 @@ impl Annotation {
             snapshot,
             filter,
             kind,
+            nested,
         })
     }
 
@@ -145,6 +155,9 @@ impl Annotation {
     /// Reuse the source field's lookup registry unless Django created an
     /// independent output field for the expression (e.g. Count or Avg).
     pub fn lookup_target(&self, schema: &Schema) -> Option<(Kind, Option<usize>)> {
+        if let Some(comparable) = self.nested {
+            return comparable.then_some((self.kind, None));
+        }
         let target = self.source.as_ref().and_then(|source| {
             (self.function != Some(Function::Count) && source.kind == Some(self.kind))
                 .then_some(source.field)
@@ -162,6 +175,10 @@ impl Annotation {
     }
 
     fn converter(&self) -> Option<&'static str> {
+        if self.nested.is_some() {
+            // The driver decodes the type of the inner column.
+            return None;
+        }
         let source = self.source.as_ref()?;
         match (self.function, source.kind?) {
             (Some(Function::Count), _) => None,
@@ -295,6 +312,7 @@ impl Annotations {
             distinct: false,
             snapshot: None,
             filter: None,
+            nested: None,
         }));
         Some(())
     }
@@ -444,8 +462,14 @@ impl Annotations {
         } else if projection.is_none() && self.groups.is_some() {
             self.model_groups(schema);
         }
-        // Lookup groups by its inputs. Other scalar annotations group by the result.
-        if self.groups.is_some() && self.items.iter().any(|item| item.lookup.is_some()) {
+        // Lookup groups by its inputs, and a subquery groups by its outer
+        // columns. Other scalar annotations group by the result.
+        if self.groups.is_some()
+            && self
+                .items
+                .iter()
+                .any(|item| item.lookup.is_some() || item.nested.is_some())
+        {
             return Ok(None);
         }
         Ok(Some(start..self.items.len()))
@@ -485,6 +509,9 @@ impl Annotations {
                 return Expression::column(schema, field);
             }
             let reference = self.get(self.find(name)?)?;
+            if reference.nested.is_some() {
+                return None;
+            }
             if allow_aggregates && reference.function.is_some() {
                 let mut sql = String::new();
                 reference.render_sql(&mut sql, true);
@@ -546,7 +573,7 @@ impl Annotations {
         };
         let value = match input {
             Input::Scalar(value) => {
-                if value.is_none() || kind == Kind::Bool {
+                if value.is_none() || matches!(kind, Kind::Bool | Kind::Text) {
                     return None;
                 }
                 let value_kind = if kind == Kind::Float && value.is_exact_instance_of::<PyInt>() {

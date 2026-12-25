@@ -56,6 +56,7 @@ class Operand:
 class Lowered(NamedTuple):
     schema: Any
     plan: Any
+    operands: tuple = ()
     combinator: str | None = None
     parts: tuple = ()
 
@@ -204,4 +205,4 @@ def lower(qs, terminal, depth=0, budget=None):
         return None
     if (low or high is not None) and (plan := plan.slice(low, high)) is None:
         return None
-    return Lowered(schema, plan, combinator, tuple(parts))
+    return Lowered(schema, plan, (), combinator, tuple(parts))

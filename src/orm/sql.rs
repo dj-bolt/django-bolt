@@ -224,6 +224,7 @@ impl Conditions<'_> {
                     exclusion,
                     false,
                 )?,
+                Predicate::Subquery(test) => test.render(self.schema, self.statement, filter)?,
                 Predicate::Test {
                     field, op, values, ..
                 } if *field >= ALIAS => {
@@ -693,7 +694,7 @@ pub(super) fn compile(
             }
         }
     }
-    write!(sql, " FROM {}", schema.table).unwrap();
+    write!(sql, " FROM {}", schema.source).unwrap();
     if let Some(joins) = &schema.joins {
         joins.append(sql, select, filters, order, terminal)?;
     }

@@ -40,6 +40,8 @@ _FILTERED = _ALLOWED | {
     "standard_ordering",
     "low_mark",
     "high_mark",
+    # The prefixes of the subqueries in a filter. They do not change the SQL.
+    "subq_aliases",
 }
 _PROJECTED = _FILTERED | {
     "select",
@@ -52,6 +54,17 @@ _PROJECTED = _FILTERED | {
 }
 _ANNOTATED = _PROJECTED | {"group_by"}
 _COMBINED = _ANNOTATED | {"combinator", "combinator_all", "combined_queries"}
+# Query.resolve_expression() adds these keys to a nested query. An outer
+# query keeps the alias prefixes of the subqueries in its filters.
+_NESTED = _PROJECTED | {
+    "subquery",
+    "alias_prefix",
+    "_db",
+    "contains_aggregate",
+    "contains_over_clause",
+    "contains_subquery",
+    "convert_value",
+}
 _PREDICATE = ("children", "connector", "negated")
 
 
@@ -326,17 +339,20 @@ def possible_root(query, *, filtered=False):
     )
 
 
-def read_state(query, model, *, filtered=False, projected=False, sticky=False, annotated=False, combined=False):
+def read_state(
+    query, model, *, filtered=False, projected=False, sticky=False, annotated=False, combined=False, nested=False
+):
     """Recognize only stock SELECT state and a plain AND root.
 
     A caller that sets ``annotated`` checks the annotation state itself.
     A caller that sets ``combined`` checks the operands and the projection.
+    A caller that sets ``nested`` also checks the aliases of a subquery.
     """
     if type(query) is not Query or model is None or not _ORIGINAL.unchanged():
         return None
     data = vars(query)
     plain = _PROJECTED if projected else _FILTERED if filtered else _ALLOWED
-    allowed = _COMBINED if combined else _ANNOTATED if annotated else plain
+    allowed = _COMBINED if combined else _NESTED if nested else _ANNOTATED if annotated else plain
     if type(data) is not dict or len(data) > len(allowed):
         return None
     for key in data:
@@ -349,7 +365,7 @@ def read_state(query, model, *, filtered=False, projected=False, sticky=False, a
     if (
         data.get("model") is not model
         or data.get("alias_cols") is not True
-        or (data.get("_annotation_select_cache") is not None and not annotated)
+        or (data.get("_annotation_select_cache") is not None and not annotated and not nested)
         or data.get("filter_is_sticky", False) is not sticky
         or type(data.get("used_aliases")) is not set
         or type(where := data.get("where")) is not WhereNode
@@ -357,7 +373,10 @@ def read_state(query, model, *, filtered=False, projected=False, sticky=False, a
         return None
     for name in _MAPS:
         if type(mapping := data.get(name)) is not dict or (
-            mapping and (not filtered or name not in _TABLES) and not (annotated and name == "annotations")
+            mapping
+            and (not filtered or name not in _TABLES)
+            and not (annotated and name == "annotations")
+            and not (nested and name in ("annotations", "external_aliases"))
         ):
             return None
     attrs = vars(where)

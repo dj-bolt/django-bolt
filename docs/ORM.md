@@ -92,9 +92,18 @@ A filter, an ordering or `alias()` can use an annotation. A group can have HAVIN
 It checks each column, literal, operator and cached output converter.
 Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
 arithmetic on the right side of a lookup, and an annotation after an aggregate.
-Reject a shape that only a compiler can render, such as a subquery, before you read its schema.
+Reject a shape that only a compiler can render, such as a window, before you read its schema.
 `aggregate()` ignores the annotations that it does not use. A group, a slice or distinct rows
 need Django's subquery.
+
+`_orm_correlated.Scope` reads the inner `Query` of a subquery with the same checks as the outer one.
+It accepts `__in` and exact operands, `Exists()` and a `Subquery()` annotation of one column.
+It turns each resolved `OuterRef()` into a column of the outer query. The depth has a limit.
+Callers can share an operand between clones, so read it again for each execution.
+Bolt leaves these inner queries to the resolved compiler: a lock, a group, a set operation,
+a query with no possible rows and a path through a multi-valued relation.
+Rust renders the inner statement with the alias prefix and the parameter order of Django.
+When you call a new Django method on a subquery, add its name to `_METHODS`.
 
 `only()` and `defer()` add one `load` step that selects a subset of the columns of one table.
 Joins, annotations, `distinct()`, `values()`, subqueries and a second `only()` or `defer()` reject that step.

@@ -196,7 +196,8 @@ def _columns_match(qs, data, schema, ordered, sources, fields, selected):
             attrs.get("contains_aggregate", False) is not False
             or attrs.get("contains_over_clause", False) is not False
             or attrs.get("contains_subquery", False) is not False
-            or attrs.get("possibly_multivalued", False) is not False
+            # OuterRef() sets this flag on the shared column of a field. A SELECT does not read it.
+            or type(attrs.get("possibly_multivalued", False)) is not bool
             or type(alias := attrs.get("alias")) is not str
             or (source := sources.get(alias)) is None
         ):

@@ -6,7 +6,8 @@ use super::having;
 use super::joins::JoinStep;
 use super::operand::{Operand, Rhs, Snapshot};
 use super::plan::{Connector, Kind, Op, Predicate, Schema, Select};
-use super::query::Subquery;
+use super::query::{Existence, Subquery};
+use super::scope;
 use super::temporal::Transform;
 use super::value::{Scalar, string};
 use ahash::AHashSet;
@@ -135,7 +136,8 @@ struct AliasInputs {
     split: having::Split,
     operands: bool,
     fields: u64,
-    lookups: Vec<(bool, &'static str)>,
+    /// The type of the output, or None for a stock lookup of any type.
+    lookups: Vec<(Option<bool>, &'static str)>,
 }
 
 // Python sequence indices never exceed isize::MAX. Reserve the top
@@ -230,6 +232,19 @@ impl Inputs {
                 let &(lookup, op) = LOOKUPS.iter().find(|(name, _)| *name == suffix)?;
                 (lookup, op, output, Some(transform))
             };
+        // Only exact renders a boolean expression without an operator. Text
+        // has other lookups that cast or escape one of the two sides.
+        if field >= ALIAS
+            && match kind {
+                Kind::Bool => op != Op::Eq || !value.is_exact_instance_of::<PyBool>(),
+                Kind::Text => {
+                    op.comparison().is_none() || !value.is_exact_instance_of::<PyString>()
+                }
+                _ => false,
+            }
+        {
+            return None;
+        }
         // PostgreSQL casts the column to text for these lookups. Django
         // leaves their RHS alone, even on an integer or temporal column.
         let input_kind = if field < ALIAS
@@ -256,8 +271,9 @@ impl Inputs {
                 let inner = subquery.get();
                 if transform.is_some()
                     || field >= ALIAS
-                    || inner.operator != op
+                    || inner.form.operator() != Some(op)
                     || kind == Kind::Other
+                    || scope::paths(&inner.statement.sql, schema)? != 0
                 {
                     return None;
                 }
@@ -294,10 +310,19 @@ impl Inputs {
                     guard: true,
                 })));
             }
-            if relation || transform.is_some() {
+            if transform.is_some() {
                 return None;
             }
             let snapshot = value.cast_exact::<Snapshot>().ok()?;
+            if field < ALIAS
+                && let Some(rhs) = snapshot.get().correlated(schema, value.py())
+            {
+                let guard = negated && nullable;
+                return self.correlated(key, field, kind, (lookup, op), rhs, lookup_field?, guard);
+            }
+            if relation {
+                return None;
+            }
             let empty = Annotations::default();
             let comparison = annotations.unwrap_or(&empty).comparison(
                 schema,
@@ -317,6 +342,8 @@ impl Inputs {
                 self.binds.push((leaf, CURRENT_ZONE));
             }
         }
+        // The lookup of a subquery comes from its inner column.
+        let explicit = matches!(kind, Kind::Bool | Kind::Text);
         let mut check_lookup = |lookup| {
             if let Some(target) = lookup_field {
                 self.lookups.push((target, lookup));
@@ -325,7 +352,7 @@ impl Inputs {
                     .as_mut()
                     .unwrap()
                     .lookups
-                    .push((kind == Kind::Float, lookup));
+                    .push(((!explicit).then_some(kind == Kind::Float), lookup));
             }
         };
         check_lookup(lookup);
@@ -407,6 +434,43 @@ impl Inputs {
         })
     }
 
+    /// Compare a column with a value of the outer query. Django adds no null
+    /// test for that value, and accepts it for a foreign key too.
+    #[allow(clippy::too_many_arguments)]
+    fn correlated(
+        &mut self,
+        key: String,
+        field: usize,
+        kind: Kind,
+        (lookup, op): (&'static str, Op),
+        (rhs, tree): (Arc<Expression>, Py<PyTuple>),
+        target: usize,
+        nullable: bool,
+    ) -> Option<Predicate> {
+        let operator = op.comparison().filter(|_| kind != Kind::Other)?;
+        self.lookups.push((target, lookup));
+        if nullable {
+            self.lookups.push((target, "isnull"));
+        }
+        let leaf = self.leaves.len();
+        let start = self.binds.len();
+        self.binds
+            .extend((0..rhs.parameters()).map(|index| (leaf, index)));
+        self.leaves.push(Leaf {
+            key,
+            input: Input::Expression(rhs.clone(), tree),
+            kind,
+            op,
+        });
+        Some(Predicate::Comparison(Box::new(Operand {
+            field,
+            operator,
+            rhs: Rhs::Expression(rhs),
+            values: start..self.binds.len(),
+            guard: true,
+        })))
+    }
+
     fn expression(
         &mut self,
         schema: &Schema,
@@ -446,7 +510,7 @@ impl Inputs {
                 self.lookups.push((field, "isnull"));
             }
         } else {
-            aliases.lookups.push((kind == Kind::Float, lookup));
+            aliases.lookups.push((Some(kind == Kind::Float), lookup));
         }
         if negated && let Some(rhs) = operand.nullable_rhs(schema) {
             self.lookups.push((rhs, "isnull"));
@@ -479,6 +543,23 @@ impl Inputs {
                 return Ok(None);
             };
             return Ok(self.test(schema, annotations, key.to_owned(), &value, negated));
+        }
+        if let Ok(subquery) = node.cast_exact::<Subquery>() {
+            let operand = subquery.get();
+            let Some(test) = Existence::new(operand, self.binds.len(), schema) else {
+                return Ok(None);
+            };
+            let leaf = self.leaves.len();
+            self.binds
+                .extend((0..operand.parameters()).map(|i| (leaf, i)));
+            self.leaves.push(Leaf {
+                // A positional expression has no key.
+                key: String::new(),
+                input: Input::Subquery(subquery.clone().unbind()),
+                kind: Kind::Bool,
+                op: Op::True,
+            });
+            return Ok(Some(Predicate::Subquery(Box::new(test))));
         }
         // A user can put a Q in its own children. Bound recursion even for cycles.
         if depth >= 32 || !node.is_exact_instance(q_cls) {
@@ -603,12 +684,30 @@ impl Filter {
         }
         if let (Some(aliases), Some(annotations)) = (&mut inputs.aliases, annotations) {
             aliases.split = having::partition(&predicate, annotations);
+            // Django groups by the outer columns of a subquery in HAVING.
+            if Self::contains_subquery(aliases.split.clause(&predicate, true)) {
+                return Ok(None);
+            }
         }
         Ok(Some(Self {
             predicate,
             positional: args.len(),
             inputs,
         }))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.inputs.leaves.is_empty()
+    }
+
+    pub(super) fn subqueries(&self) -> impl Iterator<Item = &Subquery> {
+        self.inputs
+            .leaves
+            .iter()
+            .filter_map(|leaf| match &leaf.input {
+                Input::Subquery(operand) => Some(operand.get()),
+                _ => None,
+            })
     }
 
     pub(super) fn clause(&self, having: bool) -> &Predicate {
@@ -637,7 +736,7 @@ impl Filter {
         self.inputs.aliases.as_ref().is_some_and(|a| a.operands)
     }
 
-    pub(super) fn expression_lookups(&self) -> &[(bool, &'static str)] {
+    pub(super) fn expression_lookups(&self) -> &[(Option<bool>, &'static str)] {
         self.inputs
             .aliases
             .as_ref()
@@ -733,6 +832,10 @@ fn replay_args<'py>(
                 (&leaf.key, leaf.input.replay(py)?)
                     .into_pyobject(py)?
                     .into_any()
+            }
+            Predicate::Subquery(_) => {
+                let leaf = leaves.next().expect("each test has one input");
+                leaf.input.replay(py)?
             }
             Predicate::Group {
                 connector,

@@ -31,7 +31,7 @@ impl Split {
 
 fn aggregate(node: &Predicate, annotations: &Annotations) -> bool {
     match node {
-        Predicate::Exists(_) => false,
+        Predicate::Exists(_) | Predicate::Subquery(_) => false,
         Predicate::Comparison(test) => {
             matches!(&test.rhs, super::operand::Rhs::Expression(expr) if expr.contains_aggregate())
                 || annotations
