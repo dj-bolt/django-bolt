@@ -177,6 +177,9 @@ def _restore_lookups(query, condition, changed, reuse, negated=False, required=T
         if type(child) is Q:
             _restore_lookups(query, child, changed, reuse, negated, required)
             continue
+        if type(child) is not tuple:
+            # A snapshot of Exists() has its own resolved lookups.
+            continue
         key, value = child
         suffix, parts, expression = query.solve_lookup_type(key)
         lookup = suffix[0] if suffix else "exact"
@@ -1267,8 +1270,8 @@ def filtered_plan(qs, terminal):
     lowered = _orm_terminal.lower(qs, terminal)
     if lowered is None:
         return None
-    schema, plan = lowered
-    return _Pending(qs.model, schema, plan)
+    schema, plan, operands = lowered
+    return _Pending(qs.model, schema, plan, subqueries=_orm_subqueries.nested(operands) if operands else ())
 
 
 def _scalar_keywords(kwargs):

@@ -10,9 +10,7 @@ from __future__ import annotations
 import sys
 
 from django.db.models import ForeignKey, ForeignObject, OneToOneField, Q, expressions
-from django.db.models.expressions import Col, Exists
-from django.db.models.fields.related_lookups import RelatedIn
-from django.db.models.lookups import In
+from django.db.models.expressions import Col
 from django.db.models.options import Options
 from django.db.models.sql import query as sql_query
 from django.db.models.sql import where
@@ -22,7 +20,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import NothingNode, WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_expressions, _orm_projection, _orm_relations, _orm_root, _orm_schema
+from . import _core, _orm_correlated, _orm_expressions, _orm_projection, _orm_relations, _orm_root, _orm_schema
 from ._orm_eligibility import _COMPILERS, _ORDER_HOOKS, _SQL, standard_compiler
 from ._orm_hooks import constants, django_hooks, original
 
@@ -76,32 +74,6 @@ _JOIN_HOOKS = _core._OrmGuard(
 )
 
 
-def _edge(field, parent):
-    """Return the name, the target table and the two columns of a relation of ``parent``."""
-    cls = type(field)
-    if cls in _orm_relations._REVERSE:
-        # The foreign key belongs to the joined table.
-        key = field.field
-        if type(key) not in _orm_relations._FORWARD or (table := _orm_relations._table(key.model)) is None:
-            return None
-        i, name = table._checks.position(key), field.name
-        if i not in table._targets or type(name) is not str or key.remote_field is not field:
-            return None
-        if (live := _orm_schema._target(key)) is None or live[0] is not table._targets[i][1]:
-            return None
-        if live[1]["model"] is not parent._model or (j := parent._checks.position(live[0])) is None:
-            return None
-        return name, table, (live[0], key), (parent._fields[j][2][2], table._fields[i][2][2])
-    if (i := parent._checks.position(field)) not in parent._targets:
-        return None
-    column = parent._fields[i][2]
-    if (live := _orm_schema._target(field)) is None or live[0] is not parent._targets[i][1]:
-        return None
-    if (table := _orm_relations._table(live[1]["model"])) is None or (j := table._checks.position(live[0])) is None:
-        return None
-    return column[0], table, (field, live[0]), (column[2], table._fields[j][2][2])
-
-
 def _joined(base, aliases, fields):
     """Replay Django's existing joins in alias order, before implicit joins."""
     if len(aliases) > 65 or not _SQL[Join].unchanged() or not _JOIN_HOOKS.unchanged():
@@ -132,7 +104,7 @@ def _joined(base, aliases, fields):
         ):
             return None
         prefix, source = sources[parent]
-        if parent is not source._table or (edge := _edge(attrs.get("join_field"), source)) is None:
+        if parent is not source._table or (edge := _orm_relations.edge(attrs.get("join_field"), source)) is None:
             return None
         name, table, pair, columns = edge
         if (
@@ -206,7 +178,9 @@ def _tables(data, table, filtered):
         if key is table:
             if (
                 type(entry) is not BaseTable
-                or count <= 0
+                # A compiler that adds the only alias restores its count to zero.
+                or count < 0
+                or (not count and len(aliases) > 1)
                 or type(attrs := vars(entry)) is not dict
                 or len(attrs) != 2
                 or any(type(attr) is not str for attr in attrs)
@@ -419,16 +393,10 @@ def lower(qs, terminal):
     # test keeps the original columns only to slice distinct rows.
     if terminal in ("count", "aggregate") or (terminal == "exists" and (distinct is None or not sliced)):
         fields = None
-    # Only a compiler can render a subquery.
-    for child in children:
-        if (cls := type(child)) is Exists or (
-            (cls is In or cls is RelatedIn) and type(vars(child).get("rhs")) is Query
-        ):
-            return None
     if (
         (base := _orm_schema.schema_for(qs.model)) is None
         or (not qs._fields and not base.names)
-        or (active := _tables(data, base._table, children)) is None
+        or (active := _tables(data, base._table, _orm_correlated.resolves_path(children))) is None
         or not base.resolves_fields()
     ):
         return None
@@ -495,11 +463,19 @@ def lower(qs, terminal):
         return None
     if fields is not None and (plan := plan.select_related(fields)) is None:
         return None
+    operands = []
     if children:
         # Read live operands on the table that supplied each lookup, even
         # if a new lookup registration now overrides its original class.
         plan = plan.filter_resolved(
-            Q, base._checks, children, _orm_schema.TERMINAL_COMPARISONS, base._targets, bindings, annotations or None
+            Q,
+            base._checks,
+            children,
+            _orm_schema.TERMINAL_COMPARISONS,
+            base._targets,
+            bindings,
+            annotations or None,
+            _orm_correlated.Scope(sources, operands),
         )
         if plan is None:
             return None
@@ -523,4 +499,4 @@ def lower(qs, terminal):
         return None
     if sliced and (plan := plan.slice(low, high)) is None:
         return None
-    return schema, plan
+    return schema, plan, tuple(operands)

@@ -106,6 +106,22 @@ impl Schema {
         Self::from_links(root, links, selected, ordering, None)
     }
 
+    /// Rebuild the graph on the aliased root of a subquery.
+    pub(super) fn rename_joins(&self, prefix: char) -> Option<Arc<Self>> {
+        let joins = self.joins.as_ref()?;
+        // Django numbers the aliases of a repeated join in filter order.
+        if joins.aliases.is_some() || !joins.selected.is_empty() {
+            return None;
+        }
+        let root = joins
+            .root
+            .scoped(super::scope::level(&prefix.to_string())?)?;
+        let links = joins.tables.iter().map(|table| table.link.clone());
+        let mut schema = Self::from_links(&root, links.collect(), vec![], None, None)?;
+        schema.ordering.clone_from(&self.ordering);
+        Some(Arc::new(schema))
+    }
+
     fn from_links(
         root: &Arc<Self>,
         links: Vec<Link>,
@@ -166,7 +182,12 @@ impl Schema {
             let optional = link.reverse || left.nullable;
             let path_nullable = optional || nullable[link.parent];
             let mut sql = child.table.clone();
-            let alias = if aliases.contains(&child.table) {
+            let alias = if let Some(prefix) = root.prefix {
+                // Query.bump_prefix() numbers all aliases of a subquery.
+                let name = root.features.alias(prefix, i + 1);
+                write!(sql, " {name}").unwrap();
+                name
+            } else if aliases.contains(&child.table) {
                 let name = if root.features.quote_join_aliases {
                     format!(r#""T{}""#, i + 2)
                 } else {
@@ -448,6 +469,11 @@ impl Joins {
     fn apply_votes(&self, expr: &mut Predicate, negated: bool, state: &mut JoinState) -> u64 {
         match expr {
             Predicate::Exists(_) => 0,
+            Predicate::Subquery(test) => {
+                self.promote(test.paths & !state.seen, state);
+                state.seen |= test.paths;
+                0
+            }
             Predicate::Comparison(test) => {
                 let paths = self.path(test.field) | test.rhs_paths();
                 self.promote(paths & !state.seen, state);
@@ -575,6 +601,8 @@ impl Joins {
                 let path = self.path(e.outer) | e.nullable.map_or(0, |field| self.path(field));
                 Some((path, 0))
             }
+            // Django joins the path of an OuterRef(), but gives it no vote.
+            Predicate::Subquery(test) => Some((test.paths, 0)),
             Predicate::Test { field, op, .. } => {
                 if *field >= ALIAS {
                     return Some((0, 0));
@@ -669,6 +697,25 @@ impl Joins {
             required |= needs;
         }
         Some((used, required))
+    }
+
+    /// Check that the SELECT and the WHERE clause already use each join of
+    /// ORDER BY. ``all`` also rejects a join that no clause uses.
+    pub fn covers(
+        &self,
+        schema: &Schema,
+        select: &Select,
+        filters: &[&Predicate],
+        terminal: Terminal,
+        all: bool,
+    ) -> Option<()> {
+        let (used, _) = self.existing(select, filters.iter().copied())?;
+        let order = select.orders(schema, terminal)?;
+        let expanded = self.expand_order(select, order);
+        let ordered = expanded.as_deref().unwrap_or(order).iter();
+        let ordered = ordered.fold(0, |mask, item| mask | self.path(item.field));
+        let unused = all && used.count_ones() as usize != self.tables.len();
+        (ordered & !used == 0 && !unused).then_some(())
     }
 
     pub fn append(

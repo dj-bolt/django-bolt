@@ -98,6 +98,48 @@ struct Context<'a, 'py> {
     annotations: Option<&'a Bound<'py, PyDict>>,
     /// Django splits a group that contains an aggregate into WHERE and HAVING.
     aggregates: bool,
+    /// Read a subquery, or an operand of a subquery. None rejects the query.
+    nested: Option<&'a Bound<'py, PyAny>>,
+    /// The columns have the aliases of a subquery. ``joins`` has all tables.
+    scoped: bool,
+}
+
+impl<'py> Context<'_, 'py> {
+    fn read(
+        &self,
+        node: &Bound<'py, PyAny>,
+        lookup: &str,
+        negated: bool,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let Some(nested) = self.nested else {
+            return Ok(None);
+        };
+        let value = nested.call1((node, lookup, negated))?;
+        Ok((!value.is_none()).then_some(value))
+    }
+}
+
+/// Django makes a new Col for each alias. Accept only the attributes it sets.
+fn plain(attrs: &Bound<'_, PyDict>) -> bool {
+    with_critical_section(attrs, || {
+        attrs.iter().all(|(name, _)| {
+            name.cast_exact::<PyString>().is_ok_and(|name| {
+                matches!(
+                    name.to_str(),
+                    Ok("alias"
+                        | "target"
+                        | "output_field"
+                        | "identity"
+                        | "_constructor_args"
+                        | "contains_aggregate"
+                        | "contains_over_clause"
+                        | "contains_subquery"
+                        | "possibly_multivalued"
+                        | "is_summary")
+                )
+            })
+        })
+    })
 }
 
 impl SchemaGuard {
@@ -111,6 +153,8 @@ impl SchemaGuard {
         joins: Option<&Bound<'py, PyDict>>,
         annotations: Option<&Bound<'py, PyDict>>,
         aggregates: bool,
+        nested: Option<&Bound<'py, PyAny>>,
+        scoped: bool,
     ) -> PyResult<Option<Bound<'py, PyTuple>>> {
         let context = Context {
             q_cls,
@@ -119,6 +163,8 @@ impl SchemaGuard {
             joins,
             annotations,
             aggregates,
+            nested,
+            scoped,
         };
         self.group(children, &context, false, 0)
     }
@@ -138,6 +184,8 @@ impl SchemaGuard {
             joins: None,
             annotations: None,
             aggregates: false,
+            nested: None,
+            scoped: false,
         };
         self.nested(node, &context, false, 0)
     }
@@ -276,6 +324,7 @@ impl SchemaGuard {
             joins,
             annotations,
             aggregates,
+            scoped,
             ..
         } = context;
         let class = child.get_type();
@@ -326,7 +375,11 @@ impl SchemaGuard {
             let pair = (format!("{alias}__{op}"), rhs);
             return Ok(Some(pair.into_pyobject(py)?.into_any()));
         }
-        if !direct || aggregate {
+        if !direct && !aggregate {
+            // The left side of EXISTS is the expression itself.
+            return context.read(child, "", negated);
+        }
+        if aggregate {
             return Ok(None);
         }
         let attrs = left.getattr(dict)?;
@@ -341,7 +394,7 @@ impl SchemaGuard {
         // index and FK targets of the exact table Django resolved.
         let binding;
         let path;
-        let (guard, prefix, targets) = if alias.is(self.table.bind(py)) {
+        let (guard, prefix, targets) = if !scoped && alias.is(self.table.bind(py)) {
             (self, "", targets.as_borrowed())
         } else {
             let Some(joins) = joins else { return Ok(None) };
@@ -350,7 +403,7 @@ impl SchemaGuard {
             };
             binding = info.cast_into_exact::<PyTuple>()?;
             let guard = binding.get_borrowed_item(1)?.cast::<SchemaGuard>()?.get();
-            if !alias.is(guard.table.bind(py)) {
+            if !scoped && !alias.is(guard.table.bind(py)) {
                 return Ok(None);
             }
             // Django adds its own IS NOT NULL test for a column of a join
@@ -377,11 +430,12 @@ impl SchemaGuard {
         if !matches(&allowed, &name, &class)? {
             return Ok(None);
         }
+        let known = plain(attrs);
         let attrs = field.getattr(dict)?;
         let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
             return Ok(None);
         };
-        if !matches(attrs, intern!(py, "cached_col"), &left)? {
+        if !(scoped && known) && !matches(attrs, intern!(py, "cached_col"), &left)? {
             return Ok(None);
         }
         if let Some(rel) = targets.get_item(i)? {
@@ -400,10 +454,12 @@ impl SchemaGuard {
             }
         }
         let op = name.to_str()?;
-        let value = if rhs.is_exact_instance(col_type) {
+        let value = if !scoped && rhs.is_exact_instance(col_type) {
             guard.operand(&rhs, &alias, prefix, &targets, negated)?
+        } else if let Some(value) = literal(op, rhs.clone()) {
+            Some(value)
         } else {
-            literal(op, rhs)
+            context.read(&rhs, op, negated)?
         };
         let Some(value) = value else {
             return Ok(None);

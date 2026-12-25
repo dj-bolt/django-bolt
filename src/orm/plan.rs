@@ -34,6 +34,32 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "int2" => Self::Int2,
+            "int4" => Self::Int4,
+            "int8" => Self::Int8,
+            "positive2" => Self::Positive2,
+            "positive4" => Self::Positive4,
+            "positive8" => Self::Positive8,
+            "smallauto" => Self::SmallAuto,
+            "auto" => Self::Auto,
+            "bigauto" => Self::BigAuto,
+            "text" => Self::Text,
+            "bool" => Self::Bool,
+            "float" => Self::Float,
+            "uuid" => Self::Uuid,
+            "decimal" => Self::Decimal,
+            "time" => Self::Time,
+            "duration" => Self::Duration,
+            "date" => Self::Date,
+            "datetime" => Self::DateTime,
+            "naive_datetime" => Self::NaiveDateTime,
+            "other" => Self::Other,
+            _ => return None,
+        })
+    }
+
     pub(super) fn is_integer(self) -> bool {
         matches!(
             self,
@@ -96,6 +122,20 @@ pub(super) enum Op {
     IEndsWith,
 }
 
+impl Op {
+    /// The operator of a comparison with an expression.
+    pub(super) fn comparison(self) -> Option<&'static str> {
+        match self {
+            Self::Eq => Some(" = "),
+            Self::Gt => Some(" > "),
+            Self::Gte => Some(" >= "),
+            Self::Lt => Some(" < "),
+            Self::Lte => Some(" <= "),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Connector {
     And,
@@ -107,6 +147,7 @@ pub(super) enum Connector {
 pub(super) enum Predicate {
     Comparison(Box<super::operand::Operand>),
     Exists(Box<super::joins::Exclusion>),
+    Subquery(Box<super::query::Existence>),
     Test {
         field: usize,
         transform: Option<super::temporal::Transform>,
@@ -270,7 +311,12 @@ pub(super) struct Schema {
     pub fields: Vec<Field>,
     pub(super) names: HashMap<String, usize>,
     pub(super) joins: Option<Arc<Joins>>,
+    /// The qualifier of the root columns, and the text of the root in FROM.
     pub(super) table: String,
+    pub(super) source: String,
+    /// The alias prefix of a subquery, and the same schema with such aliases.
+    pub(super) prefix: Option<char>,
+    pub(super) scopes: super::scope::Scopes,
     pub(super) columns: Vec<String>,
     pub(super) all: String,
     pub(super) pk_order: Order,
@@ -317,7 +363,10 @@ impl Schema {
             fields,
             names,
             joins: None,
+            source: table.clone(),
             table,
+            prefix: None,
+            scopes: Default::default(),
             all: columns.join(", "),
             columns,
             pk_order: Order {

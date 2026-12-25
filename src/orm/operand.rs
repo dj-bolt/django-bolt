@@ -4,6 +4,7 @@
 use super::annotations::ALIAS;
 use super::expressions::Expression;
 use super::plan::Schema;
+use super::scope;
 use super::sql::{AliasColumn, Clause, Statement};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -22,6 +23,21 @@ impl Snapshot {
     #[new]
     fn new(tree: Py<PyTuple>) -> Self {
         Self { tree }
+    }
+}
+
+impl Snapshot {
+    /// Read an operand that refers to an outer query.
+    pub fn correlated(
+        &self,
+        schema: &Schema,
+        py: Python<'_>,
+    ) -> Option<(Arc<Expression>, Py<PyTuple>)> {
+        let expr = Expression::parse(self.tree.bind(py), &|name| {
+            Expression::column(schema, schema.find(name)?)
+        })?;
+        // A local column could need its own join or null test.
+        (scope::is_open(&expr.sql) && expr.paths == 0).then(|| (expr, self.tree.clone_ref(py)))
     }
 }
 
@@ -75,6 +91,10 @@ impl Operand {
         }
     }
 
+    pub fn is_subquery(&self) -> bool {
+        matches!(self.rhs, Rhs::Subquery(_))
+    }
+
     pub fn nullable_rhs(&self, schema: &Schema) -> Option<usize> {
         if self.field >= ALIAS {
             return None;
@@ -118,7 +138,7 @@ impl Operand {
             Rhs::Expression(expr) => statement.sql.push_str(&expr.sql),
             Rhs::Subquery(inner) => {
                 statement.sql.push('(');
-                statement.sql.push_str(&inner.sql);
+                scope::embed(&inner.sql, schema, &mut statement.sql)?;
                 statement.sql.push(')');
             }
         }

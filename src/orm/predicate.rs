@@ -6,7 +6,8 @@ use super::having;
 use super::joins::JoinStep;
 use super::operand::{Operand, Rhs, Snapshot};
 use super::plan::{Connector, Kind, Op, Predicate, Schema, Select};
-use super::query::Subquery;
+use super::query::{Existence, Subquery};
+use super::scope;
 use super::temporal::Transform;
 use super::value::{Scalar, string};
 use ahash::AHashSet;
@@ -256,8 +257,9 @@ impl Inputs {
                 let inner = subquery.get();
                 if transform.is_some()
                     || field >= ALIAS
-                    || inner.operator != op
+                    || inner.form.operator() != Some(op)
                     || kind == Kind::Other
+                    || scope::paths(&inner.statement.sql, schema)? != 0
                 {
                     return None;
                 }
@@ -294,10 +296,19 @@ impl Inputs {
                     guard: true,
                 })));
             }
-            if relation || transform.is_some() {
+            if transform.is_some() {
                 return None;
             }
             let snapshot = value.cast_exact::<Snapshot>().ok()?;
+            if field < ALIAS
+                && let Some(rhs) = snapshot.get().correlated(schema, value.py())
+            {
+                let guard = negated && nullable;
+                return self.correlated(key, field, kind, (lookup, op), rhs, lookup_field?, guard);
+            }
+            if relation {
+                return None;
+            }
             let empty = Annotations::default();
             let comparison = annotations.unwrap_or(&empty).comparison(
                 schema,
@@ -407,6 +418,43 @@ impl Inputs {
         })
     }
 
+    /// Compare a column with a value of the outer query. Django adds no null
+    /// test for that value, and accepts it for a foreign key too.
+    #[allow(clippy::too_many_arguments)]
+    fn correlated(
+        &mut self,
+        key: String,
+        field: usize,
+        kind: Kind,
+        (lookup, op): (&'static str, Op),
+        (rhs, tree): (Arc<Expression>, Py<PyTuple>),
+        target: usize,
+        nullable: bool,
+    ) -> Option<Predicate> {
+        let operator = op.comparison().filter(|_| kind != Kind::Other)?;
+        self.lookups.push((target, lookup));
+        if nullable {
+            self.lookups.push((target, "isnull"));
+        }
+        let leaf = self.leaves.len();
+        let start = self.binds.len();
+        self.binds
+            .extend((0..rhs.parameters()).map(|index| (leaf, index)));
+        self.leaves.push(Leaf {
+            key,
+            input: Input::Expression(rhs.clone(), tree),
+            kind,
+            op,
+        });
+        Some(Predicate::Comparison(Box::new(Operand {
+            field,
+            operator,
+            rhs: Rhs::Expression(rhs),
+            values: start..self.binds.len(),
+            guard: true,
+        })))
+    }
+
     fn expression(
         &mut self,
         schema: &Schema,
@@ -479,6 +527,23 @@ impl Inputs {
                 return Ok(None);
             };
             return Ok(self.test(schema, annotations, key.to_owned(), &value, negated));
+        }
+        if let Ok(subquery) = node.cast_exact::<Subquery>() {
+            let operand = subquery.get();
+            let Some(test) = Existence::new(operand, self.binds.len(), schema) else {
+                return Ok(None);
+            };
+            let leaf = self.leaves.len();
+            self.binds
+                .extend((0..operand.parameters()).map(|i| (leaf, i)));
+            self.leaves.push(Leaf {
+                // A positional expression has no key.
+                key: String::new(),
+                input: Input::Subquery(subquery.clone().unbind()),
+                kind: Kind::Bool,
+                op: Op::True,
+            });
+            return Ok(Some(Predicate::Subquery(Box::new(test))));
         }
         // A user can put a Q in its own children. Bound recursion even for cycles.
         if depth >= 32 || !node.is_exact_instance(q_cls) {
@@ -603,12 +668,31 @@ impl Filter {
         }
         if let (Some(aliases), Some(annotations)) = (&mut inputs.aliases, annotations) {
             aliases.split = having::partition(&predicate, annotations);
+            // Django groups by the outer columns of a subquery in HAVING.
+            if !matches!(aliases.split, having::Split::Where) && Self::contains_subquery(&predicate)
+            {
+                return Ok(None);
+            }
         }
         Ok(Some(Self {
             predicate,
             positional: args.len(),
             inputs,
         }))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.inputs.leaves.is_empty()
+    }
+
+    pub(super) fn subqueries(&self) -> impl Iterator<Item = &Subquery> {
+        self.inputs
+            .leaves
+            .iter()
+            .filter_map(|leaf| match &leaf.input {
+                Input::Subquery(operand) => Some(operand.get()),
+                _ => None,
+            })
     }
 
     pub(super) fn clause(&self, having: bool) -> &Predicate {
@@ -733,6 +817,10 @@ fn replay_args<'py>(
                 (&leaf.key, leaf.input.replay(py)?)
                     .into_pyobject(py)?
                     .into_any()
+            }
+            Predicate::Subquery(_) => {
+                let leaf = leaves.next().expect("each test has one input");
+                leaf.input.replay(py)?
             }
             Predicate::Group {
                 connector,

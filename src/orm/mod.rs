@@ -14,6 +14,7 @@ mod predicate;
 mod query;
 mod resolved;
 mod rows;
+mod scope;
 mod sql;
 mod temporal;
 mod value;

@@ -40,6 +40,8 @@ _FILTERED = _ALLOWED | {
     "standard_ordering",
     "low_mark",
     "high_mark",
+    # The prefixes of the subqueries in a filter. They do not change the SQL.
+    "subq_aliases",
 }
 _PROJECTED = _FILTERED | {
     "select",
@@ -51,6 +53,15 @@ _PROJECTED = _FILTERED | {
     "_extra_select_cache",
 }
 _ANNOTATED = _PROJECTED | {"group_by"}
+# Query.resolve_expression() adds these keys to a nested query. An outer
+# query keeps the alias prefixes of the subqueries in its filters.
+_NESTED = _PROJECTED | {
+    "subquery",
+    "alias_prefix",
+    "_db",
+    "contains_aggregate",
+    "contains_over_clause",
+}
 _PREDICATE = ("children", "connector", "negated")
 
 
@@ -325,16 +336,17 @@ def possible_root(query, *, filtered=False):
     )
 
 
-def read_state(query, model, *, filtered=False, projected=False, sticky=False, annotated=False):
+def read_state(query, model, *, filtered=False, projected=False, sticky=False, annotated=False, nested=False):
     """Recognize only stock SELECT state and a plain AND root.
 
-    A caller that sets ``annotated`` checks the annotation state itself.
+    A caller that sets ``annotated`` checks the annotation state itself. A
+    caller that sets ``nested`` also checks the aliases of a subquery.
     """
     if type(query) is not Query or model is None or not _ORIGINAL.unchanged():
         return None
     data = vars(query)
     plain = _PROJECTED if projected else _FILTERED if filtered else _ALLOWED
-    allowed = _ANNOTATED if annotated else plain
+    allowed = _NESTED if nested else _ANNOTATED if annotated else plain
     if type(data) is not dict or len(data) > len(allowed):
         return None
     for key in data:
@@ -355,7 +367,10 @@ def read_state(query, model, *, filtered=False, projected=False, sticky=False, a
         return None
     for name in _MAPS:
         if type(mapping := data.get(name)) is not dict or (
-            mapping and (not filtered or name not in _TABLES) and not (annotated and name == "annotations")
+            mapping
+            and (not filtered or name not in _TABLES)
+            and not (annotated and name == "annotations")
+            and not (nested and name in ("annotations", "external_aliases"))
         ):
             return None
     attrs = vars(where)

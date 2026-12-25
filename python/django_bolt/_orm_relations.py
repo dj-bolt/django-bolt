@@ -390,6 +390,52 @@ def _build(base, paths, selection, ordering, order_terms=()):
     return RelatedSchema(graph, plan, selection, ordering) if plan is not None else None
 
 
+def edge(field, parent):
+    """Return the name, the target table and the two columns of a relation of ``parent``."""
+    cls = type(field)
+    if cls in _REVERSE:
+        # The foreign key belongs to the joined table.
+        key = field.field
+        if type(key) not in _FORWARD or (table := _table(key.model)) is None:
+            return None
+        i, name = table._checks.position(key), field.name
+        if i not in table._targets or type(name) is not str or key.remote_field is not field:
+            return None
+        if (live := _orm_schema._target(key)) is None or live[0] is not table._targets[i][1]:
+            return None
+        if live[1]["model"] is not parent._model or (j := parent._checks.position(live[0])) is None:
+            return None
+        return name, table, (live[0], key), (parent._fields[j][2][2], table._fields[i][2][2])
+    if (i := parent._checks.position(field)) not in parent._targets:
+        return None
+    column = parent._fields[i][2]
+    if (live := _orm_schema._target(field)) is None or live[0] is not parent._targets[i][1]:
+        return None
+    if (table := _table(live[1]["model"])) is None or (j := table._checks.position(live[0])) is None:
+        return None
+    return column[0], table, (field, live[0]), (column[2], table._fields[j][2][2])
+
+
+def forward_tables(schema):
+    """Return the prefix and the schema of each table that has at most one row per base row."""
+    if type(schema) is not RelatedSchema:
+        return [("", schema)]
+    tables = [("", schema.base)]
+    if len(schema.paths) + 1 != len(schema.tables):
+        # A many-to-many relation also joins the table between the two models.
+        return tables
+    forward = {""}
+    for path, table in zip(schema.paths, schema.tables[1:], strict=True):
+        parent, _, name = path.rpartition("__")
+        if parent not in forward:
+            continue
+        source = next(source for prefix, source in tables if prefix == (parent and parent + "__"))
+        if type(source._model._meta._forward_fields_map.get(name)) in _FORWARD:
+            forward.add(path)
+            tables.append((path + "__", table))
+    return tables
+
+
 def existing(base, paths, fields):
     """Bind preexisting paths before any joins added by select_related()."""
     selection = () if fields is None else fields or None

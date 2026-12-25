@@ -523,7 +523,8 @@ def _resolved(expr, sources, depth=0):
     cls = type(expr)
     if depth > 12 or cls not in _RESOLVED or (data := _attributes(expr)) is None or not data.keys() <= _RESOLVED[cls]:
         return None
-    if any(data.get(flag, False) is not False for flag in _QUERY_FLAGS):
+    # OuterRef() sets possibly_multivalued on the shared column of a field.
+    if any(data.get(flag, False) is not False for flag in _QUERY_FLAGS[: 3 if cls is Col else None]):
         return None
     if cls is Col:
         if (found := column_name(data, sources, expr)) is None:
@@ -729,7 +730,10 @@ def plan_for(state, inputs, select):
 
 
 def map_filter(args, kwargs, replace):
-    """Copy a standard Q tree, replacing only leaf values. Never mutate callers' Qs."""
+    """Copy a standard Q tree, replacing only leaf values. Never mutate callers' Qs.
+
+    A leaf that is an expression has no key.
+    """
     if type(args) is not tuple or type(kwargs) is not dict or any(type(key) is not str for key in kwargs):
         return None
 
@@ -752,7 +756,7 @@ def map_filter(args, kwargs, replace):
                 vars(clone).update(children=children, connector=connector, negated=negated)
                 result.append(clone)
             else:
-                return None
+                result.append(replace(None, node))
         return tuple(result) if depth == 0 else result
 
     if (args := visit(args, 0)) is None:
@@ -765,7 +769,7 @@ def restore_filter(condition, restore_value):
     for index, child in enumerate(condition.children):
         if type(child) is Q:
             restore_filter(child, restore_value)
-        else:
+        elif type(child) is tuple:
             key, value = child
             condition.children[index] = key, restore_value(value)
 

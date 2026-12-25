@@ -6,7 +6,7 @@
 mod combined;
 mod subquery;
 
-pub(super) use subquery::Subquery;
+pub(super) use subquery::{Existence, Subquery};
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use pyo3::types::{PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 use super::annotated_sql;
 use super::annotations::{ALIAS, Comparison, Input, Right};
 use super::joins::{JoinStep, Link};
+use super::plan::Predicate;
 use super::plan::{
     Aggregate, AggregateInput, Field, Function, Kind, Projection, Schema, Select, Terminal,
 };
@@ -132,29 +133,7 @@ fn _orm_query(
     let fields = fields
         .into_iter()
         .map(|(name, attname, column, kind, nullable)| {
-            let kind = match kind.as_str() {
-                "int2" => Kind::Int2,
-                "int4" => Kind::Int4,
-                "int8" => Kind::Int8,
-                "positive2" => Kind::Positive2,
-                "positive4" => Kind::Positive4,
-                "positive8" => Kind::Positive8,
-                "smallauto" => Kind::SmallAuto,
-                "auto" => Kind::Auto,
-                "bigauto" => Kind::BigAuto,
-                "text" => Kind::Text,
-                "bool" => Kind::Bool,
-                "float" => Kind::Float,
-                "uuid" => Kind::Uuid,
-                "decimal" => Kind::Decimal,
-                "time" => Kind::Time,
-                "duration" => Kind::Duration,
-                "date" => Kind::Date,
-                "datetime" => Kind::DateTime,
-                "naive_datetime" => Kind::NaiveDateTime,
-                "other" => Kind::Other,
-                _ => return None,
-            };
+            let kind = Kind::parse(&kind)?;
             Some(Field {
                 name,
                 attname,
@@ -226,11 +205,26 @@ impl Query {
         })
     }
 
-    fn as_subquery(&self, snapshot: Py<PyAny>, membership: bool) -> Option<Subquery> {
-        if self.select.loaded.is_some() {
+    #[pyo3(signature = (snapshot, form, level=None))]
+    fn as_subquery(
+        &self,
+        snapshot: Py<PyAny>,
+        form: &str,
+        level: Option<usize>,
+    ) -> Option<Subquery> {
+        Subquery::new(self, snapshot, form, level)
+    }
+
+    /// Give the tables the aliases that Django gives a nested query.
+    fn aliased(&self, prefix: &str) -> Option<Self> {
+        if !self.steps.is_empty() {
             return None;
         }
-        Subquery::new(self, snapshot, membership)
+        Some(Self {
+            schema: self.schema.scoped(super::scope::level(prefix)?)?,
+            select: Select::default(),
+            steps: Vec::new(),
+        })
     }
 
     fn combine_queries(
@@ -318,7 +312,7 @@ impl Query {
 
     /// Reuse the builder for concrete Django lookups in their original order.
     /// Read and validate the whole AND before parsing it as one filter step.
-    #[pyo3(signature = (q_cls, guard, children, classes, targets, joins=None, annotations=None))]
+    #[pyo3(signature = (q_cls, guard, children, classes, targets, joins=None, annotations=None, nested=None, scoped=false))]
     #[allow(clippy::too_many_arguments)] // Python passes the live state of one query.
     fn filter_resolved<'py>(
         &self,
@@ -329,6 +323,8 @@ impl Query {
         targets: &Bound<'py, PyDict>,
         joins: Option<&Bound<'py, PyDict>>,
         annotations: Option<&Bound<'py, PyDict>>,
+        nested: Option<&Bound<'py, PyAny>>,
+        scoped: bool,
     ) -> PyResult<Option<Self>> {
         let Some(args) = guard.conditions(
             q_cls,
@@ -338,6 +334,8 @@ impl Query {
             joins,
             annotations,
             self.has_aggregates(),
+            nested,
+            scoped,
         )?
         else {
             return Ok(None);

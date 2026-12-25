@@ -3,6 +3,7 @@
 
 use super::plan::{Kind, Schema};
 use super::predicate::Filter;
+use super::scope;
 use super::sql::Statement;
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
@@ -171,6 +172,19 @@ impl Expression {
         })
     }
 
+    /// The column of an outer query. It is not a column of this schema.
+    pub fn outer(sql: String, kind: Kind) -> Arc<Self> {
+        Arc::new(Self {
+            sql,
+            params: vec![],
+            groups: None,
+            kind: Some(kind),
+            field: None,
+            paths: 0,
+            nodes: 2,
+        })
+    }
+
     pub fn literal_only(&self) -> bool {
         self.nodes == 1 && self.field.is_none() && self.groups.is_none()
     }
@@ -190,7 +204,7 @@ impl Expression {
     }
 
     pub fn wrap_rhs(&self) -> bool {
-        self.nodes == 1 && !self.literal_only()
+        self.nodes == 1 && !self.literal_only() || scope::is_bare(&self.sql)
     }
 
     pub fn parse(
@@ -212,6 +226,7 @@ impl Expression {
         match (string(&tag)?, item.len()) {
             ("F", 2) => resolve(string(&item.get_item(1).ok()?)?),
             ("V", 2) => Self::literal(&item.get_item(1).ok()?),
+            ("O", 4) => scope::reference(item),
             (op @ ("+" | "-" | "*" | "/" | "%%" | "^"), 3) => {
                 let child = |i| {
                     Self::node(

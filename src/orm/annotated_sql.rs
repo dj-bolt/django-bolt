@@ -236,6 +236,8 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 }
                 keys.extend(exclusion.nullable.map(GroupKey::Column));
             }
+            // Filter::parse() rejects a subquery in HAVING.
+            Predicate::Subquery(_) => {}
             Predicate::Group { children, .. } => {
                 for child in children {
                     self.filter_keys(filter, child, keys);
