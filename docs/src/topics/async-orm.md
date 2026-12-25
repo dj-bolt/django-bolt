@@ -353,7 +353,8 @@ Each execution binds the current parameters and runs the query in PostgreSQL.
 | Join tables | Forward and reverse relationships, many-to-many paths, related ordering and nested `select_related()` |
 | Combine results | `union()`, `intersection()`, `difference()` and compatible QuerySet combinations |
 | Use another query | Subqueries, correlated `Exists()` expressions and membership filters |
-| Calculate values | `F()` references, literal `Value()` expressions, arithmetic, `alias()` and `annotate()` |
+| Calculate values | `F()` references, literal `Value()` expressions, arithmetic, `Case()`, `alias()` and `annotate()` |
+| Call functions | `Lower`, `Upper`, `Length`, `Trim`, `LTrim`, `RTrim`, `Coalesce`, `NullIf`, `Greatest`, `Least`, `Abs`, `Ceil`, `Floor`, `Round` and `Cast` |
 | Group rows | `values().annotate()` with supported aggregates, filtered aggregates and filters on grouped values |
 | Compare values | Equality, inequalities, `in`, `range`, `isnull` and common text lookups on supported fields |
 | Select rows | Model instances, `values()`, ordinary, flat or named `values_list()`, `distinct()`, ordering, `reverse()` and slices without a step |
@@ -367,6 +368,11 @@ Bolt can populate the relation caches of the selected models, including the reve
 A missing optional relation gives `None`.
 For a relation filter, Bolt can use a key from a model instance if you already loaded the key.
 Django handles deferred keys and checks for unsaved objects.
+
+You can use `Case()` and these functions in filters, ordering, group keys and aggregates.
+For example, `annotate(name_key=Lower("name")).values("name_key").annotate(total=Count("id"))` groups rows by name.
+Django handles a subclass, a custom output field, and a `When()` condition with XOR.
+It also handles `Round()` of a float, and `Cast()` to a decimal or to a field with `max_length`.
 
 You can project a Boolean comparison with `annotate(above_target=GreaterThan(F("score"), F("target")))`.
 Use Django's comparison lookups on integer columns and numeric values.

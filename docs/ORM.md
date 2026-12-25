@@ -12,7 +12,7 @@ Each stage can defer to Django. The [user guide](src/topics/async-orm.md#build-a
 | Describe a model | `_orm_schema.py`, `_orm_hooks.py`, `src/orm/guard.rs` | Share field metadata and an empty plan. Check live hooks and lookup registrations. |
 | Build a plan | `src/orm/plan.rs`, `predicate.rs`, `value.rs` | Resolve columns, copy mutable inputs, preserve null semantics and record the original operations. |
 | Resolve relationships | `_orm_relations.py`, `src/orm/joins.rs` | Map relation paths to tables and columns. Preserve alias scope, nullability, join promotion and ordering. |
-| Resolve expressions | `_orm_expressions.py`, `src/orm/expressions.rs`, `annotations.rs`, `annotated_sql.rs` | Resolve field references, aliases, output types, groups, aggregate filters and HAVING. |
+| Resolve expressions | `_orm_expressions.py`, `_orm_calls.py`, `src/orm/expressions.rs`, `expressions/functions.rs`, `annotations.rs`, `annotated_sql.rs` | Resolve field references, aliases, output types, groups, aggregate filters and HAVING. |
 | Compile a write | `_orm_native_writes.py`, `src/orm/writes.rs` | Reuse the predicate compiler. Keep Django's field preparation, conflict rules, routing and transaction boundaries. |
 | Compile a terminal operation | `src/orm/query.rs`, `sql.rs`, `_orm_postgres.py` | Check the actual backend. Return SQL, separate bound values and a description of the result. |
 | Validate a Django query | `_orm_eligibility.py`, `_orm_contrib.py` | Check the resolved query, fields, backend and live hooks before it crosses a thread boundary. |
@@ -86,12 +86,16 @@ membership tests, joined by AND, OR and NOT. The right side can be an `F()` colu
 preserves ordering, limits and repeated predicates. The caller can share and
 mutate a lookup between calls, so the plan belongs to one execution.
 
-`lower()` also accepts resolved annotations: columns, literals, arithmetic and plain aggregates.
+`lower()` also accepts resolved annotations: columns, literals, arithmetic, `Case`, standard functions and plain aggregates.
 A filter, an ordering or `alias()` can use an annotation. A group can have HAVING conditions.
 `_orm_expressions.resolved()` reads the live operands and rebuilds the inputs for a new plan.
 It checks each column, literal, operator and cached output converter.
+`_orm_calls.py` lists the standard functions and checks their classes, their output fields and the type names of `Cast`.
+Rust renders two texts for a condition. Django adds parentheses when it resolves an annotation again,
+for example in a filter. A condition of an annotation can also change the join of an earlier filter.
 Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
 arithmetic on the right side of a lookup, and an annotation after an aggregate.
+It also leaves a `Case` if no `When` remains, `Round` of a float, and a `Cast` with a length or a precision.
 Reject a shape that only a compiler can render, such as a subquery, before you read its schema.
 `aggregate()` ignores the annotations that it does not use. A group, a slice or distinct rows
 need Django's subquery.
