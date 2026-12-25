@@ -2,7 +2,7 @@
 //! Builders validate operations as they arrive. Terminals use a read-only view
 //! of the same plan, so a count or first never changes a shared QuerySet.
 
-use super::annotations::Annotations;
+use super::annotations::{ALIAS, Annotations};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -538,7 +538,11 @@ impl Select {
                         .as_ref()
                         .and_then(|a| a.groups.as_ref())
                         .is_some_and(|groups| {
-                            order.iter().any(|key| !groups.contains(&key.field))
+                            // Django groups by a reference to an annotation. This is
+                            // not the annotation that the ordering resolves to.
+                            order
+                                .iter()
+                                .any(|key| key.field >= ALIAS || !groups.contains(&key.field))
                         }) =>
             {
                 Some(order)

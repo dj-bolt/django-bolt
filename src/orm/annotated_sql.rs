@@ -419,14 +419,14 @@ pub(super) fn compile<'py>(
     let Some(order) = select.orders(schema, terminal) else {
         return Ok(None);
     };
-    // SQLCompiler adds hidden DISTINCT columns before suppressing a
-    // grouped query's default ordering. They still affect the group keys.
-    let implicit_order = select.distinct.is_some()
-        && annotations.groups.is_some()
+    // SQLCompiler resolves a grouped query's default ordering, then suppresses it.
+    // Its joins stay. With DISTINCT, its hidden columns also affect the group keys.
+    let suppressed_order = annotations.groups.is_some()
         && !select.explicit_ordering()
         && (terminal == Terminal::All
             || (select.is_sliced() && matches!(terminal, Terminal::Count | Terminal::Get)));
-    let order = if implicit_order {
+    let implicit_order = suppressed_order && select.distinct.is_some();
+    let resolved = if suppressed_order {
         &schema.ordering[..]
     } else {
         order
@@ -434,8 +434,13 @@ pub(super) fn compile<'py>(
     let expanded = schema
         .joins
         .as_ref()
-        .and_then(|joins| joins.expand_order(select, order));
-    let order = expanded.as_deref().unwrap_or(order);
+        .and_then(|joins| joins.expand_order(select, resolved));
+    let resolved = expanded.as_deref().unwrap_or(resolved);
+    let order = if suppressed_order && !implicit_order {
+        &[]
+    } else {
+        resolved
+    };
     if select.high == Some(select.low) {
         return Ok(Some((String::new(), PyTuple::empty(integers.py()))));
     }
@@ -510,7 +515,7 @@ pub(super) fn compile<'py>(
     if let Some(joins) = &schema.joins {
         let predicates: Vec<_> = filters.iter().map(|f| &f.predicate).collect();
         if joins
-            .append(&mut compiler.sql, select, &predicates, order, terminal)
+            .append(&mut compiler.sql, select, &predicates, resolved, terminal)
             .is_none()
         {
             return Ok(None);
