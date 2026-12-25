@@ -1212,6 +1212,10 @@ def _slice(self, k):
     return _getitem(self, k)
 
 
+# These reads of none() need no columns. aggregate() still computes its defaults.
+_EMPTY_TERMINALS = frozenset(("all", "count", "exists"))
+
+
 def filtered_plan(qs, terminal):
     """Use a concrete query for one terminal operation and leave it attached to its owner."""
     if not plain_read(qs, terminal=terminal) or (qs._for_write and terminal != "write"):
@@ -1254,7 +1258,7 @@ def can_iterate(qs, warm, private):
         and bool(aliases)
         and (len(aliases) > 1 or data.get("select_related", False) is False)
         and type(annotations := data.get("annotations")) is dict
-        and not annotations
+        and (not annotations or _orm_expressions.may_lower(annotations))
         and data.get("distinct", False) is False
     )
 
@@ -1264,7 +1268,7 @@ def _stable_rows(qs, schema):
     # have its validated, live alias. Even ordering by a foreign key's
     # attname can add an alias with a final reference count of zero.
     data = vars(qs._query)
-    if data.get("distinct") is True or data["annotations"]:
+    if data.get("distinct") is True:
         return False
     if type(schema) is _orm_relations.RelatedSchema:
         if len(data["alias_map"]) != len(schema.tables):
@@ -1278,6 +1282,8 @@ def _stable_rows(qs, schema):
         return False
     for key in data.get("order_by", ()):
         name = key.removeprefix("-")
+        if name in data["annotations"]:
+            continue
         if qs._fields is not None and name not in qs._fields:
             return False
         if name == "pk":
@@ -1285,6 +1291,19 @@ def _stable_rows(qs, schema):
         if name not in schema.names or schema.names.index(name) in schema._targets:
             return False
     return True
+
+
+def _retain(qs):
+    """Fill the caches that Django's compiler leaves on a public query."""
+    query = qs._query
+    if qs._fields is None:
+        _ = query.base_table
+    if query.annotations:
+        _ = query.annotation_select
+    # The resolved compiler copies the WHERE container but shares its
+    # simple leaves and keeps the model selection's base alias.
+    for lookup in query.where.children:
+        _ = lookup.contains_aggregate, lookup.contains_over_clause
 
 
 def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False):
@@ -1296,6 +1315,8 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     if state is None:
         if type(qs) is not QuerySet or type(qs._query) is not Query:
             return None
+        if terminal in _EMPTY_TERMINALS and plain_read(qs, terminal=terminal) and _orm_terminal.empty(qs):
+            return "", (), None
         public = terminal == "all" and not private
         state = filtered_plan(qs, terminal)
         if state is None or (public and not _stable_rows(qs, state.schema)):
@@ -1372,7 +1393,11 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
             if shape is None:
                 return None
         statement = plan.compile(terminal, adapters)
-        return (*statement, shape) if statement is not None else None
+        if statement is None:
+            return None
+        if terminal == "all" and checked is not None and not private:
+            _retain(qs)
+        return *statement, shape
     if terminal == "aggregate":
         if plan.is_sliced and plan.distinct_fields != ():
             return None
@@ -1406,12 +1431,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     if names is not None and schema.conversions:
         shape = with_converters(shape, schema.related_names if related else names, schema.conversions)
     if terminal == "all" and checked is not None and not private:
-        # The resolved compiler copies the WHERE container but shares its
-        # simple leaves and keeps the model selection's base alias.
-        if qs._fields is None:
-            _ = qs._query.base_table
-        for lookup in qs._query.where.children:
-            _ = lookup.contains_aggregate, lookup.contains_over_clause
+        _retain(qs)
     return *statement, shape
 
 

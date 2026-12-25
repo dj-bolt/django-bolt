@@ -509,18 +509,46 @@ impl Joins {
         }
     }
 
+    /// Compare this plan with the joins of a live query, in alias order. Each
+    /// pair tells if the join is active, and if it is an INNER JOIN. They
+    /// precede the joins that the compiler adds for SELECT or ORDER BY. A live
+    /// alias can outlast the predicate that created it.
+    pub(super) fn matches_existing<'a>(
+        &self,
+        select: &Select,
+        filters: impl Iterator<Item = &'a Predicate>,
+        joins: &[(bool, bool)],
+    ) -> bool {
+        let Some((used, required)) = self.existing(select, filters) else {
+            return false;
+        };
+        if joins.len() > self.tables.len() {
+            return false;
+        }
+        let (mut active, mut outer) = (0u64, 0u64);
+        for (i, (&(live, inner), table)) in joins.iter().zip(&self.tables).enumerate() {
+            let bit = 1u64 << i;
+            if self.outer(table, required & bit != 0, outer) {
+                outer |= bit;
+            }
+            if live {
+                active |= bit;
+            }
+            if inner == (outer & bit != 0) {
+                return false;
+            }
+        }
+        used == active
+    }
+
+    fn outer(&self, table: &Table, required: bool, outer: u64) -> bool {
+        let parent = table.link.parent;
+        parent != 0 && outer & (1u64 << (parent - 1)) != 0 || table.nullable && !required
+    }
+
     /// Nested groups update joins before their parent receives any votes.
     /// A child AND inside XOR can therefore require an INNER join even
     /// though the XOR itself passes no votes to its parent.
-    /// Active aliases of a concrete Query precede any joins which the
-    /// compiler still has to allocate for SELECT or ORDER BY. A live alias
-    /// may outlast the predicate that created it, including after overrides.
-    pub(super) fn covers_existing(&self, expr: &Predicate, aliases: usize) -> bool {
-        self.requirements(expr, false).is_some_and(|(used, _)| {
-            used.trailing_ones() as usize == aliases && used.count_ones() as usize == aliases
-        })
-    }
-
     fn requirements(&self, expr: &Predicate, negated: bool) -> Option<(u64, u64)> {
         let mut inner = 0;
         let (used, votes) = self.collect_votes(expr, negated, &mut inner)?;
@@ -680,9 +708,7 @@ impl Joins {
                 let bit = 1u64 << i;
                 mask ^= bit;
                 let table = &self.tables[i];
-                let parent = table.link.parent;
-                let parent_outer = parent != 0 && outer & (1u64 << (parent - 1)) != 0;
-                if parent_outer || table.nullable && required & bit == 0 {
+                if self.outer(table, required & bit != 0, outer) {
                     sql.push_str(" LEFT OUTER JOIN ");
                     outer |= bit;
                 } else {

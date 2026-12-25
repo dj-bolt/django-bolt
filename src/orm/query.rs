@@ -256,9 +256,18 @@ impl Query {
         self.push(self.select.clone(), Step::Related(keys.clone().unbind()))
     }
 
+    /// Check that this plan renders exactly the joins of a live query.
+    fn matches_joins(&self, joins: Vec<(bool, bool)>) -> bool {
+        self.schema.joins.as_ref().is_some_and(|graph| {
+            let filters = self.filters().map(|filter| &filter.predicate);
+            graph.matches_existing(&self.select, filters, &joins)
+        })
+    }
+
     /// Reuse the builder for concrete Django lookups in their original order.
     /// Read and validate the whole AND before parsing it as one filter step.
-    #[pyo3(signature = (q_cls, guard, children, classes, targets, joins=None))]
+    #[pyo3(signature = (q_cls, guard, children, classes, targets, joins=None, annotations=None))]
+    #[allow(clippy::too_many_arguments)] // Python passes the live state of one query.
     fn filter_resolved<'py>(
         &self,
         q_cls: &Bound<'py, PyType>,
@@ -267,22 +276,21 @@ impl Query {
         classes: &Bound<'py, PyDict>,
         targets: &Bound<'py, PyDict>,
         joins: Option<&Bound<'py, PyDict>>,
+        annotations: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Option<Self>> {
-        let Some(args) = guard.conditions(children, classes, targets, joins)? else {
+        let Some(args) = guard.conditions(
+            q_cls,
+            children,
+            classes,
+            targets,
+            joins,
+            annotations,
+            self.has_aggregates(),
+        )?
+        else {
             return Ok(None);
         };
-        let result = self.filter(q_cls, &args, &PyDict::new(children.py()), false)?;
-        if let (Some(plan), Some(aliases)) = (&result, joins) {
-            // Never drop a live inner join, even if a lookup has since been
-            // removed or its target can be trimmed to the parent column.
-            let (Some(graph), Some(filter)) = (&plan.schema.joins, plan.filters().last()) else {
-                return Ok(None);
-            };
-            if !graph.covers_existing(&filter.predicate, aliases.len()) {
-                return Ok(None);
-            }
-        }
-        Ok(result)
+        self.filter(q_cls, &args, &PyDict::new(children.py()), false)
     }
 
     fn filter(

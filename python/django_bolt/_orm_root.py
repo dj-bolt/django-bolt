@@ -50,6 +50,7 @@ _PROJECTED = _FILTERED | {
     "extra_select_mask",
     "_extra_select_cache",
 }
+_ANNOTATED = _PROJECTED | {"group_by"}
 _PREDICATE = ("children", "connector", "negated")
 
 
@@ -320,25 +321,33 @@ def possible_root(query, *, filtered=False):
     return (
         type(query) is Query
         and type(data := object.__getattribute__(query, "__dict__")) is dict
-        and len(data) <= len(_PROJECTED if filtered else _ALLOWED)
+        and len(data) <= len(_ANNOTATED if filtered else _ALLOWED)
     )
 
 
 def read_state(query, model, *, filtered=False, projected=False, sticky=False, annotated=False):
-    """Recognize only stock SELECT state and a plain AND root."""
+    """Recognize only stock SELECT state and a plain AND root.
+
+    A caller that sets ``annotated`` checks the annotation state itself.
+    """
     if type(query) is not Query or model is None or not _ORIGINAL.unchanged():
         return None
     data = vars(query)
-    allowed = _PROJECTED if projected else _FILTERED if filtered else _ALLOWED
+    plain = _PROJECTED if projected else _FILTERED if filtered else _ALLOWED
+    allowed = _ANNOTATED if annotated else plain
     if type(data) is not dict or len(data) > len(allowed):
         return None
     for key in data:
         if type(key) is not str or key not in allowed:
             return None
+    if annotated and not data.get("annotations"):
+        if not data.keys() <= plain:
+            return None
+        annotated = False
     if (
         data.get("model") is not model
         or data.get("alias_cols") is not True
-        or data.get("_annotation_select_cache") is not None
+        or (data.get("_annotation_select_cache") is not None and not annotated)
         or data.get("filter_is_sticky", False) is not sticky
         or type(data.get("used_aliases")) is not set
         or type(where := data.get("where")) is not WhereNode
@@ -367,7 +376,9 @@ def read_state(query, model, *, filtered=False, projected=False, sticky=False, a
     if len(attrs) != len(_PREDICATE) and (
         not filtered
         or any(
-            key not in _PREDICATE and (key not in _PREDICATE_FLAGS or value is not False)
+            key not in _PREDICATE
+            and (key not in _PREDICATE_FLAGS or value is not False)
+            and not (annotated and key == "contains_aggregate" and value is True)
             for key, value in attrs.items()
         )
     ):

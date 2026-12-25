@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from django.db import connections, models
-from django.db.models import Count, Exists, F, OuterRef, Value
+from django.db.models import Count, Exists, F, OuterRef
 from django.db.models.expressions import Col, CombinedExpression
 
 from django_bolt import BoltAPI, _orm_native
@@ -183,19 +183,12 @@ def test_resolved_annotations_read_live_operands_and_hooks(on_loop, monkeypatch)
 
 
 def test_other_resolved_annotations_stay_on_django(on_loop):
+    # test_loop_private_lowering covers the shapes that compile natively.
     authors = Author.objects.using(pg.ALIAS).filter(pk__gt=0)
     posts = BlogPost.objects.using(pg.ALIAS).filter(pk__gt=0)
     prepared = [
-        authors.annotate(marker=Value(3)),
-        authors.annotate(key=F("pk")).values("key"),
-        authors.alias(score=F("pk") + 1),
-        authors.annotate(score=F("pk") + 1).filter(score__gt=1),
-        authors.annotate(score=F("pk") + 1).order_by("score"),
         authors.annotate(score=F("pk") + 1).values("score").distinct(),
-        authors.annotate(posts_count=Count("posts")),
         authors.annotate(score=models.ExpressionWrapper(F("pk") + 1, output_field=models.FloatField())),
-        posts.annotate(score=F("author__pk") + F("author_id")),
-        posts.annotate(score=F("author__id") + 1).filter(author__name="Ada"),
         posts.select_related("author").annotate(score=F("pk") + 1),
     ]
     for rows in prepared:

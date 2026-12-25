@@ -306,6 +306,8 @@ TERMINAL_COMPARISONS = {
     for mapping in (_INTEGER, _PLAIN, _RELATED)
     for name, cls in mapping.items()
 }
+# A nested OR or NOT group has no lookup rule. Rust reads its children.
+TERMINAL_COMPARISONS[WhereNode] = None
 
 
 def _registries(cls):

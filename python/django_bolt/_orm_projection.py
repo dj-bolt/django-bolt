@@ -93,7 +93,7 @@ def _with_annotations(fields, data):
     return names, columns
 
 
-def matches(qs, data, schema, ordered):
+def matches(qs, data, schema, ordered, sources):
     """Return the selected names if the iterator, SQL aliases, and resolved expressions still agree."""
     names = fields = qs._fields
     selected = data.get("selected")
@@ -104,10 +104,10 @@ def matches(qs, data, schema, ordered):
         fields = tuple(selected)
     elif "annotation_select_mask" in data and (type(mask := data["annotation_select_mask"]) is not set or mask):
         return None
-    return names if _columns_match(qs, data, schema, ordered, fields, selected) else None
+    return names if _columns_match(qs, data, schema, ordered, sources, fields, selected) else None
 
 
-def _columns_match(qs, data, schema, ordered, fields, selected):
+def _columns_match(qs, data, schema, ordered, sources, fields, selected):
     names = fields if data["annotations"] else fields or schema.names
     if (
         not _HOOKS.unchanged()
@@ -150,27 +150,30 @@ def _columns_match(qs, data, schema, ordered, fields, selected):
             if type(key) is not str or key not in _COLUMN:
                 return False
         if (
-            attrs.get("alias") is not schema._table
-            or attrs.get("contains_aggregate", False) is not False
+            attrs.get("contains_aggregate", False) is not False
             or attrs.get("contains_over_clause", False) is not False
             or attrs.get("contains_subquery", False) is not False
             or attrs.get("possibly_multivalued", False) is not False
-            or (i := schema._checks.position(attrs.get("target"))) is None
+            or type(alias := attrs.get("alias")) is not str
+            or (source := sources.get(alias)) is None
         ):
             return False
-        field, _, column, _ = schema._fields[i]
+        prefix, table = source
+        if alias is not table._table or (i := table._checks.position(attrs.get("target"))) is None:
+            return False
+        field, _, column, _ = table._fields[i]
         if name == "pk":
-            if field is not schema._pk:
+            if table is not schema or field is not table._pk:
                 return False
-        elif name != column[0] and name != column[1]:
+        elif name != prefix + column[0] and name != prefix + column[1]:
             return False
         # ForeignKey.get_col() gives the target field to a fresh Col.
-        relation = schema._targets.get(i)
+        relation = table._targets.get(i)
         output = relation[1] if relation is not None else None
         if output is None and vars(field).get("cached_col") is not col:
             return False
         if attrs.get("output_field") is not (field if output is None else output):
             return False
-        if ordered and not ordered_column(col, schema._table, field, output):
+        if ordered and not ordered_column(col, table._table, field, output):
             return False
     return True

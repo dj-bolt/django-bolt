@@ -78,16 +78,21 @@ cloning or executing the parent cannot change its representation.
 
 For a filtered, projected, ordered or sliced QuerySet, `_orm_terminal.lower()` reads the
 live query. It recognizes comparisons, text patterns, ranges, null tests and
-membership tests joined by AND.
+membership tests, joined by AND, OR and NOT. The right side can be an `F()` column of the same table.
 `_orm_projection` checks each selected column, alias and iterator. The plan
 preserves ordering, limits and repeated predicates. The caller can share and
 mutate a lookup between calls, so the plan belongs to one execution.
 
-`lower()` also accepts resolved `annotate()` arithmetic on the base table.
+`lower()` also accepts resolved annotations: columns, literals, arithmetic and plain aggregates.
+A filter, an ordering or `alias()` can use an annotation. A group can have HAVING conditions.
 `_orm_expressions.resolved()` reads the live operands and rebuilds the inputs for a new plan.
 It checks each column, literal, operator and cached output converter.
-Bolt leaves aggregates, joins, `alias()`, and filters or ordering on an annotation
-to the resolved compiler. Public iteration also uses the resolved compiler.
+Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
+arithmetic on the right side of a lookup, and an annotation after an aggregate.
+
+`none()` gives no rows with no statement, if its hooks are those of Django.
+`_orm_scalar` builds the final query of `count()` and `exists()` for the other shapes.
+Django resolves the same constant expression again for each of these calls.
 
 Public iteration can use the same plan if the compiler would keep all the
 existing aliases. Preserve the base table and the lookup properties that
@@ -115,11 +120,11 @@ branch needs only a copy of the WHERE tree. For a set operation keep the
 original and public query together and follow the installed Django version
 when deciding which operands lose their ordering.
 
-Build ordinary non-null forward inner joins in the order of Django's existing
-aliases, then add any paths required by `select_related()`. The selected columns
+Build forward and reverse foreign key joins in the order of Django's existing
+aliases, with the join type of each alias, then add any paths required by `select_related()`. The selected columns
 follow model field order, which can differ from the join order. Check each
-alias, parent, field pair and live ON clause. Rust verifies the predicates
-still require every active join. Removing a predicate can leave an inner
+alias, parent, field pair and live ON clause. `matches_joins()` verifies that the plan
+renders the same joins with the same types. Removing a predicate can leave an inner
 join that excludes rows with missing targets. Preserve it through the
 resolved compiler. Let Django resolve new paths against previously trimmed
 aliases. A scalar operation can discard the related selection while keeping

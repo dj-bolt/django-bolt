@@ -77,7 +77,17 @@ from django.db.utils import (
     ProgrammingError,
 )
 
-from . import _core, _orm_intercept, _orm_native, _orm_resolved, _orm_runtime, _orm_transaction, _orm_watch, _orm_writes
+from . import (
+    _core,
+    _orm_intercept,
+    _orm_native,
+    _orm_resolved,
+    _orm_runtime,
+    _orm_scalar,
+    _orm_transaction,
+    _orm_watch,
+    _orm_writes,
+)
 from ._orm_aggregates import count_result, count_state, standard_aggregation
 from ._orm_compiler import SelectCache
 from ._orm_construction import can_fold_clone, filter_for_read, one_row
@@ -2314,7 +2324,7 @@ async def _native_select(
         return bool(rows)
     if terminal == "aggregate":
         return shape.result(rows[0] if rows else None)
-    items = _build_native(queryset, shape, rows, database)
+    items = _build_native(queryset, shape, rows, database) if shape is not None else []
     if type(items) is not list:
         items = await items
     if queryset._prefetch_related_lookups:
@@ -2817,7 +2827,8 @@ async def _aexists(self: QuerySet) -> bool:
         return await _orm_transaction.fallback(_django_aexists, self)
     result = await _scalar(self, database, exists=True)
     if result is _MISSING:
-        rows = await _rows(database.pool, self.query.exists().get_compiler(using=database.pool.alias))
+        query = _orm_scalar.exists_query(self.query) or self.query.exists()
+        rows = await _rows(database.pool, query.get_compiler(using=database.pool.alias))
         result = bool(rows) if rows is not None else None
     if result is None:
         return await _orm_transaction.fallback(_django_aexists, self)
@@ -3168,6 +3179,15 @@ async def count(queryset: QuerySet) -> int | None:
     result = await _scalar(queryset, database, exists=False)
     if result is not _MISSING:
         return result
+    if (
+        _orm_resolved.enabled()
+        and standard_queryset(queryset)
+        and (query := _orm_scalar.count_query(queryset.query)) is not None
+    ):
+        pool, wrapper = database
+        # An empty predicate gives (). None sends the original count() to a thread.
+        rows = await _all_columns(pool, query.get_compiler(using=pool.alias))
+        return None if rows is None else count_result(count_state(type(wrapper.ops)), rows, wrapper)
     # ``Query.get_count`` gives this entry of its aggregation.
     result = await _aggregation(queryset, database, _django_count, (), {}, "__count")
     return None if result is _MISSING else result

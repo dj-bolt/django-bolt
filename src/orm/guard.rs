@@ -607,6 +607,18 @@ impl SchemaGuard {
         })
     }
 
+    /// Read the resolved filter of an aggregate. None leaves it to Django.
+    #[pyo3(name = "aggregate_filter")]
+    fn read_aggregate_filter<'py>(
+        &self,
+        q_cls: &Bound<'py, PyType>,
+        node: &Bound<'py, PyAny>,
+        classes: &Bound<'py, PyDict>,
+        targets: &Bound<'py, PyDict>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        self.aggregate_filter(q_cls, node, classes, targets)
+    }
+
     /// The immutable columns hold each field for the lifetime of this index.
     fn position(&self, field: &Bound<'_, PyAny>) -> Option<usize> {
         self.positions.get(&(field.as_ptr() as usize)).copied()

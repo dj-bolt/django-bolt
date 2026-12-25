@@ -11,15 +11,16 @@ import django
 from django.core.exceptions import FieldError
 from django.db.models import Avg, BooleanField, Count, F, FloatField, IntegerField, Q, Sum, Value
 from django.db.models.aggregates import Aggregate
-from django.db.models.expressions import BaseExpression, Col, CombinedExpression, Star
+from django.db.models.expressions import BaseExpression, Col, CombinedExpression, Ref, Star
 from django.db.models.lookups import Lookup
 from django.db.models.options import Options
 from django.db.models.query import ModelIterable, NamedValuesListIterable, ValuesIterable, ValuesListIterable
 from django.db.models.sql.compiler import SQLCompiler
 from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_relations, _orm_rows, _orm_schema
+from . import _core, _orm_projection, _orm_relations, _orm_rows, _orm_schema
 from ._orm_aggregates import (
     _AGGREGATE_ATTRS,
     _AGGREGATE_CHECKS,
@@ -45,6 +46,9 @@ _RESOLVED = {
     Value: _STATE | {"convert_value", "is_summary", "value", "for_save"},
     CombinedExpression: _STATE | {"convert_value", "is_summary", "lhs", "rhs", "connector"},
 }
+_RESOLVED_AGGREGATE = _STATE | _AGGREGATE_ATTRS | {"convert_value", "is_summary"}
+_STAR = _STATE | {"is_summary"}
+_RESOLVED_REF = _STATE | {"refs", "source"}
 _ATTRIBUTES = frozenset(
     (
         "lhs",
@@ -480,28 +484,47 @@ def stock_output(data, expected):
     return converter.__globals__ is stock.__globals__ and converter.__code__ is stock.__code__
 
 
-def _resolved(expr, schema, depth=0):
+def _cached_output(data, probe):
+    """Django may fill two caches. Accept only the values that it would find again."""
+    if "output_field" not in data and "convert_value" not in data:
+        return True
+    try:
+        output = probe._resolve_output_field()
+    except FieldError:
+        return False
+    return output is not None and stock_output(data, type(output))
+
+
+def column_name(data, sources, expr):
+    """Return the path of a Col that Django resolved on one of these tables."""
+    if type(alias := data.get("alias")) is not str or (source := sources.get(alias)) is None:
+        return None
+    prefix, table = source
+    if alias is not table._table or (i := table._checks.position(data.get("target"))) is None:
+        return None
+    field, _, column, _ = table._fields[i]
+    # ForeignKey.get_col() gives the target field to a fresh Col.
+    output = target[1] if (target := table._targets.get(i)) is not None else None
+    if output is None and vars(field).get("cached_col") is not expr:
+        return None
+    if data.get("output_field") is not (field if output is None else output):
+        return None
+    return prefix, column, field, output
+
+
+def _resolved(expr, sources, depth=0):
     """Read a resolved operand from its live attributes. Accept only what Django itself resolves."""
     cls = type(expr)
-    if depth > 12 or cls not in _RESOLVED or (data := _attributes(expr)) is None:
-        return None
-    if cls is Col:
-        if (i := schema._checks.position(data.get("target"))) is None or i in schema._targets:
-            return None
-        field, _, column, _ = schema._fields[i]
-        if (
-            not data.keys() <= _RESOLVED[Col]
-            or data.get("alias") is not schema._table
-            or data.get("output_field") is not field
-            or vars(field).get("cached_col") is not expr
-        ):
-            return None
-    elif not data.keys() <= _RESOLVED[cls] or data.get("is_summary") is not False:
+    if depth > 12 or cls not in _RESOLVED or (data := _attributes(expr)) is None or not data.keys() <= _RESOLVED[cls]:
         return None
     if any(data.get(flag, False) is not False for flag in _QUERY_FLAGS):
         return None
     if cls is Col:
-        return "F", column[1]
+        if (found := column_name(data, sources, expr)) is None:
+            return None
+        return "F", found[0] + found[1][1]
+    if data.get("is_summary") is not False:
+        return None
     if cls is Value:
         value = data.get("value")
         output = IntegerField if type(value) is int else FloatField if type(value) is float else None
@@ -512,25 +535,89 @@ def _resolved(expr, schema, depth=0):
     if (
         type(connector) is not str
         or connector not in _OPERATORS
-        or (lhs := _resolved(data.get("lhs"), schema, depth + 1)) is None
-        or (rhs := _resolved(data.get("rhs"), schema, depth + 1)) is None
+        or (lhs := _resolved(data.get("lhs"), sources, depth + 1)) is None
+        or (rhs := _resolved(data.get("rhs"), sources, depth + 1)) is None
     ):
         return None
-    if "output_field" in data or "convert_value" in data:
-        # The operands are valid, so Django can infer their stock output type again.
-        probe = object.__new__(CombinedExpression)
-        vars(probe).update(lhs=data["lhs"], rhs=data["rhs"], connector=connector)
-        try:
-            output = type(probe._resolve_output_field())
-        except FieldError:
+    # The operands are valid, so Django can infer their stock output type again.
+    probe = object.__new__(CombinedExpression)
+    vars(probe).update(lhs=data["lhs"], rhs=data["rhs"], connector=connector)
+    return (connector, lhs, rhs) if _cached_output(data, probe) else None
+
+
+def _resolved_filter(node, base):
+    """Read the condition of an aggregate. Django 6.0 puts it in an AggregateFilter."""
+    if node is None:
+        return None
+    if django.VERSION >= (6, 0):
+        if (
+            type(node) is not AggregateFilter
+            or (data := _attributes(node)) is None
+            or not data.keys() <= _STATE | {"source_expressions", "extra", "is_summary", "convert_value"}
+            or type(extra := data.get("extra")) is not dict
+            or extra
+            or type(sources := data.get("source_expressions")) is not list
+            or len(sources) != 1
+        ):
+            return False
+        node = sources[0]
+    if type(node) is not WhereNode:
+        return False
+    return base._checks.aggregate_filter(Q, node, _orm_schema.TERMINAL_COMPARISONS, base._targets) or False
+
+
+def _resolved_aggregate(expr, sources, base):
+    """Read an aggregate of one column. Return the inputs that annotate() gives a plan."""
+    data = _attributes(expr)
+    if (
+        data is None
+        or not data.keys() <= _RESOLVED_AGGREGATE
+        or data.get("is_summary") is not False
+        or data.get("contains_aggregate", True) is not True
+        or any(data.get(flag, False) is not False for flag in _QUERY_FLAGS[1:])
+        or type(distinct := data.get("distinct")) is not bool
+        or type(extra := data.get("extra")) is not dict
+        or extra
+        or data.get("default") is not None
+        or data.get("order_by") is not None
+        or type(items := data.get("source_expressions")) is not list
+        or len(items) != 1
+        or (condition := _resolved_filter(data.get("filter"), base)) is False
+    ):
+        return None
+    source = items[0]
+    if type(source) is Star:
+        if type(expr) is not Count or (attrs := _attributes(source)) is None or not attrs.keys() <= _STAR:
             return None
-        if not stock_output(data, output):
-            return None
-    return connector, lhs, rhs
+        tree = None
+    elif (tree := _resolved(source, sources)) is None:
+        return None
+    probe = object.__new__(type(expr))
+    vars(probe).update(source_expressions=[source], filter=None)
+    if not _cached_output(data, probe):
+        return None
+    return _FUNCTIONS[type(expr)], tree, distinct, condition
+
+
+def _plain_argument(arg):
+    if arg is None or type(arg) in (str, int, float, bool):
+        return True
+    if type(arg) is Q:
+        data = _attributes(arg)
+        return (
+            data is not None
+            and type(children := data.get("children")) is list
+            and all(type(child) is tuple and len(child) == 2 and all(map(_plain_argument, child)) for child in children)
+        )
+    return (
+        type(arg) in (F, Value, CombinedExpression)
+        and (data := _attributes(arg)) is not None
+        and _plain_identity(arg, data)
+    )
 
 
 def _plain_identity(expr, data):
-    """ORDER BY hashes each selected expression. Do not skip the hash of a custom argument."""
+    """ORDER BY and GROUP BY hash each selected expression. Do not skip the hash of a custom argument."""
     key = data.get("identity", (type(expr),))
     return (
         # A key that starts with its own class can never match an ordered column.
@@ -539,31 +626,81 @@ def _plain_identity(expr, data):
         and key[0] is type(expr)
         and type(arguments := data.get("_constructor_args")) is tuple
         and len(arguments) == 2
-        and type(arguments[1]) is dict
-        and not arguments[1]
         and type(arguments[0]) is tuple
-        and all(
-            type(arg) in (str, int, float)
-            or type(arg) in (F, Value, CombinedExpression)
-            and (inner := _attributes(arg)) is not None
-            and _plain_identity(arg, inner)
-            for arg in arguments[0]
-        )
+        and type(arguments[1]) is dict
+        and all(type(name) is str for name in arguments[1])
+        and all(map(_plain_argument, arguments[0]))
+        and all(map(_plain_argument, arguments[1].values()))
     )
 
 
-def resolved(annotations, schema, ordered):
-    """Describe Django's resolved arithmetic on the base table as inputs for a new plan."""
+def may_lower(annotations):
+    """Reject an unsupported expression before any other check of its query."""
+    return all(
+        type(cls := type(expr)) is type and (cls in _RESOLVED or cls in _FUNCTIONS) for expr in annotations.values()
+    )
+
+
+def resolved(annotations, sources, base, hashed):
+    """Describe Django's resolved annotations as inputs for a new plan."""
     if not _ANNOTATION_HOOKS.unchanged():
         return None
     inputs = []
     for alias, expr in annotations.items():
-        if type(alias) is not str or type(expr) is not CombinedExpression:
+        # Count("id") has the default alias id__count. Do not accept an alias
+        # that can also be the key of a lookup or the path of a joined column.
+        if type(alias) is not str or (
+            "__" in alias and (len(sources) > 1 or alias.rpartition("__")[2] in _orm_schema._PLAIN)
+        ):
             return None
-        if (tree := _resolved(expr, schema)) is None or (ordered and not _plain_identity(expr, vars(expr))):
+        if type(expr) in _FUNCTIONS:
+            if not _standard_aggregates() or (item := _resolved_aggregate(expr, sources, base)) is None:
+                return None
+            function, tree, distinct, condition = item
+        elif (tree := _resolved(expr, sources)) is None:
             return None
-        inputs.append((alias, None, tree, False, None))
+        else:
+            function, distinct, condition = None, False, None
+        if hashed and type(expr) is Col:
+            _, _, field, output = column_name(vars(expr), sources, expr)
+            if not _orm_projection.ordered_column(expr, vars(expr)["alias"], field, output):
+                return None
+        elif hashed and not _plain_identity(expr, vars(expr)):
+            return None
+        inputs.append((alias, function, tree, distinct, condition))
     return tuple(inputs)
+
+
+def group_names(group, annotations, sources):
+    """Name the GROUP BY keys that Query.set_group_by() took from the selected values."""
+    if type(group) is not tuple or not group:
+        return None
+    aliases = {id(expr): alias for alias, expr in annotations.items()}
+    names = []
+    for expr in group:
+        if type(expr) is Ref:
+            data = _attributes(expr)
+            if (
+                data is None
+                or not data.keys() <= _RESOLVED_REF
+                or type(name := data.get("refs")) is not str
+                or name not in annotations
+                or data.get("source") is not annotations[name]
+            ):
+                return None
+        elif (name := aliases.get(id(expr))) is None:
+            if (
+                type(expr) is not Col
+                or (data := _attributes(expr)) is None
+                or not data.keys() <= _RESOLVED[Col]
+                or (found := column_name(data, sources, expr)) is None
+            ):
+                return None
+            name = found[0] + found[1][1]
+        if name in names:
+            return None
+        names.append(name)
+    return tuple(names)
 
 
 def fields(inputs):

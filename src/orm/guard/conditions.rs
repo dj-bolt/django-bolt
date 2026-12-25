@@ -1,6 +1,7 @@
 //! Read already-resolved predicates for one operation on a shared QuerySet.
 //! No references to the parent lookup objects survive this call.
 
+use super::super::operand::Snapshot;
 use super::{Guard, SchemaGuard, matches};
 use pyo3::intern;
 use pyo3::prelude::*;
@@ -14,25 +15,29 @@ fn primitive(value: &Bound<'_, PyAny>) -> bool {
         || value.is_exact_instance_of::<PyFloat>()
 }
 
-fn operands<'py>(attrs: &Bound<'py, PyDict>) -> Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+/// The two sides of a lookup, and whether Django found an aggregate in it.
+type Sides<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>, bool);
+
+fn operands<'py>(attrs: &Bound<'py, PyDict>) -> Option<Sides<'py>> {
     // Check each key before hashing anything. In particular, no descriptor or
     // user-defined equality method may run during speculative compilation.
     with_critical_section(attrs, || {
         let mut left = None;
         let mut right = None;
         let mut direct = false;
+        let mut aggregate = false;
         for (name, value) in attrs.iter() {
             match name.cast_exact::<PyString>().ok()?.to_str().ok()? {
                 "lhs" => left = Some(value),
                 "rhs" => right = Some(value),
                 "bilateral_transforms" => direct = value.cast_exact::<PyList>().ok()?.is_empty(),
-                "contains_aggregate" | "contains_over_clause"
-                    if value.is(PyBool::new(attrs.py(), false)) => {}
+                "contains_aggregate" => aggregate = value.cast_exact::<PyBool>().ok()?.is_true(),
+                "contains_over_clause" if value.is(PyBool::new(attrs.py(), false)) => {}
                 "_constructor_args" => {}
                 _ => return None,
             }
         }
-        direct.then_some((left?, right?))
+        direct.then_some((left?, right?, aggregate))
     })
 }
 
@@ -52,9 +57,11 @@ fn literal<'py>(name: &str, rhs: Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>>
     }
 }
 
-/// A concrete Col belongs to the table which supplied its cached field.
+type Column<'py> = (Bound<'py, PyString>, Bound<'py, PyAny>, Bound<'py, PyAny>);
+
+/// Read the alias, target and output field of a concrete Col.
 /// Read its dictionary without hashing arbitrary application keys.
-fn column<'py>(attrs: &Bound<'py, PyDict>) -> Option<(Bound<'py, PyString>, Bound<'py, PyAny>)> {
+fn reference<'py>(attrs: &Bound<'py, PyDict>) -> Option<Column<'py>> {
     with_critical_section(attrs, || {
         let mut field = None;
         let mut alias = None;
@@ -72,126 +79,343 @@ fn column<'py>(attrs: &Bound<'py, PyDict>) -> Option<(Bound<'py, PyString>, Boun
                 _ => {}
             }
         }
-        let field = field?;
-        output?.is(&field).then_some((alias?, field))
+        Some((alias?, field?, output?))
     })
 }
 
+/// A concrete Col belongs to the table which supplied its cached field.
+fn column<'py>(attrs: &Bound<'py, PyDict>) -> Option<(Bound<'py, PyString>, Bound<'py, PyAny>)> {
+    let (alias, field, output) = reference(attrs)?;
+    output.is(&field).then_some((alias, field))
+}
+
+/// The live lookup rules and targets of one read.
+struct Context<'a, 'py> {
+    q_cls: &'a Bound<'py, PyType>,
+    classes: &'a Bound<'py, PyDict>,
+    targets: &'a Bound<'py, PyDict>,
+    joins: Option<&'a Bound<'py, PyDict>>,
+    annotations: Option<&'a Bound<'py, PyDict>>,
+    /// Django splits a group that contains an aggregate into WHERE and HAVING.
+    aggregates: bool,
+}
+
 impl SchemaGuard {
+    #[allow(clippy::too_many_arguments)] // The live state of one query.
     pub(in crate::orm) fn conditions<'py>(
         &self,
+        q_cls: &Bound<'py, PyType>,
         children: &Bound<'py, PyList>,
         classes: &Bound<'py, PyDict>,
         targets: &Bound<'py, PyDict>,
         joins: Option<&Bound<'py, PyDict>>,
+        annotations: Option<&Bound<'py, PyDict>>,
+        aggregates: bool,
     ) -> PyResult<Option<Bound<'py, PyTuple>>> {
-        let py = children.py();
-        let dict = intern!(py, "__dict__");
-        let col_type = self.models.get().fields.get().col.bind(py);
+        let context = Context {
+            q_cls,
+            classes,
+            targets,
+            joins,
+            annotations,
+            aggregates,
+        };
+        self.group(children, &context, false, 0)
+    }
+
+    /// Build the Q of an aggregate's own filter. It can use only the base table.
+    pub(in crate::orm) fn aggregate_filter<'py>(
+        &self,
+        q_cls: &Bound<'py, PyType>,
+        node: &Bound<'py, PyAny>,
+        classes: &Bound<'py, PyDict>,
+        targets: &Bound<'py, PyDict>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let context = Context {
+            q_cls,
+            classes,
+            targets,
+            joins: None,
+            annotations: None,
+            aggregates: false,
+        };
+        self.nested(node, &context, false, 0)
+    }
+
+    /// Describe an F() operand on the same table as the column it compares.
+    fn operand<'py>(
+        &self,
+        rhs: &Bound<'py, PyAny>,
+        alias: &Bound<'py, PyString>,
+        prefix: &str,
+        targets: &Bound<'py, PyDict>,
+        negated: bool,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = rhs.py();
+        let attrs = rhs.getattr(intern!(py, "__dict__"))?;
+        let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
+            return Ok(None);
+        };
+        let Some((source, field, output)) = reference(attrs) else {
+            return Ok(None);
+        };
+        let Some(i) = self.position(&field) else {
+            return Ok(None);
+        };
+        // ForeignKey.get_col() gives the related field to its Col.
+        let expected = match targets.get_item(i)? {
+            Some(rel) => rel.cast::<PyTuple>()?.get_item(1)?,
+            None => field,
+        };
+        if !source.is(alias) || !output.is(&expected) {
+            return Ok(None);
+        }
+        let row = self
+            .columns
+            .bind(py)
+            .get_borrowed_item(i)?
+            .cast_exact::<PyTuple>()?;
+        let column = row.get_borrowed_item(2)?.cast_exact::<PyTuple>()?;
+        let key = column.get_borrowed_item(1)?.cast_exact::<PyString>()?;
+        let key = key.to_str()?;
+        // A nullable operand adds its own test below a negated group.
+        if negated && column.get_borrowed_item(4)?.is_truthy()? {
+            return Ok(None);
+        }
+        let tree = ("F", format!("{prefix}{key}")).into_pyobject(py)?;
+        Ok(Some(
+            Bound::new(
+                py,
+                Snapshot {
+                    tree: tree.unbind(),
+                },
+            )?
+            .into_any(),
+        ))
+    }
+
+    fn group<'py>(
+        &self,
+        children: &Bound<'py, PyList>,
+        context: &Context<'_, 'py>,
+        negated: bool,
+        depth: usize,
+    ) -> PyResult<Option<Bound<'py, PyTuple>>> {
         let children = children.to_tuple();
         let mut pairs = Vec::with_capacity(children.len());
         for child in children.iter_borrowed() {
-            let class = child.get_type();
-            if !class.is_exact_instance_of::<PyType>() {
-                return Ok(None);
-            }
-            let Some(rule) = classes.get_item(&class)? else {
+            let Some(pair) = self.condition(&child, context, negated, depth)? else {
                 return Ok(None);
             };
-            let rule = rule.cast_exact::<PyTuple>()?;
-            let name = rule.get_borrowed_item(0)?.cast::<PyString>()?;
-            let Ok(guard) = rule.get_borrowed_item(1)?.cast::<Guard>() else {
-                return Ok(None);
-            };
-            if !guard.get().unchanged(py)? {
-                return Ok(None);
-            }
-            let Some((left, rhs)) = child
-                .getattr(dict)?
-                .cast_exact::<PyDict>()
-                .ok()
-                .and_then(operands)
-            else {
-                return Ok(None);
-            };
-            if !left.is_exact_instance(col_type) {
-                return Ok(None);
-            }
-            let attrs = left.getattr(dict)?;
-            let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
-                return Ok(None);
-            };
-            let Some((alias, field)) = column(attrs) else {
-                return Ok(None);
-            };
-            // Alias bindings come only from the checked graph for this read.
-            // A name shared by two tables must use the lookup rules, column
-            // index and FK targets of the exact table Django resolved.
-            let binding;
-            let path;
-            let (guard, prefix, targets) = if alias.is(self.table.bind(py)) {
-                (self, "", targets.as_borrowed())
-            } else {
-                let Some(joins) = joins else { return Ok(None) };
-                let Some(info) = joins.get_item(&alias)? else {
-                    return Ok(None);
-                };
-                binding = info.cast_into_exact::<PyTuple>()?;
-                let guard = binding.get_borrowed_item(1)?.cast::<SchemaGuard>()?.get();
-                if !alias.is(guard.table.bind(py)) {
-                    return Ok(None);
-                }
-                path = binding.get_borrowed_item(0)?.cast_exact::<PyString>()?;
-                (
-                    guard,
-                    path.to_str()?,
-                    binding.get_borrowed_item(2)?.cast_exact::<PyDict>()?,
-                )
-            };
-            let Some(i) = guard.position(&field) else {
-                return Ok(None);
-            };
-            let row = guard
-                .columns
-                .bind(py)
-                .get_borrowed_item(i)?
-                .cast_exact::<PyTuple>()?;
-            let allowed = row.get_borrowed_item(3)?.cast_exact::<PyDict>()?;
-            if !matches(&allowed, &name, &class)? {
-                return Ok(None);
-            }
-            let attrs = field.getattr(dict)?;
-            let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
-                return Ok(None);
-            };
-            if !matches(attrs, intern!(py, "cached_col"), &left)? {
-                return Ok(None);
-            }
-            if let Some(rel) = targets.get_item(i)? {
-                let Some(related) = attrs.get_item(intern!(py, "foreign_related_fields"))? else {
-                    return Ok(None);
-                };
-                let Ok(related) = related.cast_exact::<PyTuple>() else {
-                    return Ok(None);
-                };
-                if related.len() != 1
-                    || !related
-                        .get_borrowed_item(0)?
-                        .is(rel.cast::<PyTuple>()?.get_borrowed_item(1)?)
-                {
-                    return Ok(None);
-                }
-            }
-            let op = name.to_str()?;
-            let Some(value) = literal(op, rhs) else {
-                return Ok(None);
-            };
-            let column = row.get_borrowed_item(2)?.cast_exact::<PyTuple>()?;
-            let key = column.get_borrowed_item(1)?.cast_exact::<PyString>()?;
-            let key = key.to_str()?;
-            pairs.push((format!("{prefix}{key}__{op}"), value));
+            pairs.push(pair);
         }
         // Positional pairs keep the order, even for repeated tests of the same column.
-        Ok(Some(PyTuple::new(py, pairs)?))
+        Ok(Some(PyTuple::new(children.py(), pairs)?))
+    }
+
+    /// Build the Q for a nested WhereNode. The caller compares the type of
+    /// each join with the live query, because OR and NOT can change it.
+    fn nested<'py>(
+        &self,
+        node: &Bound<'py, PyAny>,
+        context: &Context<'_, 'py>,
+        negated: bool,
+        depth: usize,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = node.py();
+        if depth >= 8 {
+            return Ok(None);
+        }
+        let attrs = node.getattr(intern!(py, "__dict__"))?;
+        let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
+            return Ok(None);
+        };
+        let state = with_critical_section(attrs, || {
+            let (mut children, mut connector, mut flag) = (None, None, None);
+            for (name, value) in attrs.iter() {
+                match name.cast_exact::<PyString>().ok()?.to_str().ok()? {
+                    "children" => children = value.cast_into_exact::<PyList>().ok(),
+                    "connector" => connector = value.cast_into_exact::<PyString>().ok(),
+                    "negated" => flag = value.cast_into_exact::<PyBool>().ok(),
+                    "contains_aggregate" | "contains_over_clause"
+                        if value.is(PyBool::new(py, false)) => {}
+                    _ => return None,
+                }
+            }
+            Some((children?, connector?, flag?.is_true()))
+        });
+        let Some((children, connector, flag)) = state else {
+            return Ok(None);
+        };
+        // Django drops an empty group. Its value depends on the parent group.
+        if children.is_empty() || !matches!(connector.to_str()?, "AND" | "OR") {
+            return Ok(None);
+        }
+        let Some(pairs) = self.group(&children, context, negated ^ flag, depth + 1)? else {
+            return Ok(None);
+        };
+        let options = PyDict::new(py);
+        options.set_item(intern!(py, "_connector"), connector)?;
+        options.set_item(intern!(py, "_negated"), flag)?;
+        Ok(Some(context.q_cls.call(pairs, Some(&options))?))
+    }
+
+    fn condition<'py>(
+        &self,
+        child: &Bound<'py, PyAny>,
+        context: &Context<'_, 'py>,
+        negated: bool,
+        depth: usize,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let py = child.py();
+        let dict = intern!(py, "__dict__");
+        let col_type = self.models.get().fields.get().col.bind(py);
+        let &Context {
+            classes,
+            targets,
+            joins,
+            annotations,
+            aggregates,
+            ..
+        } = context;
+        let class = child.get_type();
+        if !class.is_exact_instance_of::<PyType>() {
+            return Ok(None);
+        }
+        let Some(rule) = classes.get_item(&class)? else {
+            return Ok(None);
+        };
+        if rule.is_none() {
+            return self.nested(child, context, negated, depth);
+        }
+        let rule = rule.cast_exact::<PyTuple>()?;
+        let name = rule.get_borrowed_item(0)?.cast::<PyString>()?;
+        let Ok(guard) = rule.get_borrowed_item(1)?.cast::<Guard>() else {
+            return Ok(None);
+        };
+        if !guard.get().unchanged(py)? {
+            return Ok(None);
+        }
+        let Some((left, rhs, aggregate)) = child
+            .getattr(dict)?
+            .cast_exact::<PyDict>()
+            .ok()
+            .and_then(operands)
+        else {
+            return Ok(None);
+        };
+        let direct = left.is_exact_instance(col_type);
+        if !direct
+            && let Some(annotations) = annotations
+            && let Some(alias) = with_critical_section(annotations, || {
+                annotations
+                    .iter()
+                    .find_map(|(alias, expr)| expr.is(&left).then_some(alias))
+            })
+        {
+            // The plan has the same expression under this alias. Only a
+            // number has one meaning for each lookup class of its field.
+            let op = name.to_str()?;
+            if (depth != 0 && aggregates)
+                || !(rhs.is_exact_instance_of::<PyInt>() || rhs.is_exact_instance_of::<PyFloat>())
+                || !matches!(op, "exact" | "gt" | "gte" | "lt" | "lte")
+            {
+                return Ok(None);
+            }
+            let alias = alias.cast_exact::<PyString>()?.to_str()?;
+            let pair = (format!("{alias}__{op}"), rhs);
+            return Ok(Some(pair.into_pyobject(py)?.into_any()));
+        }
+        if !direct || aggregate {
+            return Ok(None);
+        }
+        let attrs = left.getattr(dict)?;
+        let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
+            return Ok(None);
+        };
+        let Some((alias, field)) = column(attrs) else {
+            return Ok(None);
+        };
+        // Alias bindings come only from the checked graph for this read.
+        // A name shared by two tables must use the lookup rules, column
+        // index and FK targets of the exact table Django resolved.
+        let binding;
+        let path;
+        let (guard, prefix, targets) = if alias.is(self.table.bind(py)) {
+            (self, "", targets.as_borrowed())
+        } else {
+            let Some(joins) = joins else { return Ok(None) };
+            let Some(info) = joins.get_item(&alias)? else {
+                return Ok(None);
+            };
+            binding = info.cast_into_exact::<PyTuple>()?;
+            let guard = binding.get_borrowed_item(1)?.cast::<SchemaGuard>()?.get();
+            if !alias.is(guard.table.bind(py)) {
+                return Ok(None);
+            }
+            // Django adds its own IS NOT NULL test for a column of a join
+            // that can be null below a negated group.
+            if negated && binding.get_borrowed_item(3)?.is_truthy()? {
+                return Ok(None);
+            }
+            path = binding.get_borrowed_item(0)?.cast_exact::<PyString>()?;
+            (
+                guard,
+                path.to_str()?,
+                binding.get_borrowed_item(2)?.cast_exact::<PyDict>()?,
+            )
+        };
+        let Some(i) = guard.position(&field) else {
+            return Ok(None);
+        };
+        let row = guard
+            .columns
+            .bind(py)
+            .get_borrowed_item(i)?
+            .cast_exact::<PyTuple>()?;
+        let allowed = row.get_borrowed_item(3)?.cast_exact::<PyDict>()?;
+        if !matches(&allowed, &name, &class)? {
+            return Ok(None);
+        }
+        let attrs = field.getattr(dict)?;
+        let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
+            return Ok(None);
+        };
+        if !matches(attrs, intern!(py, "cached_col"), &left)? {
+            return Ok(None);
+        }
+        if let Some(rel) = targets.get_item(i)? {
+            let Some(related) = attrs.get_item(intern!(py, "foreign_related_fields"))? else {
+                return Ok(None);
+            };
+            let Ok(related) = related.cast_exact::<PyTuple>() else {
+                return Ok(None);
+            };
+            if related.len() != 1
+                || !related
+                    .get_borrowed_item(0)?
+                    .is(rel.cast::<PyTuple>()?.get_borrowed_item(1)?)
+            {
+                return Ok(None);
+            }
+        }
+        let op = name.to_str()?;
+        let value = if rhs.is_exact_instance(col_type) {
+            guard.operand(&rhs, &alias, prefix, &targets, negated)?
+        } else {
+            literal(op, rhs)
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let column = row.get_borrowed_item(2)?.cast_exact::<PyTuple>()?;
+        // Django adds its own IS NOT NULL test below a negated group.
+        if negated && column.get_borrowed_item(4)?.is_truthy()? {
+            return Ok(None);
+        }
+        let key = column.get_borrowed_item(1)?.cast_exact::<PyString>()?;
+        let key = key.to_str()?;
+        let pair = (format!("{prefix}{key}__{op}"), value);
+        Ok(Some(pair.into_pyobject(py)?.into_any()))
     }
 }
