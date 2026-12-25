@@ -138,11 +138,12 @@ _SQL = {
 
 _OWNERS = {base for cls in (*NAMES, Case, When) for base in cls.__mro__[:-1]} - set(BaseExpression.__mro__)
 _REGISTRIES = tuple(cls for cls in _OWNERS if issubclass(cls, Transform))
+_NO_REGISTRY = _core._OrmGuard(tuple(constants(cls, ("class_lookups",)) for cls in _REGISTRIES))
 
 
 def _no_lookups():
     """Django leaves an empty registry on a class that loses its last lookup."""
-    return all(
+    return _NO_REGISTRY.unchanged() or all(
         (lookups := vars(cls).get("class_lookups")) is None or (type(lookups) is dict and not lookups)
         for cls in _REGISTRIES
     )

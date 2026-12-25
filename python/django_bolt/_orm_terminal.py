@@ -339,7 +339,7 @@ def lower(qs, terminal):
         or extra
         or type(default := data.get("default_ordering", True)) is not bool
         or type(standard := data.get("standard_ordering", True)) is not bool
-        or ((annotations := data["annotations"]) and not _orm_expressions.may_lower(annotations))
+        or ((annotations := data["annotations"]) and not _orm_expressions.may_lower(annotations, terminal == "operand"))
     ):
         return None
     sliced = low != 0 or high is not None

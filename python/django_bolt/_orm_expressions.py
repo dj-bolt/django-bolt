@@ -795,10 +795,11 @@ def _plain_identity(expr, data):
     )
 
 
-def may_lower(annotations):
+def may_lower(annotations, operand=False):
     """Reject an unsupported expression before any other check of its query."""
     return all(
-        type(cls := type(expr)) is type and (cls in _RESOLVED or cls in _FUNCTIONS or cls in _SUBQUERIES)
+        # The live checks of a subquery cost more than its compilation. Only a set operation gains from them.
+        type(cls := type(expr)) is type and (cls in _RESOLVED or cls in _FUNCTIONS or (operand and cls in _SUBQUERIES))
         for expr in annotations.values()
     )
 

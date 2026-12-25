@@ -11,7 +11,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.test.utils import register_lookup
 
-from django_bolt import BoltAPI, _orm_terminal
+from django_bolt import BoltAPI, _orm_native, _orm_terminal
 from tests.test_models import Author, BlogPost
 
 from . import test_async_orm_on_loop_postgres as pg
@@ -149,9 +149,33 @@ def selected():
 SHAPES = [operands, correlated, selected]
 
 
-@pytest.mark.parametrize("shapes", SHAPES)
+@pytest.mark.parametrize("shapes", [operands, correlated])
 def test_prebuilt_subqueries_keep_django_sql(on_loop, shapes):
     check_sql(shapes())
+
+
+def test_a_prebuilt_subquery_annotation_uses_the_resolved_compiler(on_loop):
+    """A second set of live checks costs more than the compilation of the query."""
+    authors, written = _authors(), _written()
+    plain = authors.filter(Exists(written))
+    prepared = [
+        authors.annotate(latest=_latest("title")),
+        authors.alias(latest=_latest("title")).filter(latest="Pools"),
+        authors.annotate(has=Exists(written)).values("name", "has"),
+        authors.annotate(has=~Exists(written)).filter(has=True),
+    ]
+    for rows in (plain, *prepared):
+        _ = rows.query
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        assert _orm_native.filtered_plan(plain.all(), "all") is not None
+        for i, rows in enumerate(prepared):
+            assert [_orm_native.filtered_plan(rows.all(), name) for name in ("all", "count", "exists")] == [None] * 3, i
+        return {"ok": True}
+
+    check(api)
 
 
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
@@ -182,7 +206,7 @@ def test_new_and_prebuilt_subqueries_return_django_rows(on_loop, shapes):
     check(api)
 
 
-@pytest.mark.parametrize("shapes", SHAPES)
+@pytest.mark.parametrize("shapes", [operands, correlated])
 def test_a_second_read_follows_django(on_loop, shapes):
     """Django's compiler writes caches into the operand that all clones share."""
     prepared = shapes()
@@ -531,7 +555,8 @@ def test_a_custom_converter_of_an_annotation_applies(on_loop):
     ],
 )
 def test_a_replaced_method_of_a_subquery_goes_to_django(on_loop, monkeypatch, owner, name):
-    rows = _authors().annotate(has=~Exists(_written()), latest=_latest("title")).filter(Exists(_written()))
+    part = _authors().annotate(has=~Exists(_written()), latest=_latest("title")).filter(Exists(_written()))
+    rows = part.union(part, all=True)
     _ = rows.query
     api = BoltAPI()
 

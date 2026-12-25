@@ -112,6 +112,8 @@ a custom output field, a `Subquery()` annotation in the first layout, and an ali
 
 `_orm_correlated.Scope` reads the inner `Query` of a subquery with the same checks as the outer one.
 It accepts `__in` and exact operands, `Exists()` and a `Subquery()` annotation of one column.
+A prebuilt query with such an annotation goes to the resolved compiler, except in a set operation.
+There, the live checks of the inner query cost more than the compilation.
 It turns each resolved `OuterRef()` into a column of the outer query. The depth has a limit.
 Callers can share an operand between clones, so read it again for each execution.
 Bolt leaves these inner queries to the resolved compiler: a lock, a group, a set operation,

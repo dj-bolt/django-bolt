@@ -72,7 +72,7 @@ def _view(query):
     if type(query) is not Query or type(data := vars(query)) is not dict or any(type(key) is not str for key in data):
         return None
     annotations = data.get("annotations")
-    if type(annotations) is not dict or (annotations and not _orm_expressions.may_lower(annotations)):
+    if type(annotations) is not dict or (annotations and not _orm_expressions.may_lower(annotations, True)):
         return None
     if (selected := data.get("selected")) is None:
         fields = () if data.get("default_cols", True) is False else None
