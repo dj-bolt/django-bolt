@@ -358,7 +358,7 @@ Each execution binds the current parameters and runs the query in PostgreSQL.
 | Compare values | Equality, inequalities, `in`, `range`, `isnull` and common text lookups on supported fields |
 | Select rows | Model instances, `values()`, ordinary, flat or named `values_list()`, `distinct()`, ordering, `reverse()` and slices without a step |
 | Read results | Async iteration, `aiterator()`, single-row reads, `ain_bulk()`, counts, membership and existence checks |
-| Summarize rows | Plain `Avg`, `Count`, `Max`, `Min` and `Sum` calls over local columns of an unsliced QuerySet, including local `values()` and `values_list()` projections without joins or annotations |
+| Summarize rows | `Avg`, `Count`, `Max`, `Min` and `Sum` over columns, arithmetic and annotations, with `filter`, `distinct` or a literal `default`. The QuerySet can have groups, joins, a slice or `distinct()` without fields |
 
 For dates and times, the builder accepts plain dates, UTC datetimes, times without a time zone, and durations.
 With `USE_TZ = False`, it also accepts naive datetimes. Django handles values that need time zone conversion.
