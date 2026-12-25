@@ -366,9 +366,6 @@ def lower(qs, terminal):
     ):
         return None
     sliced = low != 0 or high is not None
-    # A summary of a slice or a group needs Django's subquery layout.
-    if terminal == "aggregate" and (sliced or data.get("group_by") is not None):
-        return None
     # None means ordinary rows. An empty tuple means DISTINCT.
     distinct = None
     if ("distinct" in data or "distinct_fields" in data) and (
@@ -376,8 +373,6 @@ def lower(qs, terminal):
         or data.get("distinct") is not True
         or type(distinct := data.get("distinct_fields", ())) is not tuple
         or any(type(key) is not str for key in distinct)
-        # A sliced DISTINCT may require a subquery to hide sort columns.
-        or (sliced and not distinct and terminal == "count")
     ):
         return None
     fields = None
@@ -433,7 +428,10 @@ def lower(qs, terminal):
     ):
         return None
     # Django can give a distinct annotation its own subquery.
-    if annotations and (distinct is not None or data.get("select_related", False) is not False):
+    if annotations and (
+        (distinct is not None and terminal not in ("count", "aggregate"))
+        or data.get("select_related", False) is not False
+    ):
         return None
     schema = base
     bindings = kinds = None

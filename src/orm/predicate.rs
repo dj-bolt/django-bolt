@@ -556,6 +556,49 @@ impl Filter {
         previous: impl Iterator<Item = JoinStep<'a>> + Clone,
     ) -> PyResult<Option<Self>> {
         let annotations = select.and_then(|select| select.annotations.as_deref());
+        Self::read(
+            schema,
+            select,
+            annotations,
+            q_cls,
+            args,
+            kwargs,
+            negate,
+            previous,
+        )
+    }
+
+    /// Read the condition of a terminal aggregate. It can name annotations,
+    /// but it adds no join or HAVING clause to the queryset.
+    pub(super) fn parse_condition(
+        schema: &Schema,
+        annotations: Option<&Annotations>,
+        q_cls: &Bound<'_, PyType>,
+        condition: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<Self>> {
+        Self::read(
+            schema,
+            None,
+            annotations,
+            q_cls,
+            &PyTuple::new(q_cls.py(), [condition])?,
+            &PyDict::new(q_cls.py()),
+            false,
+            std::iter::empty(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read<'a>(
+        schema: &Schema,
+        select: Option<&Select>,
+        annotations: Option<&Annotations>,
+        q_cls: &Bound<'_, PyType>,
+        args: &Bound<'_, PyTuple>,
+        kwargs: &Bound<'_, PyDict>,
+        negate: bool,
+        previous: impl Iterator<Item = JoinStep<'a>> + Clone,
+    ) -> PyResult<Option<Self>> {
         if !args.is_exact_instance_of::<PyTuple>() || !kwargs.is_exact_instance_of::<PyDict>() {
             return Ok(None);
         }
@@ -642,6 +685,15 @@ impl Filter {
             .aliases
             .as_ref()
             .map_or(&[], |a| a.lookups.as_slice())
+    }
+
+    /// Tell if a lookup starts with this name.
+    pub(super) fn mentions(&self, name: &str) -> bool {
+        self.inputs.leaves.iter().any(|leaf| {
+            leaf.key
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))
+        })
     }
 
     pub(super) fn lookups(&self) -> &[(usize, &'static str)] {

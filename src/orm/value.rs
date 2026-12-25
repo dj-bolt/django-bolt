@@ -148,7 +148,7 @@ fn standard_datetime(py: Python<'_>) -> bool {
 }
 
 // A subclass can override the constructor, comparison, or is_finite().
-fn decimal_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
+pub(super) fn decimal_type(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
     static DECIMAL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
     let class = DECIMAL.get_or_try_init(py, || -> PyResult<_> {
         let ty = py

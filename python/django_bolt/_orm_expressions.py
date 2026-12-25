@@ -336,7 +336,6 @@ def _aggregate(expr):
         or (distinct and type(expr) not in (Count, Avg, Sum))
         or type(data["extra"]) is not dict
         or data["extra"]
-        or data["default"] is not None
         or data.get("order_by") is not None
         or type(sources := data["source_expressions"]) is not list
         or len(items := tuple(sources)) != 1
@@ -344,7 +343,8 @@ def _aggregate(expr):
         return None
     options = options.copy()
     if (
-        any(type(key) is not str or key not in ("distinct", "filter") for key in options)
+        any(type(key) is not str or key not in ("distinct", "filter", "default") for key in options)
+        or options.get("default") is not data["default"]
         or options.get("distinct", False) is not distinct
         or not _condition(data["filter"], condition := options.get("filter"))
     ):
@@ -370,7 +370,7 @@ def _aggregate(expr):
                 return None
         elif source is not original_arg:
             return None
-    return _FUNCTIONS[expr_type], tree, distinct, condition
+    return _FUNCTIONS[expr_type], tree, distinct, condition, data["default"]
 
 
 def _standard_aggregates():
@@ -430,7 +430,9 @@ def bindings(state, args, kwargs, select):
                 checked = True
             if (aggregate := _aggregate(expr)) is None:
                 return None
-            function, tree, distinct, condition = aggregate
+            function, tree, distinct, condition, default = aggregate
+            if default is not None:
+                return None
             if alias is None:
                 if condition is not None or tree is None or tree[0] != "F":
                     return None

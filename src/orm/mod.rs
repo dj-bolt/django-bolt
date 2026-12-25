@@ -15,6 +15,7 @@ mod query;
 mod resolved;
 mod rows;
 mod sql;
+mod summary;
 mod temporal;
 mod value;
 mod writes;

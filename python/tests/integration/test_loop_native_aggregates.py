@@ -8,7 +8,7 @@ from decimal import Decimal
 import pytest
 from django.core.exceptions import FieldError
 from django.db import connections, models
-from django.db.models import Avg, Count, Max, Min, Q, Sum, Value
+from django.db.models import Avg, Count, F, Max, Min, Q, Sum, Value
 from django.db.models.sql.subqueries import AggregateQuery
 
 from django_bolt import BoltAPI, async_orm
@@ -219,16 +219,37 @@ def fallbacks():
     changed = Sum("score")
     changed.function = "MAX"
     yield selected(), {"changed": changed}
-    yield selected(), {"large": Count("score", filter=Q(score__gt=2))}
+    yield selected(), {"large": Count("score", filter=Q(score__gt=F("pk")))}
     yield selected(), {"rounded": Avg("score", output_field=models.IntegerField())}
     yield selected().filter(label="missing"), {"fallback": Sum("score", default=Value(17))}
-    yield selected().order_by("pk")[1:3], {"total": Sum("score")}
-    yield selected().values("label")[:2], {"total": Sum("score")}
-    # Two posts have two tags each. Dropping the join would lose two rows.
-    yield BlogPost.objects.using(pg.ALIAS).values("tags__name"), {"rows": Count("pk")}
+    yield selected().order_by("label").distinct("label"), {"total": Sum("score")}
+    yield selected()[:3], {"large": Count("score", filter=Q(score__gt=F("pk")))}
     yield selected(), {"score": Sum("score"), "mean": Avg("score")}
     yield selected(), {"invalid alias": Count("*")}
     yield selected(), {"invalid": "score"}
+
+
+def test_native_aggregates_accept_conditions_slices_and_joined_projections(on_loop, samples):
+    def shapes():
+        yield selected(), {"large": Count("score", filter=Q(score__gt=2))}
+        yield selected().filter(label="missing"), {"fallback": Sum("score", default=17)}
+        yield selected().order_by("pk")[1:3], {"total": Sum("score")}
+        yield selected().values("label")[:2], {"total": Sum("score")}
+        # Two posts have two tags each. Dropping the join would lose two rows.
+        yield BlogPost.objects.using(pg.ALIAS).values("tags__name"), {"rows": Count("pk")}
+
+    expected = [typed(rows.aggregate(**kwargs)) for rows, kwargs in shapes()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        with django_calls() as calls:
+            for (rows, kwargs), reference in zip(shapes(), expected, strict=True):
+                assert typed(await rows.aaggregate(**kwargs)) == reference
+        assert not calls, calls
+        return {"ok": True}
+
+    check(api)
 
 
 def test_unsupported_aggregates_use_django_validation_and_conversion(on_loop, samples):
@@ -236,7 +257,7 @@ def test_unsupported_aggregates_use_django_validation_and_conversion(on_loop, sa
     for qs, kwargs in fallbacks():
         try:
             expected.append(typed(qs.aggregate(**kwargs)))
-        except (TypeError, ValueError, FieldError) as error:
+        except (TypeError, ValueError, FieldError, NotImplementedError) as error:
             expected.append(error)
     api = BoltAPI()
 

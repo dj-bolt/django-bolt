@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::joins::Joins;
+use super::summary::Summary;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -129,7 +130,7 @@ pub(super) enum Terminal<'a> {
     Get,
     Count,
     Exists,
-    Summary(&'a [Aggregate]),
+    Summary(&'a Summary),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,59 +161,6 @@ impl Function {
             Self::Minimum => "MIN",
             Self::Maximum => "MAX",
         }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Aggregate {
-    pub alias: String,
-    pub function: Function,
-    pub field: Option<usize>,
-    pub distinct: bool,
-}
-
-pub(super) type AggregateInput = (String, String, String, bool);
-
-impl Schema {
-    /// Resolve only plain columns. References to other aliases need Django's
-    /// expression resolver. No SQL fragment crosses the Python boundary.
-    pub fn aggregates(&self, items: Vec<AggregateInput>) -> Option<Vec<Aggregate>> {
-        if items.is_empty() {
-            return None;
-        }
-        let mut results: Vec<Aggregate> = Vec::with_capacity(items.len());
-        for (alias, function, name, distinct) in items {
-            if alias.is_empty()
-                || !alias.chars().all(|c| c == '_' || c.is_alphanumeric())
-                || results.iter().any(|a| a.alias == alias || a.alias == name)
-            {
-                return None;
-            }
-            let function = Function::parse(&function, distinct)?;
-            let field = if name == "*" {
-                if distinct || function != Function::Count {
-                    return None;
-                }
-                None
-            } else {
-                let index = self.find(&name)?;
-                let field = &self.fields[index];
-                if field.name != field.attname {
-                    return None;
-                }
-                if !field.kind.supports(function) {
-                    return None;
-                }
-                Some(index)
-            };
-            results.push(Aggregate {
-                alias,
-                function,
-                field,
-                distinct,
-            });
-        }
-        Some(results)
     }
 }
 
@@ -511,39 +459,26 @@ impl Select {
             }
         });
         match terminal {
-            Terminal::Summary(_) if self.distinct_on() => None,
-            Terminal::Summary(_) if self.distinct.is_some() => {
-                Some(if self.is_sliced() { order } else { &[] })
-            }
-            Terminal::Summary(_) if self.is_sliced() => None,
-            // Django clears local projections in get_aggregation(). A related
-            // projection can change the number of rows through its joins.
-            Terminal::Summary(_)
-                if self.retained_joins != 0
-                    || schema
-                        .joins
-                        .as_ref()
-                        .is_some_and(|joins| joins.projection(self) != 0) =>
-            {
-                None
-            }
-            Terminal::Exists | Terminal::Summary(_) => Some(&[]),
+            Terminal::Exists => Some(&[]),
             // For model rows Django clears ordering when group_by is True.
             // A values() projection fixes the group keys, so ordering can add more.
-            Terminal::Count
+            Terminal::Count | Terminal::Summary(_)
                 if self.projection.is_some()
                     && schema.features.preserve_group_ordering_in_count
-                    && self
-                        .annotations
-                        .as_ref()
-                        .and_then(|a| a.groups.as_ref())
-                        .is_some_and(|groups| {
-                            order.iter().any(|key| !groups.contains(&key.field))
-                        }) =>
+                    && self.annotations.as_ref().is_some_and(|a| {
+                        // Django compares the expression with the reference and keeps it.
+                        a.groups.as_ref().is_some_and(|groups| {
+                            order.iter().any(|key| {
+                                !groups.contains(&key.field) || a.group_reference(key.field)
+                            })
+                        })
+                    }) =>
             {
                 Some(order)
             }
-            Terminal::Count | Terminal::Get if !self.is_sliced() && !self.distinct_on() => {
+            Terminal::Count | Terminal::Get | Terminal::Summary(_)
+                if !self.is_sliced() && !self.distinct_on() =>
+            {
                 Some(&[])
             }
             Terminal::Last if self.is_sliced() => None,
