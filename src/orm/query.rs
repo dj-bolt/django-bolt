@@ -34,6 +34,8 @@ enum Step {
     Reverse,
     Project(Py<PyTuple>, Arc<Projection>),
     Related(Py<PyTuple>),
+    /// The arguments, the operation and the attributes that it keeps.
+    Load(Py<PyTuple>, bool, Py<PyTuple>),
     Slice(usize, Option<usize>),
 }
 
@@ -71,6 +73,15 @@ impl Query {
     }
 
     fn push(&self, select: Select, step: Step) -> Option<Self> {
+        // Django can add or drop columns of a deferred model for these steps.
+        if self.select.loaded.is_some()
+            && !matches!(
+                step,
+                Step::Filter(..) | Step::Order(_) | Step::Reverse | Step::Slice(..)
+            )
+        {
+            return None;
+        }
         // Limit work for long programmatic chains. Django can replay the prefix.
         if self.steps.len() >= 64
             || self.combined().is_some()
@@ -216,6 +227,9 @@ impl Query {
     }
 
     fn as_subquery(&self, snapshot: Py<PyAny>, membership: bool) -> Option<Subquery> {
+        if self.select.loaded.is_some() {
+            return None;
+        }
         Subquery::new(self, snapshot, membership)
     }
 
@@ -230,7 +244,7 @@ impl Query {
     }
 
     fn with_joins(&self, expanded: &Self) -> Option<Self> {
-        if self.combined().is_some() {
+        if self.combined().is_some() || self.select.loaded.is_some() {
             return None;
         }
         // A new path can expose a column named like an earlier aggregate,
@@ -254,6 +268,44 @@ impl Query {
             return None;
         }
         self.push(self.select.clone(), Step::Related(keys.clone().unbind()))
+    }
+
+    /// Load a subset of the model's columns, in the order of the model.
+    fn load(
+        &self,
+        fields: &Bound<'_, PyTuple>,
+        defer: bool,
+        attributes: &Bound<'_, PyTuple>,
+    ) -> Option<Self> {
+        let select = &self.select;
+        if self.schema.joins.is_some()
+            || select.projection.is_some()
+            || select.annotations.is_some()
+            || select.distinct.is_some()
+        {
+            return None;
+        }
+        let columns: Vec<_> = names(attributes)?
+            .iter()
+            .map(|name| self.schema.find(name))
+            .collect::<Option<_>>()?;
+        if !columns.contains(&self.schema.pk_order.field) {
+            return None;
+        }
+        let step = Step::Load(fields.clone().unbind(), defer, attributes.clone().unbind());
+        let mut plan = self.push(select.clone(), step)?;
+        plan.select.loaded = Some(columns.into());
+        Some(plan)
+    }
+
+    /// The attributes of a row after only() or defer().
+    #[getter]
+    fn loaded(&self, py: Python<'_>) -> Option<Py<PyTuple>> {
+        self.select.loaded.as_ref()?;
+        self.steps.iter().rev().find_map(|step| match &**step {
+            Step::Load(_, _, attributes) => Some(attributes.clone_ref(py)),
+            _ => None,
+        })
     }
 
     /// Check that this plan renders exactly the joins of a live query.
@@ -627,6 +679,11 @@ impl Query {
                 Step::Related(names) => {
                     ops.append(("select_related", names.bind(py), PyDict::new(py)))?
                 }
+                Step::Load(fields, defer, _) => ops.append((
+                    if *defer { "defer" } else { "only" },
+                    fields.bind(py),
+                    PyDict::new(py),
+                ))?,
                 Step::Slice(start, stop) => {
                     ops.append(("slice", (start, stop), PyDict::new(py)))?
                 }
@@ -704,6 +761,14 @@ impl Query {
         columns: Vec<AggregateInput>,
         integers: &Bound<'py, PyTuple>,
     ) -> PyResult<Option<CompiledSummary<'py>>> {
+        // An annotation can have the name of a column that values() dropped.
+        if self.select.annotations.as_ref().is_some_and(|annotations| {
+            columns.iter().any(|(alias, _, name, _)| {
+                annotations.find(alias).is_some() || annotations.find(name).is_some()
+            })
+        }) {
+            return Ok(None);
+        }
         let Some(items) = self.schema.aggregates(columns) else {
             return Ok(None);
         };

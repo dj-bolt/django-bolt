@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from django.db.models import query
 from django.db.models.expressions import Col
+from django.db.models.sql.query import Query
 
 from . import _core, _orm_root
 from ._orm_eligibility import _PREDICATE_FLAGS
@@ -36,6 +37,48 @@ _COLUMN = _PREDICATE_FLAGS | {
     "contains_subquery",
     "possibly_multivalued",
 }
+
+
+_LOADING = _core._OrmGuard(
+    tuple(
+        django_hooks(
+            (Query,),
+            (
+                "add_immediate_loading",
+                "add_deferred_loading",
+                "get_select_mask",
+                "_get_only_select_mask",
+                "_get_defer_select_mask",
+                "get_meta",
+            ),
+        ).values()
+    )
+)
+
+
+def standard_loading():
+    return _LOADING.unchanged()
+
+
+def loaded_attributes(schema, names, defer):
+    """Return the attributes that only() or defer() loads. Django handles relations and errors."""
+    if not schema.names or not standard_loading():
+        return None
+    selected = set()
+    for name in names:
+        if type(name) is not str:
+            return None
+        # Only only() knows this alias.
+        if name == "pk" and not defer:
+            continue
+        index = next((i for i, (_, _, column, _) in enumerate(schema._fields) if name in column[:2]), None)
+        if index is None:
+            return None
+        selected.add(index)
+    key = schema._checks.position(schema._pk)
+    return tuple(
+        column[1] for i, (_, _, column, _) in enumerate(schema._fields) if i == key or (i in selected) is not defer
+    )
 
 
 def ordered_column(col, table, field, output=None):

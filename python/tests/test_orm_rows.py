@@ -431,7 +431,8 @@ def test_nonstandard_model_data_stays_with_django():
 
     queryset = Reading.objects.all()
     assert not _orm_rows.native_supported(queryset, FIELDS[::-1])
-    assert not _orm_rows.native_supported(queryset.only("label"), FIELDS[:-1])
+    assert not _orm_rows.native_supported(queryset.only("label"), FIELDS[1::-1])
+    assert not _orm_rows.native_supported(queryset.only("label"), ("id", "missing"))
     named = queryset.values_list("label", named=True)
     named._iterable_class = CustomNamed
     assert not _orm_rows.native_supported(named, ("label",))
@@ -439,6 +440,18 @@ def test_nonstandard_model_data_stays_with_django():
         assert not _orm_rows.native_supported(queryset.fetch_mode(models.FETCH_PEERS), FIELDS)
     related = Reading(pk=1).link_set.all()
     assert not _orm_rows.native_supported(related, ("id", "source_id", "target_id"))
+
+
+def test_deferred_columns_build_the_rows_of_django():
+    queryset = Reading.objects.only("label")
+    names = FIELDS[:-1]
+    assert _orm_rows.native_supported(queryset, names)
+    (row,) = _orm_rows.native_rows(queryset, names, [(1, "first")], "default")
+    expected = Reading.from_db("default", list(names), (1, "first"))
+    assert {k: v for k, v in vars(row).items() if k != "_state"} == {"id": 1, "label": "first"}
+    assert vars(row).keys() == vars(expected).keys()
+    assert row.get_deferred_fields() == expected.get_deferred_fields() == {FIELDS[-1]}
+    assert (row._state.db, row._state.adding) == ("default", False)
 
 
 @pytest.mark.parametrize("iterable", [ModelIterable, ValuesIterable])

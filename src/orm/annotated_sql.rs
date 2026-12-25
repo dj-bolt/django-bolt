@@ -7,7 +7,7 @@ use super::joins::Exclusion;
 use super::operand::Rhs;
 use super::plan::{Order, Predicate, Schema, Select, Terminal};
 use super::predicate::Filter;
-use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction, limits};
+use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction, limits, summary};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyTuple};
 use std::fmt::Write;
@@ -66,6 +66,8 @@ impl<'a, 'py> Compiler<'a, 'py> {
     ) -> PyResult<()> {
         if terminal == Terminal::Count && !subquery {
             self.sql.push_str(r#"COUNT(*) AS "__count""#);
+        } else if let Terminal::Summary(items) = terminal {
+            summary(self.schema, &mut self.sql, items, None);
         } else {
             for i in 0..self.columns.len() {
                 if i > 0 {
@@ -407,7 +409,9 @@ pub(super) fn compile<'py>(
     {
         return Ok(None);
     }
+    // An aggregate of a group, a slice or distinct rows needs Django's subquery.
     if matches!(terminal, Terminal::Summary(_))
+        && (annotations.groups.is_some() || select.is_sliced() || select.distinct.is_some())
         || (select.distinct_on() && annotations.groups.is_some())
     {
         return Ok(None);

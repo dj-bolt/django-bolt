@@ -54,6 +54,7 @@ impl Query {
             if !Arc::ptr_eq(&self.schema, &part.schema)
                 || part.select.annotations.is_some()
                 || part.select.distinct.is_some()
+                || part.select.loaded.is_some()
                 || part
                     .steps
                     .iter()

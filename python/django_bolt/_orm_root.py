@@ -28,6 +28,7 @@ _MEMBERS = (*_MAPS, "model", "where", "alias_cols", "used_aliases")
 # Query.clone() and Query.chain() can add two explicit defaults.
 _ALLOWED = frozenset((*_MEMBERS, "_annotation_select_cache", "filter_is_sticky"))
 _FILTERED = _ALLOWED | {
+    "deferred_loading",
     "distinct",
     "distinct_fields",
     "select_related",
@@ -41,7 +42,6 @@ _FILTERED = _ALLOWED | {
     "high_mark",
 }
 _PROJECTED = _FILTERED | {
-    "deferred_loading",
     "select",
     "values_select",
     "selected",

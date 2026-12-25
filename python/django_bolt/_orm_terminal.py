@@ -295,8 +295,24 @@ def _selected_annotations(data):
 
 def empty(qs):
     """Tell if none() made this query. Django compiles each part that can fail or call user code."""
+    # Most queries end here, before the complete check of the state.
+    where = vars(qs._query).get("where")
+    if (
+        type(where) is not WhereNode
+        or type(nodes := vars(where).get("children")) is not list
+        or not any(type(node) is NothingNode for node in nodes)
+    ):
+        return False
     data = _orm_root.read_state(qs._query, qs.model, filtered=True, projected=qs._fields is not None)
-    if data is None or data.get("select_related", False) is not False or "extra_order_by" in data:
+    if (
+        data is None
+        or data.get("select_related", False) is not False
+        or type(extra := data.get("extra_order_by", ())) is not tuple
+        or extra
+    ):
+        return False
+    # Django validates these names even for no rows.
+    if qs._fields is None and "deferred_loading" in data:
         return False
     children = vars(data["where"])["children"]
     if (
@@ -327,7 +343,7 @@ def lower(qs, terminal):
                 qs.model,
                 filtered=True,
                 projected=qs._fields is not None,
-                annotated=terminal not in ("aggregate", "write"),
+                annotated=terminal != "write",
             )
         )
         is None
@@ -348,8 +364,8 @@ def lower(qs, terminal):
     ):
         return None
     sliced = low != 0 or high is not None
-    # A concrete sliced summary needs Django's subquery layout.
-    if sliced and terminal == "aggregate":
+    # A summary of a slice or a group needs Django's subquery layout.
+    if terminal == "aggregate" and (sliced or data.get("group_by") is not None):
         return None
     # None means ordinary rows. An empty tuple means DISTINCT.
     distinct = None
@@ -367,9 +383,30 @@ def lower(qs, terminal):
         terminal == "write" or qs._fields is not None or (fields := _selection(selection)) is None
     ):
         return None
+    loading = data.get("deferred_loading")
+    if loading is not None:
+        if (
+            type(loading) is not tuple
+            or len(loading) != 2
+            or type(loading[0]) not in (set, frozenset)
+            or type(loading[1]) is not bool
+            or (loading[0] and terminal == "write")
+        ):
+            return None
+        if not loading[0]:
+            loading = None
+    # The other statements select no column of the model, except for distinct rows.
+    rows = distinct is not None or terminal not in ("count", "exists", "aggregate")
+    if (
+        rows
+        and loading is not None
+        and (qs._fields is not None or annotations or distinct is not None or fields is not None)
+    ):
+        return None
     children = vars(data["where"])["children"]
     if (
         not children
+        and loading is None
         and qs._fields is None
         and distinct is None
         and not annotations
@@ -468,6 +505,10 @@ def lower(qs, terminal):
         return None
     if kinds and not plan.matches_joins([(bool(active), inner) for inner in kinds]):
         return None
+    if rows and loading is not None:
+        attributes = _orm_projection.loaded_attributes(base, *loading) if schema is base else None
+        if attributes is None or (plan := plan.load(tuple(sorted(loading[0])), loading[1], attributes)) is None:
+            return None
     if ordered and schema is not base and not all(_ordered_columns(table) for table in schema.tables[1:]):
         return None
     if not standard and (plan := plan.reverse()) is None:

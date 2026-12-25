@@ -30,6 +30,7 @@ from . import (
     _orm_aggregates,
     _orm_expressions,
     _orm_postgres,
+    _orm_projection,
     _orm_relations,
     _orm_root,
     _orm_runtime,
@@ -59,6 +60,8 @@ _inplace = QuerySet._filter_or_exclude_inplace
 _filter = QuerySet._filter_or_exclude
 _order_by = QuerySet.order_by
 _distinct = QuerySet.distinct
+_only = QuerySet.only
+_defer = QuerySet.defer
 _select_related = QuerySet.select_related
 _reverse = QuerySet.reverse
 _values = QuerySet._values
@@ -559,6 +562,10 @@ class _Pending(NamedTuple):
                 _apply_ordering(query, args)
             elif operation == "distinct":
                 query.add_distinct_fields(*args)
+            elif operation == "only":
+                query.add_immediate_loading(args)
+            elif operation == "defer":
+                query.add_deferred_loading(args)
             elif operation == "values":
                 query.set_values(args)
                 projected = True
@@ -685,7 +692,7 @@ def direct(qs, rows):
     schema = state.schema
     if qs._fields is None and type(schema) is _orm_relations.RelatedSchema and schema.children:
         return related_shape(qs, schema.names, schema.children) is not None
-    return native_supported(qs, qs._fields or schema.names)
+    return native_supported(qs, qs._fields or state.plan.loaded or schema.names)
 
 
 def pending(qs):
@@ -1118,6 +1125,27 @@ def _distinct_rows(self, *field_names):
     return _distinct(self, *field_names)
 
 
+def _load_rows(qs, fields, defer):
+    state = _branch(qs)
+    if state is None or qs._fields is not None or not fields or type(state.schema) is not _orm_schema.Schema:
+        return None
+    attributes = _orm_projection.loaded_attributes(state.schema, fields, defer)
+    plan = None if attributes is None else state.plan.load(fields, defer, attributes)
+    return None if plan is None else _copy(qs, state, plan)
+
+
+@wraps(_only)
+def _only_rows(self, *fields):
+    clone = _load_rows(self, fields, False)
+    return _only(self, *fields) if clone is None else clone
+
+
+@wraps(_defer)
+def _defer_rows(self, *fields):
+    clone = _load_rows(self, fields, True)
+    return _defer(self, *fields) if clone is None else clone
+
+
 @wraps(_select_related)
 def _related(self, *fields):
     state = _branch(self)
@@ -1253,34 +1281,26 @@ def can_iterate(qs, warm, private):
     for key in data:
         if type(key) is not str:
             return False
-    return (
-        type(aliases := data.get("alias_map")) is dict
-        and bool(aliases)
-        and (len(aliases) > 1 or data.get("select_related", False) is False)
-        and type(annotations := data.get("annotations")) is dict
-        and (not annotations or _orm_expressions.may_lower(annotations))
-        and data.get("distinct", False) is False
-    )
+    annotations = data.get("annotations")
+    return type(annotations) is dict and (not annotations or _orm_expressions.may_lower(annotations))
 
 
 def _stable_rows(qs, schema):
-    # Public iteration retains this Query. Every selected join must already
-    # have its validated, live alias. Even ordering by a foreign key's
-    # attname can add an alias with a final reference count of zero.
+    # Public iteration retains this Query. _retain() adds the joins of
+    # select_related(). Ordering by a foreign key's attname can add another
+    # alias, with a final reference count of zero.
     data = vars(qs._query)
-    if data.get("distinct") is True:
-        return False
     if type(schema) is _orm_relations.RelatedSchema:
-        if len(data["alias_map"]) != len(schema.tables):
-            return False
         schema = schema.base
     # With a local plan, lower() has already proved that all non-base
     # aliases are trimmed. No local column below can reactivate them.
-    elif not data["alias_map"]:
+    if not schema.names:
         return False
-    if schema._ordering or not schema.names:
-        return False
-    for key in data.get("order_by", ()):
+    # Django ignores Meta.ordering on a group.
+    order = data.get("order_by", ())
+    if not order and data.get("default_ordering", True) and data.get("group_by") is None:
+        order = schema._ordering
+    for key in order:
         name = key.removeprefix("-")
         if name in data["annotations"]:
             continue
@@ -1293,10 +1313,22 @@ def _stable_rows(qs, schema):
     return True
 
 
-def _retain(qs):
+def _retain(qs, schema=None):
     """Fill the caches that Django's compiler leaves on a public query."""
     query = qs._query
     if qs._fields is None:
+        aliases = query.alias_map
+        joined = type(schema) is _orm_relations.RelatedSchema and any(
+            table._table not in aliases for table in schema.tables
+        )
+        if joined or not aliases:
+            # The compiler adds the aliases that it needs, then restores the reference counts.
+            counts = query.alias_refcount.copy()
+            alias = query.get_initial_alias()
+            if joined:
+                for path in schema.paths:
+                    query.setup_joins(path.split("__"), qs.model._meta, alias)
+            query.reset_refcounts(counts)
         _ = query.base_table
     if query.annotations:
         _ = query.annotation_select
@@ -1315,15 +1347,19 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     if state is None:
         if type(qs) is not QuerySet or type(qs._query) is not Query:
             return None
-        if terminal in _EMPTY_TERMINALS and plain_read(qs, terminal=terminal) and _orm_terminal.empty(qs):
-            return "", (), None
         public = terminal == "all" and not private
+        if terminal in _EMPTY_TERMINALS and plain_read(qs, terminal=terminal) and _orm_terminal.empty(qs):
+            if public:
+                _retain(qs)
+            return "", (), None
         state = filtered_plan(qs, terminal)
         if state is None or (public and not _stable_rows(qs, state.schema)):
             return None
         checked = state.plan
         concrete_schema = state.schema
     plan = state.plan
+    if plan.loaded is not None and not _orm_projection.standard_loading():
+        return None
     if terminal in ("earliest", "latest"):
         if not _orm_root.standard_order():
             return None
@@ -1385,8 +1421,11 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     if state.combinator and not _orm_postgres.supports_combinations(wrapper):
         return None
     if expressions is not None:
-        if terminal == "aggregate" or not _orm_expressions.backend_ok(plan, wrapper, expressions):
+        if not _orm_expressions.backend_ok(plan, wrapper, expressions):
             return None
+        if terminal == "aggregate":
+            columns = _orm_aggregates.native_summary(qs.model, args, kwargs)
+            return plan.compile_summary(columns, adapters) if columns is not None else None
         shape = None
         if terminal not in ("count", "exists"):
             shape = _orm_expressions.row_shape(qs, schema, plan)
@@ -1396,7 +1435,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
         if statement is None:
             return None
         if terminal == "all" and checked is not None and not private:
-            _retain(qs)
+            _retain(qs, schema)
         return *statement, shape
     if terminal == "aggregate":
         if plan.is_sliced and plan.distinct_fields != ():
@@ -1406,7 +1445,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     names = None
     related = False
     if terminal not in ("count", "exists"):
-        names = qs._fields or schema.names
+        names = qs._fields or plan.loaded or schema.names
         if (qs._fields is None) != (qs._iterable_class is ModelIterable):
             return None
         # related_shape checks the root model and each child together.
@@ -1431,7 +1470,7 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     if names is not None and schema.conversions:
         shape = with_converters(shape, schema.related_names if related else names, schema.conversions)
     if terminal == "all" and checked is not None and not private:
-        _retain(qs)
+        _retain(qs, schema)
     return *statement, shape
 
 
@@ -1449,6 +1488,8 @@ _HOOKS = (
     ("_filter_or_exclude_inplace", _inplace, _append_filter),
     ("order_by", _order_by, order_rows),
     ("distinct", _distinct, _distinct_rows),
+    ("only", _only, _only_rows),
+    ("defer", _defer, _defer_rows),
     ("select_related", _select_related, _related),
     ("reverse", _reverse, _reverse_rows),
     ("_values", _values, _project),

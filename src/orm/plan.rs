@@ -380,6 +380,8 @@ pub(super) struct Select {
     pub(super) retained_joins: u64,
     pub(super) annotations: Option<Arc<Annotations>>,
     pub(super) projection: Option<Arc<Projection>>,
+    /// The columns of the model rows after only() or defer().
+    pub(super) loaded: Option<Arc<[usize]>>,
     /// An empty list selects distinct rows. A nonempty list selects the
     /// first row per set of PostgreSQL DISTINCT ON fields.
     pub(super) distinct: Option<Arc<[usize]>>,

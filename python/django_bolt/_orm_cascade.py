@@ -61,7 +61,7 @@ _nested_hooks = _core._OrmGuard(
         ),
         *django_hooks((Collector,), ("related_objects", "get_del_batches", "add_dependency")).values(),
         *django_hooks((Manager,), ("get_queryset",)).values(),
-        *django_hooks((QuerySet,), ("only", "using", "__bool__", "_fetch_all")).values(),
+        *django_hooks((QuerySet,), ("using", "__bool__", "_fetch_all")).values(),
         *django_hooks((Query,), ("add_immediate_loading",)).values(),
         *django_hooks((RelatedIn,), ("get_prep_lookup", "__init__", "rhs_is_direct_value")).values(),
     )

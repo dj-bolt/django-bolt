@@ -408,7 +408,16 @@ impl Select {
                 }
             }
             _ if !subquery => {
-                sql.push_str(&schema.all);
+                if let Some(fields) = &self.loaded {
+                    for (i, &field) in fields.iter().enumerate() {
+                        if i != 0 {
+                            sql.push_str(", ");
+                        }
+                        sql.push_str(&schema.columns[field]);
+                    }
+                } else {
+                    sql.push_str(&schema.all);
+                }
                 if exists {
                     sql.push_str(", ");
                 }
@@ -481,7 +490,7 @@ impl Select {
     }
 }
 
-fn summary(
+pub(super) fn summary(
     schema: &Schema,
     sql: &mut String,
     items: &[Aggregate],
@@ -768,6 +777,21 @@ mod tests {
         );
         select.slice(0, Some(1)).unwrap();
         assert!(compile(&schema, &select, &[], terminal).is_none());
+    }
+
+    #[test]
+    fn deferred_rows_select_a_subset_of_the_columns() {
+        let schema = schema(&[]);
+        let mut select = Select::default();
+        select.loaded = Some([0, 3].into());
+        assert_eq!(
+            compile(&schema, &select, &[], Terminal::All).unwrap().sql,
+            r#"SELECT "item"."code", "item"."owner_id" FROM "item""#
+        );
+        assert_eq!(
+            compile(&schema, &select, &[], Terminal::Count).unwrap().sql,
+            r#"SELECT COUNT(*) AS "__count" FROM "item""#
+        );
     }
 
     #[test]

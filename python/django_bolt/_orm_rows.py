@@ -203,7 +203,12 @@ def _scalar_model(model: type[Model], names: tuple[str, ...] | list[str]) -> boo
     if type(options) is not Options or options.abstract or _has_listeners(model):
         return None
     fields = options.concrete_fields
-    return _row_guard.assignment(attrs, fields, tuple(names)) if isinstance(fields, tuple) else None
+    if not isinstance(fields, tuple):
+        return None
+    if len(names) < len(fields):
+        # only() and defer() load a subset, in the order of the model.
+        fields = tuple(field for field in fields if field.attname in names)
+    return _row_guard.assignment(attrs, fields, tuple(names))
 
 
 def _plain(model: type[Model], names: tuple[str, ...] | list[str]) -> bool:

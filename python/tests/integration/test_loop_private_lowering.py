@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from django.core.exceptions import EmptyResultSet
+from django.core.exceptions import EmptyResultSet, FieldDoesNotExist, FieldError
 from django.db import connections
 from django.db.models import Avg, Count, F, Max, Q, Sum, Value
 from django.db.models.sql.query import Query
@@ -184,38 +184,217 @@ def test_resolved_query_rows(on_loop, shapes):
     check(api)
 
 
-def test_public_iteration_leaves_the_caches_of_django(on_loop):
-    def shapes():
-        authors = Author.objects.using(pg.ALIAS).filter(pk__gt=0).order_by("name")
-        return [
-            authors.annotate(score=F("pk") + 1),
-            authors.annotate(score=F("pk") + 1).values("id", "name", "score"),
-            authors.values("name").annotate(size=Count("id")),
-        ]
+def deferred():
+    authors = Author.objects.using(pg.ALIAS)
+    posts = BlogPost.objects.using(pg.ALIAS)
+    return [
+        authors.only("name"),
+        authors.only("pk", "name").filter(name__gt="A"),
+        authors.filter(pk__gt=0).defer("bio", "email").order_by("bio"),
+        authors.defer("name")[1:3],
+        authors.defer("id").reverse(),
+        posts.only("author"),
+        posts.filter(published=False).defer("author_id", "content"),
+    ]
 
-    def state(rows):
-        # Each version of Django fills this cached property at a different step.
-        assert rows.query.annotation_select
-        query = vars(rows.query)
-        leaves = [set(vars(leaf)) for leaf in rows.query.where.children]
-        return set(query), query["_annotation_select_cache"] and set(query["_annotation_select_cache"]), leaves
 
-    expected = []
-    for rows in shapes():
-        list(rows)
-        expected.append(state(rows))
-    # Django resolves these queries here, before the loop reads them.
-    prepared = shapes()
-    for rows in prepared:
-        assert rows.query.where
+def test_deferred_columns(on_loop, loop_selects):
+    def plain(row):
+        values = {key: value for key, value in vars(row).items() if key != "_state"}
+        return values, row.get_deferred_fields(), row._state.adding, row._state.db
+
+    authors = Author.objects.using(pg.ALIAS)
+    # Django combines these names, or validates them when it compiles the query.
+    combined = [
+        authors.only("name").only("email"),
+        authors.defer("name").defer("email"),
+        authors.only("name", "email").defer("email"),
+        authors.only("name").values("email"),
+        authors.only("name").distinct(),
+        BlogPost.objects.using(pg.ALIAS).only("title", "author__name").select_related("author"),
+    ]
+    for rows in [*deferred(), *combined]:
+        assert rows.query
+    check_sql([rows for rows in deferred() if rows.query and not rows.query.is_sliced])
+    check_sql([rows for rows in combined if not rows.query.distinct], ("count", "exists"))
+    prepared = [*deferred(), *combined]
+    expected = [list(rows.all()) for rows in prepared]
     api = BoltAPI()
 
     @api.get("/read")
     async def read():
+        # The first pass uses resolved queries, the second uses new queries.
+        for shapes in (prepared, deferred()):
+            for rows, want in zip(shapes, expected, strict=False):
+                loop_selects.clear()
+                found = [row async for row in rows]
+                assert len(loop_selects) == 1
+                if rows._fields is None:
+                    found, want = sorted(map(plain, found), key=repr), sorted(map(plain, want), key=repr)
+                assert found == want, str(rows.query)
+        assert compile_rows(authors.only("name")) is not None
+        ada = await authors.only("name").aget(name="Ada")
+        assert ada.get_deferred_fields() == {"email", "bio", "created_at"}
+        # refresh_from_db() reads one column with only().
+        await ada.arefresh_from_db(fields=["email"])
+        assert ada.get_deferred_fields() == {"bio", "created_at"}
+        nested = authors.filter(pk__in=authors.only("name").filter(name="Ada"))
+        assert [row.name async for row in nested] == ["Ada"]
+        for bad in (("missing",), ("name__x",)):
+            with pytest.raises((FieldDoesNotExist, FieldError)):
+                assert [row async for row in authors.only(*bad)]
+            with pytest.raises((FieldDoesNotExist, FieldError)):
+                assert [row async for row in authors.defer(*bad)]
+        with pytest.raises(FieldDoesNotExist):
+            assert [row async for row in authors.defer("pk")]
+        with pytest.raises(TypeError):
+            authors.values("name").only("name")
+        with pytest.raises(TypeError):
+            authors.only(None)
+        assert (await authors.only("name").defer(None).aget(name="Ada")).get_deferred_fields() == set()
+        return {"ok": True}
+
+    check(api)
+
+
+def test_deferred_columns_with_custom_loading(on_loop, monkeypatch):
+    authors = Author.objects.using(pg.ALIAS)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        lazy = authors.only("name")
+        assert compile_rows(lazy) is not None
+        original = Query.get_select_mask
+        calls = []
+
+        def observe(query):
+            calls.append(query)
+            return original(query)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Query, "get_select_mask", observe)
+            assert compile_rows(lazy) is None
+            assert len([row async for row in lazy.all()]) == 3
+            assert calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_aggregate_ignores_unused_annotations(on_loop, loop_selects):
+    authors = Author.objects.using(pg.ALIAS).filter(pk__gt=0)
+
+    def shapes():
+        return [
+            authors.annotate(score=F("pk") + 1),
+            authors.annotate(score=F("pk") + 1).filter(score__gt=2),
+            authors.alias(score=F("pk") + 1).filter(Q(score=2) | Q(name="Cy")).order_by("score"),
+            BlogPost.objects.using(pg.ALIAS).annotate(writer=F("author__name")).filter(author__name="Ada"),
+        ]
+
+    # Django needs a subquery, or the name of the annotation.
+    others = [
+        authors.values("name").annotate(size=Count("posts")),
+        authors.annotate(size=Count("posts")),
+        authors.annotate(score=F("pk") + 1).order_by("pk")[:2],
+        authors.annotate(top=F("pk")),
+        authors.values("id").annotate(name=F("email")),
+    ]
+
+    def arguments(rows):
+        if "name" in rows.query.annotations:
+            return {"top": Max("name")}
+        return {"top": Max("pk"), "size": Count("*")}
+
+    prepared = [*shapes(), *others]
+    expected, statements = [], []
+
+    def record(execute, sql, params, many, context):
+        statements.append((sql, params))
+        return execute(sql, params, many, context)
+
+    with connections[pg.ALIAS].execute_wrapper(record):
+        for rows in prepared:
+            expected.append(rows.all().aggregate(**arguments(rows)))
+    connection = connections[pg.ALIAS]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for concrete, lazy, statement in zip(prepared, shapes(), statements, strict=False):
+            for rows in (concrete, lazy):
+                compiled = _orm_native.compile_select(rows, connection, "aggregate", (), arguments(concrete))
+                assert compiled[:2] == statement
+        for rows in others:
+            assert _orm_native.compile_select(rows, connection, "aggregate", (), arguments(rows)) is None
         for rows, want in zip(prepared, expected, strict=True):
-            assert _orm_native.compile_select(rows, connections[pg.ALIAS], "all") is not None
-            assert [row async for row in rows] == rows._result_cache
-            assert state(rows) == want
+            assert await rows.aaggregate(**arguments(rows)) == want
+        for rows, want in zip(shapes(), expected, strict=False):
+            assert await rows.aaggregate(top=Max("pk"), size=Count("*")) == want
+        assert len(loop_selects) == len(prepared) + len(shapes())
+        return {"ok": True}
+
+    check(api)
+
+
+def public():
+    authors = Author.objects.using(pg.ALIAS)
+    posts = BlogPost.objects.using(pg.ALIAS)
+    named = authors.filter(pk__gt=0).order_by("name")
+    return [
+        named.annotate(score=F("pk") + 1),
+        named.annotate(score=F("pk") + 1).values("id", "name", "score"),
+        named.values("name").annotate(size=Count("id")),
+        named.none(),
+        authors.none(),
+        authors.distinct(),
+        authors.values("name").distinct(),
+        authors.order_by("-name"),
+        authors.only("name"),
+        # The model has Meta.ordering.
+        posts.filter(published=False),
+        posts.distinct(),
+        posts.select_related("author"),
+        posts.filter(author__name="Ada").select_related("author"),
+        posts.filter(author_id__gt=0).select_related("author").order_by("title"),
+    ]
+
+
+def test_public_iteration_keeps_the_state_of_django(on_loop):
+    def state(rows):
+        query = rows.query
+        aliases = [(name, type(join), vars(join).get("join_type")) for name, join in query.alias_map.items()]
+        leaves = [set(vars(leaf)) for leaf in query.where.children if vars(leaf)]
+        return (
+            aliases,
+            query.alias_refcount,
+            query.table_map,
+            query.used_aliases,
+            "base_table" in vars(query),
+            query.order_by,
+            leaves,
+            {name: type(value) for name, value in query.annotation_select.items()},
+            query.group_by is None,
+        )
+
+    expected = []
+    for rows in public():
+        items = list(rows)
+        expected.append((state(rows), items))
+    # Django resolves these queries here, before the loop reads them.
+    prepared = public()
+    for rows in prepared:
+        assert rows.query
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for i, (rows, (want, items)) in enumerate(zip(prepared, expected, strict=True)):
+            assert _orm_native.compile_select(rows.all(), connections[pg.ALIAS], "all") is not None, i
+            found = [row async for row in rows]
+            assert sorted(map(repr, found)) == sorted(map(repr, items))
+            assert state(rows) == want, i
         return {"ok": True}
 
     check(api)

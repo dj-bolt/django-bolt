@@ -89,16 +89,21 @@ A filter, an ordering or `alias()` can use an annotation. A group can have HAVIN
 It checks each column, literal, operator and cached output converter.
 Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
 arithmetic on the right side of a lookup, and an annotation after an aggregate.
+`aggregate()` ignores the annotations that it does not use. A group, a slice or distinct rows
+need Django's subquery.
+
+`only()` and `defer()` add one `load` step that selects a subset of the columns of one table.
+Joins, annotations, `distinct()`, `values()`, subqueries and a second `only()` or `defer()` reject that step.
+Django combines and validates the names there. `count()` and `exists()` ignore the names.
 
 `none()` gives no rows with no statement, if its hooks are those of Django.
 `_orm_scalar` builds the final query of `count()` and `exists()` for the other shapes.
 Django resolves the same constant expression again for each of these calls.
 
-Public iteration can use the same plan if the compiler would keep all the
-existing aliases. Preserve the base table and the lookup properties that
-Django populates on its shared expressions. An ordering by a foreign key
-can create a new alias even when its final reference count is zero. Use the
-resolved compiler when the ordering or selection can change the alias map.
+Public iteration can use the same plan, but the caller keeps the query. `_retain()` leaves the state
+that Django's compiler leaves: the base table, the joins of `select_related()` and the lookup properties
+of the shared expressions. An ordering by a foreign key can create a new alias even when its final
+reference count is zero. Use the resolved compiler for such an ordering.
 An evaluated parent still serves its cached rows on iteration. A fresh
 `aget()` or `aaggregate()` reads the current predicates on its own plan.
 
