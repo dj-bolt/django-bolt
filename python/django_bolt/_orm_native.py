@@ -305,7 +305,8 @@ def _same_lookup_state(checks):
     for lookup, cls, attrs, lhs, column, values in checks:
         if type(lookup) is not cls or type(lhs) is not Col:
             return False
-        if not _same_attrs(lookup, attrs) or not _same_attrs(lhs, column):
+        # All queries share the Col of a field. Django caches its identity on first use.
+        if not _same_attrs(lookup, attrs) or not _same_attrs(lhs, column, expression=True):
             return False
         if attrs.get("bilateral_transforms"):
             return False
