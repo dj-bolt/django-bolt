@@ -41,6 +41,23 @@ fn operands<'py>(attrs: &Bound<'py, PyDict>) -> Option<Sides<'py>> {
     })
 }
 
+/// A number, a string or a boolean has one meaning for each of these lookups.
+/// The caller checks the items of a list.
+fn annotated_value(name: &str, rhs: &Bound<'_, PyAny>) -> bool {
+    let text = rhs.is_exact_instance_of::<PyString>();
+    let number = rhs.is_exact_instance_of::<PyInt>() || rhs.is_exact_instance_of::<PyFloat>();
+    let flag = rhs.is_exact_instance_of::<PyBool>();
+    match name {
+        "exact" => number || text || flag,
+        "gt" | "gte" | "lt" | "lte" => number || text,
+        "iexact" | "contains" | "icontains" | "startswith" | "istartswith" | "endswith"
+        | "iendswith" => text,
+        "isnull" => flag,
+        "in" | "range" => true,
+        _ => false,
+    }
+}
+
 fn literal<'py>(name: &str, rhs: Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
     if !matches!(name, "in" | "range") {
         return primitive(&rhs).then_some(rhs);
@@ -89,6 +106,28 @@ fn column<'py>(attrs: &Bound<'py, PyDict>) -> Option<(Bound<'py, PyString>, Boun
     output.is(&field).then_some((alias, field))
 }
 
+/// Tell if a column has only the state that Django gives to a resolved copy.
+fn copied(attrs: &Bound<'_, PyDict>) -> bool {
+    with_critical_section(attrs, || {
+        attrs.iter().all(|(name, value)| {
+            let Ok(name) = name.cast_exact::<PyString>() else {
+                return false;
+            };
+            match name.to_str() {
+                Ok("alias" | "target" | "output_field" | "_constructor_args" | "identity") => true,
+                Ok(
+                    "is_summary"
+                    | "contains_aggregate"
+                    | "contains_over_clause"
+                    | "contains_subquery"
+                    | "possibly_multivalued",
+                ) => value.is(PyBool::new(attrs.py(), false)),
+                _ => false,
+            }
+        })
+    })
+}
+
 /// The live lookup rules and targets of one read.
 struct Context<'a, 'py> {
     q_cls: &'a Bound<'py, PyType>,
@@ -98,6 +137,8 @@ struct Context<'a, 'py> {
     annotations: Option<&'a Bound<'py, PyDict>>,
     /// Django splits a group that contains an aggregate into WHERE and HAVING.
     aggregates: bool,
+    /// Django replaces the column of a condition when it resolves an annotation again.
+    copies: bool,
 }
 
 impl SchemaGuard {
@@ -119,25 +160,29 @@ impl SchemaGuard {
             joins,
             annotations,
             aggregates,
+            copies: false,
         };
         self.group(children, &context, false, 0)
     }
 
-    /// Build the Q of an aggregate's own filter. It can use only the base table.
+    /// Build the Q of an aggregate's own filter or of a WHEN. Without `joins`
+    /// it can use only the base table.
     pub(in crate::orm) fn aggregate_filter<'py>(
         &self,
         q_cls: &Bound<'py, PyType>,
         node: &Bound<'py, PyAny>,
         classes: &Bound<'py, PyDict>,
         targets: &Bound<'py, PyDict>,
+        joins: Option<&Bound<'py, PyDict>>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let context = Context {
             q_cls,
             classes,
             targets,
-            joins: None,
+            joins,
             annotations: None,
             aggregates: false,
+            copies: true,
         };
         self.nested(node, &context, false, 0)
     }
@@ -276,6 +321,7 @@ impl SchemaGuard {
             joins,
             annotations,
             aggregates,
+            copies,
             ..
         } = context;
         let class = child.get_type();
@@ -313,15 +359,15 @@ impl SchemaGuard {
                     .find_map(|(alias, expr)| expr.is(&left).then_some(alias))
             })
         {
-            // The plan has the same expression under this alias. Only a
-            // number has one meaning for each lookup class of its field.
+            // The plan has the same expression under this alias. It rejects a
+            // value whose type does not agree with the output field.
             let op = name.to_str()?;
-            if (depth != 0 && aggregates)
-                || !(rhs.is_exact_instance_of::<PyInt>() || rhs.is_exact_instance_of::<PyFloat>())
-                || !matches!(op, "exact" | "gt" | "gte" | "lt" | "lte")
-            {
+            if (depth != 0 && aggregates) || !annotated_value(op, &rhs) {
                 return Ok(None);
             }
+            let Some(rhs) = literal(op, rhs) else {
+                return Ok(None);
+            };
             let alias = alias.cast_exact::<PyString>()?.to_str()?;
             let pair = (format!("{alias}__{op}"), rhs);
             return Ok(Some(pair.into_pyobject(py)?.into_any()));
@@ -329,11 +375,11 @@ impl SchemaGuard {
         if !direct || aggregate {
             return Ok(None);
         }
-        let attrs = left.getattr(dict)?;
-        let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
+        let reference = left.getattr(dict)?;
+        let Ok(reference) = reference.cast_exact::<PyDict>() else {
             return Ok(None);
         };
-        let Some((alias, field)) = column(attrs) else {
+        let Some((alias, field)) = column(reference) else {
             return Ok(None);
         };
         // Alias bindings come only from the checked graph for this read.
@@ -381,7 +427,7 @@ impl SchemaGuard {
         let Ok(attrs) = attrs.cast_exact::<PyDict>() else {
             return Ok(None);
         };
-        if !matches(attrs, intern!(py, "cached_col"), &left)? {
+        if !matches(attrs, intern!(py, "cached_col"), &left)? && !(copies && copied(reference)) {
             return Ok(None);
         }
         if let Some(rel) = targets.get_item(i)? {

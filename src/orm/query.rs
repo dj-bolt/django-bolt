@@ -132,29 +132,7 @@ fn _orm_query(
     let fields = fields
         .into_iter()
         .map(|(name, attname, column, kind, nullable)| {
-            let kind = match kind.as_str() {
-                "int2" => Kind::Int2,
-                "int4" => Kind::Int4,
-                "int8" => Kind::Int8,
-                "positive2" => Kind::Positive2,
-                "positive4" => Kind::Positive4,
-                "positive8" => Kind::Positive8,
-                "smallauto" => Kind::SmallAuto,
-                "auto" => Kind::Auto,
-                "bigauto" => Kind::BigAuto,
-                "text" => Kind::Text,
-                "bool" => Kind::Bool,
-                "float" => Kind::Float,
-                "uuid" => Kind::Uuid,
-                "decimal" => Kind::Decimal,
-                "time" => Kind::Time,
-                "duration" => Kind::Duration,
-                "date" => Kind::Date,
-                "datetime" => Kind::DateTime,
-                "naive_datetime" => Kind::NaiveDateTime,
-                "other" => Kind::Other,
-                _ => return None,
-            };
+            let kind = Kind::parse(&kind)?;
             Some(Field {
                 name,
                 attname,
@@ -401,6 +379,19 @@ impl Query {
         if filter.has_operands() {
             select.annotations.get_or_insert_with(Arc::default);
         }
+        if let Some(annotations) = &mut select.annotations
+            && annotations.promoted != 0
+        {
+            let schema = replacement.as_ref().unwrap_or(&self.schema);
+            let Some(required) = schema
+                .joins
+                .as_ref()
+                .map_or(Some(0), |joins| joins.required(&filter.predicate))
+            else {
+                return Ok(None);
+            };
+            Arc::make_mut(annotations).promoted &= !required;
+        }
         let mut query = self.push(select, Step::Filter(filter, negate));
         if let (Some(query), Some(schema)) = (query.as_mut(), replacement) {
             query.schema = schema;
@@ -439,6 +430,7 @@ impl Query {
             // including joins added while resolving F() on the right.
             if test.field < ALIAS {
                 annotations.comparison_required |= paths;
+                annotations.promoted &= !paths;
             }
         }
         self.push(select, Step::Compare(test))
@@ -454,6 +446,22 @@ impl Query {
         let Some(range) = select.annotate(&self.schema, q_cls, inputs, visible)? else {
             return Ok(None);
         };
+        if let Some(joins) = &self.schema.joins
+            && let Some(annotations) = select.annotations.clone()
+        {
+            for condition in range.clone().flat_map(|i| annotations.conditions(i)) {
+                let previous = self.filters().map(|f| &f.predicate);
+                let Some(promoted) =
+                    joins.promoted(&self.schema.fields, &select, previous, &condition.predicate)
+                else {
+                    return Ok(None);
+                };
+                if promoted != 0 {
+                    let annotations = select.annotations.get_or_insert_with(Arc::default);
+                    Arc::make_mut(annotations).promoted |= promoted;
+                }
+            }
+        }
         Ok(self.push(select, Step::Annotate(range, visible)))
     }
 
@@ -479,6 +487,15 @@ impl Query {
             .is_some_and(|a| a.groups.is_some())
     }
 
+    /// Tell if an annotation needs the checks of the database functions.
+    #[getter]
+    fn has_functions(&self) -> bool {
+        self.select.annotations.as_ref().is_some_and(|annotations| {
+            let mut sources = annotations.items.iter().filter_map(|a| a.source.as_ref());
+            sources.any(|source| source.function)
+        })
+    }
+
     fn annotation_shape<'py>(
         &self,
         py: Python<'py>,
@@ -496,12 +513,12 @@ impl Query {
         let mut lookups: Vec<_> = self
             .comparisons()
             .filter(|t| t.target.is_none())
-            .map(|t| (Some(t.kind == Kind::Float), t.lookup))
+            .map(|t| (Some(t.kind.name()), t.lookup))
             .collect();
         lookups.extend(
             self.filters()
                 .flat_map(Filter::expression_lookups)
-                .map(|&(floating, lookup)| (Some(floating), lookup)),
+                .map(|&(kind, lookup)| (Some(kind.name()), lookup)),
         );
         // Explicit Lookups bypass field lookup registries.
         if let Some(annotations) = &self.select.annotations {
@@ -580,10 +597,8 @@ impl Query {
                 match &**step {
                     Step::Filter(filter, _) => keys.extend_from_slice(filter.lookups()),
                     Step::Annotate(range, _) => {
-                        for item in &annotations.items[range.clone()] {
-                            if let Some((filter, _)) = &item.filter {
-                                keys.extend_from_slice(filter.lookups());
-                            }
+                        for filter in range.clone().flat_map(|i| annotations.conditions(i)) {
+                            keys.extend_from_slice(filter.lookups());
                         }
                     }
                     Step::Compare(test) => {

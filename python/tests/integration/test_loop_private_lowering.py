@@ -6,7 +6,7 @@ import pytest
 from django.core.exceptions import EmptyResultSet, FieldDoesNotExist, FieldError
 from django.db import connections
 from django.db.models import Avg, Count, F, FloatField, Max, Min, Q, Sum, Value
-from django.db.models.functions import Lower
+from django.db.models.functions import Reverse
 from django.db.models.lookups import Exact
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import NothingNode, WhereNode
@@ -454,13 +454,13 @@ def test_plain_conditions_become_a_query_without_the_django_filter(on_loop):
             authors.filter(name__in=["Ada", "Bob"], bio__isnull=False).filter(pk__lte=9, name__gt="A").order_by("-pk"),
         ]
 
-    expected = [rows.annotate(low=Lower("name")) for rows in shapes()]
+    expected = [rows.annotate(low=Reverse("name")) for rows in shapes()]
     api = BoltAPI()
 
     @api.get("/read")
     async def read():
         with django_calls(Author) as calls:
-            found = [rows.annotate(low=Lower("name")) for rows in shapes()]
+            found = [rows.annotate(low=Reverse("name")) for rows in shapes()]
         assert calls["Query.add_q"] == 0
         for rows, want in zip(found, expected, strict=True):
             assert type(rows._query) is Query

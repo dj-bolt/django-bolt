@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
-use super::annotations::{ALIAS, Comparison};
-use super::plan::{Connector, Op, Order, Predicate, Schema, Select, Terminal};
+use super::annotations::{ALIAS, Comparison, Condition};
+use super::plan::{Connector, Field, Op, Order, Predicate, Schema, Select, Terminal};
 
 /// Builder operations that resolve aliases before SQL compilation.
 /// Ordering and select_related are deferred until the compiler runs.
@@ -609,6 +609,70 @@ impl Joins {
         }
     }
 
+    /// The joins of one condition in an expression.
+    pub fn condition_paths(&self, predicate: &Predicate) -> Option<u64> {
+        Some(self.requirements(predicate, false)?.0)
+    }
+
+    /// Resolve one condition of an annotation. Return the INNER joins that it makes OUTER.
+    /// Django votes on the joins of the condition, then promotes the joins that it requires.
+    pub fn promoted<'a>(
+        &self,
+        fields: &[Field],
+        select: &Select,
+        previous: impl Iterator<Item = &'a Predicate>,
+        condition: &Predicate,
+    ) -> Option<u64> {
+        let (used, required) = self.existing(select, previous)?;
+        let mut state = JoinState::default();
+        self.promote(used & !required, &mut state);
+        state.seen = used | required;
+        let before = state.outer;
+        let mut resolved = condition.clone();
+        let votes = self.apply_votes(&mut resolved, false, &mut state);
+        self.promote(votes, &mut state);
+        // Django must compile a condition that leaves a new INNER join,
+        // or that needs no null test because an earlier filter made a join INNER.
+        (before & !state.outer == 0 && Self::same_guards(fields, &resolved, condition))
+            .then_some(state.outer & !before)
+    }
+
+    /// Tell if two states of a condition render the same null tests.
+    fn same_guards(fields: &[Field], left: &Predicate, right: &Predicate) -> bool {
+        let same =
+            |field: usize, left, right| left == right || field >= ALIAS || !fields[field].nullable;
+        match (left, right) {
+            (
+                Predicate::Test {
+                    field, op, guard, ..
+                },
+                Predicate::Test {
+                    op: other_op,
+                    guard: other,
+                    ..
+                },
+            ) => op == other_op && same(*field, guard, other),
+            (Predicate::Comparison(left), Predicate::Comparison(right)) => {
+                same(left.field, &left.guard, &right.guard)
+            }
+            (
+                Predicate::Group { children, .. },
+                Predicate::Group {
+                    children: others, ..
+                },
+            ) => children
+                .iter()
+                .zip(others)
+                .all(|(left, right)| Self::same_guards(fields, left, right)),
+            _ => true,
+        }
+    }
+
+    /// The joins that a filter makes INNER.
+    pub fn required(&self, predicate: &Predicate) -> Option<u64> {
+        Some(self.requirements(predicate, false)?.1)
+    }
+
     pub fn field_nullable(&self, field: usize) -> bool {
         self.nullable[field]
     }
@@ -626,7 +690,7 @@ impl Joins {
             if let Some(source) = &item.source {
                 paths |= source.paths;
             }
-            if let Some((filter, _)) = &item.filter {
+            if let Some(Condition { filter, .. }) = &item.filter {
                 for &(field, _) in filter.lookups() {
                     paths |= self.path(field);
                 }
@@ -668,7 +732,8 @@ impl Joins {
             used |= paths;
             required |= needs;
         }
-        Some((used, required))
+        let promoted = select.annotations.as_ref().map_or(0, |a| a.promoted);
+        Some((used, required & !promoted))
     }
 
     pub fn append(
@@ -723,7 +788,7 @@ impl Joins {
 
 #[cfg(test)]
 mod tests {
-    use super::super::plan::{Field, Kind};
+    use super::super::plan::Kind;
     use super::super::sql::compile;
     use super::*;
 

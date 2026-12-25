@@ -135,7 +135,7 @@ struct AliasInputs {
     split: having::Split,
     operands: bool,
     fields: u64,
-    lookups: Vec<(bool, &'static str)>,
+    lookups: Vec<(Kind, &'static str)>,
 }
 
 // Python sequence indices never exceed isize::MAX. Reserve the top
@@ -321,11 +321,7 @@ impl Inputs {
             if let Some(target) = lookup_field {
                 self.lookups.push((target, lookup));
             } else {
-                self.aliases
-                    .as_mut()
-                    .unwrap()
-                    .lookups
-                    .push((kind == Kind::Float, lookup));
+                self.aliases.as_mut().unwrap().lookups.push((kind, lookup));
             }
         };
         check_lookup(lookup);
@@ -386,7 +382,7 @@ impl Inputs {
                 self.binds.extend([(leaf, 0), (leaf, 1)]);
             }
             (_, Op::Eq | Op::Gt | Op::Gte | Op::Lt | Op::Lte) => self.binds.push((leaf, 0)),
-            (_, _) if input_kind == Kind::Text && !relation => self.binds.push((leaf, 0)),
+            (_, _) if input_kind.is_text() && !relation => self.binds.push((leaf, 0)),
             _ => return None,
         }
         if negated && nullable && !matches!(op, Op::IsNull | Op::IsNotNull) {
@@ -446,7 +442,7 @@ impl Inputs {
                 self.lookups.push((field, "isnull"));
             }
         } else {
-            aliases.lookups.push((kind == Kind::Float, lookup));
+            aliases.lookups.push((kind, lookup));
         }
         if negated && let Some(rhs) = operand.nullable_rhs(schema) {
             self.lookups.push((rhs, "isnull"));
@@ -637,7 +633,7 @@ impl Filter {
         self.inputs.aliases.as_ref().is_some_and(|a| a.operands)
     }
 
-    pub(super) fn expression_lookups(&self) -> &[(bool, &'static str)] {
+    pub(super) fn expression_lookups(&self) -> &[(Kind, &'static str)] {
         self.inputs
             .aliases
             .as_ref()

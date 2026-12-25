@@ -44,7 +44,7 @@ fn column_type(kind: Kind, value: &str) -> Option<&str> {
         (SmallAuto | Int2 | Positive2, "smallint")
         | (Auto | Int4 | Positive4, "integer")
         | (BigAuto | Int8 | Positive8, "bigint")
-        | (Text, "text" | "varchar")
+        | (Text | LongText | Slug | Email | Url | File, "text" | "varchar")
         | (Bool, "boolean")
         | (Decimal, "numeric")
         | (Float, "double precision")

@@ -1,19 +1,21 @@
 //! Resolve Django scalar expressions to trusted columns, operators and values.
 //! Keep aliases expanded so the same expression can be used outside SELECT.
 
+use super::annotations::Condition;
 use super::plan::{Kind, Schema};
 use super::predicate::Filter;
-use super::sql::Statement;
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple};
+use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple, PyType};
 use std::sync::Arc;
+
+mod functions;
 
 // Filtered aggregates may be embedded anywhere in an arithmetic expression.
 // Keep bind order without converting PostgreSQL parameters until execution.
 #[derive(Clone)]
 enum Parameter {
-    Literal(Arc<Scalar>),
+    Literal(Arc<Scalar>, Kind),
     Filter(Arc<Filter>, usize),
 }
 
@@ -22,25 +24,50 @@ impl Eq for Parameter {}
 impl PartialEq for Parameter {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Literal(a), Self::Literal(b)) => a == b,
+            (Self::Literal(a, kind), Self::Literal(b, other)) => a == b && kind == other,
             (Self::Filter(a, i), Self::Filter(b, j)) => i == j && Arc::ptr_eq(a, b),
             _ => false,
         }
     }
 }
 
-#[derive(PartialEq, Eq)]
 pub(super) struct Expression {
     pub sql: String,
+    // Django puts a single condition of CASE in parentheses when it resolves
+    // the same expression again, for example for a filter or an ORDER BY.
+    resolved: Option<String>,
     params: Vec<Parameter>,
     // None for a scalar. An aggregate expression groups by its non-aggregate
     // operands, which can themselves be expressions.
     groups: Option<Box<[Arc<Self>]>>,
     pub kind: Option<Kind>,
     pub field: Option<usize>,
+    /// The model field that Django uses as the output field.
+    pub output: Option<usize>,
     pub paths: u64,
     // Cap both depth and expansion. F("x") + F("x") can double at each step.
     nodes: usize,
+    /// The conditions of each nested CASE. Their lookups need the same checks as a filter.
+    pub filters: Vec<Arc<Filter>>,
+    pub function: bool,
+}
+
+impl Eq for Expression {}
+
+impl PartialEq for Expression {
+    fn eq(&self, other: &Self) -> bool {
+        self.sql == other.sql && self.params == other.params && self.groups == other.groups
+    }
+}
+
+/// The names and the Q class that a tree can refer to.
+pub(super) struct Context<'a, 'py> {
+    pub schema: &'a Schema,
+    /// None rejects CASE.
+    pub q_cls: Option<&'a Bound<'py, PyType>>,
+    /// Allow functions. An UPDATE supports only arithmetic.
+    pub functions: bool,
+    pub resolve: &'a dyn Fn(&str) -> Option<Arc<Expression>>,
 }
 
 fn numeric(kind: Kind) -> Option<Kind> {
@@ -76,21 +103,27 @@ impl Expression {
         (kind != Kind::Other).then(|| {
             Arc::new(Self {
                 sql: schema.columns[field].clone(),
+                resolved: None,
                 params: vec![],
                 groups: None,
                 kind: Some(kind),
                 field: Some(field),
+                output: Some(field),
                 paths: schema.joins.as_ref().map_or(0, |j| j.path(field)),
                 nodes: 1,
+                filters: vec![],
+                function: false,
             })
         })
     }
 
-    fn literal(value: &Bound<'_, PyAny>) -> Option<Arc<Self>> {
+    fn literal(value: &Bound<'_, PyAny>, explicit: Option<Kind>) -> Option<Arc<Self>> {
         let (kind, sql, params) = if value.is_none() {
-            (None, "NULL", vec![])
+            (explicit, "NULL", vec![])
         } else {
-            let kind = if value.is_exact_instance_of::<PyInt>() {
+            let kind = if let Some(kind) = explicit {
+                kind
+            } else if value.is_exact_instance_of::<PyInt>() {
                 Kind::Int4
             } else if value.is_exact_instance_of::<PyFloat>() {
                 Kind::Float
@@ -104,17 +137,24 @@ impl Expression {
             (
                 Some(kind),
                 "%s",
-                vec![Parameter::Literal(Arc::new(Scalar::read(kind, value)?))],
+                vec![Parameter::Literal(
+                    Arc::new(Scalar::read(kind, value)?),
+                    kind,
+                )],
             )
         };
         Some(Arc::new(Self {
             sql: sql.to_owned(),
+            resolved: None,
             params,
             groups: None,
             kind,
             field: None,
+            output: None,
             paths: 0,
             nodes: 1,
+            filters: vec![],
+            function: false,
         }))
     }
 
@@ -136,12 +176,16 @@ impl Expression {
         };
         Some(Arc::new(Self {
             sql,
+            resolved: None,
             params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
             groups: None,
             kind: Some(Kind::Bool),
             field: None,
+            output: None,
             paths: lhs.paths | rhs.paths,
             nodes: 3,
+            filters: vec![],
+            function: false,
         }))
     }
 
@@ -149,10 +193,13 @@ impl Expression {
         sql: String,
         kind: Kind,
         source: Option<&Self>,
-        filter: Option<&(Arc<Filter>, Statement)>,
+        filter: Option<&Condition>,
     ) -> Arc<Self> {
         let mut params = source.map_or_else(Vec::new, |s| s.params.clone());
-        if let Some((filter, statement)) = filter {
+        if let Some(Condition {
+            filter, statement, ..
+        }) = filter
+        {
             params.extend(
                 statement
                     .binds
@@ -162,11 +209,15 @@ impl Expression {
         }
         Arc::new(Self {
             sql,
+            resolved: None,
             params,
             kind: Some(kind),
             field: None,
+            output: None,
             paths: 0,
             nodes: 1,
+            filters: vec![],
+            function: false,
             groups: Some(Box::default()),
         })
     }
@@ -190,19 +241,25 @@ impl Expression {
     }
 
     pub fn wrap_rhs(&self) -> bool {
-        self.nodes == 1 && !self.literal_only()
+        !self.literal_only() && !self.sql.starts_with('(')
     }
 
-    pub fn parse(
-        item: &Bound<'_, PyTuple>,
-        resolve: &dyn Fn(&str) -> Option<Arc<Self>>,
-    ) -> Option<Arc<Self>> {
-        Self::node(item, resolve, 0)
+    /// The SQL after Django resolves this expression again.
+    pub fn resolved_sql(&self) -> &str {
+        self.resolved.as_deref().unwrap_or(&self.sql)
+    }
+
+    pub fn changes_when_resolved(&self) -> bool {
+        self.resolved.is_some()
+    }
+
+    pub fn parse(item: &Bound<'_, PyTuple>, context: &Context<'_, '_>) -> Option<Arc<Self>> {
+        Self::node(item, context, 0)
     }
 
     fn node(
         item: &Bound<'_, PyTuple>,
-        resolve: &dyn Fn(&str) -> Option<Arc<Self>>,
+        context: &Context<'_, '_>,
         depth: usize,
     ) -> Option<Arc<Self>> {
         if depth > 12 || !item.is_exact_instance_of::<PyTuple>() {
@@ -210,13 +267,19 @@ impl Expression {
         }
         let tag = item.get_item(0).ok()?;
         match (string(&tag)?, item.len()) {
-            ("F", 2) => resolve(string(&item.get_item(1).ok()?)?),
-            ("V", 2) => Self::literal(&item.get_item(1).ok()?),
+            ("F", 2) => (context.resolve)(string(&item.get_item(1).ok()?)?),
+            ("V", 2) => Self::literal(&item.get_item(1).ok()?, None),
+            ("V", 4) if context.functions => {
+                let kind = Kind::parse(string(&item.get_item(2).ok()?)?)?;
+                Self::literal(&item.get_item(1).ok()?, Some(kind))
+            }
+            ("CASE", 5) if context.functions => Self::case(item, context, depth),
+            (name, 4) if context.functions => Self::call(name, item, context, depth),
             (op @ ("+" | "-" | "*" | "/" | "%%" | "^"), 3) => {
                 let child = |i| {
                     Self::node(
                         item.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?,
-                        resolve,
+                        context,
                         depth + 1,
                     )
                 };
@@ -229,6 +292,8 @@ impl Expression {
                 let kind = combined(lhs.kind, op, rhs.kind)?;
                 Some(Arc::new(Self {
                     sql: format!("({} {op} {})", lhs.sql, rhs.sql),
+                    resolved: (lhs.resolved.is_some() || rhs.resolved.is_some())
+                        .then(|| format!("({} {op} {})", lhs.resolved_sql(), rhs.resolved_sql())),
                     groups: (lhs.contains_aggregate() || rhs.contains_aggregate()).then(|| {
                         lhs.group_keys()
                             .iter()
@@ -239,8 +304,11 @@ impl Expression {
                     params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
                     kind: Some(kind),
                     field: None,
+                    output: None,
                     paths: lhs.paths | rhs.paths,
                     nodes,
+                    filters: lhs.filters.iter().chain(&rhs.filters).cloned().collect(),
+                    function: lhs.function || rhs.function,
                 }))
             }
             _ => None,
@@ -258,7 +326,7 @@ impl Expression {
     ) -> PyResult<Bound<'py, PyAny>> {
         match &self.params[index] {
             // Django Value(int) uses IntegerField, regardless of the LHS.
-            Parameter::Literal(value) => value.bind(Kind::Int4, integers),
+            Parameter::Literal(value, kind) => value.bind(*kind, integers),
             Parameter::Filter(filter, index) => filter.bind(*index, integers),
         }
     }
@@ -283,9 +351,13 @@ pub(super) fn scalar<'py>(
     expression: &Bound<'py, PyTuple>,
     integers: &Bound<'py, PyTuple>,
 ) -> PyResult<Option<SqlParams<'py>>> {
-    let Some(expr) = Expression::parse(expression, &|name| {
-        Expression::column(schema, schema.find(name)?)
-    }) else {
+    let context = Context {
+        schema,
+        q_cls: None,
+        functions: false,
+        resolve: &|name| Expression::column(schema, schema.find(name)?),
+    };
+    let Some(expr) = Expression::parse(expression, &context) else {
         return Ok(None);
     };
     let mut params = vec![];

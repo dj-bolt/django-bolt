@@ -453,7 +453,7 @@ def lower(qs, terminal):
     names = None
     if annotations:
         group = data.get("group_by")
-        inputs = _orm_expressions.resolved(annotations, sources, base, ordered or group is not None)
+        inputs = _orm_expressions.resolved(annotations, sources, base, ordered or group is not None, bindings)
         if inputs is None or not _selected_annotations(data):
             return None
         if group is not None:

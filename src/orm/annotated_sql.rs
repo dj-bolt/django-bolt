@@ -277,6 +277,19 @@ impl<'a, 'py> Compiler<'a, 'py> {
         keys
     }
 
+    /// Tell if another annotation has an equal function that is not the same object.
+    fn ambiguous(&self, key: &GroupKey<'_>) -> bool {
+        let GroupKey::Expression(expr) = key else {
+            return false;
+        };
+        expr.function
+            && self.annotations.items.iter().any(|item| {
+                item.source
+                    .as_deref()
+                    .is_some_and(|source| !std::ptr::eq(source, *expr) && source.sql == expr.sql)
+            })
+    }
+
     fn group_by(
         &mut self,
         select: &Select,
@@ -321,6 +334,11 @@ impl<'a, 'py> Compiler<'a, 'py> {
         if !model_group && groups.contains(&pk) {
             groups.retain(retained);
         }
+        // Django compares the constructor arguments of two expressions, not
+        // their SQL. Lower("name") and Lower(F("name")) are different keys.
+        if groups.iter().any(|key| self.ambiguous(key)) {
+            return Ok(false);
+        }
         for (i, key) in groups.into_iter().enumerate() {
             self.sql.push_str(if i == 0 { " GROUP BY " } else { ", " });
             let position = self
@@ -332,6 +350,15 @@ impl<'a, 'py> Compiler<'a, 'py> {
             } else {
                 match key {
                     GroupKey::Column(field) => self.sql.push_str(&self.schema.columns[field]),
+                    // A key from ORDER BY has the resolved text. Django does not
+                    // see that it is equal to the same key from values().
+                    GroupKey::Expression(expr)
+                        if expr.changes_when_resolved()
+                            && (having.contains(&key)
+                                || order.iter().any(|o| self.group_key(o.field) == Some(key))) =>
+                    {
+                        return Ok(false);
+                    }
                     GroupKey::Expression(expr) => {
                         self.sql.push_str(&expr.sql);
                         expr.bind(self.integers, &mut self.params)?;
@@ -363,8 +390,8 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(true)
     }
 
-    fn ordering(&mut self, select: &Select, order: &[Order], reverse: bool) -> PyResult<()> {
-        let mut seen = Vec::new();
+    fn ordering(&mut self, select: &Select, order: &[Order], reverse: bool) -> PyResult<bool> {
+        let mut seen: Vec<(usize, Option<usize>)> = Vec::new();
         for key in order {
             let position = self
                 .columns
@@ -373,6 +400,19 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 .map(|index| select.order_position(self.schema, key, index));
             if seen.contains(&(key.field, position)) {
                 continue;
+            }
+            // Django removes a second key that has the same SQL.
+            let function = |field| {
+                let source = self.annotations.get(field)?.source.as_ref()?;
+                source.function.then_some(source.sql.as_str())
+            };
+            if position.is_none()
+                && let Some(sql) = function(key.field)
+                && seen
+                    .iter()
+                    .any(|&(field, position)| position.is_none() && function(field) == Some(sql))
+            {
+                return Ok(false);
             }
             self.sql
                 .push_str(if seen.is_empty() { " ORDER BY " } else { ", " });
@@ -388,7 +428,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 " ASC"
             });
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -557,12 +597,14 @@ pub(super) fn compile<'py>(
             _ => (),
         }
     }
-    if !implicit_order {
-        compiler.ordering(
+    if !implicit_order
+        && !compiler.ordering(
             select,
             order,
             select.reversed ^ (terminal == Terminal::Last),
-        )?;
+        )?
+    {
+        return Ok(None);
     }
     limits(select, terminal, &mut compiler.sql);
     if subquery {
