@@ -402,6 +402,10 @@ supported aggregates. You can also select local columns with `values()` or
 `values_list()`. Each call gets a fresh plan, so changes to the query and its
 parameters are visible on the next call. Django’s result cache rules still apply.
 
+The query can also contain subqueries. Bolt supports a QuerySet in an `__in`
+filter, `Exists()` with `OuterRef()`, and `Subquery()` in `annotate()`. You can
+filter and order by such an annotation. Bolt reads the inner QuerySet again on each call.
+
 You can also iterate over a filtered QuerySet or one of its slices. For
 example, a filter on `author__name` can reuse an existing inner join whether
 or not you select the author with `select_related("author")`. Bolt reads the
