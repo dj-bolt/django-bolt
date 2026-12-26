@@ -4,7 +4,7 @@
 use super::expressions::{Aggregate, AggregateReader, Context, Expression, Parameter};
 use super::joins::Joins;
 use super::plan::{Function, Kind, Projection, Schema, Select};
-use super::predicate::Filter;
+use super::predicate::{Filter, Source};
 use super::query::Subquery;
 use super::sql::{Clause, Statement, condition};
 use super::value::{Scalar, string};
@@ -64,6 +64,26 @@ pub(super) struct Condition {
     single: bool,
 }
 
+/// The one column of a subquery, as the outer query reads it.
+#[derive(Clone, Copy)]
+pub(super) struct Nested {
+    pub kind: Kind,
+    /// A filter can compare this column.
+    pub comparable: bool,
+    /// Without a converter, the driver decodes the type of the inner column.
+    pub converter: Option<&'static str>,
+}
+
+impl Nested {
+    pub fn column(kind: Kind, comparable: bool) -> Self {
+        Self {
+            kind,
+            comparable,
+            converter: None,
+        }
+    }
+}
+
 pub(super) struct Annotation {
     pub lookup: Option<&'static str>,
     pub alias: String,
@@ -73,8 +93,8 @@ pub(super) struct Annotation {
     snapshot: Option<Py<PyTuple>>,
     pub filter: Option<Condition>,
     pub kind: Kind,
-    /// Set for a subquery. The value tells if a filter can compare its result.
-    nested: Option<bool>,
+    /// Set for a subquery.
+    nested: Option<Nested>,
 }
 
 impl Annotation {
@@ -122,7 +142,7 @@ impl Annotation {
             if tree.len() != 2 {
                 return None;
             }
-            nested = Some(operand.get().is_comparable());
+            nested = Some(operand.get().output());
             Expression::subquery(operand, schema)?
         } else if let Some((name, op)) = comparison_operator(string(&tree.get_item(0).ok()?)?) {
             if tree.len() != 3 {
@@ -216,8 +236,9 @@ impl Annotation {
         schema.columns.get(field).map(String::as_str)
     }
 
-    pub fn is_subquery(&self) -> bool {
-        self.nested.is_some()
+    /// The number of nested queries below a subquery in this annotation.
+    pub fn level(&self) -> Option<usize> {
+        self.source.as_ref()?.level
     }
 
     /// Tell if Django puts a filter on this annotation in HAVING.
@@ -308,8 +329,8 @@ impl Annotation {
     /// Reuse the source field's lookup registry unless Django created an
     /// independent output field for the expression (e.g. Count or Avg).
     pub fn lookup_target(&self, schema: &Schema) -> Option<(Kind, Option<usize>)> {
-        if let Some(comparable) = self.nested {
-            return comparable.then_some((self.kind, None));
+        if let Some(nested) = self.nested {
+            return nested.comparable.then_some((self.kind, None));
         }
         let target = self.output();
         if let Some(index) = target {
@@ -326,10 +347,18 @@ impl Annotation {
         Some((self.kind, target))
     }
 
+    /// Describe this annotation as the one column of a subquery.
+    pub fn nested_output(&self, schema: &Schema) -> Nested {
+        Nested {
+            kind: self.kind,
+            comparable: self.lookup_target(schema).is_some(),
+            converter: self.converter(),
+        }
+    }
+
     fn converter(&self) -> Option<&'static str> {
-        if self.nested.is_some() {
-            // The driver decodes the type of the inner column.
-            return None;
+        if let Some(nested) = self.nested {
+            return nested.converter;
         }
         let source = self.source.as_ref()?;
         match (self.function, source.kind?) {
@@ -449,6 +478,13 @@ impl Annotations {
         nested.chain(item.filter.iter().map(|condition| &condition.filter))
     }
 
+    /// The number of nested queries below each subquery.
+    pub fn levels(&self) -> impl Iterator<Item = usize> {
+        let items = self.items.iter().filter_map(|item| item.level());
+        let conditions = (0..self.items.len()).flat_map(|index| self.conditions(index));
+        items.chain(conditions.flat_map(|filter| filter.subqueries().map(|inner| inner.level)))
+    }
+
     pub fn visible(&self, field: usize) -> bool {
         self.selected & (1 << (field - ALIAS)) != 0
     }
@@ -543,14 +579,15 @@ impl Annotations {
         if let Some(p) = projection
             && !p.fields.is_empty()
         {
+            // The primary key that Django selects for a subquery has no name.
             return p
                 .fields
                 .iter()
-                .zip(&p.names)
-                .map(|(&field, name)| Output {
+                .enumerate()
+                .map(|(i, &field)| Output {
                     field,
-                    name,
-                    aliased: true,
+                    name: p.names.get(i).map_or("", |name| name),
+                    aliased: i < p.names.len(),
                 })
                 .collect();
         }
@@ -667,7 +704,7 @@ impl Annotations {
             && self
                 .items
                 .iter()
-                .any(|item| item.lookup.is_some() || item.nested.is_some())
+                .any(|item| item.lookup.is_some() || item.level().is_some())
         {
             return Ok(None);
         }
@@ -678,12 +715,15 @@ impl Annotations {
         &self,
         range: Range<usize>,
         q_cls: &Bound<'py, PyType>,
+        source: Source,
     ) -> PyResult<Bound<'py, PyList>> {
         let py = q_cls.py();
         let bindings = PyList::empty(py);
         for item in &self.items[range] {
             let condition = match &item.filter {
-                Some(Condition { filter, .. }) => Some(filter.replay(q_cls)?.0.get_item(0)?),
+                Some(Condition { filter, .. }) => {
+                    Some(filter.replay(q_cls, source)?.0.get_item(0)?)
+                }
                 None => None,
             };
             bindings.append((

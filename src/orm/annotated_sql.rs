@@ -59,6 +59,8 @@ impl<'a> GroupKey<'a> {
     fn filtered(schema: &Schema, field: usize) -> Self {
         let source = &schema.fields[field];
         let aliased = match &schema.joins {
+            // Django copies each column when it gives a subquery its aliases.
+            _ if schema.is_nested() => false,
             Some(joins) if field >= schema.width() => joins.is_aliased(field),
             _ => !schema.columns[field].starts_with(schema.table.as_str()),
         };
@@ -85,6 +87,8 @@ struct Compiler<'a, 'py> {
 
 impl<'a, 'py> Compiler<'a, 'py> {
     fn expression(&mut self, field: usize, selected: bool) -> PyResult<()> {
+        // Django resolves each annotation of a subquery again.
+        let selected = selected && !self.schema.is_nested();
         if let Some(item) = self.annotations.get(field) {
             item.render(&mut self.sql, self.integers, &mut self.params, selected)?;
         } else {
@@ -132,7 +136,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
             self.sql.push_str(", ");
             self.expression(field, false)?;
         }
-        write!(self.sql, " FROM {}", self.schema.table).unwrap();
+        write!(self.sql, " FROM {}", self.schema.source).unwrap();
         Ok(())
     }
 
@@ -458,6 +462,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
                         return Ok(false);
                     }
                     GroupKey::Expression(expr) => {
+                        // Django does not resolve a key of a subquery again.
                         self.sql.push_str(&expr.sql);
                         expr.bind(self.integers, &mut self.params)?;
                     }

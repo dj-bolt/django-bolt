@@ -54,6 +54,8 @@ pub(super) struct Expression {
     /// The conditions of each nested CASE. Their lookups need the same checks as a filter.
     pub filters: Vec<Arc<Filter>>,
     pub function: bool,
+    /// The largest number of nested queries below a subquery in this expression.
+    pub level: Option<usize>,
 }
 
 impl Eq for Expression {}
@@ -148,6 +150,7 @@ impl Expression {
                 nodes: 1,
                 filters: vec![],
                 function: false,
+                level: None,
             })
         })
     }
@@ -192,6 +195,7 @@ impl Expression {
             nodes: 1,
             filters: vec![],
             function: false,
+            level: None,
         }))
     }
 
@@ -223,6 +227,7 @@ impl Expression {
             nodes: 3,
             filters: vec![],
             function: false,
+            level: None,
         }))
     }
 
@@ -239,6 +244,7 @@ impl Expression {
             filters: parts.filters,
             function: parts.function,
             groups: Some(Box::default()),
+            level: None,
         })
     }
 
@@ -274,10 +280,11 @@ impl Expression {
             filters: vec![],
             function: false,
             resolved: None,
+            level: None,
         })
     }
 
-    /// A subquery of an annotation. No other expression can contain it.
+    /// The one value of a subquery.
     pub fn subquery(operand: &Bound<'_, Subquery>, schema: &Schema) -> Option<Arc<Self>> {
         let inner = operand.get();
         let source = Arc::new(operand.clone().unbind());
@@ -296,6 +303,7 @@ impl Expression {
             filters: vec![],
             function: false,
             resolved: None,
+            level: Some(inner.level),
         }))
     }
 
@@ -355,6 +363,9 @@ impl Expression {
                 Self::literal(&item.get_item(1).ok()?, Some(kind))
             }
             ("O", 4) => scope::reference(item),
+            ("S", 2) if depth > 0 => {
+                Self::subquery(item.get_item(1).ok()?.cast_exact().ok()?, context.schema)
+            }
             ("AGG", 6) => (context.aggregate?)(item),
             ("CASE", 5) if context.functions => Self::case(item, context, depth),
             (name, 4) if context.functions => Self::call(name, item, context, depth),
@@ -386,6 +397,7 @@ impl Expression {
                     nodes,
                     filters: lhs.filters.iter().chain(&rhs.filters).cloned().collect(),
                     function: lhs.function || rhs.function,
+                    level: lhs.level.max(rhs.level),
                 }))
             }
             _ => None,

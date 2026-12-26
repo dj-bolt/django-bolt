@@ -65,6 +65,7 @@ _NESTED = _PROJECTED | {
     "contains_subquery",
     "convert_value",
 }
+_GROUPED = _NESTED | {"group_by"}
 _PREDICATE = ("children", "connector", "negated")
 
 
@@ -352,7 +353,7 @@ def read_state(
         return None
     data = vars(query)
     plain = _PROJECTED if projected else _FILTERED if filtered else _ALLOWED
-    allowed = _COMBINED if combined else _NESTED if nested else _ANNOTATED if annotated else plain
+    allowed = _COMBINED if combined else _GROUPED if nested else _ANNOTATED if annotated else plain
     if type(data) is not dict or len(data) > len(allowed):
         return None
     for key in data:
@@ -399,7 +400,7 @@ def read_state(
         or any(
             key not in _PREDICATE
             and (key not in _PREDICATE_FLAGS or value is not False)
-            and not (annotated and key == "contains_aggregate" and value is True)
+            and not ((annotated or nested) and key == "contains_aggregate" and value is True)
             for key, value in attrs.items()
         )
     ):

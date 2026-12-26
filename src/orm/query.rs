@@ -18,7 +18,7 @@ use super::annotated_sql;
 use super::annotations::{ALIAS, Annotations, Comparison, Input, Right};
 use super::joins::{JoinStep, Link};
 use super::plan::{Field, Kind, Predicate, Projection, Schema, Select, Terminal};
-use super::predicate::Filter;
+use super::predicate::{Filter, Source};
 use super::summary::Summary;
 use super::{sql, writes};
 
@@ -202,14 +202,15 @@ impl Query {
         })
     }
 
-    #[pyo3(signature = (snapshot, form, level=None))]
+    #[pyo3(signature = (q_cls, snapshot, form, level=None))]
     fn as_subquery(
         &self,
+        q_cls: &Bound<'_, PyType>,
         snapshot: Py<PyAny>,
         form: &str,
         level: Option<usize>,
-    ) -> Option<Subquery> {
-        Subquery::new(self, snapshot, form, level)
+    ) -> PyResult<Option<Subquery>> {
+        Subquery::new(self, q_cls, snapshot, form, level)
     }
 
     /// Give the tables the aliases that Django gives a nested query.
@@ -703,7 +704,7 @@ impl Query {
             match &**step {
                 Step::Combine(combined) => combined.replay(&ops)?,
                 Step::Filter(filter, negate) => {
-                    let (args, kwargs) = filter.replay(q_cls)?;
+                    let (args, kwargs) = filter.replay(q_cls, Source::Django)?;
                     let operation = match (*negate, filter.has_operands()) {
                         (false, false) => "filter",
                         (true, false) => "exclude",
@@ -714,7 +715,7 @@ impl Query {
                 }
                 Step::Annotate(range, select) => {
                     let items = self.select.annotations.as_ref().expect("annotated step");
-                    let bindings = items.replay(range.clone(), q_cls)?;
+                    let bindings = items.replay(range.clone(), q_cls, Source::Django)?;
                     ops.append((
                         if *select { "annotate" } else { "alias" },
                         bindings,

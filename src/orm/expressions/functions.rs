@@ -89,6 +89,7 @@ struct Parts {
     paths: u64,
     nodes: usize,
     groups: Option<Box<[Arc<Expression>]>>,
+    level: Option<usize>,
 }
 
 impl Parts {
@@ -101,6 +102,7 @@ impl Parts {
             paths: 0,
             nodes: 1,
             groups: None,
+            level: None,
         }
     }
 
@@ -129,6 +131,7 @@ impl Parts {
     fn track(&mut self, item: &Expression) -> Option<()> {
         self.filters.extend_from_slice(&item.filters);
         self.paths |= item.paths;
+        self.level = self.level.max(item.level);
         self.nodes += item.nodes;
         (self.nodes <= 256).then_some(())
     }
@@ -147,6 +150,7 @@ impl Parts {
                 nodes: self.nodes,
                 filters: self.filters,
                 function: true,
+                level: self.level,
             })
         })
     }

@@ -243,7 +243,8 @@ def _operand(expr, depth):
         if (aggregate := _aggregate(expr, depth)) is None:
             return None
         return _aggregate_tree(*aggregate)
-    return None
+    # Scope.column() read this operand of a function.
+    return ("S", expr) if cls is _core._OrmSubquery else None
 
 
 def _aggregate_tree(function, tree, distinct, condition, default):
@@ -864,7 +865,8 @@ def _resolved_aggregate(expr, sources, base, joins):
 
 def _plain_argument(arg):
     if type(cls := type(arg)) is not type:
-        return False
+        # Django gives the primary key of an aggregate to the Coalesce() of its default.
+        return _orm_calls.output_kind(arg) is not None
     if cls in _orm_calls.PLAIN:
         return True
     if cls is list or cls is tuple:

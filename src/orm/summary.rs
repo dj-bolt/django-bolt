@@ -120,7 +120,7 @@ impl Operands<'_> {
         }
         // The outer SELECT repeats the expression of the annotation. Django puts
         // the query of a subquery annotation in its own subquery.
-        if item.has_aggregate() || item.lookup.is_some() || item.is_subquery() {
+        if item.has_aggregate() || item.lookup.is_some() || item.level().is_some() {
             return None;
         }
         item.source.clone()

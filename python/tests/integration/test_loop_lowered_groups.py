@@ -4,9 +4,24 @@ from __future__ import annotations
 
 import pytest
 from django.db import connections
-from django.db.models import Avg, Case, Count, F, Max, Min, Q, Sum, Value, When
+from django.db.models import (
+    Avg,
+    Case,
+    Count,
+    Exists,
+    F,
+    IntegerField,
+    Max,
+    Min,
+    OuterRef,
+    Q,
+    Subquery,
+    Sum,
+    Value,
+    When,
+)
 from django.db.models.functions import Coalesce, Lower
-from django.db.models.lookups import GreaterThan
+from django.db.models.lookups import GreaterThan, IContains
 
 from django_bolt import BoltAPI, _orm_native
 from tests.test_models import Author, BlogPost
@@ -68,10 +83,14 @@ def test_lowers_expressions_over_aggregates(on_loop):
         check_sql([rows], supported(rows))
 
 
+def query_sql(rows):
+    return rows.query.get_compiler(using=pg.ALIAS).as_sql()
+
+
 def fresh_sql(build):
     """Compile queries that the handler builds. Then compare the Query that they replay to."""
     expected = [
-        [django_sql(rows.all(), terminal) for terminal in supported(rows)] + [str(rows.query)] for rows in build()
+        [django_sql(rows.all(), terminal) for terminal in supported(rows)] + [query_sql(rows)] for rows in build()
     ]
     api = BoltAPI()
 
@@ -85,7 +104,7 @@ def fresh_sql(build):
                 assert compiled is not None, (terminal, sql)
                 assert compiled[:2] == (sql, params)
                 assert [type(p) for p in compiled[1]] == [type(p) for p in params]
-            assert str(rows.query) == wanted[-1]
+            assert query_sql(rows) == wanted[-1]
         return {"ok": True}
 
     check(api)
@@ -221,6 +240,201 @@ def test_declines_an_unsafe_expression(on_loop, monkeypatch):
             assert "IFNULL" in str(patched.annotate(total=Sum("id", default=0)).query)
         assert compile_rows(normal) is not None
         assert str(normal.query) == before
+        return {"ok": True}
+
+    check(api)
+
+
+def inner_queries():
+    """Groups, annotations, comparisons and set operations inside another query."""
+    authors = Author.objects.using(pg.ALIAS)
+    rows = BlogPost.objects.using(pg.ALIAS).filter(pk__gt=0)
+    local = BlogPost.objects.using(pg.ALIAS).filter(pk__gt=0).order_by()
+    own = BlogPost.objects.using(pg.ALIAS).filter(author=OuterRef("pk")).order_by()
+    counted = local.values("author").annotate(size=Count("id"))
+
+    def per_author(total):
+        return Subquery(own.values("author").annotate(total=total).values("total"))
+
+    return [
+        authors.annotate(size=per_author(Count("*"))),
+        authors.annotate(size=Coalesce(per_author(Count("*")), 0)).filter(size__gt=1).order_by("-size"),
+        authors.annotate(size=per_author(Count("id", filter=Q(published=True)))),
+        authors.annotate(size=per_author(Sum("id", default=0))),
+        authors.annotate(mean=per_author(Avg(flag(published=True)))),
+        authors.annotate(last=Subquery(own.annotate(low=Lower("title")).order_by("-low").values("low")[:1])),
+        authors.filter(pk__in=counted.filter(size__gt=1).values("author")),
+        authors.filter(pk__in=counted.filter(Q(size__gt=1) | Q(author=1)).values("author")),
+        authors.filter(pk__in=local.annotate(more=F("id") + 1).filter(more__gt=2).values("author")),
+        # Each table of the inner query takes an alias, also in a comparison with a column.
+        authors.filter(pk__in=local.filter(Q(id__gt=F("author_id")) | Q(published=True)).values("author")),
+        authors.filter(Exists(own.values("author").annotate(size=Count("*")).filter(size__gt=1))),
+        rows.filter(author__in=authors.annotate(size=Count("posts")).filter(size__gt=1)),
+        *right_sides(rows, authors),
+        *patterns(authors),
+        authors.filter(pk__in=local.filter(id=1).values("author").union(local.filter(id=2).values("author"))),
+        authors.exclude(
+            pk__in=local.annotate(more=F("id") + 1).filter(more=2).values("author").difference(authors.values("id"))
+        ),
+        authors.filter(Q(pk__in=local.none()) | Q(pk=1)),
+    ]
+
+
+def right_sides(local, authors):
+    posts = BlogPost.objects.using(pg.ALIAS)
+
+    def newest():
+        # Django renames the tables of a QuerySet in lists that its clones share. Use each one only once.
+        return Subquery(posts.filter(author=OuterRef("author")).order_by("-id").values("id")[:1])
+
+    return [
+        local.filter(id__gt=newest()),
+        local.filter(Q(id__lte=newest()) | Q(published=True)),
+        local.exclude(id__gte=newest()),
+        local.filter(id=newest()),
+        local.filter(id__lt=posts.filter(published=True).order_by("id").values("id")[:1]),
+        authors.filter(pk__in=Subquery(posts.filter(pk__gt=0).order_by().values("author"))),
+    ]
+
+
+def patterns(authors):
+    """Text tests against a column of the outer query."""
+    posts = BlogPost.objects.using(pg.ALIAS)
+    lookups = ("contains", "icontains", "startswith", "istartswith", "endswith", "iendswith", "iexact")
+    return [authors.filter(Exists(posts.filter(**{f"title__{name}": OuterRef("name")}))) for name in lookups]
+
+
+def test_builds_fresh_inner_queries(on_loop):
+    fresh_sql(inner_queries)
+
+
+def test_lowers_the_right_side_of_a_comparison(on_loop):
+    authors = Author.objects.using(pg.ALIAS)
+    local = BlogPost.objects.using(pg.ALIAS).filter(pk__gt=0)
+    nothing = BlogPost.objects.using(pg.ALIAS).none()
+    rows = [*right_sides(local, authors), *patterns(authors), authors.exclude(pk__in=nothing)]
+    for item in rows:
+        check_sql([item])
+
+
+def test_reads_inner_queries_like_django(on_loop, loop_selects):
+    posts()
+    Author.objects.using(pg.ALIAS).create(name="n%", email="n@example.com")
+    BlogPost.objects.using(pg.ALIAS).create(
+        title="xN%x", content="", author=Author.objects.using(pg.ALIAS).get(name="Ada")
+    )
+    expected = [list(item.values()) for item in inner_queries()]
+    assert any(expected) and not all(expected)
+    loop_selects.clear()
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for item, wanted in zip(inner_queries(), expected, strict=True):
+            got = [row async for row in item.values()]
+            key = lambda row: row["id"]  # noqa: E731
+            assert sorted(got, key=key) == sorted(wanted, key=key), query_sql(item)
+            assert [[type(value) for value in row.values()] for row in got] == [
+                [type(value) for value in row.values()] for row in wanted
+            ]
+        return {"ok": True}
+
+    check(api)
+    assert len(loop_selects) == len(expected)
+
+
+def test_checks_the_hooks_of_an_inner_query(on_loop, monkeypatch):
+    """The loop reads an inner query only if Django's own code would make the same SQL."""
+    authors = Author.objects.using(pg.ALIAS)
+
+    class Tail(Subquery):
+        template = "(%(subquery)s OFFSET 0)"
+
+    def build():
+        own = BlogPost.objects.using(pg.ALIAS).filter(author=OuterRef("pk")).order_by()
+        by_author = own.values("author").annotate(size=Count("*"))
+        return [
+            authors.annotate(size=Tail(by_author.values("size"))),
+            authors.annotate(size=Subquery(by_author.values("size"), template="(%(subquery)s OFFSET 0)")),
+            authors.annotate(size=Coalesce(Tail(by_author.values("size")), 0)),
+            # Lower() of an outer column is not a plain column.
+            authors.filter(Exists(own.filter(title__icontains=Lower(OuterRef("name"))))),
+        ]
+
+    wanted = [query_sql(rows) for rows in build()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for rows, want in zip(build(), wanted, strict=True):
+            assert type(rows._query) is not _orm_native._Pending
+            assert query_sql(rows) == want
+        posts = BlogPost.objects.using(pg.ALIAS)
+        own = posts.filter(author=OuterRef("pk")).order_by()
+        counted = authors.annotate(size=Subquery(own.values("author").annotate(size=Count("*")).values("size")))
+        text, prepared = [
+            authors.filter(Exists(posts.filter(author=OuterRef("pk"), title__icontains=OuterRef("name"))))
+            for _ in range(2)
+        ]
+        assert query_sql(prepared)
+        assert None not in [compile_rows(rows) for rows in (counted, text, prepared)]
+        with monkeypatch.context() as patch:
+            patch.setattr(Count, "template", "%(function)s(%(expressions)s + 0)")
+            assert compile_rows(counted) is None
+            assert compile_rows(text) is not None
+        with monkeypatch.context() as patch:
+            patch.setitem(connections[pg.ALIAS].pattern_ops, "icontains", "LIKE {}")
+            assert compile_rows(counted) is not None
+            assert compile_rows(text) is None and compile_rows(prepared) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(IContains, "process_rhs", IContains.process_rhs.__get__(None, IContains), raising=False)
+            assert compile_rows(prepared) is None
+        assert None not in [compile_rows(rows) for rows in (counted, text, prepared)]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_an_inner_query_keeps_its_own_values(on_loop, loop_selects):
+    """A later change of the caller's list or QuerySet does not reach the query."""
+    posts()
+    api = BoltAPI()
+    ids = [1, 2]
+    seen = {}
+
+    @api.get("/read")
+    async def read():
+        inner = BlogPost.objects.using(pg.ALIAS).order_by().annotate(more=F("id") + 1).filter(author_id__in=ids)
+        rows = Author.objects.using(pg.ALIAS).filter(pk__in=inner.values("author"))
+        ids.append(3)
+        seen["params"] = compile_rows(rows)[1]
+        first = compile_rows(rows)
+        inner.query.set_empty()
+        assert compile_rows(rows)[:2] == first[:2]
+        # An explicit output field keeps the type of the count.
+        total = BlogPost.objects.using(pg.ALIAS).filter(author=OuterRef("pk")).order_by().values("author")
+        wide = Author.objects.using(pg.ALIAS).annotate(
+            size=Subquery(total.annotate(size=Count("id")).values("size"), output_field=IntegerField())
+        )
+        assert all(type(row.size) in (int, type(None)) for row in [row async for row in wide])
+        return {"ok": True}
+
+    check(api)
+    assert len(seen["params"]) == 2
+
+
+def test_inner_queries_keep_the_errors_of_django(on_loop):
+    rows, authors = BlogPost.objects.using(pg.ALIAS), Author.objects.using(pg.ALIAS)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for wrong in (rows.none(), rows.filter(pk=1), rows.filter(pk=1).union(rows.filter(pk=2))):
+            with pytest.raises(ValueError, match='Use a QuerySet for "Author"'):
+                rows.filter(author__in=wrong)
+        for wrong in (authors.values("id", "name").none(), authors.values("id", "name").annotate(n=Count("id"))):
+            with pytest.raises(ValueError, match="1 selected field"):
+                rows.filter(author__in=wrong)
         return {"ok": True}
 
     check(api)

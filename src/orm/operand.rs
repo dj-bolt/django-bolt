@@ -3,7 +3,7 @@
 
 use super::annotations::ALIAS;
 use super::expressions::{Context, Expression};
-use super::plan::Schema;
+use super::plan::{Op, Schema};
 use super::scope;
 use super::sql::{AliasColumn, Clause, Statement};
 use pyo3::prelude::*;
@@ -54,11 +54,69 @@ pub(super) enum Rhs {
     Subquery(Arc<Statement>),
 }
 
+/// A text test with a pattern that the server makes from an expression.
+#[derive(Clone, Copy)]
+pub(super) struct Pattern {
+    upper: bool,
+    exact: bool,
+    left: bool,
+    right: bool,
+}
+
+impl Pattern {
+    pub fn new(op: Op) -> Option<Self> {
+        let upper = matches!(
+            op,
+            Op::IExact | Op::IContains | Op::IStartsWith | Op::IEndsWith
+        );
+        let (exact, left, right) = match op {
+            Op::IExact => (true, false, false),
+            Op::Contains | Op::IContains => (false, true, true),
+            Op::StartsWith | Op::IStartsWith => (false, false, true),
+            Op::EndsWith | Op::IEndsWith => (false, true, false),
+            _ => return None,
+        };
+        Some(Self {
+            upper,
+            exact,
+            left,
+            right,
+        })
+    }
+
+    fn render(self, lhs: &str, rhs: &str, sql: &mut String) {
+        let (open, close) = if self.upper {
+            ("UPPER(", ")")
+        } else {
+            ("", "")
+        };
+        write!(sql, "{open}{lhs}::text{close}").unwrap();
+        if self.exact {
+            write!(sql, " = {open}{rhs}{close}").unwrap();
+            return;
+        }
+        sql.push_str(" LIKE ");
+        if self.left {
+            sql.push_str("'%%' || ");
+        }
+        write!(
+            sql,
+            r"{open}REPLACE(REPLACE(REPLACE({rhs}, E'\\', E'\\\\'), E'%%', E'\\%%'), E'_', E'\\_'){close}"
+        )
+        .unwrap();
+        if self.right {
+            sql.push_str(" || '%%'");
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Operand {
     pub field: usize,
     pub operator: &'static str,
     pub rhs: Rhs,
+    /// Set for a text test. It replaces the operator.
+    pub pattern: Option<Pattern>,
     pub values: Range<usize>,
     pub guard: bool,
 }
@@ -135,9 +193,14 @@ impl Operand {
         if guards > 0 && or {
             statement.sql.push('(');
         }
-        statement.sql.push_str(lhs);
-        statement.sql.push_str(self.operator);
+        if self.pattern.is_none() {
+            statement.sql.push_str(lhs);
+            statement.sql.push_str(self.operator);
+        }
         match &self.rhs {
+            Rhs::Expression(expr) if let Some(pattern) = self.pattern => {
+                pattern.render(lhs, &format!("({})", expr.sql), &mut statement.sql);
+            }
             Rhs::Expression(expr) if expr.wrap_rhs() => {
                 write!(statement.sql, "({})", expr.sql).unwrap();
             }
