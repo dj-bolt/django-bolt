@@ -1223,6 +1223,9 @@ def retain(query):
         elif any(expr is getattr(node, "lhs", None) for expr in conditional):
             node.lhs.resolve_expression(query)
     for key in query.order_by:
+        # An F() refers to the annotation itself.
+        if type(key) is not str:
+            continue
         name = key.removeprefix("-")
         if name in query.annotations and name not in selected and _conditional(expr := query.annotations[name]):
             expr.resolve_expression(query)
@@ -1313,25 +1316,27 @@ def row_shape(qs, schema, plan, hidden=False):
     model_rows = qs._iterable_class is ModelIterable
     if (qs._fields is None) != model_rows or (not qs._fields and not schema.names):
         return None
-    if not _orm_rows.native_supported(qs, schema.names if model_rows else names):
+    fields = plan.loaded or schema.names
+    if not _orm_rows.native_supported(qs, fields if model_rows else names):
         return None
     if qs._iterable_class is NamedValuesListIterable and qs._fields and qs._fields != names:
         return None
-    extras = names[len(schema.names) :] if model_rows else ()
+    extras = names[len(fields) :] if model_rows else ()
     if extras and not _safe_attributes(qs.model, extras):
         return None
     shape = _orm_rows.native_shape(qs, names)
     related = None
     if model_rows and type(schema) is _orm_relations.RelatedSchema and schema.children:
-        related = _orm_rows.related_children(qs.model, schema.names, schema.children)
+        children = _orm_projection.loaded_children(plan, schema)
+        related = _orm_rows.related_children(qs.model, fields, children)
         if related is None or (plan.has_aggregates and any(not table._model._meta.managed for table in schema.tables)):
             return None
     if casts or extras:
-        shape = AnnotationRows(shape, casts, schema.names, extras, related)
+        shape = AnnotationRows(shape, casts, fields, extras, related)
     elif related is not None:
         shape = related
     if hidden or plan.distinct_fields == ():
-        shape = _orm_rows.ProjectedRows(shape, names, schema.children if related is not None else ())
+        shape = _orm_rows.ProjectedRows(shape, names, children if related is not None else ())
     if related is not None and schema.conversions:
         # SQLCompiler selects annotations between the root and its related columns.
         names += schema.related_names[len(schema.names) :]

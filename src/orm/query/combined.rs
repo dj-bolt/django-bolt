@@ -72,6 +72,14 @@ impl Query {
         let mut parts = Vec::with_capacity(others.len() + 1);
         let mut leaves = 0;
         for part in std::iter::once(self).chain(others.iter().map(|q| q.bind(py).get())) {
+            // Django reads these keys against the columns of each operand.
+            let select = &part.select;
+            if !select.orders_by_name()
+                || select.related.is_some()
+                || (select.loaded.is_some() && select.annotations.is_some())
+            {
+                return None;
+            }
             leaves += part.combined().map_or(1, |combined| combined.leaves);
             if leaves > 64 {
                 return None;
@@ -112,7 +120,7 @@ impl Query {
             && !query
                 .steps
                 .iter()
-                .any(|s| matches!(&**s, Step::Order(keys) if keys.bind(py).is_empty()));
+                .any(|s| matches!(&**s, Step::Order(keys, _) if keys.bind(py).is_empty()));
         query.select.reset_ordering(keep_default);
         query.clear_operands(py, keep_default);
         query
@@ -156,16 +164,12 @@ impl Query {
                 {
                     return None;
                 }
-                Some(Order {
-                    name: Some(name.into()),
-                    field,
-                    descending,
-                })
+                Some(Order::new(Some(name.into()), field, descending))
             })
             .collect::<Option<Vec<_>>>()?;
         let mut select = self.select.clone();
         select.set_ordering(order);
-        let mut query = self.push(select, Step::Order(keys.clone().unbind()))?;
+        let mut query = self.push(select, Step::Order(keys.clone().unbind(), None))?;
         if !self.combined()?.resolved {
             query.clear_operands(keys.py(), true);
         }

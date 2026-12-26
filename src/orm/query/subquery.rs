@@ -146,6 +146,7 @@ impl Subquery {
             || plan.comparisons().next().is_some()
             || select.distinct_on()
             || select.loaded.is_some()
+            || !select.orders_by_name()
             || plan.combined().is_some()
         {
             return None;

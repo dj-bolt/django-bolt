@@ -4,7 +4,9 @@ use std::fmt::Write;
 use std::ops::Range;
 
 use super::annotations::ALIAS;
-use super::plan::{Connector, Op, Order, Predicate, Schema, Select, Terminal, implicit_position};
+use super::plan::{
+    Connector, Op, Order, Predicate, Schema, Select, Source, Terminal, implicit_position,
+};
 use super::predicate::number;
 use super::temporal::Transform;
 
@@ -444,6 +446,8 @@ impl Conditions<'_> {
     }
 }
 
+pub(super) const RANDOM: &str = "RANDOM()";
+
 impl Select {
     pub(super) fn select_prefix(&self, schema: &Schema, sql: &mut String) {
         sql.push_str("SELECT ");
@@ -630,13 +634,10 @@ impl Select {
             sql.push_str(if i == 0 { " ORDER BY " } else { ", " });
             match ordinal {
                 Some(index) => write!(sql, "{}", index + 1).unwrap(),
+                None if matches!(key.source, Source::Random) => sql.push_str(RANDOM),
                 None => sql.push_str(&schema.columns[key.field]),
             }
-            sql.push_str(if key.descending ^ reverse {
-                " DESC"
-            } else {
-                " ASC"
-            });
+            key.direction(reverse, sql);
         }
     }
 }
@@ -823,7 +824,7 @@ pub(super) fn compile(
                 if select.operand {
                     sql.push_str(&joins.named_related_columns(schema.width()));
                 } else {
-                    sql.push_str(&joins.related_columns);
+                    sql.push_str(select.related_columns(joins));
                 }
             }
             let selected = |field| match &select.projection {

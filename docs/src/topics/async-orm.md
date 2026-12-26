@@ -356,13 +356,15 @@ Each execution binds the current parameters and runs the query in PostgreSQL.
 | Calculate values | `F()` references, literal `Value()` expressions, arithmetic, `Case()`, `alias()` and `annotate()` |
 | Call functions | `Lower`, `Upper`, `Length`, `Trim`, `LTrim`, `RTrim`, `Coalesce`, `NullIf`, `Greatest`, `Least`, `Abs`, `Ceil`, `Floor`, `Round` and `Cast` |
 | Group rows | `values().annotate()` with supported aggregates, filtered aggregates and filters on grouped values |
-| Compare values | Equality, inequalities, `in`, `range`, `isnull` and common text lookups on supported fields |
+| Compare values | Equality, inequalities, `in`, `range`, `isnull`, common text lookups, `regex`, and the parts of a date or time such as `__date` and `__year` |
+| Order rows | Names, `"?"`, and functions, arithmetic or `F()` with `asc()`, `desc()`, `nulls_first` and `nulls_last` |
+| Load some columns | `only()` and `defer()`, also with `select_related()` or `annotate()` |
 | Select rows | Model instances, `values()`, ordinary, flat or named `values_list()`, `distinct()`, ordering, `reverse()` and slices without a step |
 | Read results | Async iteration, `aiterator()`, single-row reads, `ain_bulk()`, counts, membership and existence checks |
 | Summarize rows | `Avg`, `Count`, `Max`, `Min` and `Sum` over columns, arithmetic and annotations, with `filter`, `distinct` or a literal `default`. The QuerySet can have groups, joins, a slice or `distinct()` without fields |
 
-For dates and times, the builder accepts plain dates, UTC datetimes, times without a time zone, and durations.
-With `USE_TZ = False`, it also accepts naive datetimes. Django handles values that need time zone conversion.
+For dates and times, the builder accepts plain dates, datetimes with a standard time zone, times without a time zone, and durations.
+With `USE_TZ = False`, it also accepts naive datetimes. A lookup such as `__date` uses the current time zone of the read.
 
 Bolt can populate the relation caches of the selected models, including the reverse cache of a one-to-one relation.
 A missing optional relation gives `None`.
@@ -376,6 +378,7 @@ It also handles `Round()` of a float, and `Cast()` to a decimal or to a field wi
 
 You can project a Boolean comparison with `annotate(above_target=GreaterThan(F("score"), F("target")))`.
 Use Django's comparison lookups on integer columns and numeric values.
+You can also use a `Q` object, as in `annotate(active=Q(score__gt=0))`, or give a lookup to `filter()`.
 Django handles grouped comparisons and filters on the Boolean alias.
 
 For an ordinary `JSONField`, Bolt applies Django's converter in the order of the selected columns.

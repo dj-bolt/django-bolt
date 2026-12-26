@@ -21,7 +21,16 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import NothingNode, WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_correlated, _orm_expressions, _orm_projection, _orm_relations, _orm_root, _orm_schema
+from . import (
+    _core,
+    _orm_correlated,
+    _orm_expressions,
+    _orm_ordering,
+    _orm_projection,
+    _orm_relations,
+    _orm_root,
+    _orm_schema,
+)
 from ._orm_eligibility import _COMPILERS, _ORDER_HOOKS, _SQL, standard_compiler
 from ._orm_hooks import constants, django_hooks, original
 
@@ -207,6 +216,10 @@ def _tables(data, table, filtered):
     return active
 
 
+def _ordered(plan, keys, described):
+    return plan.order_by(keys) if described is None else plan.order_by_expressions(keys, described, Q)
+
+
 def _ordered_columns(schema):
     for field, _, _, _ in schema._fields:
         col = field.__dict__.get("cached_col")
@@ -377,11 +390,7 @@ def lower(qs, terminal):
             loading = None
     # The other statements select no column of the model, except for distinct rows.
     rows = distinct is not None or terminal not in ("count", "exists", "aggregate")
-    if (
-        rows
-        and loading is not None
-        and (qs._fields is not None or annotations or distinct is not None or fields is not None)
-    ):
+    if rows and loading is not None and (qs._fields is not None or distinct is not None):
         return None
     children = vars(data["where"])["children"]
     # A combined query must still render an operand that has no rows.
@@ -403,6 +412,11 @@ def lower(qs, terminal):
     if terminal in ("count", "aggregate") or (terminal == "exists" and (distinct is None or not sliced)):
         fields = None
     if not _orm_correlated.may_lower(children, annotations):
+        return None
+    ordering = None
+    if any(map(_orm_ordering.is_expression, order)) and (
+        terminal in ("write", "operand") or (ordering := _orm_ordering.inputs(order)) is None
+    ):
         return None
     base = _orm_schema.schema_for(qs.model)
     graph = None
@@ -467,23 +481,21 @@ def lower(qs, terminal):
             return None
     if order and not default and terminal == "operand" and (plan := plan.order_by(())) is None:
         return None
-    if order or not default:
-        if any(type(key) is not str for key in order):
+    # Resolve the ordering against the same graph as a fresh query.
+    # A concrete query with existing joins may reuse a different alias.
+    if (order or not default) and (plan := _ordered(plan, order, ordering)) is None:
+        if annotations or terminal == "write" or len(data["alias_map"]) > 1:
             return None
-        # Resolve the ordering against the same graph as a fresh query.
-        # A concrete query with existing joins may reuse a different alias.
-        if (plan := plan.order_by(order)) is None:
-            if annotations or terminal == "write" or len(data["alias_map"]) > 1:
-                return None
-            graph = _orm_relations.for_fields(schema, order, order=True)
-            if (
-                type(graph) is not _orm_relations.RelatedSchema
-                or graph is schema
-                or not graph.resolves_fields()
-                or (plan := graph.plan.order_by(order)) is None
-            ):
-                return None
-            schema = graph
+        keys = order if ordering is None else tuple(_orm_ordering.fields(ordering))
+        graph = _orm_relations.for_fields(schema, keys, order=True)
+        if (
+            type(graph) is not _orm_relations.RelatedSchema
+            or graph is schema
+            or not graph.resolves_fields()
+            or (plan := _ordered(graph.plan, order, ordering)) is None
+        ):
+            return None
+        schema = graph
     if (qs._fields is None and schema.conversions) or not schema.accepts(()):
         return None
     # DISTINCT ON can request joins before ORDER BY. Let Django
@@ -525,9 +537,12 @@ def lower(qs, terminal):
         ]
     ):
         return None
-    if rows and loading is not None:
-        attributes = _orm_projection.loaded_attributes(base, *loading) if schema is base else None
-        if attributes is None or (plan := plan.load(tuple(sorted(loading[0])), loading[1], attributes)) is None:
+    if loading is not None:
+        if not rows:
+            # Django checks the names for each statement.
+            if not _orm_projection.named(base, *loading):
+                return None
+        elif (plan := _orm_projection.load(plan, schema, tuple(loading[0]), loading[1])) is None:
             return None
     if ordered and schema is not base and not all(_ordered_columns(table) for table in schema.tables[1:]):
         return None

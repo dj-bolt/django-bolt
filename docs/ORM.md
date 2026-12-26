@@ -126,9 +126,16 @@ a query with no possible rows and a path through a multi-valued relation.
 Rust renders the inner statement with the alias prefix and the parameter order of Django.
 When you call a new Django method on a subquery, add its name to `_METHODS`.
 
-`only()` and `defer()` add one `load` step that selects a subset of the columns of one table.
-Joins, annotations, `distinct()`, `values()`, subqueries and a second `only()` or `defer()` reject that step.
-Django combines and validates the names there. `count()` and `exists()` ignore the names.
+`_orm_ordering` describes an ordering key that is not a name: an expression, its direction and the position of the nulls.
+The plan keeps the key of the application and compares the description again for each read.
+Bolt leaves an expression that is also a selected column to Django. It also leaves expressions
+in the ordering of distinct rows, of an operand and, in most cases, of a group.
+
+`only()` and `defer()` add one `load` step that selects a subset of the columns of the model.
+With `select_related()`, `load_related()` also selects a subset of the columns of each related model.
+Groups, `distinct()`, `values()`, subqueries and a second `only()` or `defer()` reject that step.
+Django combines and validates the names there. It also handles the names of a relation that the query does not select.
+`count()` and `exists()` select no column, but Django still validates the names.
 
 `none()` gives no rows with no statement, if its hooks are those of Django.
 `_orm_scalar` builds the final query of `count()` and `exists()` for the other shapes.

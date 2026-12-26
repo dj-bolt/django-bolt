@@ -10,6 +10,7 @@ use super::sql::{Clause, condition};
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple, PyType};
+use std::fmt;
 use std::sync::Arc;
 
 mod functions;
@@ -55,6 +56,12 @@ pub(super) struct Expression {
     /// The conditions of each nested CASE. Their lookups need the same checks as a filter.
     pub filters: Vec<Arc<Filter>>,
     pub function: bool,
+}
+
+impl fmt::Debug for Expression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Expression").field(&self.sql).finish()
+    }
 }
 
 impl Eq for Expression {}

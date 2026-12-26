@@ -611,7 +611,7 @@ def test_unsupported_join_materializes_only_the_branch_that_needs_it(on_loop, op
             elif operation == "exclude":
                 child = published.exclude(author__name=Reverse(Value("adA")))
             elif operation == "order_by":
-                child = published.order_by(F("author__name").asc(nulls_last=True))
+                child = published.order_by(Reverse("author__name"))
             else:
                 with pytest.raises(FieldError):
                     published.filter(author__unknown="Ada")

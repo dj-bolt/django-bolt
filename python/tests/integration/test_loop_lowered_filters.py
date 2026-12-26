@@ -9,10 +9,12 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
+from django.core.exceptions import FieldDoesNotExist, FieldError
 from django.db import connections, models
-from django.db.models import Case, Count, Exists, F, OuterRef, Q, Value, When
+from django.db.models import Case, Count, Exists, F, OrderBy, OuterRef, Q, Value, When
+from django.db.models.expressions import CombinedExpression
 from django.db.models.fields import DateTimeField
-from django.db.models.functions import Coalesce, ExtractMonth, ExtractYear, Length, Lower, TruncDate
+from django.db.models.functions import Coalesce, ExtractMonth, ExtractYear, Length, Lower, Random, TruncDate
 from django.db.models.lookups import Exact, GreaterThan, IntegerFieldExact, LessThanOrEqual, Regex, YearExact
 from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
@@ -354,13 +356,80 @@ def selected():
     }
 
 
-SHAPES = [comparisons, parts, years, patterns, arithmetic, xor, lookups, conditions, selected, many, excluded]
+def ordered():
+    """Each query has one possible order of its rows."""
+    unnamed = Case(When(name=None, then=Value(1)), default=Value(0))
+    return {
+        "nulls last": events().order_by(F("rank").desc(nulls_last=True), "id"),
+        "nulls first": events().order_by(F("rank").asc(nulls_first=True), "-id"),
+        "reversed nulls": events().order_by(F("rank").desc(nulls_last=True), F("name").asc(nulls_first=True)).reverse(),
+        "bare column": events().order_by(F("rank"), "id"),
+        "function": events().order_by(Lower("name"), "id"),
+        "function descending": events().order_by(Lower("name").desc(nulls_last=True), "id"),
+        "reversed function": events().order_by(Lower("name").desc(), "id").reverse(),
+        "text": events().order_by(Length("name"), Lower("name"), "id")[:3],
+        "arithmetic": events().order_by((F("rank") + F("hits") * 2).desc(nulls_last=True), "id"),
+        "fallback": events().order_by(Coalesce("name", Value("")), "id"),
+        "condition": events().order_by(unnamed, "-id"),
+        "filtered": events().filter(at__year=2024).order_by(Lower("name").desc(), "id"),
+        "joined column": events().order_by(F("author__name").desc(nulls_last=True), "id"),
+        "joined function": posts().order_by(Lower("author__name").desc(), "id"),
+        "joined filter": posts().filter(author__name="Ada").order_by(Lower("author__name"), F("title").desc()),
+        "joined row": posts().select_related("author").order_by(Lower("author__name"), "id"),
+        "selected column": events().annotate(r=F("rank")).order_by(F("r").desc(nulls_last=True), "id"),
+        "selected arithmetic": events().annotate(n=F("rank") + 1).order_by(F("n").asc(nulls_first=True), "id"),
+        "other annotation": events().annotate(n=F("rank") + 1).order_by(Lower("name"), "id"),
+        "values": events().order_by(Lower("name"), "id").values("name", "rank"),
+        "flat": events().order_by(F("name").desc(nulls_first=True), "id").values_list("name", flat=True),
+        "slice": events().order_by(F("rank").desc(nulls_last=True), "id")[1:3],
+    }
+
+
+def loaded():
+    """only() and defer() with annotations and with select_related()."""
+    joined = posts().select_related("author")
+    return {
+        "expression": events().only("name").annotate(n=F("rank") + 1),
+        "expression first": events().annotate(n=F("rank") + 1).only("name"),
+        "deferred": events().defer("name", "at").annotate(l=Lower("name")),
+        "joined column": events().only("name").annotate(a=F("author__name")),
+        "condition": events().only("name").annotate(x=Q(rank=1)),
+        "comparison": events().only("name").filter(rank=F("hits") + 1),
+        "annotation filter": events().only("name").annotate(n=F("rank") + 1).filter(n__gt=1).order_by("n", "id"),
+        "alias": events().only("name").alias(n=F("rank") + 1).filter(n=2),
+        "joined filter": posts().only("title").filter(author__name="Ada"),
+        "ordering": events().only("name").order_by(Lower("name").desc(), "id"),
+        "relation": joined.only("title", "author"),
+        "relation key": joined.only("title", "author_id"),
+        "relation column": joined.only("title", "author__name"),
+        "deferred column": joined.defer("content"),
+        "deferred relation column": joined.defer("content", "author__email", "author__bio"),
+        "filtered relation": joined.only("title", "author__name").filter(author__email__contains="a", published=True),
+        "ordered relation": joined.only("title", "author__name").order_by(F("author__name").desc(), "id")[:2],
+    }
+
+
+SHAPES = [
+    comparisons,
+    parts,
+    years,
+    patterns,
+    arithmetic,
+    xor,
+    lookups,
+    conditions,
+    selected,
+    many,
+    excluded,
+    ordered,
+    loaded,
+]
 BINDINGS = [{}, {"server_side_binding": True, "prepare_threshold": 1}]
 
 
 def plain(row):
     if hasattr(row, "_meta"):
-        cached = {name: value.pk for name, value in row._state.fields_cache.items() if value is not None}
+        cached = {name: plain(value) for name, value in row._state.fields_cache.items() if value is not None}
         return repr(({k: v for k, v in vars(row).items() if k != "_state"}, row._state.db, cached))
     return repr(row)
 
@@ -436,13 +505,15 @@ def test_filter_rows(rows, loop_selects, shapes):
 
 @pytest.mark.parametrize("shapes", SHAPES)
 def test_a_filter_is_native_after_django_compiled_it(rows, shapes):
-    queries = shapes()
-    for query in queries.values():
+    for query in shapes().values():
+        tables = len(query.query.alias_map) or 1
         # The first compile fills the caches of the lookups and their columns.
         for _ in range(2):
             django_sql(query, "all")
-    for query in queries.values():
-        check_sql([query], ("all", "count"))
+        # Django adds the joins of ORDER BY and of select_related() to the
+        # Query. A read cannot tell them from the joins of a filter.
+        if shapes not in (ordered, loaded) or len(query.query.alias_map) == tables:
+            check_sql([query], ("all", "count"))
 
 
 @pytest.mark.parametrize("use_tz", [True, False])
@@ -707,3 +778,204 @@ def test_a_union_uses_the_time_zone_and_the_years_of_its_operands(rows):
         ]
 
     check_sql(shapes(), ("all", "count"))
+
+
+def test_a_late_select_related_or_only(rows, loop_selects):
+    """A fresh query of this shape is a Query of Django, which the read then lowers."""
+
+    def shapes():
+        return [
+            posts().only("title", "author__name").select_related("author"),
+            posts().defer("author__bio", "content").select_related("author"),
+            posts().select_related("author").only("title", "author").only("author__email"),
+        ]
+
+    check_sql(shapes())
+    expected = [sorted(plain(row) for row in query) for query in shapes()]
+    prepared = shapes()
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for queries in (shapes(), prepared):
+            for query, found in zip(queries, expected, strict=True):
+                assert sorted([plain(row) async for row in query]) == found
+        assert loop_selects
+        return {"ok": True}
+
+    check(api)
+
+
+def test_rows_have_the_order_of_django(rows, loop_selects):
+    prepared = ordered()
+    expected = {name: [plain(row) for row in query.all()] for name, query in prepared.items()}
+    ends = {name: (plain(q.first()), plain(q.last())) for name, q in prepared.items() if not q.query.is_sliced}
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        fresh = ordered()
+        for queries in (fresh, prepared):
+            for name, found in expected.items():
+                assert [plain(row) async for row in queries[name].all()] == found, name
+            for name, found in ends.items():
+                assert (plain(await queries[name].afirst()), plain(await queries[name].alast())) == found, name
+        assert loop_selects
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_random_order(rows, loop_selects):
+    def shapes():
+        return [
+            events().order_by("?"),
+            events().order_by("?").reverse(),
+            events().filter(rank=1).order_by("name", "?")[:2],
+            events().order_by("?").values("name"),
+        ]
+
+    check_sql(shapes(), ("all", "count", "exists"))
+    size = events().count()
+    prepared = events().order_by("?")
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for query in (*shapes(), prepared):
+            assert compile_rows(query) is not None
+        for query in (events().order_by("?"), prepared):
+            assert len({row.pk async for row in query}) == size
+        assert loop_selects
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_grouped_or_distinct_order(rows):
+    """Django can add an order expression to the groups or to the distinct columns."""
+
+    def shapes():
+        counted = events().values("name").annotate(n=Count("id"))
+        return [
+            counted.order_by(Lower("name")),
+            counted.order_by(F("n").desc(nulls_last=True), "name"),
+            counted.order_by(F("rank").desc()),
+            counted.order_by("?"),
+            events().distinct().order_by(Lower("name")),
+            events().distinct().order_by(F("rank").desc(nulls_last=True)),
+            events().values("rank").distinct().order_by("?"),
+            events().order_by(Lower("name")).union(events().filter(rank=1)),
+            events().filter(pk__in=events().order_by(Lower("name")).values("pk")[:1]),
+            events().annotate(n=Lower("name")).order_by(Lower("name")),
+            events().order_by(Lower("name"), Lower("name")),
+        ]
+
+    expected = [{t: django_sql(q.all(), t) for t in ("all", "count", "exists")} for q in shapes()]
+    prepared = shapes()
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for queries in (shapes(), prepared):
+            for number, (query, statements) in enumerate(zip(queries, expected, strict=True)):
+                for terminal, statement in statements.items():
+                    if (compiled := compile_rows(query.all(), terminal)) is not None:
+                        assert compiled[:2] == statement, (number, terminal)
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_changed_order_stays_with_django(rows, monkeypatch):
+    def sql(*_args, **_kwargs):
+        return "7", []
+
+    class Custom(Lower):
+        pass
+
+    shapes = [
+        (lambda: events().order_by(F("rank").desc(nulls_last=True)), OrderBy),
+        (lambda: events().order_by(Lower("name")), Lower),
+        (lambda: events().order_by(F("rank") + 1), CombinedExpression),
+        (lambda: events().order_by("?"), Random),
+    ]
+    prepared = [shape() for shape, _ in shapes]
+    custom = events().order_by(Custom("name"))
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for (shape, owner), before in zip(shapes, prepared, strict=True):
+            query = shape()
+            assert compile_rows(query) is not None, owner
+            assert compile_rows(before.all()) is not None, owner
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, "as_sql", sql)
+                for changed in (query, before.all(), shape()):
+                    assert compile_rows(changed) is None, owner
+        assert compile_rows(custom) is None
+        assert compile_rows(events().order_by(Custom("name"))) is None
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_read_uses_the_present_state_of_an_order_expression(rows):
+    """order_by() keeps the object of the application. Django reads it when it compiles the query."""
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        key = F("rank").desc()
+        query = events().order_by(key)
+        first = compile_rows(query)
+        assert first[0].endswith('"rank" DESC')
+        key.nulls_last = True
+        compiled = compile_rows(query)
+        if compiled is not None:
+            assert compiled[0].endswith('"rank" DESC NULLS LAST')
+        assert str(query.query).endswith('"rank" DESC NULLS LAST')
+        return {"ok": True}
+
+    check(api)
+
+
+def test_deferred_names_that_only_django_accepts(rows):
+    """Django raises the error, or ignores the relation that a query does not select."""
+
+    def shapes():
+        joined = posts().select_related("author")
+        return [
+            events().only("missing"),
+            events().only("missing").annotate(n=F("rank")),
+            events().only("author__name"),
+            events().annotate(n=F("rank")).only("n"),
+            events().defer("missing").select_related("author"),
+            joined.only("title"),
+            joined.defer("author"),
+            joined.only("author__missing"),
+            joined.only("title", "author__posts"),
+        ]
+
+    def outcome(query, terminal):
+        try:
+            return django_sql(query.all(), terminal)
+        except (FieldError, FieldDoesNotExist, TypeError) as error:
+            return type(error), str(error)
+
+    terminals = ("all", "count")
+    expected = [{t: outcome(query, t) for t in terminals} for query in shapes()]
+    prepared = shapes()
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for queries in (shapes(), prepared):
+            for number, (query, results) in enumerate(zip(queries, expected, strict=True)):
+                for terminal, result in results.items():
+                    compiled = compile_rows(query.all(), terminal)
+                    assert compiled is None or compiled[:2] == result, (number, terminal)
+        return {"ok": True}
+
+    check(api)

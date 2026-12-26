@@ -82,6 +82,7 @@ class RelatedSchema:
         "paths",
         "plan",
         "related_names",
+        "selected",
         "selection",
         "tables",
     )
@@ -97,6 +98,7 @@ class RelatedSchema:
         self._schemas = tuple((table, table.graph_guard(covered)) for table in dict.fromkeys(self.tables))
         self.children = tuple(graph.children)
         self.paths = tuple(graph.paths)
+        self.selected = tuple(graph.selected)
         self.selection = selection
         self.ordering = ordering
         self.plan = plan

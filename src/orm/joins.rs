@@ -11,7 +11,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use super::annotations::{ALIAS, Comparison, Condition};
-use super::plan::{Connector, Field, Op, Order, Predicate, Schema, Select, Terminal};
+use super::plan::{Connector, Field, Op, Order, Predicate, Schema, Select, Source, Terminal};
 
 /// Builder operations that resolve aliases before SQL compilation.
 /// Ordering and select_related are deferred until the compiler runs.
@@ -356,11 +356,7 @@ impl Joins {
                     } else {
                         field
                     };
-                    Some(Order {
-                        name: None,
-                        field,
-                        descending,
-                    })
+                    Some(Order::new(None, field, descending))
                 })
                 .collect();
             self.orderings.insert(link.path.clone(), expanded);
@@ -378,10 +374,10 @@ impl Joins {
     pub fn expand_order(&self, select: &Select, order: &[Order]) -> Option<Vec<Order>> {
         let mut result = None;
         for (i, key) in order.iter().enumerate() {
-            let name = key.name.as_ref()?;
-            let items = self.orderings.get(name).and_then(Option::as_ref);
+            let name = key.name.as_ref().filter(|_| key.is_name());
+            let items = name.and_then(|name| self.orderings.get(name)?.as_ref());
             // A projected alias takes precedence over related Meta.ordering.
-            if let Some(items) = items
+            if let (Some(items), Some(name)) = (items, name)
                 && !items.is_empty()
                 && !select
                     .projection
@@ -718,6 +714,15 @@ impl Joins {
         if field >= ALIAS { 0 } else { self.paths[field] }
     }
 
+    /// The joins that a key of ORDER BY needs.
+    fn ordered(&self, key: &Order) -> u64 {
+        match &key.source {
+            Source::Name | Source::Reference => self.path(key.field),
+            Source::Expression(expr) => expr.paths,
+            Source::Random => 0,
+        }
+    }
+
     fn annotations(&self, select: &Select) -> u64 {
         let Some(annotations) = &select.annotations else {
             return 0;
@@ -770,6 +775,27 @@ impl Joins {
             write!(sql, r#", {alias}."{column}" AS "col{}""#, width + i + 1).unwrap();
         }
         sql
+    }
+
+    pub fn selects_related(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    /// Select only these attributes of each model of select_related().
+    pub fn load(&self, models: &[Vec<String>]) -> Option<String> {
+        let mut sql = String::new();
+        if models.len() != self.selected.len() {
+            return None;
+        }
+        for (names, &index) in models.iter().zip(&self.selected) {
+            let table = &self.tables[index - 1];
+            for name in names {
+                let mut fields = table.link.child.fields.iter();
+                let field = fields.find(|field| field.attname == *name)?;
+                write!(sql, r#", {}."{}""#, table.alias, field.column).unwrap();
+            }
+        }
+        Some(sql)
     }
 
     /// Tell if Django joins the path of a new annotation after all existing tables.
@@ -829,7 +855,7 @@ impl Joins {
         let order = select.orders(schema, terminal)?;
         let expanded = self.expand_order(select, order);
         let ordered = expanded.as_deref().unwrap_or(order).iter();
-        let ordered = ordered.fold(0, |mask, item| mask | self.path(item.field));
+        let ordered = ordered.fold(0, |mask, item| mask | self.ordered(item));
         let unused = all && used.count_ones() as usize != self.tables.len();
         (ordered & !used == 0 && !unused).then_some(())
     }
@@ -859,9 +885,16 @@ impl Joins {
         } else {
             0
         };
-        let ordered = order
-            .iter()
-            .fold(0, |mask, item| mask | self.path(item.field));
+        let mut ordered = 0;
+        for item in order {
+            let path = self.ordered(item);
+            // Django adds the joins of an expression in the order of its columns.
+            if item.expression().is_some() && (path & !(used | related | ordered)).count_ones() > 1
+            {
+                return None;
+            }
+            ordered |= path;
+        }
         let mut outer = 0u64;
         for mut mask in [used, related, ordered & !(used | related)] {
             while mask != 0 {

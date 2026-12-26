@@ -387,12 +387,8 @@ impl Annotations {
         self.group_references = 0;
     }
 
-    pub fn output<'a>(
-        &'a self,
-        schema: &'a Schema,
-        projection: Option<&'a Projection>,
-    ) -> Vec<Output<'a>> {
-        if let Some(p) = projection
+    pub fn output<'a>(&'a self, schema: &'a Schema, select: &'a Select) -> Vec<Output<'a>> {
+        if let Some(p) = &select.projection
             && !p.fields.is_empty()
         {
             return p
@@ -406,14 +402,15 @@ impl Annotations {
                 })
                 .collect();
         }
-        let base = schema.fields[..schema.width()]
-            .iter()
-            .enumerate()
-            .map(|(field, f)| Output {
+        let loaded = select.loaded.as_deref();
+        let base = (0..loaded.map_or_else(|| schema.width(), <[usize]>::len)).map(|index| {
+            let field = loaded.map_or(index, |fields| fields[index]);
+            Output {
                 field,
-                name: &f.attname,
+                name: &schema.fields[field].attname,
                 aliased: false,
-            });
+            }
+        });
         let selected = self.items.iter().enumerate().filter_map(|(index, a)| {
             (self.selected & (1 << index) != 0).then_some(Output {
                 field: ALIAS + index,
@@ -427,10 +424,10 @@ impl Annotations {
     pub fn shape<'py>(
         &self,
         schema: &Schema,
-        projection: Option<&Projection>,
+        select: &Select,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyTuple>)> {
-        let columns = self.output(schema, projection);
+        let columns = self.output(schema, select);
         let names = PyTuple::new(py, columns.iter().map(|c| c.name))?;
         let casts = columns
             .iter()
@@ -549,7 +546,7 @@ impl Annotations {
         Ok(bindings)
     }
 
-    fn expression(
+    pub fn expression(
         &self,
         schema: &Schema,
         q_cls: Option<&Bound<'_, PyType>>,
