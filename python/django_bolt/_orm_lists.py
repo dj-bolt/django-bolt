@@ -9,7 +9,7 @@ import django
 from django.db.models import OrderBy, TextField, Value
 from django.db.models.expressions import OrderByList
 
-from . import _orm_contrib, _orm_functions
+from . import _orm_contrib, _orm_functions, _orm_reuse
 from ._orm_aggregates import _AGGREGATE_ATTRS, _FIELD_HOOKS, _attributes
 from ._orm_hooks import constants, django_hooks, original
 
@@ -68,6 +68,7 @@ def supported(cls):
     if (cls.__name__ == "StringAgg" and _CORE) or not _contrib(cls) or cls.function != _CONTRIB[cls.__name__]:
         return False
     FUNCTIONS[cls] = _CONTRIB[cls.__name__]
+    _orm_reuse.add_node(cls)
     return True
 
 

@@ -120,7 +120,8 @@ def _named(table, name, defer):
         field = next((field for field, _, column, _ in table._fields if column[0] == part), None)
         if type(field) not in _orm_relations._FORWARD:
             return False
-        if (table := _orm_relations._table(field.remote_field.model)) is None:
+        table = _orm_relations._table(field.remote_field.model)
+        if table is None or not table.accepts(()):
             return False
     return any(last in column[:2] for _, _, column, _ in table._fields)
 

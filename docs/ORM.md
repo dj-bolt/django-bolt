@@ -100,6 +100,9 @@ A snapshot needs a rule for the class of each value. Without a rule, each read m
 Before you add a class to `_RULES`, find all other state that its inspection reads.
 A guard, `_live()` or `_adapters()` must cover that state. The docstring of `_orm_reuse.py` has the list of checks.
 A plan does not contain the active time zone. Each read finds it.
+A check that accepts more than one state uses `_OrmGuard.holds()`, which records nothing. Each read must repeat this check.
+`add_node()` adds a class of `django.contrib.postgres` after the application loaded its module.
+A query without a filter and without an annotation can have no entry, even if it has an expression in `ORDER BY`.
 The table holds up to 1024 plans. It keeps scalars and classes, but no query, lookup or expression.
 Its entry belongs to the last filter and the last annotation of the query, which all clones share.
 Rust removes it when one of them is deleted. A query that one request builds leaves no entry.

@@ -28,7 +28,7 @@ const VARIANTS: usize = 4;
 /// A full table looks for unused queries after this number of refused reads.
 const PATIENCE: usize = 4 * QUERIES;
 /// The number of values in one snapshot. A longer list of keys has no reuse.
-const VALUES: usize = 512;
+const VALUES: usize = 1024;
 const DEPTH: usize = 24;
 /// The number of queries that were read once. Each pair of places can hold the same queries.
 const SEEN: usize = 512;
