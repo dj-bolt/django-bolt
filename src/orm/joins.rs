@@ -843,13 +843,10 @@ impl Joins {
         filters: impl Iterator<Item = &'a Predicate>,
     ) -> Option<(u64, u64)> {
         let mut used = self.projection(select) | self.annotations(select);
-        let mut required = select
-            .annotations
-            .as_ref()
-            .map_or(0, |a| {
-                let fields = a.comparison_fields.iter();
-                fields.fold(a.comparison_required, |mask, &i| mask | self.votes[i])
-            });
+        let mut required = select.annotations.as_ref().map_or(0, |a| {
+            let fields = a.comparison_fields.iter();
+            fields.fold(a.comparison_required, |mask, &i| mask | self.votes[i])
+        });
         for expr in filters {
             let (paths, needs) = self.requirements(expr, false)?;
             used |= paths;

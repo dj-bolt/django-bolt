@@ -491,7 +491,9 @@ impl Query {
             self.filters().count(),
         )?;
         if test.field < ALIAS {
-            Arc::make_mut(annotations).comparison_fields.push(test.field);
+            Arc::make_mut(annotations)
+                .comparison_fields
+                .push(test.field);
         }
         if let Some(joins) = &self.schema.joins {
             let paths = joins.path(test.field)

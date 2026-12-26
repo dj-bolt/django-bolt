@@ -216,10 +216,13 @@ The SQL text of a chained query can differ from Django's in these ways:
 - The columns of `GROUP BY` that a selected primary key already determines.
 - A second copy of a sort column that `distinct()` adds to `SELECT`. Bolt does not
   return it.
-- An inner join in place of an outer join for a required foreign key that has a
-  database constraint.
+- An inner join in place of an outer join if a database constraint makes both
+  return the same rows.
 
-These differences do not change the rows.
+These differences do not change the rows. There is one limit for a key with
+`db_constraint=False` that points to a missing row. Bolt can omit that row if a
+filter and the `filter` of an aggregate both test the key, and the query then
+sorts by the relation.
 
 Build forward and reverse foreign key joins in the order of Django's existing
 aliases, with the join type of each alias, then add any paths required by `select_related()`. The selected columns
