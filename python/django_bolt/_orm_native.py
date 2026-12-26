@@ -34,6 +34,7 @@ from . import (
     _orm_postgres,
     _orm_projection,
     _orm_relations,
+    _orm_reuse,
     _orm_root,
     _orm_runtime,
     _orm_schema,
@@ -796,7 +797,7 @@ def can_branch(qs):
     )
 
 
-def can_derive(qs, warm):
+def can_derive(qs, warm, terminal):
     """Try a read which Django evaluates on a private clone.
 
     A warm pool checks the query once, at compilation. Don't connect a
@@ -808,7 +809,7 @@ def can_derive(qs, warm):
     return type(query) is _Pending or (
         type(qs) is QuerySet
         and _orm_root.possible_root(query, filtered=warm)
-        and (_annotations_lower(query) if warm else can_branch(qs))
+        and (_annotations_lower(query, terminal) if warm else can_branch(qs))
     )
 
 
@@ -1290,10 +1291,14 @@ def filtered_plan(qs, terminal):
     """Use a concrete query for one terminal operation and leave it attached to its owner."""
     if not plain_read(qs, terminal=terminal) or (qs._for_write and terminal != "write"):
         return None
+    return _lowered(qs, terminal) if terminal == "write" else _orm_reuse.read(qs, terminal, _lowered)
+
+
+def _lowered(qs, terminal, repeated=False):
     if _orm_combined.is_combined(qs._query):
         lowered = _orm_combined.lower(qs, terminal)
         return None if lowered is None else _combined_state(qs.model, lowered)
-    lowered = _orm_terminal.lower(qs, terminal)
+    lowered = _orm_terminal.lower(qs, terminal, repeated)
     if lowered is None:
         return None
     schema, plan, operands = lowered
@@ -1320,14 +1325,18 @@ def _scalar_keywords(kwargs):
     return True
 
 
-def _annotations_lower(query):
+def _annotations_lower(query, terminal):
     """Reject an expression that only a compiler can render, before the other checks of the state."""
     data = object.__getattribute__(query, "__dict__")
     for key in data:
         if type(key) is not str:
             return False
     annotations = data.get("annotations")
-    return type(annotations) is dict and (not annotations or _orm_expressions.may_lower(annotations))
+    return type(annotations) is dict and (
+        not annotations
+        or _orm_expressions.may_lower(annotations)
+        or (_orm_expressions.may_lower(annotations, True) and _orm_reuse.repeated(query, terminal))
+    )
 
 
 def can_iterate(qs, warm):
@@ -1338,7 +1347,7 @@ def can_iterate(qs, warm):
         return True
     if not warm or type(qs) is not QuerySet or not _orm_root.possible_root(query, filtered=True):
         return False
-    return _annotations_lower(query)
+    return _annotations_lower(query, "all")
 
 
 def _stable_rows(qs, schema):
@@ -1667,6 +1676,7 @@ def configure(reads: bool) -> None:
     _orm_schema.clear()
     _orm_relations.clear()
     _orm_postgres.clear()
+    _orm_reuse.clear()
     enabled = (
         reads
         and setting
