@@ -11,8 +11,11 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from types import FunctionType
 from zoneinfo import ZoneInfo
 
+import django
 import pytest
 from asgiref.sync import sync_to_async
+from django.contrib.postgres.aggregates import ArrayAgg
+from django.core.exceptions import FieldDoesNotExist
 from django.db import connections
 from django.db.models import (
     BooleanField,
@@ -26,28 +29,44 @@ from django.db.models import (
     FloatField,
     IntegerField,
     Max,
+    OrderBy,
     OuterRef,
     Q,
     QuerySet,
+    RowRange,
+    StdDev,
     Subquery,
+    Sum,
     Value,
+    Variance,
+    Window,
 )
-from django.db.models.expressions import Col, CombinedExpression, DurationExpression, TemporalSubtraction
+from django.db.models.expressions import (
+    Col,
+    CombinedExpression,
+    DurationExpression,
+    ExpressionList,
+    TemporalSubtraction,
+)
 from django.db.models.fields.reverse_related import ForeignObjectRel
 from django.db.models.functions import (
     Cast,
     Concat,
+    DenseRank,
     ExtractDay,
     ExtractMonth,
+    ExtractYear,
+    Lag,
     Left,
     Lower,
     Mod,
     Now,
+    Rank,
     Trunc,
     TruncDate,
     TruncMonth,
 )
-from django.db.models.lookups import Exact, GreaterThan, Lookup
+from django.db.models.lookups import Exact, GreaterThan, IRegex, Lookup, Regex, YearGte
 from django.db.models.sql.constants import LOUTER
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import Query
@@ -56,31 +75,26 @@ from django.test import override_settings
 from django.test.utils import register_lookup
 from django.utils import timezone as active
 
-from django_bolt import BoltAPI, _orm_calls, _orm_native, _orm_reuse
+from django_bolt import BoltAPI, _orm_native, _orm_reuse
 from tests.test_models import Author, BlogPost, Comment
 
 from . import test_async_orm_on_loop_postgres as pg
 from .test_loop_native import check
 from .test_loop_private_lowering import TERMINALS, compile_rows, django_sql
 
+if django.VERSION >= (6, 0):
+    from django.db.models import StringAgg
+
+    TEXT = Value
+else:
+    from django.contrib.postgres.aggregates import StringAgg
+
+    TEXT = str
+
 pytestmark = pytest.mark.postgres
 on_loop = pg.on_loop
 TOKYO = ZoneInfo("Asia/Tokyo")
 NOON = datetime(2020, 1, 31, 12, tzinfo=UTC)
-
-
-@pytest.fixture(autouse=True)
-def _no_registries():
-    """register_lookup() leaves an empty registry on a function. Bolt then makes each full inspection."""
-
-    def remove():
-        for cls in _orm_calls._REGISTRIES:
-            if vars(cls).get("class_lookups") == {}:
-                del cls.class_lookups
-
-    remove()
-    yield
-    remove()
 
 
 def _authors():
@@ -157,8 +171,34 @@ def _wrapped():
     return _authors().annotate(half=half, late=late, cost=cost, rest=Mod("pk", 3)).filter(half__gt=1)
 
 
+def _sorted():
+    return _authors().filter(pk__gt=0).order_by(F("name").desc(nulls_last=True), Lower("email"), "id")
+
+
+def _yearly():
+    rows = _authors().filter(created_at__year__gte=2020, created_at__date__gt=NOON.date())
+    return rows.filter(name__regex="^[AB]").annotate(year=ExtractYear("created_at")).order_by("id")
+
+
+def _either():
+    rows = _posts().filter(Q(published=True) ^ Q(title__iregex="a"), tags__name__in=["a", "b"])
+    return rows.only("title", "author__name").select_related("author")
+
+
+def _spread():
+    rows = _posts().order_by().values("author_id").annotate(spread=StdDev("id"), sample=Variance("id", sample=True))
+    rows = rows.annotate(titles=StringAgg("title", TEXT(", "), order_by="-id"), ids=ArrayAgg("id", distinct=True))
+    return rows.filter(spread__gte=0).order_by("author_id")
+
+
+def _windowed():
+    frame = RowRange(start=-1, end=0)
+    total = Window(Sum("id"), partition_by="author", order_by=F("id").desc(), frame=frame)
+    return _posts().annotate(total=total, last=Window(Lag("title", 2), order_by="id"), rank=Window(Rank()))
+
+
 SHAPES = [_filtered, _scored, _marked, _named, _grouped, _joined, _related, _operand, _selected]
-SHAPES += [_dated, _timed, _worded, _wrapped]
+SHAPES += [_dated, _timed, _worded, _wrapped, _sorted, _yearly, _either, _spread, _windowed]
 
 
 def _leaf(query, index=0):
@@ -196,6 +236,15 @@ def _inner(query):
 def _latest(query):
     latest = query.annotations["latest"]
     return getattr(latest, "query", latest)
+
+
+def _separator(query):
+    delimiter = query.annotations["titles"].source_expressions[1]
+    return delimiter if type(delimiter) is Value else delimiter.source_expressions[0]
+
+
+def _order_of_titles(query):
+    return query.annotations["titles"].order_by.source_expressions[0]
 
 
 EDITS = {
@@ -243,6 +292,41 @@ EDITS = {
     "scale of a type": (_wrapped, _set((lambda q: q.annotations["cost"].output_field, "decimal_places"), 1)),
     "content of a wrapper": (_wrapped, lambda q: setattr(q.annotations["half"], "expression", Value(2.5))),
     "condition of a wrapper": (_wrapped, _set((lambda q: q.annotations["late"].expression, "negated"), True)),
+    "direction": (_sorted, _set((lambda q: q.order_by[0], "descending"), False)),
+    "place of the nulls": (_sorted, _set((lambda q: q.order_by[0], "nulls_last"), None)),
+    "column of ORDER BY": (_sorted, _set((lambda q: q.order_by[0].expression, "name"), "email")),
+    "column of a function in ORDER BY": (
+        _sorted,
+        lambda q: q.order_by[1].source_expressions.__setitem__(0, F("name")),
+    ),
+    "year": (_yearly, _set((_leaf, "rhs"), 2021)),
+    "date of a transform": (_yearly, _set((lambda q: _leaf(q, 1), "rhs"), date(2021, 1, 1))),
+    "pattern": (_yearly, _set((lambda q: _leaf(q, 2), "rhs"), "^C")),
+    "exclusive or": (_either, _set((_leaf, "connector"), "OR")),
+    "table between two models": (
+        _either,
+        _set((lambda q: q.alias_map["django_bolt_blogpost_tags"], "join_type"), LOUTER),
+    ),
+    "columns of a relation": (_either, _set((_whole, "deferred_loading"), (frozenset({"title", "author"}), False))),
+    "function of a spread": (_spread, _set((lambda q: q.annotations["spread"], "function"), "STDDEV_SAMP")),
+    "separator": (_spread, lambda q: setattr(_separator(q), "value", "-")),
+    "order in an aggregate": (_spread, lambda q: setattr(_order_of_titles(q), "descending", False)),
+    "distinct list": (_spread, _set((lambda q: q.annotations["ids"], "distinct"), False)),
+    "value of HAVING": (_spread, _set((_leaf, "rhs"), 1.5)),
+    "end of a frame": (_windowed, _set((lambda q: q.annotations["total"].frame.end, "value"), 1)),
+    "order of a window": (
+        _windowed,
+        _set((lambda q: q.annotations["total"].order_by.source_expressions[0], "descending"), False),
+    ),
+    "partition of a window": (_windowed, _set((lambda q: q.annotations["total"], "partition_by"), None)),
+    "offset in a window": (
+        _windowed,
+        _set((lambda q: q.annotations["last"].source_expression.source_expressions[1], "value"), 3),
+    ),
+    "function of a window": (
+        _windowed,
+        lambda q: setattr(q.annotations["rank"], "source_expression", DenseRank()),
+    ),
     "columns": (_named, lambda q: q.set_values(["email"])),
     "group_by": (_grouped, lambda q: setattr(q, "group_by", (*q.group_by, _leaf(q).lhs))),
     "distinct aggregate": (_grouped, _set((lambda q: q.annotations["size"], "distinct"), True)),
@@ -492,7 +576,11 @@ def test_a_reused_plan_is_the_result_of_a_full_inspection(on_loop, shape, copies
                     expected = _outcome(lambda: django_sql(view(), "all"))
                     if full not in (((), []), expected):
                         # Django fails, or uses a derived value that this edit made wrong.
-                        assert isinstance(expected, type) or _cache(name), (path, name, full, expected)
+                        # A clone replaces a lost connector with AND, in a group that Django never builds.
+                        lost = type(owner) is WhereNode and name == "connector=None"
+                        # The inspection of a relation can fail for a field without its model.
+                        lost = lost or (isinstance(owner, Field) and name.startswith("del ") and isinstance(full, type))
+                        assert isinstance(expected, type) or _cache(name) or lost, (path, name, full, expected)
                     seen += 1
                 finally:
                     restore()
@@ -507,6 +595,8 @@ def _cache(name):
         *("contains_aggregate", "_extra_select_cache", "subquery"),
         # The class has a value for this one. An inspection of a subquery needs its own.
         "select",
+        # Two fields are never equal, except after this edit.
+        "creation_counter",
     )
 
 
@@ -534,6 +624,8 @@ def test_a_hook_that_changes_after_the_first_read_applies(on_loop, monkeypatch):
     scored = _scored().filter(score__gt=1)
     grouped, low, operand, selected = _grouped(), _named(), _operand(), _selected()
     dated, timed, worded, wide = _dated(), _timed(), _worded(), _wrapped()
+    halved = _authors().annotate(half=F("pk") * 1.5)
+    ordered, yearly, either, spread, windowed = _sorted(), _yearly(), _either(), _spread(), _windowed()
 
     async def step():
         cases = [
@@ -570,6 +662,24 @@ def test_a_hook_that_changes_after_the_first_read_applies(on_loop, monkeypatch):
             (worded, wrapped(CharField, "cast_db_type")),
             (wide, wrapped(ExpressionWrapper, "as_sql")),
             (wide, (Mod, "function", "REM")),
+            (halved, wrapped(FloatField, "get_prep_value")),
+            (ordered, wrapped(OrderBy, "as_sql")),
+            (yearly, wrapped(YearGte, "as_sql")),
+            (yearly, wrapped(YearGte, "get_bound_params")),
+            (yearly, wrapped(Regex, "as_sql")),
+            (either, wrapped(IRegex, "get_rhs_op")),
+            (either, (WhereNode, "conditional", False)),
+            (either, (BlogPost._meta.get_field("tags").remote_field.through._meta, "db_table", "other")),
+            (spread, wrapped(StdDev, "as_sql")),
+            (spread, wrapped(Variance, "as_sql")),
+            (spread, wrapped(StringAgg, "as_sql")),
+            (spread, wrapped(ArrayAgg, "as_sql")),
+            (spread, (ArrayAgg, "function", "OTHER")),
+            (spread, wrapped(Lookup, "get_group_by_cols")),
+            (windowed, wrapped(Window, "as_sql")),
+            (windowed, wrapped(RowRange, "window_frame_start_end")),
+            (windowed, wrapped(ExpressionList, "as_sql")),
+            (windowed, (Rank, "function", "OTHER")),
         ]
         for rows, (owner, attribute, value) in cases:
             plan = _warm(rows)
@@ -597,6 +707,12 @@ def test_a_hook_that_changes_after_the_first_read_applies(on_loop, monkeypatch):
             (dated, connection.ops, "_prepare_tzname_delta", lambda *_: "Asia/Seoul"),
             # All extractions share this field.
             (dated, ExtractDay.output_field, "get_lookup", lambda _: Custom),
+            (yearly, connection.ops, "year_lookup_bounds_for_datetime_field", lambda *_, **__: [NOON, NOON]),
+            (yearly, active, "make_aware", lambda value, *_: value.replace(tzinfo=TOKYO)),
+            (either, connection.features, "supports_logical_xor", True),
+            (either, connection.ops, "combine_expression", lambda *_: "1"),
+            (windowed, connection.ops, "window_frame_rows_start_end", lambda *_: ("0", "1")),
+            (windowed, connection.ops, "UNBOUNDED_PRECEDING", "x"),
             (worded, connection, "data_types", connection.data_types | {"CharField": "text"}),
         ]:
             _warm(rows)
@@ -611,10 +727,46 @@ def test_a_hook_that_changes_after_the_first_read_applies(on_loop, monkeypatch):
     _run(step)
 
 
+@pytest.mark.parametrize(
+    "owner",
+    [ExtractDay, ExtractDay.output_field, Rank.output_field],
+    ids=["function", "field of a function", "field of a rank"],
+)
+def test_an_empty_registry_of_lookups_does_not_prevent_the_reuse(on_loop, owner):
+    """Django leaves the registry when it removes the last lookup. A later lookup goes into the same object."""
+
+    class Custom(Exact):
+        pass
+
+    name = "class_lookups" if isinstance(owner, type) else "instance_lookups"
+    present = name in vars(owner)
+    rank = Window(Rank(), order_by="name")
+    earlier, later = (_authors().annotate(day=ExtractDay("created_at"), rank=rank) for _ in range(2))
+
+    async def step():
+        _warm(earlier)
+        for rows in (earlier, later):
+            with register_lookup(owner, Custom, lookup_name="exact"):
+                assert _native(rows.all()) is None
+                assert [row.day async for row in rows.all()] == [
+                    row.day for row in await sync_to_async(list)(rows.all())
+                ]
+            assert vars(owner)[name] == {}
+            _warm(rows)
+            assert _native(rows.all()) == _django(rows.all())
+
+    try:
+        _run(step)
+    finally:
+        if not present:
+            delattr(owner, name)
+
+
 def test_a_reused_plan_follows_the_time_zone(on_loop):
     """Django reads the active time zone and the settings when it compiles the query."""
     monthly = _authors().values(month=TruncMonth("created_at"))
     shapes = [_dated(), _timed(), monthly.annotate(size=Count("id")).order_by("month")]
+    shapes.append(_yearly())
     shapes.append(_posts().annotate(on=TruncDate("created_at")).values_list("on", flat=True))
     zones = ["Asia/Tokyo", "America/St_Johns", timezone(timedelta(hours=5, minutes=30))]
     states = [nullcontext, *(lambda zone=zone: active.override(zone) for zone in zones)]
@@ -697,6 +849,29 @@ def test_a_plan_without_time_zone_support_ends_with_the_setting(on_loop):
     _run(step)
 
 
+def test_a_field_of_a_related_model_that_goes_away_applies(on_loop):
+    """Django checks the names of only() for each statement, also if it selects no column."""
+    rows = _posts().filter(pk__gt=0).only("author__name")
+    options = Author._meta
+    fields = options.local_fields
+    django = sync_to_async(_django)
+
+    async def step():
+        for terminal in ("count", "exists"):
+            _warm(rows, terminal)
+            try:
+                options.local_fields = [field for field in fields if field.name != "name"]
+                options._expire_cache()
+                assert await django(rows.all(), terminal) is FieldDoesNotExist
+                assert _native(rows.all(), terminal) is None
+            finally:
+                options.local_fields = fields
+                options._expire_cache()
+            assert _native(rows.all(), terminal) == await django(rows.all(), terminal)
+
+    _run(step)
+
+
 def test_an_unknown_class_prevents_the_reuse(on_loop):
     class Number(int):
         pass
@@ -724,6 +899,12 @@ def test_the_table_keeps_no_query(on_loop):
             assert type(rows.query) is Query
             for terminal in ("all", "count", "exists"):
                 assert compile_rows(rows, terminal) is not None
+        # A plan keeps the expressions of its ORDER BY, thus they must not hold an entry.
+        for rows in [_authors().order_by(F("name").desc(nulls_last=True)) for _ in range(4)]:
+            for _ in range(4):
+                assert compile_rows(rows) is not None
+        del rows
+        gc.collect()
         assert len(_orm_reuse._REUSE) == 0
         rows = prebuilt.pop()
         for terminal in ("all", "count", "exists"):
