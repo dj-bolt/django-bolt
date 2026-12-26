@@ -56,6 +56,7 @@ _METHODS = (
     "convert_value",
     "copy",
     "get_db_converters",
+    "get_group_by_cols",
     "output_field",
 )
 
@@ -87,6 +88,7 @@ _GUARD = _core._OrmGuard(
         constants(ResolvedOuterRef, resolve_expression=original(ResolvedOuterRef, "resolve_expression")),
         *_methods((Exists, Subquery, NegatedExpression, Query, Value, Col), _METHODS),
         *_methods((WhereNode,), ("_resolve_leaf", "_resolve_node")),
+        *((constants(vars(_OUTPUT), _FIELD_HOOKS),) if type(_OUTPUT) is BooleanField else ()),
     )
 )
 _COLUMN = _orm_expressions._RESOLVED[Col] | {"is_summary"}
