@@ -3,11 +3,12 @@
 
 use super::super::plan::{Connector, Kind, Predicate};
 use super::super::predicate::Filter;
-use super::super::sql::{Clause, condition};
+use super::super::sql::{Clause, Statement, condition};
 use super::super::value::{Scalar, string};
-use super::{Context, Expression, FUNCTION, Parameter, Top};
+use super::{Context, Expression, FUNCTION, Parameter, Top, Wrapped};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -56,22 +57,28 @@ fn contains_xor(predicate: &Predicate) -> bool {
     }
 }
 
-/// Name the PostgreSQL type of a Cast. Django adds the precision of a decimal.
-fn cast_type(kind: Kind) -> Option<&'static str> {
-    Some(match kind {
-        Kind::Int2 | Kind::Positive2 => "smallint",
-        Kind::Int4 | Kind::Positive4 => "integer",
-        Kind::Int8 | Kind::Positive8 => "bigint",
-        Kind::Float => "double precision",
-        Kind::Bool => "boolean",
-        Kind::Text => "varchar",
-        Kind::LongText => "text",
-        Kind::Date => "date",
-        Kind::DateTime | Kind::NaiveDateTime => "timestamp with time zone",
-        Kind::Time => "time",
-        Kind::Duration => "interval",
+/// Name the PostgreSQL type of a Cast. `sizes` is a length, or a precision and a scale.
+fn cast_type(kind: Kind, sizes: Option<&[u32]>) -> Option<Cow<'static, str>> {
+    let name = match (kind, sizes) {
+        (Kind::Int2 | Kind::Positive2, None) => "smallint",
+        (Kind::Int4 | Kind::Positive4, None) => "integer",
+        (Kind::Int8 | Kind::Positive8, None) => "bigint",
+        (Kind::Float, None) => "double precision",
+        (Kind::Bool, None) => "boolean",
+        (Kind::Text, None) => "varchar",
+        (Kind::LongText, None) => "text",
+        (Kind::Date, None) => "date",
+        (Kind::DateTime | Kind::NaiveDateTime, None) => "timestamp with time zone",
+        (Kind::Time, None) => "time",
+        (Kind::Duration, None) => "interval",
+        (Kind::Decimal, Some([])) => "numeric",
+        (Kind::Text, Some([length])) => return Some(format!("varchar({length})").into()),
+        (Kind::Decimal, Some([digits, places])) => {
+            return Some(format!("numeric({digits}, {places})").into());
+        }
         _ => return None,
-    })
+    };
+    Some(name.into())
 }
 
 pub(super) fn output_kind(item: &Bound<'_, PyAny>) -> Option<Option<Kind>> {
@@ -91,6 +98,8 @@ pub(super) struct Parts {
     pub nodes: usize,
     pub needs: u8,
     pub top: Top,
+    pub wrapped: Option<Wrapped>,
+    pub groups: Option<Box<[Arc<Expression>]>>,
 }
 
 impl Parts {
@@ -104,6 +113,8 @@ impl Parts {
             nodes: 1,
             needs: FUNCTION,
             top: Top::Plain,
+            wrapped: None,
+            groups: None,
         }
     }
 
@@ -147,6 +158,46 @@ impl Parts {
         Some(())
     }
 
+    /// Copy and render a Q. Its columns take part even if Django does not render it.
+    fn condition(
+        &mut self,
+        context: &Context<'_, '_>,
+        q: &Bound<'_, PyAny>,
+    ) -> Option<(Arc<Filter>, Statement, Clause, bool)> {
+        let filter = Arc::new(context.condition(q)?);
+        if contains_xor(&filter.predicate) {
+            return None;
+        }
+        let (statement, clause, single) = condition(context.schema, &filter.predicate)?;
+        if let Some(joins) = &context.schema.joins {
+            self.paths |= joins.condition_paths(&filter.predicate)?;
+        }
+        self.filters.push(filter.clone());
+        Some((filter, statement, clause, single))
+    }
+
+    fn terms(&mut self, filter: &Arc<Filter>, statement: &Statement, single: bool) {
+        if single {
+            write!(self.resolved(), "({})", statement.sql).unwrap();
+            self.sql.push_str(&statement.sql);
+        } else {
+            self.text(&statement.sql);
+        }
+        let binds = statement.binds.iter();
+        self.params
+            .extend(binds.map(|&(_, index)| Parameter::Filter(filter.clone(), index)));
+    }
+
+    /// Render a Q that depends on the row.
+    pub fn predicate(&mut self, context: &Context<'_, '_>, q: &Bound<'_, PyAny>) -> Option<()> {
+        let (filter, statement, clause, single) = self.condition(context, q)?;
+        if !matches!(clause, Clause::Terms(_)) {
+            return None;
+        }
+        self.terms(&filter, &statement, single);
+        Some(())
+    }
+
     /// Django resolves the names of each source, even if it does not render it.
     pub fn track(&mut self, item: &Expression) -> Option<()> {
         self.filters.extend_from_slice(&item.filters);
@@ -162,7 +213,7 @@ impl Parts {
                 sql: self.sql,
                 resolved: self.resolved,
                 params: self.params,
-                groups: None,
+                groups: self.groups,
                 kind: Some(kind),
                 field: None,
                 output,
@@ -171,6 +222,7 @@ impl Parts {
                 filters: self.filters,
                 needs: self.needs,
                 top: self.top,
+                wrapped: self.wrapped,
             })
         })
     }
@@ -185,6 +237,7 @@ fn result(
 ) -> Option<(Kind, Option<usize>)> {
     let first = args.first()?;
     let number = |kind: Kind| kind.is_integer() || matches!(kind, Kind::Float | Kind::Decimal);
+    let numbers = || args.iter().all(|arg| arg.kind.is_some_and(number));
     let inferred = match (name, args) {
         ("LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE", [_]) => {
             let kind = first.kind.filter(|kind| kind.is_text())?;
@@ -194,21 +247,22 @@ fn result(
             .kind
             .filter(|kind| kind.is_text())
             .map(|_| (Kind::Int4, None)),
-        ("ABS" | "CEILING" | "FLOOR", [_]) => {
+        ("ABS" | "CEILING" | "FLOOR" | "SIGN", [_]) => {
             Some((first.kind.filter(|&kind| number(kind))?, first.output))
         }
         ("CHR", [_])
         | ("LEFT" | "RIGHT" | "REPEAT" | "SUBSTRING", [_, _])
         | ("LPAD" | "RPAD" | "SUBSTRING", [_, _, _]) => Some((Kind::Text, None)),
         ("ASCII", [_]) | ("STRPOS", [_, _]) => Some((Kind::Int4, None)),
-        // PostgreSQL has no ROUND(double precision, integer). Django adds a cast.
         ("ROUND", [_, precision])
             if precision.literal_only() && precision.kind == Some(Kind::Int4) =>
         {
-            let kind = first
-                .kind
-                .filter(|&kind| number(kind) && kind != Kind::Float)?;
-            Some((kind, first.output))
+            Some((first.kind.filter(|&kind| number(kind))?, first.output))
+        }
+        ("SQRT" | "EXP" | "LN", [_]) | ("MOD" | "POWER", [_, _]) if numbers() => {
+            let decimal = args.iter().any(|arg| arg.kind == Some(Kind::Decimal));
+            let kind = if decimal { Kind::Decimal } else { Kind::Float };
+            Some((kind, None))
         }
         ("CAST", [_]) => Some((explicit?, None)),
         // Django rejects mixed sources only if it must infer the field.
@@ -242,10 +296,16 @@ impl Expression {
         let explicit = output_kind(&item.get_item(2).ok()?)?;
         let (kind, output) = result(name, &args, explicit)?;
         let cast = if name == "CAST" {
-            Some(cast_type(kind)?)
+            let sizes = match item.len() {
+                5 => Some(item.get_item(3).ok()?.extract::<Vec<u32>>().ok()?),
+                _ => None,
+            };
+            Some(cast_type(kind, sizes.as_deref())?)
         } else {
             None
         };
+        // PostgreSQL has no function of these names for a double precision and an integer.
+        let numeric = matches!(name, "ROUND" | "MOD");
         // Django joins the text with an operator that it puts in parentheses.
         let pair = name == "CONCATPAIR";
         let mut parts = Parts::new(if cast.is_some() || pair { "" } else { name });
@@ -263,6 +323,10 @@ impl Expression {
             }
             if pair {
                 parts.joined(arg)?;
+            } else if numeric && arg.kind == Some(Kind::Float) {
+                parts.text("(");
+                parts.source(arg);
+                parts.text(")::numeric(1000, 15)");
             } else {
                 parts.source(arg);
             }
@@ -271,7 +335,7 @@ impl Expression {
         parts.text(")");
         if let Some(name) = cast {
             parts.text("::");
-            parts.text(name);
+            parts.text(&name);
         }
         parts.finish(kind, output)
     }
@@ -292,33 +356,15 @@ impl Expression {
         for case in item.get_item(1).ok()?.cast_exact::<PyTuple>().ok()? {
             let case = case.cast_exact::<PyTuple>().ok()?;
             let result = tree(case.get_item(1).ok()?)?;
-            let filter = Arc::new(context.condition(&case.get_item(0).ok()?)?);
-            if contains_xor(&filter.predicate) {
-                return None;
-            }
-            let (statement, clause, single) = condition(context.schema, &filter.predicate)?;
-            if let Some(joins) = &context.schema.joins {
-                parts.paths |= joins.condition_paths(&filter.predicate)?;
-            }
-            parts.filters.push(filter.clone());
+            let (filter, statement, clause, single) =
+                parts.condition(context, &case.get_item(0).ok()?)?;
             parts.track(&result)?;
             match clause {
                 _ if fallback.is_some() => {}
                 Clause::Terms(_) => {
                     rendered = true;
                     parts.text(" WHEN ");
-                    if single {
-                        write!(parts.resolved(), "({})", statement.sql).unwrap();
-                        parts.sql.push_str(&statement.sql);
-                    } else {
-                        parts.text(&statement.sql);
-                    }
-                    parts.params.extend(
-                        statement
-                            .binds
-                            .iter()
-                            .map(|&(_, index)| Parameter::Filter(filter.clone(), index)),
-                    );
+                    parts.terms(&filter, &statement, single);
                     parts.text(" THEN ");
                     parts.source(&result);
                 }

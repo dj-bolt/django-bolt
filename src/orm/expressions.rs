@@ -11,6 +11,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple, PyType};
 use std::sync::Arc;
 
+mod arithmetic;
 mod functions;
 mod temporal;
 
@@ -62,6 +63,15 @@ pub(super) enum Top {
     Convert(&'static str),
 }
 
+/// How Django groups by an ExpressionWrapper. It gives the output field to the operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Wrapped {
+    Column(usize),
+    Expression,
+    /// The SQL of the operand depends on its output field.
+    Typed,
+}
+
 pub(super) struct Expression {
     pub sql: String,
     // Django puts a single condition of CASE in parentheses when it resolves
@@ -82,6 +92,8 @@ pub(super) struct Expression {
     pub filters: Vec<Arc<Filter>>,
     pub needs: u8,
     pub top: Top,
+    /// Set for an ExpressionWrapper.
+    pub wrapped: Option<Wrapped>,
 }
 
 impl Eq for Expression {}
@@ -102,33 +114,6 @@ pub(super) struct Context<'a, 'py> {
     pub resolve: &'a dyn Fn(&str) -> Option<Arc<Expression>>,
 }
 
-fn numeric(kind: Kind) -> Option<Kind> {
-    match kind {
-        Kind::Float | Kind::Decimal => Some(kind),
-        integer if integer.is_integer() => Some(Kind::Int4),
-        _ => None,
-    }
-}
-
-fn combined(lhs: Option<Kind>, op: &str, rhs: Option<Kind>) -> Option<Kind> {
-    // Django keeps PositiveIntegerField bounds for these pairs except on subtraction.
-    if op != "-" && lhs == Some(Kind::Positive4) && rhs == lhs {
-        return lhs;
-    }
-    let left = numeric(lhs.or(rhs)?)?;
-    let right = numeric(rhs.or(lhs)?)?;
-    if left == right {
-        return Some(left);
-    }
-    if op == "^" {
-        return None;
-    }
-    match (left, right) {
-        (Kind::Int4, other) | (other, Kind::Int4) => Some(other),
-        _ => None,
-    }
-}
-
 impl Expression {
     pub fn column(schema: &Schema, field: usize) -> Option<Arc<Self>> {
         let kind = schema.fields.get(field)?.kind;
@@ -146,6 +131,7 @@ impl Expression {
                 filters: vec![],
                 needs: 0,
                 top: Top::Plain,
+                wrapped: None,
             })
         })
     }
@@ -189,6 +175,7 @@ impl Expression {
             filters: vec![],
             needs: 0,
             top: Top::Plain,
+            wrapped: None,
         }))
     }
 
@@ -221,6 +208,7 @@ impl Expression {
             filters: vec![],
             needs: 0,
             top: Top::Plain,
+            wrapped: None,
         }))
     }
 
@@ -254,6 +242,7 @@ impl Expression {
             filters: vec![],
             needs: 0,
             top: Top::Plain,
+            wrapped: None,
             groups: Some(Box::default()),
         })
     }
@@ -272,6 +261,7 @@ impl Expression {
             filters: vec![],
             needs: 0,
             top: Top::Plain,
+            wrapped: None,
             resolved: None,
         })
     }
@@ -295,6 +285,7 @@ impl Expression {
             filters: vec![],
             needs: 0,
             top: Top::Plain,
+            wrapped: None,
             resolved: None,
         }))
     }
@@ -375,45 +366,12 @@ impl Expression {
             }
             ("O", 4) => scope::reference(item),
             ("CASE", 5) if context.functions => Self::case(item, context, depth),
-            (name, 4) if context.functions => Self::call(name, item, context, depth),
-            (name, 5) if context.functions => Self::temporal(name, item, context, depth),
-            (op @ ("+" | "-" | "*" | "/" | "%%" | "^"), 3) => {
-                let child = |i| {
-                    Self::node(
-                        item.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?,
-                        context,
-                        depth + 1,
-                    )
-                };
-                let lhs = child(1)?;
-                let rhs = child(2)?;
-                let nodes = lhs.nodes + rhs.nodes + 1;
-                if nodes > 256 {
-                    return None;
-                }
-                let kind = combined(lhs.kind, op, rhs.kind)?;
-                Some(Arc::new(Self {
-                    sql: format!("({} {op} {})", lhs.sql, rhs.sql),
-                    resolved: (lhs.resolved.is_some() || rhs.resolved.is_some())
-                        .then(|| format!("({} {op} {})", lhs.resolved_sql(), rhs.resolved_sql())),
-                    groups: (lhs.contains_aggregate() || rhs.contains_aggregate()).then(|| {
-                        lhs.group_keys()
-                            .iter()
-                            .chain(rhs.group_keys())
-                            .cloned()
-                            .collect()
-                    }),
-                    params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
-                    kind: Some(kind),
-                    field: None,
-                    output: None,
-                    paths: lhs.paths | rhs.paths,
-                    nodes,
-                    filters: lhs.filters.iter().chain(&rhs.filters).cloned().collect(),
-                    needs: lhs.needs | rhs.needs,
-                    top: Top::Plain,
-                }))
+            ("WRAP", 4) if context.functions => Self::wrapper(item, context, depth),
+            (name, 4) | (name @ "CAST", 5) if context.functions => {
+                Self::call(name, item, context, depth)
             }
+            (name, 5) if context.functions => Self::temporal(name, item, context, depth),
+            (op, 3) => Self::arithmetic(op, item, context, depth, false),
             _ => None,
         }
     }

@@ -9,13 +9,19 @@ from zoneinfo import ZoneInfo
 import pytest
 from django.db import connections, models
 from django.db.models import (
+    Avg,
+    BooleanField,
     Case,
     CharField,
     Count,
     DateField,
     DateTimeField,
+    DecimalField,
+    DurationField,
+    ExpressionWrapper,
     F,
     FloatField,
+    IntegerField,
     Max,
     Min,
     Q,
@@ -25,11 +31,14 @@ from django.db.models import (
     Value,
     When,
 )
+from django.db.models.expressions import DurationExpression, TemporalSubtraction
 from django.db.models.functions import (
+    Abs,
     Cast,
     Chr,
     Coalesce,
     Concat,
+    Exp,
     Extract,
     ExtractDay,
     ExtractHour,
@@ -44,15 +53,21 @@ from django.db.models.functions import (
     ExtractYear,
     Left,
     Length,
+    Ln,
     Lower,
     LPad,
+    Mod,
     Now,
     Ord,
+    Power,
     Repeat,
     Replace,
     Reverse,
     Right,
+    Round,
     RPad,
+    Sign,
+    Sqrt,
     StrIndex,
     Substr,
     Trunc,
@@ -240,6 +255,51 @@ def texts(rows):
     }
 
 
+def numbers(rows):
+    day = timedelta(days=1)
+    real = FloatField()
+    return {
+        "round of a float": rows.annotate(x=Round("ratio"), y=Round("ratio", 1)).order_by("-x", "id"),
+        "round": rows.annotate(x=Round(F("ratio") * 2, precision=1), y=Round("cost", 1), z=Round("count", -1)),
+        "remainder": rows.annotate(x=Mod("count", 3), y=Mod("ratio", 0.5), z=Mod("cost", 2)),
+        "power": rows.annotate(x=Power("count", 2), y=Power("ratio", 2.0), z=Power("cost", 2)),
+        "sign": rows.annotate(x=Sign("count"), y=Sign("ratio"), z=Sign("cost")).filter(x=1),
+        "roots": rows.annotate(x=Sqrt("count"), y=Exp("ratio"), z=Ln("cost")).order_by("y", "id"),
+        "nested": rows.annotate(x=Coalesce(Sqrt(Abs("ratio")), 0.0)),
+        "cast to a length": rows.annotate(x=Cast("name", CharField(max_length=2))).filter(x="ad"),
+        "cast to a decimal": rows.annotate(x=Cast("ratio", DecimalField(max_digits=8, decimal_places=2))),
+        "typed product": rows.annotate(x=ExpressionWrapper(F("count") * F("ratio"), output_field=real)).filter(x__gt=0),
+        "mixed product": rows.annotate(x=ExpressionWrapper(F("cost") * F("ratio") + 1, output_field=real)),
+        "typed column": rows.annotate(x=ExpressionWrapper(F("count"), output_field=real)).order_by("-x", "id"),
+        "nested wrapper": rows.annotate(
+            x=ExpressionWrapper(ExpressionWrapper(F("count") + 1, output_field=IntegerField()), real)
+        ),
+        "wrapper in a function": rows.annotate(x=Coalesce(ExpressionWrapper(F("count") * F("cost"), real), 1.5)),
+        "wrapper of a function": rows.annotate(x=ExpressionWrapper(Upper("name"), CharField())).filter(x="ADA"),
+        "condition": rows.annotate(x=ExpressionWrapper(Q(count__gt=66), output_field=BooleanField())),
+        "two conditions": rows.annotate(
+            x=ExpressionWrapper(Q(count__gt=66) | Q(site__name="Hall"), output_field=BooleanField())
+        ).filter(x=True),
+        "filter by a condition": rows.annotate(x=ExpressionWrapper(Q(count__gt=66), BooleanField())).filter(x=False),
+        "order by a condition": rows.annotate(x=ExpressionWrapper(Q(count__gt=66), BooleanField())).order_by(
+            "-x", "id"
+        ),
+        "elapsed": rows.annotate(x=F("end") - F("start")).filter(x__gte=day).order_by("-x", "id"),
+        "typed elapsed": rows.annotate(x=ExpressionWrapper(F("end") - F("start"), DurationField())).filter(x__gt=day),
+        "differences": rows.annotate(x=F("day") - F("day"), y=F("clock") - F("clock")),
+        "later": rows.annotate(x=F("start") + day, y=F("start") - day, z=F("clock") + timedelta(hours=1)),
+        "later date": rows.annotate(x=F("day") + day, y=ExpressionWrapper(F("day") + day, DateField())),
+        "column of a duration": rows.annotate(x=F("start") + F("length"), y=F("length") + F("end")),
+        "durations": rows.annotate(x=F("length") + F("length"), y=F("length") - day),
+        "typed durations": rows.annotate(x=ExpressionWrapper(F("length") * 2, DurationField())),
+        "unit of a later instant": rows.annotate(x=TruncDay(F("start") + day)),
+        "part of a difference": rows.annotate(x=ExtractDay(F("end") - F("start"))),
+        "difference of functions": rows.annotate(x=TruncDate("end") - TruncDate("start")),
+        "elapsed or zero": rows.annotate(x=Coalesce(F("end") - F("start"), Value(timedelta(0)))),
+        "case": rows.annotate(x=Case(When(count__gt=66, then=F("end") - F("start")), default=F("length"))),
+    }
+
+
 def groups(rows):
     plain = rows.order_by()
     month = TruncMonth("start")
@@ -269,11 +329,34 @@ def groups(rows):
         "initials": rows.values(x=Left("name", 1)).annotate(n=Count("id")).order_by("x"),
         "two texts": plain.values(x=Concat("name", Value("a")), y=Concat("name", Value("b"))).annotate(n=Count("id")),
         "greatest text": plain.values("site").annotate(x=Max(Concat("name", Value("!")))),
+        "sum of a product": plain.values("site").annotate(
+            x=Sum(ExpressionWrapper(F("count") * F("ratio"), output_field=FloatField()))
+        ),
+        "mean time": plain.values("site").annotate(x=Avg(F("end") - F("start"))),
+        "wrapper key": (
+            rows.values(x=ExpressionWrapper(F("count") + 1, output_field=IntegerField()))
+            .annotate(n=Count("id"))
+            .order_by("x")
+        ),
+        "wrapper and rows": plain.annotate(x=ExpressionWrapper(F("count") + 1, IntegerField())).annotate(n=Count("id")),
+        "wrapped column and rows": (
+            plain.annotate(x=ExpressionWrapper(F("count"), FloatField())).annotate(n=Count("id"))
+        ),
+        "condition key": (
+            rows.values(x=ExpressionWrapper(Q(count__gt=66), BooleanField())).annotate(n=Count("id")).order_by("x")
+        ),
+        "condition and rows": plain.annotate(x=ExpressionWrapper(Q(count=66), BooleanField())).annotate(n=Count("id")),
+        "elapsed key": rows.annotate(x=F("day") - F("day")).values("x").annotate(n=Count("id")).order_by("x"),
+        "rounded": rows.values(x=Round("ratio")).annotate(n=Count("id")).order_by("-x"),
+        # The second annotation shares the column object of the selected value.
+        "shared column": (
+            plain.annotate(x=Lower("name")).annotate(y=F("count")).values("x", "count").annotate(n=Count("id"))
+        ),
         "positions": plain.values("site").annotate(n=Sum(StrIndex("name", Value("a")))),
     }
 
 
-SHAPES = pytest.mark.parametrize("shapes", [dates, texts, groups], ids=lambda shapes: shapes.__name__)
+SHAPES = pytest.mark.parametrize("shapes", [dates, texts, numbers, groups], ids=lambda shapes: shapes.__name__)
 
 
 def plain(row):
@@ -473,6 +556,12 @@ def invalid(rows):
         "output of a cast": lambda: rows.annotate(x=TruncDate("start", output_field=DateField())),
         "time as a date": lambda: rows.annotate(x=TruncDate("clock")),
         "mixed text": lambda: rows.annotate(x=Concat("name", "note")).filter(x="a"),
+        "sum of dates": lambda: rows.annotate(x=F("start") + F("start")).filter(x=1),
+        "untyped duration": lambda: rows.annotate(x=F("length") * 2).order_by("x"),
+        "mixed numbers": lambda: rows.annotate(x=F("cost") * F("ratio")).filter(x=1),
+        "underscore before a lookup": lambda: rows.annotate(n_=Count("id")).filter(n___gt=1),
+        "root of a text": lambda: rows.annotate(x=Sqrt("name")),
+        "root of a negative number": lambda: rows.annotate(x=Sqrt("ratio")),
         "text of a number": lambda: rows.annotate(x=Concat("name", "count")).order_by("x"),
         "negative length": lambda: rows.annotate(x=LPad("name", -1)),
         "position from zero": lambda: rows.annotate(x=Substr("name", 0)),
@@ -516,6 +605,7 @@ def refused(rows):
 
     changed = rows.annotate(x=TruncMonth("start"))
     changed.query.annotations["x"].convert_value = lambda *_: "own"
+    cast = Cast("count", CharField(max_length=9))
     named = Left("name", 1)
     named.function = "RIGHT"
     return {
@@ -526,6 +616,10 @@ def refused(rows):
         "function of an instance": rows.annotate(x=named),
         "year": rows.annotate(x=ExtractYear("start")).filter(x=2024),
         "years": rows.annotate(x=ExtractIsoYear("start")).filter(x__gte=2024),
+        "wrapped value": rows.annotate(x=ExpressionWrapper(Value(1), output_field=IntegerField())),
+        # Django puts the type of the wrapper in the GROUP BY.
+        "wrapped cast": rows.annotate(x=ExpressionWrapper(cast, output_field=CharField())).annotate(n=Count("id")),
+        "null test of a value": rows.annotate(x=Value("a")).filter(x__isnull=False),
         "lookup of a date": rows.annotate(x=TruncMonth("start")).filter(x__month=1),
     }
 
@@ -554,6 +648,11 @@ def test_a_changed_class_stays_with_django(shifts, monkeypatch):
         Concat: lambda: shifts().annotate(x=Concat("name", Value("!"))),
         Now: lambda: shifts().annotate(x=Now()),
         StrIndex: lambda: shifts().annotate(x=StrIndex("name", Value("a"))),
+        Round: lambda: shifts().annotate(x=Round("ratio", 1)),
+        Sqrt: lambda: shifts().annotate(x=Sqrt("count")),
+        ExpressionWrapper: lambda: shifts().annotate(x=ExpressionWrapper(F("count") + 1, FloatField())),
+        TemporalSubtraction: lambda: shifts().annotate(x=F("end") - F("start")),
+        DurationExpression: lambda: shifts().annotate(x=F("start") + timedelta(days=1)),
     }
     prepared = {cls: make() for cls, make in makers.items()}
 
@@ -573,6 +672,12 @@ def test_a_changed_class_stays_with_django(shifts, monkeypatch):
         (Now, "as_postgresql", sql),
         (StrIndex, "function", "STRPOS"),
         (StrIndex, "as_postgresql", sql),
+        (Round, "function", "TRUNC"),
+        (Sqrt, "as_sql", sql),
+        (ExpressionWrapper, "as_sql", sql),
+        (ExpressionWrapper, "get_group_by_cols", sql),
+        (TemporalSubtraction, "as_sql", sql),
+        (DurationExpression, "as_sql", sql),
     ]
     api = BoltAPI()
 
@@ -583,8 +688,10 @@ def test_a_changed_class_stays_with_django(shifts, monkeypatch):
             assert compile_rows(plan) is not None and compile_rows(prepared[cls]) is not None
             with monkeypatch.context() as patch:
                 patch.setattr(cls, name, value, raising=False)
-                assert not is_plan(makers[cls]()), (cls, name)
-                for rows in (plan, prepared[cls]):
+                # The class of an operator is not known until the query compiles.
+                changed = makers[cls]()
+                assert not is_plan(changed) or cls in (TemporalSubtraction, DurationExpression), (cls, name)
+                for rows in (plan, changed, prepared[cls]):
                     assert compile_rows(rows.all()) is None, (cls, name)
             assert compile_rows(prepared[cls]) is not None
         return {"ok": True}
@@ -594,9 +701,15 @@ def test_a_changed_class_stays_with_django(shifts, monkeypatch):
 
 def test_a_changed_backend_stays_with_django(shifts, monkeypatch):
     ops = type(connections[pg.ALIAS].ops)
-    names = ("date_trunc_sql", "datetime_trunc_sql", "datetime_extract_sql", "datetime_cast_date_sql")
+    names = (
+        "date_trunc_sql",
+        "datetime_trunc_sql",
+        "datetime_extract_sql",
+        "datetime_cast_date_sql",
+        "subtract_temporals",
+    )
     prepared = shifts().annotate(
-        a=TruncMonth("day"), b=TruncMonth("start"), c=ExtractMonth("start"), d=TruncDate("start")
+        a=TruncMonth("day"), b=TruncMonth("start"), c=ExtractMonth("start"), d=TruncDate("start"), e=F("day") - F("day")
     )
     api = BoltAPI()
 

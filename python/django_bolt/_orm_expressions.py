@@ -21,6 +21,7 @@ from django.db.models import (
     DateTimeField,
     DecimalField,
     DurationField,
+    ExpressionWrapper,
     F,
     FloatField,
     IntegerField,
@@ -37,6 +38,7 @@ from django.db.models.expressions import (
     BaseExpression,
     Col,
     CombinedExpression,
+    DurationExpression,
     Exists,
     NegatedExpression,
     Ref,
@@ -78,6 +80,8 @@ _RESOLVED = {
     Value: _STATE | {"convert_value", "is_summary", "value", "for_save", "_output_field_resolved_to_none"},
     CombinedExpression: _STATE | {"convert_value", "is_summary", "lhs", "rhs", "connector"},
     Case: _STATE | {"convert_value", "is_summary", "cases", "default", "extra"},
+    ExpressionWrapper: _STATE | {"convert_value", "is_summary", "expression"},
+    **dict.fromkeys(_orm_calls.OPERATORS, _STATE | {"convert_value", "is_summary", "lhs", "rhs", "connector"}),
     **{cls: _STATE | {"convert_value", "is_summary"} | attrs for cls, attrs in _orm_calls.ATTRIBUTES.items()},
 }
 # The converter of these functions is a method. Only an application can put it on an instance.
@@ -170,6 +174,8 @@ _RENDERERS = frozenset(
         "datetime_trunc_sql",
         "time_trunc_sql",
         "convert_trunc_expression",
+        "subtract_temporals",
+        "check_expression_support",
     )
 )
 
@@ -373,6 +379,8 @@ _FEATURES = frozenset(
         "allows_group_by_select_index",
         "allows_group_by_selected_pks_on_model",
         "supports_aggregate_filter_clause",
+        "has_native_duration_field",
+        "supports_temporal_subtraction",
     )
 )
 
@@ -554,7 +562,7 @@ def bindings(state, args, kwargs, select):
 def _tree_fields(tree):
     if tree[0] == "F":
         yield tree[1]
-    elif tree[0] == "CASE" or tree[0] in _orm_calls.CLASSES:
+    elif tree[0] in ("CASE", "WRAP") or tree[0] in _orm_calls.CLASSES:
         yield from _orm_calls.fields(tree, _tree_fields)
     elif tree[0] != "V" and tree[0] != "S":
         yield from _tree_fields(tree[1])
@@ -610,7 +618,7 @@ def _cached_output(data, expr, source=None):
 def _inferred_output(data, expr, source):
     """Infer the class of _resolve_output_field(). Do not build a field only to read its class."""
     cls = type(expr)
-    if cls is CombinedExpression:
+    if cls is CombinedExpression or cls is DurationExpression:
         return django_expressions._resolve_combined_type(
             data["connector"], type(data["lhs"]._output_field_or_none), type(data["rhs"]._output_field_or_none)
         )
@@ -663,6 +671,12 @@ def _resolved_value(data):
     return ("V", value) if type(field) is inferred else ("V", value, kind, None)
 
 
+def _shared_output(data, cls):
+    """Django keeps the output field of these expressions on the class."""
+    field = _orm_calls.OUTPUT_FIELDS[cls]
+    return stock_output({"output_field": field, **data}, type(field))
+
+
 def _resolved_call(expr, data, sources, base, joins, depth):
     if not _orm_calls.standard():
         return None
@@ -678,8 +692,8 @@ def _resolved_call(expr, data, sources, base, joins, depth):
     tree, field, probe = found
     if field is not None:
         valid = stock_output(data, type(field))
-    elif (shared := _orm_calls.OUTPUT_FIELDS.get(type(expr))) is not None:
-        valid = stock_output({"output_field": shared, **data}, type(shared))
+    elif type(expr) in _orm_calls.OUTPUT_FIELDS:
+        valid = _shared_output(data, type(expr))
     else:
         valid = _cached_output(data, probe)
     return tree if valid else None
@@ -704,11 +718,12 @@ def _resolved(expr, sources, base, joins, depth=0):
         if (found := column_name(data, sources, expr)) is None:
             return None
         return "F", found[0] + found[1][1]
-    if data.get("is_summary") is not False:
+    # Django does not set this attribute on the operators of dates.
+    if data.get("is_summary", None if cls not in _orm_calls.OPERATORS else False) is not False:
         return None
     if cls is Value:
         return _resolved_value(data)
-    if cls is not CombinedExpression:
+    if cls is not CombinedExpression and cls not in _orm_calls.OPERATORS:
         return _resolved_call(expr, data, sources, base, joins, depth)
     connector = data.get("connector")
     if (
@@ -719,7 +734,8 @@ def _resolved(expr, sources, base, joins, depth=0):
     ):
         return None
     # The operands are valid, so Django can infer their stock output type again.
-    return (connector, lhs, rhs) if _cached_output(data, expr) else None
+    valid = _shared_output(data, cls) if cls in _orm_calls.OUTPUT_FIELDS else _cached_output(data, expr)
+    return (connector, lhs, rhs) if valid else None
 
 
 def _resolved_filter(node, base):
@@ -821,6 +837,25 @@ def _plain_identity(expr, data):
     )
 
 
+def _plain_key(expr, sources):
+    """Check the hash of a resolved expression."""
+    data = vars(expr)
+    if type(expr) is Col:
+        _, _, field, output = column_name(data, sources, expr)
+        return _orm_projection.ordered_column(expr, data["alias"], field, output)
+    if type(expr) not in _orm_calls.OPERATORS:
+        return _plain_identity(expr, data)
+    # Django makes an operator of dates from its resolved operands.
+    key = data.get("identity", (type(expr),))
+    return (
+        type(key) is tuple
+        and len(key) > 0
+        and key[0] is type(expr)
+        and _plain_key(data["lhs"], sources)
+        and _plain_key(data["rhs"], sources)
+    )
+
+
 def may_lower(annotations, operand=False):
     """Reject an unsupported expression before any other check of its query."""
     return all(
@@ -856,11 +891,7 @@ def resolved(annotations, sources, base, hashed, joins=None):
             return None
         else:
             function, distinct, condition = None, False, None
-        if hashed and type(expr) is Col:
-            _, _, field, output = column_name(vars(expr), sources, expr)
-            if not _orm_projection.ordered_column(expr, vars(expr)["alias"], field, output):
-                return None
-        elif hashed and not _plain_identity(expr, vars(expr)):
+        if hashed and not _plain_key(expr, sources):
             return None
         inputs.append((alias, function, tree, distinct, condition))
     return tuple(inputs)
@@ -883,15 +914,17 @@ def group_names(group, annotations, sources):
                 or data.get("source") is not annotations[name]
             ):
                 return None
-        elif (name := aliases.get(id(expr))) is None:
+        elif type(expr) is Col:
+            # An annotation can share the column object of a selected value.
             if (
-                type(expr) is not Col
-                or (data := _attributes(expr)) is None
+                (data := _attributes(expr)) is None
                 or not data.keys() <= _RESOLVED[Col]
                 or (found := column_name(data, sources, expr)) is None
             ):
                 return None
             name = found[0] + found[1][1]
+        elif (name := aliases.get(id(expr))) is None:
+            return None
         if name in names:
             return None
         names.append(name)
@@ -1121,9 +1154,10 @@ def retain(query):
 def backend_ok(plan, wrapper, lookups):
     if not _standard_ops(wrapper) or not unchanged(plan, lookups):
         return False
-    if plan.has_functions and not _orm_calls.casts(wrapper):
+    functions = plan.has_functions
+    if functions and not _orm_calls.casts(wrapper):
         return False
-    if not plan.has_aggregates:
+    if not functions and not plan.has_aggregates:
         return True
     features = wrapper.features
     return _FEATURES.isdisjoint(vars(features)) and check_cached(_features, type(features))

@@ -2,7 +2,7 @@
 //! rendered. An alias expanded in ORDER BY or HAVING binds its values again.
 
 use super::annotations::{ALIAS, Annotation, Annotations, Comparison, Output, Right};
-use super::expressions::Expression;
+use super::expressions::{Expression, Wrapped};
 use super::joins::Exclusion;
 use super::operand::Rhs;
 use super::plan::{Order, Predicate, Schema, Select, Terminal, implicit_position};
@@ -36,6 +36,14 @@ impl PartialEq for GroupKey<'_> {
 impl<'a> GroupKey<'a> {
     fn expression(expr: &'a Expression) -> Self {
         expr.field.map_or(Self::Expression(expr), Self::Column)
+    }
+
+    fn sql(&self, schema: &'a Schema) -> &'a str {
+        match *self {
+            Self::Column(field) => &schema.columns[field],
+            Self::Expression(expr) => &expr.sql,
+            Self::Exists(..) => "",
+        }
     }
 }
 
@@ -211,10 +219,23 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(Some(Clause::Terms(terms)))
     }
 
+    /// Django groups by the operand of an ExpressionWrapper, unless values() names the wrapper.
+    fn unwraps(&self, field: usize) -> bool {
+        let source = self.annotations.get(field).and_then(|a| a.source.as_ref());
+        source.is_some_and(|source| source.wrapped.is_some())
+            && !self.annotations.group_reference(field)
+    }
+
     fn group_key(&self, field: usize) -> Option<GroupKey<'a>> {
         match self.annotations.get(field) {
             None => Some(GroupKey::Column(field)),
-            Some(a) if a.group_key() => Some(GroupKey::expression(a.source.as_ref()?)),
+            Some(a) if a.group_key() => {
+                let source = a.source.as_ref()?;
+                Some(match source.wrapped.filter(|_| self.unwraps(field)) {
+                    Some(Wrapped::Column(column)) => GroupKey::Column(column),
+                    _ => GroupKey::expression(source),
+                })
+            }
             _ => None,
         }
     }
@@ -328,11 +349,23 @@ impl<'a, 'py> Compiler<'a, 'py> {
         };
         // Django starts with the retained grouping and adds selected and
         // explicitly ordered expressions, even when the latter are hidden.
-        for key in minimal
+        let fields = minimal
             .iter()
             .copied()
             .chain(self.columns.iter().map(|c| c.field))
-            .chain(order.iter().map(|key| key.field))
+            .chain(order.iter().map(|key| key.field));
+        let typed = |expr: &Expression| expr.wrapped == Some(Wrapped::Typed);
+        if having
+            .iter()
+            .any(|key| matches!(key, GroupKey::Expression(expr) if typed(expr)))
+            || fields.clone().any(|field| {
+                let source = self.annotations.get(field).and_then(|a| a.source.as_ref());
+                source.is_some_and(|source| typed(source)) && self.unwraps(field)
+            })
+        {
+            return Ok(false);
+        }
+        for key in fields
             .filter_map(|field| self.group_key(field))
             .chain(having.iter().copied())
         {
@@ -348,12 +381,23 @@ impl<'a, 'py> Compiler<'a, 'py> {
         if groups.iter().any(|key| self.ambiguous(key)) {
             return Ok(false);
         }
+        // A wrapper can have the same SQL as another key. Django renders it once.
+        if groups.iter().enumerate().any(|(i, key)| {
+            matches!(key, GroupKey::Expression(expr) if expr.wrapped.is_some())
+                && groups[..i]
+                    .iter()
+                    .chain(&groups[i + 1..])
+                    .any(|other| other.sql(self.schema) == key.sql(self.schema))
+        }) {
+            return Ok(false);
+        }
         for (i, key) in groups.into_iter().enumerate() {
             self.sql.push_str(if i == 0 { " GROUP BY " } else { ", " });
-            let position = self
-                .columns
-                .iter()
-                .rposition(|c| (c.aliased || self.named) && self.group_key(c.field) == Some(key));
+            let position = self.columns.iter().rposition(|c| {
+                (c.aliased || self.named)
+                    && !self.unwraps(c.field)
+                    && self.group_key(c.field) == Some(key)
+            });
             if let Some(position) = position {
                 write!(self.sql, "{}", position + 1).unwrap();
             } else {
@@ -399,6 +443,15 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(true)
     }
 
+    /// The SQL of a key that has no parameters.
+    fn fixed_sql(&self, field: usize) -> Option<&'a str> {
+        let Some(item) = self.annotations.get(field) else {
+            return Some(&self.schema.columns[field]);
+        };
+        let source = item.source.as_ref().filter(|_| item.function.is_none())?;
+        (source.parameters() == 0).then(|| source.resolved_sql())
+    }
+
     fn ordering(
         &mut self,
         select: &Select,
@@ -424,6 +477,14 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 continue;
             }
             // Django removes a second key that has the same SQL.
+            if position.is_none()
+                && let Some(sql) = self.fixed_sql(key.field)
+                && seen.iter().any(|&(field, position)| {
+                    position.is_none() && self.fixed_sql(field) == Some(sql)
+                })
+            {
+                continue;
+            }
             let function = |field| {
                 let source = self.annotations.get(field)?.source.as_ref()?;
                 source.is_function().then_some(source)

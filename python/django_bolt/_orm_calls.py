@@ -7,10 +7,13 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from itertools import chain
+from functools import lru_cache
+from operator import itemgetter
+from types import FunctionType
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
+from django import VERSION
 from django.conf import settings
 from django.db.models import (
     BigIntegerField,
@@ -21,6 +24,7 @@ from django.db.models import (
     DateTimeField,
     DecimalField,
     DurationField,
+    ExpressionWrapper,
     FloatField,
     IntegerField,
     PositiveBigIntegerField,
@@ -35,13 +39,14 @@ from django.db.models import (
     When,
     functions,
 )
-from django.db.models.expressions import BaseExpression, Expression
+from django.db.models.expressions import BaseExpression, DurationExpression, Expression, TemporalSubtraction
 from django.db.models.functions.datetime import TruncBase
+from django.db.models.sql.where import WhereNode
 from django.utils.functional import cached_property
 
 from . import _core, _orm_functions, _orm_relations, _orm_schema, _orm_temporal
 from ._orm_aggregates import _FIELD_HOOKS, _attributes
-from ._orm_hooks import constants, django_hooks, original
+from ._orm_hooks import constants, django_hooks, original, stock
 
 NAMES = {
     functions.Lower: "LOWER",
@@ -54,6 +59,12 @@ NAMES = {
     functions.Ceil: "CEILING",
     functions.Floor: "FLOOR",
     functions.Round: "ROUND",
+    functions.Sign: "SIGN",
+    functions.Sqrt: "SQRT",
+    functions.Exp: "EXP",
+    functions.Ln: "LN",
+    functions.Mod: "MOD",
+    functions.Power: "POWER",
     functions.Coalesce: "COALESCE",
     functions.NullIf: "NULLIF",
     functions.Greatest: "GREATEST",
@@ -118,6 +129,13 @@ _CASTS = {
     "TimeField": "time",
     "DurationField": "interval",
 }
+_CAST_NAMES, _CAST_TYPES = itemgetter(*_CASTS), tuple(_CASTS.values())
+# The PostgreSQL types with a size. A backend has a function or a template for each of them.
+_SIZES = {
+    "CharField": ("_get_varchar_column", "varchar(%(max_length)s)"),
+    "DecimalField": ("_get_decimal_column", "numeric(%(max_digits)s, %(decimal_places)s)"),
+}
+_SIZE_NAMES = itemgetter(*_SIZES)
 _TYPE_NAMES = ("cast_db_type", "db_type", "db_type_parameters", "get_internal_type")
 _LITERALS = frozenset((type(None), bool, int, float, str, Decimal, date, datetime, time, timedelta))
 # Hashing one of these values runs no application code.
@@ -125,6 +143,10 @@ PLAIN = _LITERALS - {datetime} | {UUID, ZoneInfo, timezone}
 _WHEN = frozenset(("_constructor_args", "condition", "result"))
 _CASE = frozenset(("_constructor_args", "cases", "default", "extra"))
 _FUNCTION = frozenset(("_constructor_args", "source_expressions", "extra"))
+_WRAPPER = frozenset(("_constructor_args", "expression"))
+# Django replaces an operator between two dates, or with a duration, by one of these classes.
+OPERATORS = (DurationExpression, TemporalSubtraction)
+_EXPRESSIONS = (*NAMES, *OPERATORS, Case, When, ExpressionWrapper)
 # The attributes that the constructor of each function sets.
 ATTRIBUTES = {cls: _FUNCTION | _orm_temporal.ATTRIBUTES.get(cls, frozenset()) for cls in NAMES}
 _METHODS = (
@@ -153,6 +175,7 @@ _METHODS = (
     "get_lookup",
     "get_transform",
     "get_lookups",
+    "compile",
     "get_tzname",
     "pipes_concat_sql",
     "coalesce",
@@ -177,7 +200,7 @@ _SQL = {
 }
 
 
-_OWNERS = {base for cls in (*NAMES, Case, When) for base in cls.__mro__[:-1]} - set(BaseExpression.__mro__)
+_OWNERS = {base for cls in _EXPRESSIONS for base in cls.__mro__[:-1]} - set(BaseExpression.__mro__)
 # Django registers the comparisons of a year. Rust accepts no lookup on these two classes.
 _YEARS = {functions.ExtractYear, functions.ExtractIsoYear}
 _REGISTRIES = tuple(cls for cls in _OWNERS - _YEARS if issubclass(cls, Transform))
@@ -187,7 +210,7 @@ _CLASS_OUTPUTS = {
 }
 OUTPUT_FIELDS = {
     cls: field
-    for cls in NAMES
+    for cls in (*NAMES, *OPERATORS)
     if (field := next((_CLASS_OUTPUTS[c] for c in cls.__mro__ if c in _CLASS_OUTPUTS), None))
 }
 _SHARED = tuple(_CLASS_OUTPUTS.values())
@@ -223,7 +246,7 @@ def _guard():
             return None
     if not all(type(field) in OUTPUTS and _plain_state(vars(field)) for field in _SHARED):
         return None
-    checks = list(django_hooks((*NAMES, Case, When), _METHODS).values())
+    checks = list(django_hooks(_EXPRESSIONS, _METHODS).values())
     for cls, (template, name, value) in _SQL.items():
         attrs = vars(cls)
         if type(attrs.get("template")) is not str or attrs["template"] != template or attrs.get(name) != value:
@@ -261,18 +284,31 @@ def standard():
     return _HOOKS is not None and _HOOKS.unchanged() and _no_lookups() and _standard_outputs()
 
 
+@lru_cache(maxsize=4)
+def _standard_size(name, value):
+    function, template = _SIZES[name]
+    return value == template if type(value) is str else stock(function, value) and value.__name__ == function
+
+
 def casts(wrapper):
     """Tell if this backend has the type names of Django."""
     types, ops = wrapper.data_types, wrapper.ops
+    try:
+        names, sizes = _CAST_NAMES(types), _SIZE_NAMES(types)
+    except KeyError:
+        return False
     return (
-        all(types.get(name) == value for name, value in _CASTS.items())
+        names == _CAST_TYPES
+        and all(type(size) in (str, FunctionType) for size in sizes)
+        and all(map(_standard_size, _SIZES, sizes))
         and ops.cast_char_field_without_max_length == "varchar"
         and _CASTS.keys().isdisjoint(ops.cast_data_types)
+        and _SIZES.keys().isdisjoint(ops.cast_data_types)
     )
 
 
 def supported(cls):
-    return cls is Case or cls in NAMES
+    return cls is Case or cls is ExpressionWrapper or cls in NAMES
 
 
 def output_kind(field):
@@ -293,6 +329,7 @@ def _instant():
 _POSITIONS = {
     Value: 1,
     functions.Cast: 1,
+    ExpressionWrapper: 1,
     functions.Trunc: 2,
     **{cls: 1 for cls in _orm_temporal.FUNCTIONS if issubclass(cls, TruncBase) and cls is not functions.Trunc},
 }
@@ -305,13 +342,21 @@ def _field(cls, constructor):
     return args[position] if len(args) > position else options.get("output_field")
 
 
-def _castable(field):
+def _sizes(field):
+    """Read the length, or the precision and the scale, of the type of a Cast. Return False if Django must."""
     attrs = vars(field)
-    return (
-        type(field) is not DecimalField
-        and (type(field) is not CharField or attrs.get("max_length") is None)
-        and attrs.keys().isdisjoint(_TYPE_NAMES)
-    )
+    if not attrs.keys().isdisjoint(_TYPE_NAMES):
+        return False
+    if type(field) is CharField:
+        sizes = (attrs.get("max_length"),)
+        return None if sizes == (None,) else type(sizes[0]) is int and sizes
+    if type(field) is DecimalField:
+        sizes = attrs.get("max_digits"), attrs.get("decimal_places")
+        if sizes == (None, None):
+            # An older version writes these names of Python in the SQL.
+            return VERSION >= (6, 1) and ()
+        return type(sizes[0]) is type(sizes[1]) is int and sizes
+    return None
 
 
 def _constructor(data):
@@ -332,7 +377,7 @@ def _output(cls, data, constructor):
         return None
     if data.pop("output_field", None) is not field or (kind := output_kind(field)) is None:
         return False
-    return kind if cls is not functions.Cast or _castable(field) else False
+    return kind
 
 
 def _unresolved(expr):
@@ -355,11 +400,13 @@ def inferred(value):
     return _instant() if type(value) is datetime else _INFERRED.get(type(value))
 
 
-def _tree(cls, args, kind, data, constructor):
+def _tree(cls, args, kind, field, data, constructor):
     if cls in _orm_temporal.FUNCTIONS:
         if (detail := _orm_temporal.describe(cls, data)) is None:
             return None
         return NAMES[cls], args, kind, detail, constructor
+    if cls is functions.Cast and (sizes := _sizes(field)) is not None:
+        return None if sizes is False else (NAMES[cls], args, kind, sizes, constructor)
     return NAMES[cls], args, kind, constructor
 
 
@@ -381,11 +428,15 @@ def call(expr, depth, read, copy_filter):
     if (found := _unresolved(expr)) is None:
         return None
     data, constructor = found
-    if (
-        (kind := _output(type(expr), data, constructor)) is False
-        or type(data.get("extra")) is not dict
-        or data["extra"]
-    ):
+    if (kind := _output(type(expr), data, constructor)) is False:
+        return None
+    if type(expr) is ExpressionWrapper:
+        if data.keys() != _WRAPPER:
+            return None
+        inner = data["expression"]
+        inner = copy_filter(inner) if type(inner) is Q else read(inner, depth + 1)
+        return None if inner is None else ("WRAP", (inner,), kind, constructor)
+    if type(data.get("extra")) is not dict or data["extra"]:
         return None
     if type(expr) is Case:
         if data.keys() != _CASE or type(data["cases"]) is not list:
@@ -401,7 +452,7 @@ def call(expr, depth, read, copy_filter):
     if data.keys() != ATTRIBUTES[type(expr)] or type(sources := data["source_expressions"]) is not list:
         return None
     args = tuple(read(source, depth + 1) for source in tuple(sources))
-    return None if None in args else _tree(type(expr), args, kind, data, constructor)
+    return None if None in args else _tree(type(expr), args, kind, _field(type(expr), constructor), data, constructor)
 
 
 def _when(case, depth, read, copy_filter):
@@ -421,15 +472,20 @@ def _when(case, depth, read, copy_filter):
 def fields(tree, operand):
     """Name the columns in the order in which Django resolves them. `operand` reads other trees."""
     if tree[0] != "CASE":
-        yield from chain.from_iterable(map(operand, tree[1]))
+        for arg in tree[1]:
+            yield from _condition_fields(arg, operand) if type(arg) is Q else operand(arg)
         return
     for condition, result, _ in tree[1]:
-        for key, value in _leaves(condition):
-            if type(value) is _core._OrmOperand:
-                yield from operand(value.tree)
-            yield from _orm_relations.filter_keys(((key, value),), {})
+        yield from _condition_fields(condition, operand)
         yield from operand(result)
     yield from operand(tree[2])
+
+
+def _condition_fields(condition, operand):
+    for key, value in _leaves(condition):
+        if type(value) is _core._OrmOperand:
+            yield from operand(value.tree)
+        yield from _orm_relations.filter_keys(((key, value),), {})
 
 
 def _leaves(condition):
@@ -461,6 +517,10 @@ def restore(tree, operand, restore_condition):
             for condition, result, original in tree[1]
         ]
         return _rebuilt(Case, constructor, cases=cases, default=operand(tree[2]), extra={})
+    if name == "WRAP":
+        inner = tree[1][0]
+        inner = restore_condition(inner) if type(inner) is Q else operand(inner)
+        return _rebuilt(ExpressionWrapper, constructor, expression=inner)
     cls = CLASSES[name]
     state = {"source_expressions": list(map(operand, tree[1])), "extra": {}}
     if cls in _orm_temporal.FUNCTIONS:
@@ -472,15 +532,17 @@ def restore(tree, operand, restore_condition):
 def resolved(expr, data, read, condition):
     """Read the operands of a resolved function or Case. Also return a probe for its output field."""
     cls = type(expr)
-    extra = {} if cls is When else data.get("extra")
+    extra = {} if cls is When or cls is ExpressionWrapper else data.get("extra")
     if type(extra) is not dict or extra or (constructor := _constructor(data)) is None:
         return None
     field = _field(cls, constructor)
     kind = None
     if field is not None and (data.get("output_field") is not field or (kind := output_kind(field)) is None):
         return None
-    if cls is functions.Cast and not _castable(field):
-        return None
+    if cls is ExpressionWrapper:
+        inner = data.get("expression")
+        inner = condition(inner) if type(inner) is WhereNode else read(inner)
+        return None if inner is None else (("WRAP", (inner,), kind, None), field, None)
     probe = object.__new__(cls)
     if cls is Case:
         if type(cases := data.get("cases")) is not list:
@@ -501,7 +563,7 @@ def resolved(expr, data, read, condition):
         args = tuple(map(read, sources))
         if None in args:
             return None
-        if (tree := _tree(cls, args, kind, data, None)) is None:
+        if (tree := _tree(cls, args, kind, field, data, None)) is None:
             return None
         vars(probe).update(source_expressions=sources)
     if field is not None:

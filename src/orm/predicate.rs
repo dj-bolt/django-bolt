@@ -1,6 +1,8 @@
 //! Read Django filters without resolving expressions or consuming iterators.
 
-use super::annotations::{ALIAS, Annotations, Comparison, Input as ComparisonInput, Right};
+use super::annotations::{
+    ALIAS, Annotations, Comparison, Input as ComparisonInput, Right, split_lookup,
+};
 use super::expressions::Expression;
 use super::having;
 use super::joins::JoinStep;
@@ -168,7 +170,7 @@ impl Inputs {
             let (field, lookup) = if let Some(field) = a.find(&key) {
                 (field, "exact")
             } else {
-                let (name, suffix) = key.rsplit_once("__")?;
+                let (name, suffix) = split_lookup(&key)?;
                 (a.find(name)?, suffix)
             };
             Some((field, lookup, a.get(field)?))
@@ -231,6 +233,12 @@ impl Inputs {
                 let &(lookup, op) = LOOKUPS.iter().find(|(name, _)| *name == suffix)?;
                 (lookup, op, output, Some(transform))
             };
+        // Django decides if a value is null when it compiles the query.
+        if (op == Op::IsNull || value.is_none())
+            && alias.is_some_and(|(_, _, item)| item.is_literal())
+        {
+            return None;
+        }
         // PostgreSQL casts the column to text for these lookups. Django
         // leaves their RHS alone, even on an integer or temporal column.
         let input_kind = if field < ALIAS

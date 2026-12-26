@@ -27,6 +27,13 @@ fn comparison_operator(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// Split the lookup from the name of an annotation. Django reads the first
+/// underscore of x___gt as a part of the lookup.
+pub(super) fn split_lookup(key: &str) -> Option<(&str, &str)> {
+    key.rsplit_once("__")
+        .filter(|(name, _)| !name.ends_with('_'))
+}
+
 /// The FILTER of an aggregate.
 pub(super) struct Condition {
     pub filter: Arc<Filter>,
@@ -158,6 +165,10 @@ impl Annotation {
             .filter(|_| self.function.is_none())?
             .field?;
         schema.columns.get(field).map(String::as_str)
+    }
+
+    pub fn is_literal(&self) -> bool {
+        self.function.is_none() && self.source.as_ref().is_some_and(|s| s.literal_only())
     }
 
     pub fn is_subquery(&self) -> bool {
@@ -647,7 +658,7 @@ impl Annotations {
         let (field, lookup) = if let Some(field) = resolve(key) {
             (field, "exact")
         } else {
-            let (name, lookup) = key.rsplit_once("__")?;
+            let (name, lookup) = split_lookup(key)?;
             (resolve(name)?, lookup)
         };
         let (lookup, operator) = comparison_operator(lookup)?;

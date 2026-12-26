@@ -20,6 +20,7 @@ from django.db.models import (
     IntegerField,
     Max,
     Q,
+    SlugField,
     Sum,
     TextField,
     Transform,
@@ -318,6 +319,8 @@ def refused():
 
     own = CharField(max_length=5)
     own.from_db_value = own_value
+    amount = DecimalField(max_digits=5, decimal_places=1)
+    amount.from_db_value = own_value
     changed = Lower("name")
     changed.as_sql = own_sql
     template = Lower("name")
@@ -329,9 +332,9 @@ def refused():
         "attribute of an instance": authors().annotate(x=template),
         "extra context": authors().annotate(x=Lower("name", function="UPPER")),
         "converter of an output field": authors().annotate(x=Coalesce("name", Value("x"), output_field=own)),
-        "cast with a length": authors().annotate(x=Cast("name", CharField(max_length=2))),
-        "cast to a decimal": authors().annotate(x=Cast("id", DecimalField(max_digits=5, decimal_places=1))),
-        "round of a float": posts().annotate(x=Round(Cast("id", FloatField()))),
+        "cast to a slug": authors().annotate(x=Cast("name", SlugField())),
+        "decimal with a converter": authors().annotate(x=Cast("id", amount)),
+        "round to a column": posts().annotate(x=Round(Cast("id", FloatField()), Length("title"))),
         "operand": authors().annotate(x=Coalesce(MD5("name"), "name")),
         "hash": authors().annotate(x=MD5("name")),
         "trigonometric function": authors().annotate(x=Sin("id")),
