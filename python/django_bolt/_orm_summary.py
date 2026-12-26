@@ -9,7 +9,7 @@ from django.db.models import IntegerField, Q
 from django.db.models.sql.query import Query
 
 from . import _core, _orm_calls, _orm_expressions, _orm_schema
-from ._orm_aggregates import _COUNT_OUTPUT, _FIELD_HOOKS, _FUNCTIONS, _SUMMARY_HOOKS
+from ._orm_aggregates import _COUNT_OUTPUT, _FIELD_HOOKS, _SUMMARY_HOOKS
 from ._orm_hooks import check_cached, constants, django_hooks, original
 
 _SUBSET = {"orderby_issubset_groupby": original(Query, "orderby_issubset_groupby", property)}
@@ -44,7 +44,7 @@ def inputs(model, args, kwargs):
     simple = True
     checked = False
     for alias, expr in chain(kwargs.copy().items(), ((None, arg) for arg in args)):
-        if type(cls := type(expr)) is not type or cls not in _FUNCTIONS:
+        if type(cls := type(expr)) is not type or cls not in _orm_expressions._SINGLE:
             # Rust checks that the expression contains an aggregate.
             if (
                 type(alias) is not str
@@ -62,7 +62,7 @@ def inputs(model, args, kwargs):
         if alias is None:
             if tree is None or tree[0] != "F" or condition is not None:
                 return None
-            alias = f"{tree[1]}__{function.lower()}"
+            alias = f"{tree[1]}__{cls.name.lower()}"
         elif type(alias) is not str or not alias.isidentifier():
             return None
         if default is not None and not _orm_expressions.standard_default(default):
@@ -105,11 +105,10 @@ def supported(plan, summary, columns, wrapper):
     lookups = summary.expression_lookups
     if lookups and not _orm_expressions.unchanged(plan, lookups):
         return False
-    if any(tree is not None and tree[0] not in ("F", "V") for _, _, tree, *_ in columns) and (
-        not _orm_expressions._standard_ops(wrapper)
-    ):
+    compound = any(tree is not None and tree[0] not in ("F", "V") for _, _, tree, *_ in columns)
+    if compound and not _orm_expressions._standard_ops(wrapper):
         return False
-    if not summary.has_filters:
+    if not compound and not summary.has_filters:
         return True
     features = wrapper.features
     return _orm_expressions._FEATURES.isdisjoint(vars(features)) and check_cached(

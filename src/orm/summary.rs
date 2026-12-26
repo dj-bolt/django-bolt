@@ -1,15 +1,15 @@
 //! Terminal aggregates. A group, a slice or distinct rows need the subquery
 //! of Query.get_aggregation(). Its inner SELECT supplies the operands by name.
 
-use super::annotations::{ALIAS, AggregateInput, Annotations, read_default};
-use super::expressions::{Aggregate, Context, Expression, Parameter};
+use super::annotations::{ALIAS, AggregateInput, Annotations, aggregate_node, read_default};
+use super::expressions::{Aggregate, Context, Expression, ListOptions, Parameter};
 use super::plan::{Connector, Function, Kind, Predicate, Schema, Select};
 use super::predicate::Filter;
 use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction};
 use super::value::{decimal_type, string};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyFloat, PyInt, PyTuple, PyType};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyNone, PyTuple, PyType};
 use std::cell::{Cell, RefCell};
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
@@ -220,10 +220,11 @@ impl Operands<'_> {
     }
 
     /// Read one aggregate with its default. Also return its value for no rows.
-    fn aggregate(
+    fn aggregate<'py>(
         &self,
-        q_cls: &Bound<'_, PyType>,
-        input: &AggregateInput<'_>,
+        q_cls: &Bound<'py, PyType>,
+        input: &AggregateInput<'py>,
+        options: &Bound<'py, PyAny>,
         previous: &[Item],
     ) -> Option<(Arc<Expression>, Empty)> {
         let (_, function, tree, distinct, condition, default) = input;
@@ -232,38 +233,33 @@ impl Operands<'_> {
         let mentions = |filter: &Filter| previous.iter().any(|item| filter.mentions(&item.alias));
         let distinct = distinct.is_true();
         let function = Function::parse(string(function)?, distinct)?;
-        let source = if tree.is_none() {
+        // The conditions of a CASE name the columns of the table.
+        let conditions = !self.nested && self.schema.joins.is_none();
+        let context = Context {
+            schema: self.schema,
+            q_cls: conditions.then_some(q_cls),
+            functions: true,
+            resolve: &|name| {
+                if earlier(name) {
+                    return None;
+                }
+                self.resolve(name)
+            },
+            annotations: None,
+            aggregate: None,
+        };
+        let mut source = if tree.is_none() {
             if function != Function::Count || distinct {
                 return None;
             }
             None
         } else {
-            // The conditions of a CASE name the columns of the table.
-            let conditions = !self.nested && self.schema.joins.is_none();
-            let context = Context {
-                schema: self.schema,
-                q_cls: conditions.then_some(q_cls),
-                functions: true,
-                resolve: &|name| {
-                    if earlier(name) {
-                        return None;
-                    }
-                    self.resolve(name)
-                },
-                annotations: None,
-                aggregate: None,
-            };
             Some(Expression::parse(tree.cast_exact().ok()?, &context)?)
         };
         let kind = match &source {
             Some(source) => function.output(source.kind?)?,
             None => Kind::Int4,
         };
-        if let Some(source) = &source
-            && source.filters.iter().any(|filter| mentions(filter))
-        {
-            return None;
-        }
         let condition = if condition.is_none() {
             None
         } else {
@@ -277,6 +273,16 @@ impl Operands<'_> {
             }
             Some(self.condition(filter)?)
         };
+        // Django selects the columns of ORDER BY after the columns of the filter.
+        let read = |tree: &Bound<'py, PyTuple>| Expression::parse(tree, &context);
+        if let Some(options) = ListOptions::parse(options, function, read)? {
+            source = Some(source?.with_options(&options, self.schema)?);
+        }
+        if let Some(source) = &source
+            && source.filters.iter().any(|filter| mentions(filter))
+        {
+            return None;
+        }
         let mut sql = String::from(function.sql());
         sql.push_str(if distinct { "(DISTINCT " } else { "(" });
         sql.push_str(source.as_ref().map_or("*", |source| &source.sql));
@@ -314,10 +320,10 @@ impl Operands<'_> {
         Some((expression.with_default(value), empty))
     }
 
-    fn item(
+    fn item<'py>(
         &self,
-        q_cls: &Bound<'_, PyType>,
-        input: &Bound<'_, PyTuple>,
+        q_cls: &Bound<'py, PyType>,
+        input: &Bound<'py, PyTuple>,
         previous: &[Item],
     ) -> Option<Item> {
         let input = input.extract::<AggregateInput<'_>>().ok()?;
@@ -329,7 +335,15 @@ impl Operands<'_> {
         {
             return None;
         }
-        let (expression, empty) = if input.1.is_none() {
+        let tree = input.2.cast_exact::<PyTuple>().ok();
+        let single = tree.filter(|tree| {
+            let tag = tree.get_item(0);
+            tag.is_ok_and(|tag| string(&tag) == Some("AGG"))
+        });
+        let (expression, empty) = if let Some(tree) = single {
+            let (input, options) = aggregate_node(tree)?;
+            self.aggregate(q_cls, &input, &options, previous)?
+        } else if input.1.is_none() {
             let context = Context {
                 schema: self.schema,
                 q_cls: None,
@@ -341,8 +355,8 @@ impl Operands<'_> {
                 },
                 annotations: None,
                 aggregate: Some(&|input| {
-                    let input = input.extract::<AggregateInput<'_>>().ok()?;
-                    Some(self.aggregate(q_cls, &input, previous)?.0)
+                    let (input, options) = aggregate_node(input)?;
+                    Some(self.aggregate(q_cls, &input, &options, previous)?.0)
                 }),
             };
             let expression = Expression::parse(input.2.cast_exact().ok()?, &context)?;
@@ -351,7 +365,8 @@ impl Operands<'_> {
             }
             (expression, Empty::Unknown)
         } else {
-            self.aggregate(q_cls, &input, previous)?
+            let options = PyNone::get(q_cls.py()).to_owned().into_any();
+            self.aggregate(q_cls, &input, &options, previous)?
         };
         Some(Item {
             alias: alias.to_owned(),

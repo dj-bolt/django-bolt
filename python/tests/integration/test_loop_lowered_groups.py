@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import django
 import pytest
+from django.contrib.postgres.aggregates import ArrayAgg
 from django.db import connections
 from django.db.models import (
     Avg,
@@ -15,9 +17,11 @@ from django.db.models import (
     Min,
     OuterRef,
     Q,
+    StdDev,
     Subquery,
     Sum,
     Value,
+    Variance,
     When,
 )
 from django.db.models.functions import Coalesce, Lower
@@ -29,6 +33,11 @@ from tests.test_models import Author, BlogPost
 from . import test_async_orm_on_loop_postgres as pg
 from .test_loop_native import check
 from .test_loop_private_lowering import TERMINALS, check_sql, compile_rows, django_sql
+
+if django.VERSION >= (6, 0):
+    from django.db.models import StringAgg
+else:
+    from django.contrib.postgres.aggregates import StringAgg
 
 pytestmark = pytest.mark.postgres
 on_loop = pg.on_loop
@@ -435,6 +444,134 @@ def test_inner_queries_keep_the_errors_of_django(on_loop):
         for wrong in (authors.values("id", "name").none(), authors.values("id", "name").annotate(n=Count("id"))):
             with pytest.raises(ValueError, match="1 selected field"):
                 rows.filter(author__in=wrong)
+        return {"ok": True}
+
+    check(api)
+
+
+def text(delimiter):
+    """Django 5.2 accepts only text as a delimiter."""
+    return Value(delimiter) if django.VERSION >= (6, 0) else delimiter
+
+
+def lists():
+    """The statistics, and the aggregates that build a list."""
+    authors = Author.objects.using(pg.ALIAS)
+    by_author = BlogPost.objects.using(pg.ALIAS).filter(pk__gt=0).order_by().values("author_id")
+    own = BlogPost.objects.using(pg.ALIAS).filter(author=OuterRef("pk")).order_by()
+    return [
+        by_author.annotate(spread=StdDev("id"), sample=Variance("id", sample=True)),
+        by_author.annotate(spread=StdDev("id", True, filter=Q(published=True), default=0)).filter(spread__gte=0),
+        by_author.annotate(spread=Variance("id") + 1).order_by("-spread"),
+        by_author.annotate(titles=StringAgg("title", text(", "))),
+        by_author.annotate(titles=StringAgg("title", text("%"), distinct=True, order_by="-title")),
+        by_author.annotate(titles=StringAgg(Lower("title"), text("-"), order_by=[F("published").asc(), "-id"])),
+        by_author.annotate(titles=StringAgg("title", text(","), filter=Q(published=True), default="-", order_by="id")),
+        by_author.annotate(titles=StringAgg("title", text(","), order_by=F("id") * 2)).filter(titles__contains="o"),
+        by_author.annotate(ids=ArrayAgg("id", order_by="id")).order_by("ids"),
+        by_author.annotate(ids=ArrayAgg("title", distinct=True, filter=Q(published=True))),
+        authors.annotate(titles=StringAgg("posts__title", text(","), order_by="posts__id"), size=Count("posts")),
+        authors.annotate(titles=Lower(StringAgg("posts__title", text(","), order_by="posts__id"))),
+        authors.annotate(spread=Subquery(own.values("author").annotate(spread=StdDev("id")).values("spread"))),
+    ]
+
+
+def test_compiles_statistics_and_lists(on_loop):
+    # Django compiles the subquery annotation of the last query itself.
+    for rows in lists()[:-1]:
+        check_sql([rows], supported(rows))
+    fresh_sql(lists)
+
+
+def test_reads_statistics_and_lists_like_django(on_loop, loop_selects):
+    rows = posts().order_by()
+
+    def arguments():
+        return [
+            {"x": StdDev("id"), "y": Variance("id", sample=True, default=1)},
+            {"x": StringAgg("title", text(","), filter=Q(published=True), order_by=["author", "-id"])},
+            {"x": StringAgg("title", text(","), order_by="id", default="-"), "y": Count("*")},
+            {"x": ArrayAgg("title", order_by="-id"), "y": ArrayAgg("id", distinct=True)},
+        ]
+
+    empty = rows.filter(pk__in=[])
+    ordered = rows.order_by("id")
+    selected = [list(item.values()) for item in lists()]
+    expected = [[source.aggregate(**item) for source in (rows, ordered[:2], empty)] for item in arguments()]
+    prepared = lists()[:-1]
+    for item in prepared:
+        assert item.query
+    connection = connections[pg.ALIAS]
+    api = BoltAPI()
+
+    def same(got, wanted):
+        # A group has no order.
+        return sorted(map(repr, got)) == sorted(map(repr, wanted))
+
+    @api.get("/read")
+    async def read():
+        for item, wanted in zip(lists(), selected, strict=True):
+            assert same([row async for row in item.values()], wanted)
+        for item, wanted in zip(prepared, selected, strict=False):
+            assert same([row async for row in item.values()], wanted)
+            # The second read uses the Query that Django compiled.
+            assert query_sql(item)
+            assert same([row async for row in item.values()], wanted)
+        for index, wanted in enumerate(expected):
+            for source, want in zip((rows, ordered[:2], empty), wanted, strict=True):
+                given = arguments()[index]
+                assert _orm_native.compile_select(source.all(), connection, "aggregate", (), given) is not None
+                assert repr(await source.aaggregate(**arguments()[index])) == repr(want)
+        return {"ok": True}
+
+    check(api)
+
+
+def test_checks_the_hooks_of_a_list(on_loop, monkeypatch):
+    class Joined(StringAgg):
+        pass
+
+    class Letter(str):
+        pass
+
+    def build():
+        rows = BlogPost.objects.using(pg.ALIAS).order_by().values("author_id")
+        changed = StringAgg("title", text(","))
+        changed.function = "ARRAY_AGG"
+        spread = StdDev("id")
+        spread.function = "SUM"
+        return [
+            rows.annotate(x=Joined("title", text(","))),
+            rows.annotate(x=changed),
+            rows.annotate(x=spread),
+            rows.annotate(x=StringAgg("title", text(","), order_by=F("id").desc(nulls_last=True))),
+            rows.annotate(x=StringAgg("title", text(","), order_by=F(Letter("id")))),
+            rows.annotate(x=ArrayAgg("id", default=[])),
+            rows.annotate(x=ArrayAgg("created_at")),
+        ]
+
+    wanted = [query_sql(rows) for rows in build()]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for index, (rows, want) in enumerate(zip(build(), wanted, strict=True)):
+            assert type(rows._query) is not _orm_native._Pending, index
+            assert query_sql(rows) == want
+        rows = BlogPost.objects.using(pg.ALIAS).order_by().values("author_id")
+        titles = rows.annotate(x=StringAgg("title", text(","), order_by="-id"))
+        ids = rows.annotate(x=ArrayAgg("id"))
+        spread = rows.annotate(x=StdDev("id"))
+        assert None not in [compile_rows(item) for item in (titles, ids, spread)]
+        for owner, item in ((StringAgg, titles), (ArrayAgg, ids)):
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, "function", "MY_AGG")
+                assert compile_rows(item) is None
+            assert compile_rows(item) is not None
+        with monkeypatch.context() as patch:
+            patch.setattr(StdDev, "as_postgresql", StdDev.as_sql, raising=False)
+            assert compile_rows(spread) is None
+        assert compile_rows(spread) is not None
         return {"ok": True}
 
     check(api)

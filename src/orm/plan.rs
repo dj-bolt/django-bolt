@@ -120,7 +120,12 @@ impl Kind {
     }
 
     pub(super) fn supports(self, function: Function) -> bool {
+        let number = self.is_integer() || matches!(self, Self::Float | Self::Decimal);
         match self {
+            _ if matches!(function, Function::Spread(_)) => number,
+            // The driver needs no converter for the items.
+            _ if function == Function::ArrayList => number || self.is_text() || self == Self::Bool,
+            _ if function == Function::StringList => self.is_text(),
             Self::Date | Self::DateTime | Self::NaiveDateTime => function.compares(),
             text if text.is_text() => function.compares(),
             Self::Bool | Self::Uuid | Self::Other => function == Function::Count,
@@ -220,6 +225,10 @@ pub(super) enum Function {
     Average,
     Minimum,
     Maximum,
+    /// STDDEV_POP, STDDEV_SAMP, VAR_POP and VAR_SAMP have the types of AVG.
+    Spread(&'static str),
+    StringList,
+    ArrayList,
 }
 
 impl Function {
@@ -230,6 +239,12 @@ impl Function {
             "AVG" => Some(Self::Average),
             "MIN" if !distinct => Some(Self::Minimum),
             "MAX" if !distinct => Some(Self::Maximum),
+            "STDDEV_POP" if !distinct => Some(Self::Spread("STDDEV_POP")),
+            "STDDEV_SAMP" if !distinct => Some(Self::Spread("STDDEV_SAMP")),
+            "VAR_POP" if !distinct => Some(Self::Spread("VAR_POP")),
+            "VAR_SAMP" if !distinct => Some(Self::Spread("VAR_SAMP")),
+            "STRING_AGG" => Some(Self::StringList),
+            "ARRAY_AGG" => Some(Self::ArrayList),
             _ => None,
         }
     }
@@ -241,7 +256,10 @@ impl Function {
         }
         Some(match self {
             Self::Count => Kind::Int4,
-            Self::Average if input.is_integer() => Kind::Float,
+            Self::Average | Self::Spread(_) if input.is_integer() => Kind::Float,
+            Self::StringList => Kind::LongText,
+            // No other type describes an array.
+            Self::ArrayList => Kind::Other,
             _ => input,
         })
     }
@@ -251,6 +269,11 @@ impl Function {
         matches!(self, Self::Count | Self::Minimum | Self::Maximum)
     }
 
+    /// These functions accept a delimiter or an ORDER BY.
+    pub fn is_list(self) -> bool {
+        matches!(self, Self::StringList | Self::ArrayList)
+    }
+
     pub fn sql(self) -> &'static str {
         match self {
             Self::Count => "COUNT",
@@ -258,6 +281,9 @@ impl Function {
             Self::Average => "AVG",
             Self::Minimum => "MIN",
             Self::Maximum => "MAX",
+            Self::Spread(name) => name,
+            Self::StringList => "STRING_AGG",
+            Self::ArrayList => "ARRAY_AGG",
         }
     }
 }
@@ -280,6 +306,8 @@ pub(super) struct Features {
     pub bind_null_update: bool,
     pub distinct_first_position: bool,
     pub propagate_combined_ordering: bool,
+    /// Django 5.2 leaves a space before the missing ORDER BY of a list.
+    pub pad_lists: bool,
     respect_cleared_ordering: bool,
     preserve_group_ordering_in_count: bool,
 }
@@ -293,6 +321,7 @@ impl Features {
                 bind_null_update: false,
                 distinct_first_position: false,
                 propagate_combined_ordering: false,
+                pad_lists: version == (5, 2),
                 respect_cleared_ordering: false,
                 preserve_group_ordering_in_count: false,
             }),
@@ -302,6 +331,7 @@ impl Features {
                 bind_null_update: true,
                 distinct_first_position: true,
                 propagate_combined_ordering: true,
+                pad_lists: false,
                 respect_cleared_ordering: true,
                 preserve_group_ordering_in_count: true,
             }),

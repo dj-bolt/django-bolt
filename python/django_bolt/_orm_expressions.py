@@ -20,6 +20,7 @@ from django.db.models import (
     F,
     FloatField,
     IntegerField,
+    OrderBy,
     Q,
     Sum,
     TextField,
@@ -48,13 +49,14 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_calls, _orm_projection, _orm_relations, _orm_rows, _orm_schema
+from . import _core, _orm_calls, _orm_lists, _orm_projection, _orm_relations, _orm_rows, _orm_schema
 from ._orm_aggregates import (
     _AGGREGATE_ATTRS,
     _AGGREGATE_CHECKS,
     _COUNT_OUTPUT,
     _FIELD_HOOKS,
     _FUNCTIONS,
+    _SPREADS,
     _attributes,
     _expression_checks,
 )
@@ -63,6 +65,9 @@ from ._orm_hooks import check_cached, constants, django_hooks, original, stock
 if django.VERSION >= (6, 0):
     from django.db.models.aggregates import AggregateFilter
 
+# The aggregates with one operand. An instance contains the function of a spread.
+_SINGLE = {**_FUNCTIONS, **_SPREADS}
+_CONSTRUCTOR = frozenset(("_constructor_args",))
 _OPERATORS = frozenset(("+", "-", "*", "/", "%%", "^"))
 _CASTS = {"int": int, "float": float, "decimal": Decimal}
 _COMBINED = frozenset(("_constructor_args", "lhs", "rhs", "connector"))
@@ -132,6 +137,7 @@ _SCALAR_HOOKS = _core._OrmGuard(_SCALAR_CHECKS)
 
 
 _COMPARISONS = {_orm_schema._PLAIN[name]: name for name in ("exact", "gt", "gte", "lt", "lte")}
+_NOOP = vars(BaseExpression).get("_convert_value_noop")
 _CONVERT_VALUE = vars(BaseExpression)["convert_value"].func
 # The code of the converter for each internal type of a field.
 _CONVERTERS = {}
@@ -239,21 +245,38 @@ def _operand(expr, depth):
         return tree
     if cls is Value and _orm_calls.standard():
         return _orm_calls.value(expr)
-    if type(cls) is type and cls in _FUNCTIONS and _standard_aggregates():
+    if type(cls) is type and cls in _SINGLE and _standard_aggregates():
         if (aggregate := _aggregate(expr, depth)) is None:
             return None
         return _aggregate_tree(*aggregate)
     # Scope.column() read this operand of a function.
-    return ("S", expr) if cls is _core._OrmSubquery else None
+    if cls is _core._OrmSubquery:
+        return "S", expr
+    return _list(expr, depth) if _orm_lists.supported(cls) and _standard_aggregates() else None
 
 
-def _aggregate_tree(function, tree, distinct, condition, default):
+def _list(expr, depth):
+    """Read StringAgg() or ArrayAgg(). Its options follow the values of an ordinary aggregate."""
+    if depth > 12:
+        return None
+    found = _orm_lists.describe(expr, lambda item: _operand(item, depth + 1), _CONSTRUCTOR)
+    if found is None:
+        return None
+    data, tree, distinct, options = found
+    if (constructor := _orm_lists.constructor(data)) is None or not _condition(
+        data["filter"], condition := constructor.get("filter")
+    ):
+        return None
+    return _aggregate_tree(_orm_lists.FUNCTIONS[type(expr)], tree, distinct, condition, data["default"], options)
+
+
+def _aggregate_tree(function, tree, distinct, condition, default, options=None):
     """Describe an aggregate that is an operand, or that has a default. Django then adds Coalesce."""
     if condition is not None and (condition := _copy_condition(condition)) is None:
         return None
     if default is not None and not standard_default(default):
         return None
-    return "AGG", function, tree, distinct, condition, default
+    return "AGG", function, tree, distinct, condition, default, options
 
 
 def _copy_condition(condition):
@@ -355,7 +378,7 @@ def _annotation_guard():
 
 _ANNOTATION_HOOKS = _annotation_guard()
 # _ANNOTATION_HOOKS already checks the shared expression methods.
-_AGGREGATE_HOOKS = _core._OrmGuard(_AGGREGATE_CHECKS)
+_AGGREGATE_HOOKS = _core._OrmGuard((*_AGGREGATE_CHECKS, *_orm_lists.checks(_EXPRESSION_METHODS)))
 # Aggregate.resolve_expression() puts an aggregate that has a default in Coalesce.
 _DEFAULT_HOOKS = _core._OrmGuard(
     (
@@ -372,6 +395,9 @@ _DEFAULT_HOOKS = _core._OrmGuard(
 )
 _DEFAULTS = frozenset((int, float, str, Decimal))
 _AGGREGATES = {name: cls for cls, name in _FUNCTIONS.items()}
+for _cls, (_population, _sample) in _SPREADS.items():
+    _AGGREGATES[_population] = _cls
+    _AGGREGATES[_sample] = partial(_cls, sample=True)
 # Only the class lookup registry is consulted for the output fields that Django creates.
 _OUTPUT_LOOKUPS = {
     "int4": (_COUNT_OUTPUT, _orm_schema._INTEGER),
@@ -387,8 +413,12 @@ _FEATURES = frozenset(
         "allows_group_by_select_index",
         "allows_group_by_selected_pks_on_model",
         "supports_aggregate_filter_clause",
+        "supports_aggregate_order_by_clause",
+        "supports_aggregate_distinct_multiple_argument",
     )
 )
+# Django 5.2 always writes the ORDER BY of an aggregate.
+_ORDERED = {"supports_aggregate_order_by_clause": True} if django.VERSION >= (6, 0) else {}
 
 
 @lru_cache(maxsize=1)
@@ -401,8 +431,13 @@ def _features(cls):
                 ("allows_group_by_select_index",),
                 allows_group_by_selected_pks=True,
                 supports_aggregate_filter_clause=True,
+                **_ORDERED,
             ),
-            constants(cls.__base__, allows_group_by_select_index=True),
+            constants(
+                cls.__base__,
+                allows_group_by_select_index=True,
+                **({"supports_aggregate_distinct_multiple_argument": True} if _ORDERED else {}),
+            ),
         )
     )
 
@@ -426,10 +461,19 @@ def _condition(actual, expected):
     )
 
 
+def _function(cls, data):
+    """Return the SQL function. Remove it from the attributes of a spread."""
+    function = _SINGLE[cls]
+    if type(function) is str:
+        return function
+    name = data.pop("function", None)
+    return name if type(name) is str and name in function else None
+
+
 def _aggregate(expr, depth=0):
     """Accept a single scalar source and an optional immutable Q snapshot in Rust."""
     data = _attributes(expr)
-    if data is None or data.keys() != _AGGREGATE_ATTRS:
+    if data is None or (function := _function(type(expr), data)) is None or data.keys() != _AGGREGATE_ATTRS:
         return None
     constructor = data["_constructor_args"]
     distinct = data["distinct"]
@@ -437,7 +481,8 @@ def _aggregate(expr, depth=0):
         type(constructor) is not tuple
         or len(constructor) != 2
         or type(args := constructor[0]) is not tuple
-        or len(args) != 1
+        or not args
+        or len(args) > (2 if type(expr) in _SPREADS else 1)
         or type(options := constructor[1]) is not dict
         or type(distinct) is not bool
         or (distinct and type(expr) not in (Count, Avg, Sum))
@@ -449,6 +494,8 @@ def _aggregate(expr, depth=0):
     ):
         return None
     options = options.copy()
+    if type(expr) in _SPREADS and type(args[1] if len(args) == 2 else options.pop("sample", False)) is not bool:
+        return None
     if (
         any(type(key) is not str or key not in ("distinct", "filter", "default") for key in options)
         or options.get("default") is not data["default"]
@@ -477,7 +524,7 @@ def _aggregate(expr, depth=0):
                 return None
         elif source is not original_arg:
             return None
-    return _FUNCTIONS[expr_type], tree, distinct, condition, data["default"]
+    return function, tree, distinct, condition, data["default"]
 
 
 def standard_default(default):
@@ -491,6 +538,7 @@ def unchanged_aggregates():
 def _standard_aggregates():
     return (
         _AGGREGATE_HOOKS.unchanged()
+        and _orm_lists.standard()
         and type(_COUNT_OUTPUT) is IntegerField
         and _FIELD_HOOKS.isdisjoint(vars(_COUNT_OUTPUT))
     )
@@ -542,7 +590,7 @@ def bindings(state, args, kwargs, select):
         if alias is not None and (type(alias) is not str or "__" in alias):
             return None
         cls = type(expr)
-        if type(cls) is type and cls in _FUNCTIONS:
+        if type(cls) is type and cls in _SINGLE:
             if not checked:
                 if not _standard_aggregates():
                     return None
@@ -553,7 +601,7 @@ def bindings(state, args, kwargs, select):
             if alias is None:
                 if condition is not None or tree is None or tree[0] != "F":
                     return None
-                alias = f"{tree[1]}__{function.lower()}"
+                alias = f"{tree[1]}__{cls.name.lower()}"
             if default is not None:
                 if (tree := _aggregate_tree(*aggregate)) is None:
                     return None
@@ -585,6 +633,9 @@ def _tree_fields(tree):
             yield from _tree_fields(tree[2])
         if tree[4] is not None:
             yield from _orm_calls.condition_fields(tree[4], _tree_fields)
+        if tree[6] is not None:
+            for key, _ in tree[6][1]:
+                yield from _tree_fields(key)
     elif tree[0] != "V" and tree[0] != "S":
         yield from _tree_fields(tree[1])
         yield from _tree_fields(tree[2])
@@ -648,7 +699,7 @@ def _inferred_output(data, expr, source):
     if field is None:
         return None
     output = type(field)
-    if cls is Avg:
+    if cls is Avg or cls in _SPREADS:
         if issubclass(output, DecimalField):
             return DecimalField
         if issubclass(output, IntegerField):
@@ -770,12 +821,14 @@ def _resolved(expr, sources, base, joins, annotations=None, depth=0, aggregates=
     Django caches if an expression contains an aggregate. ``aggregates`` is that value of the parent.
     """
     cls = type(expr)
-    if aggregates and type(cls) is type and cls in _FUNCTIONS:
+    if aggregates and type(cls) is type and cls in _SINGLE:
         if depth > 12 or (item := _resolved_aggregate(expr, sources, base, joins)) is None:
             return None
-        return "AGG", *item, None
+        return "AGG", *item, None, None
     # A When can only be an operand of Case.
     allowed = _RESOLVED_WHEN if cls is When and depth else _RESOLVED.get(cls)
+    if allowed is None and depth <= 12 and _orm_lists.supported(cls):
+        return _resolved_list(expr, sources, base, joins, depth)
     if depth > 12 or allowed is None or (data := _attributes(expr)) is None or not data.keys() <= allowed:
         return None
     # OuterRef() sets possibly_multivalued on the shared column of a field.
@@ -830,17 +883,49 @@ def _resolved_filter(node, base, joins):
     return base._checks.aggregate_filter(Q, node, _orm_schema.TERMINAL_COMPARISONS, base._targets, joins) or False
 
 
+def _resolved_list(expr, sources, base, joins, depth):
+    """Read StringAgg() or ArrayAgg() after Django resolved it."""
+    if not _standard_aggregates():
+        return None
+    found = _orm_lists.describe(
+        expr, lambda item: _resolved(item, sources, base, joins, None, depth + 1), _RESOLVED_AGGREGATE
+    )
+    if found is None:
+        return None
+    data, tree, distinct, options = found
+    function = _orm_lists.FUNCTIONS[type(expr)]
+    if (
+        not _aggregate_state(data)
+        or data.get("default") is not None
+        or (condition := _resolved_filter(data.get("filter"), base, joins)) is False
+        or "output_field" in data
+    ):
+        return None
+    if "convert_value" in data and not (
+        type(_NOOP) is staticmethod and data["convert_value"] is _NOOP.__func__ and _SCALAR_HOOKS.unchanged()
+    ):
+        return None
+    return "AGG", function, tree, distinct, condition, None, options
+
+
+def _aggregate_state(data):
+    return (
+        data.get("is_summary") is False
+        and data.get("contains_aggregate", True) is True
+        and data.get("contains_over_clause", False) is False
+        and data.get("contains_subquery", False) is False
+        and data.get("possibly_multivalued", False) is False
+    )
+
+
 def _resolved_aggregate(expr, sources, base, joins):
     """Read an aggregate of one column. Return the inputs that annotate() gives a plan."""
     data = _attributes(expr)
     if (
         data is None
+        or (function := _function(type(expr), data)) is None
         or not data.keys() <= _RESOLVED_AGGREGATE
-        or data.get("is_summary") is not False
-        or data.get("contains_aggregate", True) is not True
-        or data.get("contains_over_clause", False) is not False
-        or data.get("contains_subquery", False) is not False
-        or data.get("possibly_multivalued", False) is not False
+        or not _aggregate_state(data)
         or type(distinct := data.get("distinct")) is not bool
         or type(extra := data.get("extra")) is not dict
         or extra
@@ -860,7 +945,7 @@ def _resolved_aggregate(expr, sources, base, joins):
         return None
     if not _cached_output(data, expr, source):
         return None
-    return _FUNCTIONS[type(expr)], tree, distinct, condition
+    return function, tree, distinct, condition
 
 
 def _plain_argument(arg):
@@ -882,7 +967,12 @@ def _plain_argument(arg):
             and all(map(_plain_argument, children))
         )
     return (
-        (cls in (F, Value, CombinedExpression, When) or cls in _FUNCTIONS or _orm_calls.supported(cls))
+        (
+            cls in (F, Value, CombinedExpression, When, OrderBy)
+            or cls in _SINGLE
+            or _orm_calls.supported(cls)
+            or _orm_lists.supported(cls)
+        )
         and (data := _attributes(arg)) is not None
         and _plain_identity(arg, data)
     )
@@ -910,7 +1000,8 @@ def may_lower(annotations, operand=False):
     """Reject an unsupported expression before any other check of its query."""
     return all(
         # The live checks of a subquery cost more than its compilation. Only a set operation gains from them.
-        type(cls := type(expr)) is type and (cls in _RESOLVED or cls in _FUNCTIONS or (operand and cls in _SUBQUERIES))
+        type(cls := type(expr)) is type
+        and (cls in _RESOLVED or cls in _SINGLE or (operand and cls in _SUBQUERIES) or _orm_lists.supported(cls))
         for expr in annotations.values()
     )
 
@@ -928,7 +1019,7 @@ def resolved(annotations, sources, base, hashed, joins=None):
             "__" in alias and (len(sources) > 1 or alias.rpartition("__")[2] in _orm_schema._PLAIN)
         ):
             return None
-        if type(expr) in _FUNCTIONS:
+        if type(expr) in _SINGLE:
             if not (checked or (checked := _standard_aggregates())):
                 return None
             if (item := _resolved_aggregate(expr, sources, base, joins)) is None:
@@ -941,7 +1032,7 @@ def resolved(annotations, sources, base, hashed, joins=None):
             return None
         else:
             function, distinct, condition = None, False, None
-            if vars(expr).get("contains_aggregate"):
+            if tree[0] == "AGG" or vars(expr).get("contains_aggregate"):
                 if not (checked or (checked := _standard_aggregates())):
                     return None
                 # Rust checks this against the operands.
@@ -1122,10 +1213,14 @@ def restore(tree, restore_lookups=None):
     if tree[0] == "S":
         return tree[1].source
     if tree[0] == "AGG":
-        _, function, source, distinct, condition, default = tree
+        _, function, source, distinct, condition, default, options = tree
         if condition is not None:
             condition = _restore_condition(restore_lookups, condition)
         source = restore(source, restore_lookups)
+        if options is not None:
+            return _orm_lists.restore(
+                function, source, options, restore, distinct=distinct, filter=condition, default=default
+            )
         return _AGGREGATES[function](source, distinct=distinct, filter=condition, default=default)
     if tree[0] in _orm_schema._PLAIN:
         return _orm_schema._PLAIN[tree[0]](restore(tree[1]), restore(tree[2]))

@@ -12,6 +12,7 @@ use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple, PyType};
 use std::sync::Arc;
 
 mod functions;
+pub(super) use functions::ListOptions;
 
 // Filtered aggregates may be embedded anywhere in an arithmetic expression.
 // Keep bind order without converting PostgreSQL parameters until execution.
@@ -366,7 +367,7 @@ impl Expression {
             ("S", 2) if depth > 0 => {
                 Self::subquery(item.get_item(1).ok()?.cast_exact().ok()?, context.schema)
             }
-            ("AGG", 6) => (context.aggregate?)(item),
+            ("AGG", 7) => (context.aggregate?)(item),
             ("CASE", 5) if context.functions => Self::case(item, context, depth),
             (name, 4) if context.functions => Self::call(name, item, context, depth),
             (op @ ("+" | "-" | "*" | "/" | "%%" | "^"), 3) => {

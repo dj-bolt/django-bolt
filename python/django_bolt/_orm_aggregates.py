@@ -25,7 +25,9 @@ from django.db.models import (
     Max,
     Min,
     OneToOneField,
+    StdDev,
     Sum,
+    Variance,
     aggregates,
 )
 from django.db.models.expressions import BaseExpression, Col, Star
@@ -43,6 +45,8 @@ from ._orm_schema import _FILTER_CHECKS, _KINDS, _native_fields, _options, _ordi
 
 _FUNCTIONS = {Avg: "AVG", Count: "COUNT", Max: "MAX", Min: "MIN", Sum: "SUM"}
 _AGGREGATES = tuple(_FUNCTIONS)
+# The constructor selects one of these functions for each instance.
+_SPREADS = {StdDev: ("STDDEV_POP", "STDDEV_SAMP"), Variance: ("VAR_POP", "VAR_SAMP")}
 _AGGREGATE_ATTRS = frozenset(("_constructor_args", "distinct", "filter", "default", "source_expressions", "extra"))
 if django.VERSION >= (6, 0):
     _AGGREGATE_ATTRS |= {"order_by"}
@@ -118,7 +122,7 @@ def _expression_checks():
     return checks
 
 
-def _summary_checks(aggregates=_AGGREGATES):
+def _summary_checks(aggregates=(*_AGGREGATES, *_SPREADS)):
     """Inspect live class dictionaries, including inherited SQL and conversion hooks."""
     methods = django_hooks(
         (*aggregates, F, Star, Col),
@@ -153,6 +157,8 @@ def _summary_checks(aggregates=_AGGREGATES):
             expected["name"] = _text(owner, "name", owner.__name__)
             if owner is Count:
                 expected.update(output_field=_COUNT_OUTPUT, empty_result_set_value=0)
+        elif owner in _SPREADS:
+            expected["name"] = _text(owner, "name", owner.__name__)
         elif owner is Aggregate:
             template = "%(function)s(%(distinct)s%(expressions)s)"
             if django.VERSION >= (6, 0):

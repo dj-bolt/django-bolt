@@ -1,7 +1,7 @@
 //! Resolve annotations as they are added. The model schema stays immutable.
 //! Annotation IDs stay stable when later operations add joined model columns.
 
-use super::expressions::{Aggregate, AggregateReader, Context, Expression, Parameter};
+use super::expressions::{Aggregate, AggregateReader, Context, Expression, ListOptions, Parameter};
 use super::joins::Joins;
 use super::plan::{Function, Kind, Projection, Schema, Select};
 use super::predicate::{Filter, Source};
@@ -9,7 +9,7 @@ use super::query::Subquery;
 use super::sql::{Clause, Statement, condition};
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyNone, PyTuple, PyType};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -37,6 +37,13 @@ pub(super) type AggregateInput<'py> = (
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
 );
+
+/// Read an aggregate that is part of a tree. The options of a list follow its other values.
+pub(super) fn aggregate_node<'py>(
+    node: &Bound<'py, PyTuple>,
+) -> Option<(AggregateInput<'py>, Bound<'py, PyAny>)> {
+    Some((node.get_slice(0, 6).extract().ok()?, node.get_item(6).ok()?))
+}
 
 /// Read a default that Django binds with the output field of the aggregate.
 pub(super) fn read_default(
@@ -123,13 +130,14 @@ impl Annotation {
             .ok()?
             .is_true();
         let function = input.get_item(1).ok()?;
+        let options = PyNone::get(function.py()).to_owned().into_any();
         let raw = input.get_item(2).ok()?;
         // Django found an aggregate in a resolved expression.
         let marked = function.is(PyBool::new(function.py(), true));
         if !marked && !function.is_none() {
             let function = Function::parse(string(&function)?, distinct)?;
             return Self::aggregate(
-                schema, existing, q_cls, alias, function, distinct, raw, filter,
+                schema, existing, q_cls, alias, function, distinct, raw, filter, &options,
             );
         }
         if distinct || filter.is_some() {
@@ -188,7 +196,11 @@ impl Annotation {
         distinct: bool,
         raw: Bound<'_, PyAny>,
         filter: Option<Filter>,
+        options: &Bound<'_, PyAny>,
     ) -> Option<Self> {
+        let read =
+            |tree: &Bound<'_, PyTuple>| existing.expression(schema, Some(q_cls), tree, false);
+        let options = ListOptions::parse(options, function, read)?;
         let (source, snapshot, kind) = if raw.is_none() {
             if function != Function::Count || distinct || filter.is_some() {
                 return None;
@@ -196,8 +208,11 @@ impl Annotation {
             (None, None, Kind::Int4)
         } else {
             let tree = raw.cast_into_exact::<PyTuple>().ok()?;
-            let source = existing.expression(schema, Some(q_cls), &tree, false)?;
+            let mut source = read(&tree)?;
             let kind = function.output(source.kind?)?;
+            if let Some(options) = &options {
+                source = source.with_options(options, schema)?;
+            }
             (Some(source), Some(tree.unbind()), kind)
         };
         let filter = if let Some(filter) = filter {
@@ -363,7 +378,9 @@ impl Annotation {
         let source = self.source.as_ref()?;
         match (self.function, source.kind?) {
             (Some(Function::Count), _) => None,
-            (Some(Function::Average), kind) if kind.is_integer() => Some("float"),
+            (Some(Function::Average | Function::Spread(_)), kind) if kind.is_integer() => {
+                Some("float")
+            }
             (Some(Function::Sum), Kind::Int8 | Kind::Positive8) => Some("int"),
             // The driver can bind a float literal as a numeric.
             (_, Kind::Float) if source.field.is_none() => Some("float"),
@@ -756,8 +773,7 @@ impl Annotations {
         q_cls: &Bound<'_, PyType>,
         input: &Bound<'_, PyTuple>,
     ) -> Option<Arc<Expression>> {
-        let (_, function, tree, distinct, condition, default) =
-            input.extract::<AggregateInput<'_>>().ok()?;
+        let ((_, function, tree, distinct, condition, default), options) = aggregate_node(input)?;
         let distinct = distinct.is_true();
         let function = Function::parse(string(&function)?, distinct)?;
         let filter = if condition.is_none() {
@@ -768,8 +784,9 @@ impl Annotations {
             return None;
         };
         let alias = String::new();
-        let item =
-            Annotation::aggregate(schema, self, q_cls, alias, function, distinct, tree, filter)?;
+        let item = Annotation::aggregate(
+            schema, self, q_cls, alias, function, distinct, tree, filter, &options,
+        )?;
         let operand = item.operand(schema.joins.as_deref(), true);
         if default.is_none() {
             return Some(operand);

@@ -3,7 +3,7 @@
 
 use super::super::annotations::ALIAS;
 use super::super::operand::Rhs;
-use super::super::plan::{Connector, Kind, Predicate};
+use super::super::plan::{Connector, Function, Kind, Predicate, Schema};
 use super::super::predicate::Filter;
 use super::super::sql::{AliasColumn, Clause, condition};
 use super::super::value::string;
@@ -153,6 +153,68 @@ impl Parts {
                 level: self.level,
             })
         })
+    }
+}
+
+/// The options of STRING_AGG and ARRAY_AGG.
+pub(in crate::orm) struct ListOptions {
+    delimiter: Option<Arc<Expression>>,
+    /// Each key of ORDER BY. A key without a direction has no keyword.
+    keys: Vec<(Arc<Expression>, Option<bool>)>,
+}
+
+impl ListOptions {
+    /// Read the options that _orm_lists.describe() returned.
+    pub fn parse<'py>(
+        options: &Bound<'py, PyAny>,
+        function: Function,
+        read: impl Fn(&Bound<'py, PyTuple>) -> Option<Arc<Expression>>,
+    ) -> Option<Option<Self>> {
+        if options.is_none() {
+            return (!function.is_list()).then_some(None);
+        }
+        let (delimiter, items) = options
+            .extract::<(Option<Bound<'_, PyTuple>>, Bound<'_, PyTuple>)>()
+            .ok()?;
+        if !function.is_list() || delimiter.is_some() != (function == Function::StringList) {
+            return None;
+        }
+        let delimiter = match &delimiter {
+            Some(tree) => Some(read(tree)?),
+            None => None,
+        };
+        let mut keys = Vec::with_capacity(items.len());
+        for item in items {
+            let (tree, descending) = item.extract::<(Bound<'_, PyTuple>, Option<bool>)>().ok()?;
+            keys.push((read(&tree)?, descending));
+        }
+        Some(Some(Self { delimiter, keys }))
+    }
+}
+
+impl Expression {
+    /// Write the delimiter and the ORDER BY after the operand of a list.
+    pub fn with_options(&self, options: &ListOptions, schema: &Schema) -> Option<Arc<Self>> {
+        let mut parts = Parts::new("");
+        parts.source(self);
+        parts.track(self)?;
+        if let Some(delimiter) = &options.delimiter {
+            parts.text(", ");
+            parts.source(delimiter);
+        }
+        for (i, (key, descending)) in options.keys.iter().enumerate() {
+            parts.text(if i == 0 { " ORDER BY " } else { ", " });
+            parts.source(key);
+            parts.track(key)?;
+            if let Some(descending) = descending {
+                parts.text(if *descending { " DESC" } else { " ASC" });
+            }
+        }
+        if options.keys.is_empty() && schema.features.pad_lists {
+            parts.text(" ");
+        }
+        // The caller reads no type from the arguments.
+        parts.finish(Kind::Text, None)
     }
 }
 
