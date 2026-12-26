@@ -284,7 +284,7 @@ impl Expression {
 
 impl Context<'_, '_> {
     /// Copy the values of one Q. An application can change the Q later.
-    fn condition(&self, q: &Bound<'_, PyAny>) -> Option<Filter> {
+    pub(super) fn condition(&self, q: &Bound<'_, PyAny>) -> Option<Filter> {
         let q_cls = self.q_cls?;
         if !q.is_exact_instance(q_cls) {
             return None;

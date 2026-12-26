@@ -30,8 +30,9 @@ fn boolean(value: &Bound<'_, PyAny>) -> bool {
         .is_ok_and(|class| value.is_exact_instance(class))
 }
 
-/// The two sides of a lookup, and whether Django found an aggregate in it.
-type Sides<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>, bool);
+/// The two sides of a lookup, and whether Django found an aggregate in it. The
+/// last flag tells if the caller built the lookup and Django only resolved it.
+type Sides<'py> = (Bound<'py, PyAny>, Bound<'py, PyAny>, bool, bool);
 
 fn operands<'py>(attrs: &Bound<'py, PyDict>) -> Option<Sides<'py>> {
     // Check each key before hashing anything. In particular, no descriptor or
@@ -41,6 +42,7 @@ fn operands<'py>(attrs: &Bound<'py, PyDict>) -> Option<Sides<'py>> {
         let mut right = None;
         let mut direct = false;
         let mut aggregate = false;
+        let mut inline = false;
         for (name, value) in attrs.iter() {
             match name.cast_exact::<PyString>().ok()?.to_str().ok()? {
                 "lhs" => left = Some(value),
@@ -50,11 +52,12 @@ fn operands<'py>(attrs: &Bound<'py, PyDict>) -> Option<Sides<'py>> {
                 "contains_over_clause" if value.is(PyBool::new(attrs.py(), false)) => {}
                 // Django caches this field when an XOR or a WHEN reads the lookup.
                 "output_field" if boolean(&value) => {}
+                "is_summary" if value.is(PyBool::new(attrs.py(), false)) => inline = true,
                 "_constructor_args" => {}
                 _ => return None,
             }
         }
-        direct.then_some((left?, right?, aggregate))
+        direct.then_some((left?, right?, aggregate, inline))
     })
 }
 
@@ -68,7 +71,7 @@ fn annotated_value(name: &str, rhs: &Bound<'_, PyAny>) -> bool {
         "exact" => number || text || flag || immutable(rhs),
         "gt" | "gte" | "lt" | "lte" => number || text || immutable(rhs),
         "iexact" | "contains" | "icontains" | "startswith" | "istartswith" | "endswith"
-        | "iendswith" => text,
+        | "iendswith" | "regex" | "iregex" => text,
         "isnull" => flag,
         "in" | "range" => true,
         _ => false,
@@ -268,7 +271,7 @@ impl<'py> Context<'_, 'py> {
         if !guard.get().unchanged(py)? {
             return Ok(false);
         }
-        let Some((left, rhs, false)) = node
+        let Some((left, rhs, false, false)) = node
             .getattr(dict)?
             .cast_exact::<PyDict>()
             .ok()
@@ -505,6 +508,9 @@ impl SchemaGuard {
                     "negated" => flag = value.cast_into_exact::<PyBool>().ok(),
                     "contains_aggregate" | "contains_over_clause"
                         if value.is(PyBool::new(py, false)) => {}
+                    // A condition that is also an annotation has these.
+                    "output_field" if boolean(&value) => {}
+                    "resolved" if value.is(PyBool::new(py, true)) => {}
                     _ => return None,
                 }
             }
@@ -583,7 +589,7 @@ impl SchemaGuard {
         if !guard.get().unchanged(py)? {
             return Ok(None);
         }
-        let Some((mut left, rhs, aggregate)) = child
+        let Some((mut left, rhs, aggregate, inline)) = child
             .getattr(dict)?
             .cast_exact::<PyDict>()
             .ok()
@@ -591,6 +597,14 @@ impl SchemaGuard {
         else {
             return Ok(None);
         };
+        if inline {
+            // This lookup has no null test, and it can compare a column with an expression.
+            return if aggregate {
+                Ok(None)
+            } else {
+                context.read(child, "", negated)
+            };
+        }
         let mut direct = left.is_exact_instance(col_type);
         if !direct
             && let Some(annotations) = annotations

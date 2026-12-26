@@ -14,7 +14,7 @@ from asgiref.sync import sync_to_async
 from django.core.exceptions import FieldError
 from django.db import NotSupportedError, connections
 from django.db.models import Exists, F, Q, QuerySet, Subquery, Value
-from django.db.models.functions import Coalesce
+from django.db.models.functions import Coalesce, Reverse
 from django.db.models.lookups import Exact
 from django.db.models.signals import post_init
 from django.db.models.sql.compiler import SQLCompiler
@@ -607,9 +607,9 @@ def test_unsupported_join_materializes_only_the_branch_that_needs_it(on_loop, op
         published = BlogPost.objects.using(pg.ALIAS).filter(published=True)
         with django_calls(BlogPost) as calls:
             if operation == "filter":
-                child = published.filter(author__name__regex="^Ada$")
+                child = published.filter(author__name=Reverse(Value("adA")))
             elif operation == "exclude":
-                child = published.exclude(author__name__regex="^Ada$")
+                child = published.exclude(author__name=Reverse(Value("adA")))
             elif operation == "order_by":
                 child = published.order_by(F("author__name").asc(nulls_last=True))
             else:
@@ -637,14 +637,14 @@ def test_rejected_and_unsupported_children_share_only_existing_lookups(on_loop, 
         source = posts.filter(title__in=["Loops", "Pools"])
         with pytest.raises(FieldError):
             source.filter(author__unknown="Ada")
-        child = source.filter(author__name__regex="^Ada$")
+        child = source.filter(author__name=Reverse(Value("adA")))
         child.query.where.children[0].rhs[:] = ["Lanes"]
         child.query.add_q(Q(title="Absent"))
         assert [row.title async for row in source] == ["Lanes"]
         assert not await child.aexists()
 
         source = posts.filter(title="Loops")
-        child = source.filter(author__name__regex="^Ada$")
+        child = source.filter(author__name=Reverse(Value("adA")))
         lookup = child.query.where.children[0]
         # Both branches already exist when this hook is installed.
         with monkeypatch.context() as patch:

@@ -138,12 +138,12 @@ def may_lower(children, annotations):
 
 
 def resolves_path(nodes):
-    """Tell if a filter names a column. Exists() alone adds no table to a query."""
+    """Tell if a filter has a keyword. Django also accepts these comparisons without one, and then stores no joins."""
     for node in nodes:
         if type(node) is WhereNode:
             if resolves_path(vars(node).get("children", ())):
                 return True
-        elif type(node) is not Exact or type(vars(node).get("lhs")) not in (Exists, NegatedExpression):
+        elif type(node) not in _orm_expressions._COMPARISONS:
             return True
     return False
 
@@ -343,12 +343,16 @@ class Scope:
         """Read one operand of a resolved lookup, or a lookup without a column."""
         if not lookup:
             if (
-                type(node) is not Exact
-                or (data := _attributes(node)) is None
-                or type(flag := data.get("rhs")) is not bool
+                type(node) is Exact
+                and (data := _attributes(node)) is not None
+                and type(flag := data.get("rhs")) is bool
             ):
+                return self.exists(data.get("lhs"), None, flag)
+            if self.parent is not None:
                 return None
-            return self.exists(data.get("lhs"), None, flag)
+            base = next(iter(self.sources.values()))[1]
+            tree = _orm_expressions.condition(node, self.sources, base)
+            return None if tree is None else _core._OrmOperand(tree)
         if type(node) is Query:
             if lookup not in ("in", "exact"):
                 return None

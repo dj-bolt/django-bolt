@@ -115,6 +115,8 @@ _PLAIN = {
     "icontains": lookups.IContains,
     "istartswith": lookups.IStartsWith,
     "iendswith": lookups.IEndsWith,
+    "regex": lookups.Regex,
+    "iregex": lookups.IRegex,
 }
 _TEMPORAL = {
     models.DateField: _PLAIN | _orm_temporal.DATE,
@@ -131,6 +133,7 @@ _INTEGER = _PLAIN | {
 TRANSFORM_LOOKUPS = {
     name: _INTEGER if cls is models.IntegerField else _TEMPORAL[cls] for name, (_, cls) in _orm_temporal.OUTPUTS.items()
 }
+TRANSFORM_LOOKUPS.update(dict.fromkeys(_orm_temporal.YEARS, _INTEGER | _orm_temporal.YEAR_LOOKUPS))
 # An exact comparison with None on a JSON column can mean JSON null.
 # Only Django can interpret the value or a transform path.
 _JSON = {"isnull": lookups.IsNull}
@@ -279,7 +282,7 @@ def _lookup_guard(name, cls, methods=_LOOKUP_METHODS):
     defaults = {
         "lookup_name": name,
         "can_use_none_as_rhs": False,
-        "prepare_rhs": not pattern and name not in ("iexact", "isnull"),
+        "prepare_rhs": not pattern and name not in ("iexact", "isnull", "regex", "iregex"),
     }
     if issubclass(cls, lookups.FieldGetDbPrepValueMixin):
         defaults["get_db_prep_lookup_value_is_iterable"] = name in ("in", "range")
@@ -289,12 +292,15 @@ def _lookup_guard(name, cls, methods=_LOOKUP_METHODS):
         defaults["param_pattern"] = {"startswith": "%s%%", "endswith": "%%%s"}.get(name.removeprefix("i"), "%%%s%%")
         if django.VERSION >= (6, 1):
             methods += ("is_simple_lookup",)
+    if issubclass(cls, lookups.YearLookup):
+        methods += ("year_lookup_bounds", "get_direct_rhs_sql", "get_bound_params")
     checks = class_hooks(cls, methods, **defaults)
     return None if checks is None else _core._OrmGuard(checks)
 
 
 _LOOKUP_CLASSES = {
-    cls: _lookup_guard(name, cls) for name, cls in {*_PLAIN.items(), *_INTEGER.items(), *_RELATED.items()}
+    cls: _lookup_guard(name, cls)
+    for name, cls in {*_PLAIN.items(), *_INTEGER.items(), *_RELATED.items(), *_orm_temporal.YEAR_LOOKUPS.items()}
 }
 _LOOKUP_CLASSES.update(_orm_temporal.GUARDS)
 
@@ -303,7 +309,7 @@ _LOOKUP_CLASSES.update(_orm_temporal.GUARDS)
 _COMPARISON_METHODS = tuple(_SQL_HOOKS.union(_LOOKUP_METHODS))
 TERMINAL_COMPARISONS = {
     cls: (name, _lookup_guard(name, cls, _COMPARISON_METHODS))
-    for mapping in (_INTEGER, _PLAIN, _RELATED)
+    for mapping in (_INTEGER, _PLAIN, _RELATED, _orm_temporal.YEAR_LOOKUPS)
     for name, cls in mapping.items()
 }
 # A date or time function between the column and the lookup. A resolved
@@ -372,11 +378,12 @@ def _output_lookup(name, lookup):
     output, cls = _orm_temporal.OUTPUTS[name]
     expected = TRANSFORM_LOOKUPS[name].get(lookup)
     guard = _LOOKUP_CLASSES.get(expected)
+    if guard is None or not guard.unchanged():
+        return False
+    if (own := _orm_temporal.own_lookup(name, lookup)) is not None:
+        return own is expected
     return (
-        guard is not None
-        and guard.unchanged()
-        and _orm_temporal.delegates(name, lookup)
-        and type(output) is cls
+        type(output) is cls
         and _FILTER_CHECKS[cls].unchanged()
         and _FIELD_OVERRIDES.isdisjoint(vars(output))
         and _registered(output, lookup) is expected

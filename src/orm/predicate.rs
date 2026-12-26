@@ -8,7 +8,7 @@ use super::operand::{Operand, Rhs, Snapshot};
 use super::plan::{Connector, Kind, Op, Predicate, Schema, Select};
 use super::query::{Existence, Subquery};
 use super::scope;
-use super::temporal::Transform;
+use super::temporal::{Transform, YearBound};
 use super::value::{Scalar, string};
 use ahash::AHashSet;
 use pyo3::exceptions::PyIndexError;
@@ -34,6 +34,8 @@ const LOOKUPS: &[(&str, Op)] = &[
     ("istartswith", Op::IStartsWith),
     ("icontains", Op::IContains),
     ("iendswith", Op::IEndsWith),
+    ("regex", Op::Regex),
+    ("iregex", Op::IRegex),
 ];
 
 // Without the GIL a writer can replace a list between two iterator steps.
@@ -137,12 +139,17 @@ struct AliasInputs {
     operands: bool,
     fields: u64,
     lookups: Vec<(Kind, &'static str)>,
+    /// The lookups that a caller built without a key.
+    conditions: Vec<&'static str>,
+    functions: bool,
 }
 
 // Python sequence indices never exceed isize::MAX. Reserve the top
 // indices for PostgreSQL transform parameters external to the user's input.
 const TRUNCATE_SECOND: usize = usize::MAX;
 const CURRENT_ZONE: usize = usize::MAX - 1;
+/// The ends of a year. Django calculates them for each compilation.
+const YEARS: usize = CURRENT_ZONE - YearBound::COUNT;
 /// Django binds the numbers of its XOR expansion. These parameters belong to
 /// no input, so the last indices of a filter name the numbers 0 to 2.
 const NUMBERS: usize = usize::MAX - 2;
@@ -229,7 +236,7 @@ impl Inputs {
         {
             self.check_join_guards = true;
         }
-        let (lookup, mut op, kind, transform) =
+        let (lookup, mut op, kind, mut transform) =
             if let Some(&(lookup, op)) = LOOKUPS.iter().find(|(name, _)| *name == suffix) {
                 (lookup, op, kind, None)
             } else {
@@ -255,6 +262,8 @@ impl Inputs {
                     | Op::IStartsWith
                     | Op::EndsWith
                     | Op::IEndsWith
+                    | Op::Regex
+                    | Op::IRegex
             ) {
             Kind::Text
         } else if field >= ALIAS && kind == Kind::Float && value.is_exact_instance_of::<PyInt>() {
@@ -330,6 +339,10 @@ impl Inputs {
         };
         let leaf = self.leaves.len();
         let start = self.binds.len();
+        let year = match (&mut transform, &input) {
+            (Some(extract), Input::One(Scalar::Int(year))) => extract.year(op, *year)?,
+            _ => None,
+        };
         if let Some(extract) = transform {
             if extract.truncate_seconds() {
                 self.binds.push((leaf, TRUNCATE_SECOND));
@@ -347,6 +360,12 @@ impl Inputs {
         };
         check_lookup(lookup);
         match (&input, op) {
+            _ if let Some((test, first, last)) = year => {
+                op = test;
+                self.binds.push((leaf, YEARS + first.index()));
+                self.binds
+                    .extend(last.map(|last| (leaf, YEARS + last.index())));
+            }
             (Input::One(Scalar::Null), Op::Eq | Op::IExact) if !relation || op == Op::Eq => {
                 check_lookup("isnull");
                 op = Op::IsNull;
@@ -551,6 +570,35 @@ impl Inputs {
                 // A positional expression has no key.
                 key: String::new(),
                 input: Input::Subquery(subquery.clone().unbind()),
+                kind: Kind::Bool,
+                op: Op::True,
+            });
+            return Ok(Some(Predicate::Subquery(Box::new(test))));
+        }
+        if let Ok(snapshot) = node.cast_exact::<Snapshot>() {
+            let tree = &snapshot.get().tree;
+            let empty = Annotations::default();
+            let Some((lookup, expr)) =
+                annotations
+                    .unwrap_or(&empty)
+                    .lookup(schema, q_cls, tree.bind(node.py()))
+            else {
+                return Ok(None);
+            };
+            let joins = schema.joins.as_ref();
+            if joins.is_some_and(|joins| joins.is_many(expr.paths)) {
+                return Ok(None);
+            }
+            let aliases = self.aliases.get_or_insert_with(Default::default);
+            aliases.operands = true;
+            aliases.functions |= expr.function;
+            aliases.conditions.push(lookup);
+            let test = Existence::lookup(expr.clone(), self.binds.len());
+            let leaf = self.leaves.len();
+            self.binds.extend((0..expr.parameters()).map(|i| (leaf, i)));
+            self.leaves.push(Leaf {
+                key: String::new(),
+                input: Input::Expression(expr, tree.clone_ref(node.py())),
                 kind: Kind::Bool,
                 op: Op::True,
             });
@@ -783,8 +831,23 @@ impl Filter {
             .map_or(&[], |a| a.lookups.as_slice())
     }
 
+    pub(super) fn conditions(&self) -> &[&'static str] {
+        self.inputs
+            .aliases
+            .as_ref()
+            .map_or(&[], |a| a.conditions.as_slice())
+    }
+
+    pub(super) fn has_functions(&self) -> bool {
+        self.inputs.aliases.as_ref().is_some_and(|a| a.functions)
+    }
+
     /// Tell if a lookup starts with this name.
     pub(super) fn mentions(&self, name: &str) -> bool {
+        // An expression without a key can contain each name.
+        if !self.conditions().is_empty() {
+            return true;
+        }
         self.inputs.leaves.iter().any(|leaf| {
             leaf.key
                 .strip_prefix(name)
@@ -826,6 +889,10 @@ impl Filter {
         }
         if let Input::Expression(expr, _) = &leaf.input {
             return expr.parameter(item, integers);
+        }
+        if item >= YEARS {
+            let year = leaf.input.values()[0].python(py)?;
+            return YearBound::at(item - YEARS).bind(year, integers);
         }
         let value = &leaf.input.values()[item];
         match value {

@@ -12,9 +12,10 @@ import pytest
 from django.db import connections, models
 from django.db.models import Case, Count, Exists, F, OuterRef, Q, Value, When
 from django.db.models.fields import DateTimeField
-from django.db.models.functions import ExtractMonth, TruncDate
-from django.db.models.lookups import Exact, GreaterThan, IntegerFieldExact, LessThanOrEqual
+from django.db.models.functions import Coalesce, ExtractMonth, ExtractYear, Length, Lower, TruncDate
+from django.db.models.lookups import Exact, GreaterThan, IntegerFieldExact, LessThanOrEqual, Regex, YearExact
 from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
 from django.test.utils import register_lookup
 from django.utils import timezone
 
@@ -262,7 +263,98 @@ def excluded():
     }
 
 
-SHAPES = [comparisons, parts, arithmetic, xor, lookups, many, excluded]
+def years():
+    return {
+        "year": events().filter(at__year=2024),
+        "year later": events().filter(at__year__gt=2023),
+        "year from": events().filter(at__year__gte=2024),
+        "year before": events().filter(at__year__lt=2024),
+        "year until": events().filter(at__year__lte=2023),
+        "year in": events().filter(at__year__in=[2023, 2024]),
+        "year range": events().filter(at__year__range=(2023, 2024)),
+        "year null": events().filter(at__year__isnull=True),
+        "year of a date": events().filter(day__year=2024),
+        "years of a date": events().filter(day__year__gte=2024, day__year__lt=2030),
+        "iso year": events().filter(at__iso_year=2024),
+        "iso year later": events().filter(at__iso_year__gt=2023),
+        "iso year of a date": events().filter(day__iso_year=2020),
+        "iso year in": events().filter(day__iso_year__in=[2020, 2024]),
+        "year of the date": events().filter(at__date__year=2024),
+        "years of the date": events().filter(at__date__year__lte=2024),
+        "excluded": events().exclude(at__year=2024),
+        "excluded later": events().exclude(made__year__gt=2023),
+        "joined": events().filter(author__created_at__year__gt=2000),
+        "or": events().filter(Q(at__year=2023) | Q(day__year=2024)),
+        "case": events().annotate(x=Case(When(at__year=2024, then=Value(1)), default=Value(0))),
+        "exists": authors().filter(Exists(events().filter(author=OuterRef("pk"), at__year=2024))),
+        "first year": events().filter(at__year__gte=2),
+        "last year": events().filter(at__year__lte=9998),
+    }
+
+
+def patterns():
+    return {
+        "regex": events().filter(name__regex=r"^a.c$"),
+        "iregex": events().filter(name__iregex=r"^AB"),
+        "escape": events().filter(name__regex=r"a\.c"),
+        "percent": events().filter(name__regex="a%s|%"),
+        "excluded": events().exclude(name__regex="^a"),
+        "excluded text": posts().exclude(title__iregex="^LOOPS"),
+        "joined": events().filter(author__name__regex="^A"),
+        "case": events().annotate(x=Case(When(name__iregex="^A", then=Value(1)), default=Value(0))),
+        "annotation": events().annotate(x=F("name")).filter(x__regex="^a"),
+        "or": events().filter(Q(name__regex="^a") | Q(rank=5)),
+    }
+
+
+def conditions():
+    """Comparisons that a filter has in place of a keyword."""
+    return {
+        "function": events().filter(Exact(Lower("name"), "abc")),
+        "function and column": events().filter(GreaterThan(Lower("name"), Value("a")), rank=1),
+        "excluded": events().exclude(Exact(Lower("name"), "abc")),
+        "not": events().filter(~Q(Exact(Lower("name"), "abc"))),
+        "or": events().filter(Q(Exact(Lower("name"), "abc")) | Q(rank=5)),
+        "xor": events().filter(Q(GreaterThan(F("rank"), 1)) ^ Q(hits=1)),
+        "columns": events().filter(GreaterThan(F("rank"), F("hits"))),
+        "number": events().filter(GreaterThan(F("rank"), 1)),
+        "length": events().filter(LessThanOrEqual(Length("name"), 3)),
+        "arithmetic": events().filter(GreaterThan(F("rank") + 1, F("hits") * 2)),
+        "coalesce": events().filter(Exact(Coalesce(F("name"), Value("x")), "x")),
+        "datetimes": events().filter(LessThanOrEqual(F("at"), F("made"))),
+        "joined": events().filter(Exact(F("author__name"), "Ada")),
+        "joined twice": events().filter(Exact(F("author__name"), "Ada")).filter(author__name="Ada"),
+        "joined before": events().filter(author__name="Ada").filter(Exact(F("author__name"), "Ada")),
+        "excluded join": events().exclude(Exact(F("author__name"), "Ada")),
+        "annotation": events().annotate(s=F("rank") + 1).filter(GreaterThan(F("s"), F("hits"))),
+        "ordered": events().filter(GreaterThan(F("rank"), F("hits"))).order_by("-id")[:2],
+        "selected": events().annotate(x=Exact(Lower("name"), "abc")),
+        "selected length": events().annotate(x=GreaterThan(Length("name"), 2)).order_by("x"),
+        "selected arithmetic": events().annotate(x=GreaterThan(F("rank") + 1, F("hits"))).filter(x=True),
+    }
+
+
+def selected():
+    """Conditions that Django selects as a boolean."""
+    return {
+        "column": events().annotate(x=Q(rank=1)),
+        "columns": events().annotate(x=Q(rank=1, hits=1)),
+        "or": events().annotate(x=Q(rank=1) | Q(name="abc")),
+        "xor": events().annotate(x=Q(rank=1) ^ Q(hits=1)),
+        "not": events().annotate(x=~Q(rank=1)),
+        "joined": events().annotate(x=Q(author__name="Ada")),
+        "year": events().annotate(x=Q(at__year=2024)),
+        "filter": events().annotate(x=Q(rank=1)).filter(x=True),
+        "filter columns": events().annotate(x=Q(rank=1, hits=1)).filter(x=False),
+        "filter not": events().annotate(x=~Q(hits=1)).filter(x=True),
+        "alias": events().alias(x=Q(rank=1) | Q(hits=4)).filter(x=True),
+        "order": events().annotate(x=Q(hits=1)).order_by("x", "id"),
+        "hidden order": events().alias(x=Q(hits=1)).order_by("-x", "id"),
+        "values": events().annotate(x=Q(rank=1)).values("id", "x"),
+    }
+
+
+SHAPES = [comparisons, parts, years, patterns, arithmetic, xor, lookups, conditions, selected, many, excluded]
 BINDINGS = [{}, {"server_side_binding": True, "prepare_threshold": 1}]
 
 
@@ -357,7 +449,7 @@ def test_a_filter_is_native_after_django_compiled_it(rows, shapes):
 @pytest.mark.parametrize("zone", ["Europe/Berlin", "America/New_York", "Asia/Kathmandu"])
 def test_date_parts_use_the_time_zone_of_the_read(rows, settings, use_tz, zone):
     settings.USE_TZ = use_tz
-    queries = parts()
+    queries = {**parts(), **{f"years: {name}": query for name, query in years().items()}}
     with timezone.override(zone):
         expected = {name: (django_sql(query.all(), "all"), query.count()) for name, query in queries.items()}
     api = BoltAPI()
@@ -365,7 +457,7 @@ def test_date_parts_use_the_time_zone_of_the_read(rows, settings, use_tz, zone):
     @api.get("/read")
     async def read():
         with timezone.override(zone):
-            fresh = parts()
+            fresh = {**parts(), **{f"years: {name}": query for name, query in years().items()}}
             for name, (statement, size) in expected.items():
                 for query in (fresh[name], queries[name]):
                     assert compile_rows(query.all())[:2] == statement, name
@@ -399,6 +491,10 @@ def test_a_changed_filter_class_stays_with_django(rows, monkeypatch):
     date = events().filter(at__date=DAY)
     number = events().filter(rank=1)
     moment = events().filter(at__gt=MOMENT)
+    year = events().filter(at__year=2024)
+    pattern = events().filter(name__regex="a")
+    function = events().filter(Exact(Lower("name"), "abc"))
+    condition = events().annotate(x=Q(rank=1))
     api = BoltAPI()
 
     class Own(DateTimeField):
@@ -422,6 +518,15 @@ def test_a_changed_filter_class_stays_with_django(rows, monkeypatch):
             (date, TruncDate, "as_sql", sql),
             (number, IntegerFieldExact, "as_sql", sql),
             (moment, GreaterThan, "process_rhs", sql),
+            (year, YearExact, "as_sql", sql),
+            (year, YearExact, "year_lookup_bounds", sql),
+            (year, ExtractYear, "as_sql", sql),
+            (pattern, Regex, "as_sql", sql),
+            (function, Exact, "as_sql", sql),
+            (function, Lower, "as_sql", sql),
+            (condition, IntegerFieldExact, "as_sql", sql),
+            (condition, WhereNode, "as_sql", sql),
+            (condition, WhereNode, "select_format", sql),
         ]
         for query, owner, name, value in changes:
             assert native(query), (owner, name)
@@ -514,6 +619,91 @@ def test_a_grouped_filter(rows):
             events().filter(at__gt=MOMENT - SPAN).values("day").annotate(n=Count("id")),
             events().filter(rank=F("hits") + 1).values("rank").annotate(n=Count("id")),
             events().values("day").annotate(n=Count("id", filter=Q(rank=1) ^ Q(hits=1))),
+        ]
+
+    check_sql(shapes(), ("all", "count"))
+
+
+def test_a_changed_class_after_a_fresh_filter(rows, monkeypatch):
+    """The read checks the live classes again."""
+    api = BoltAPI()
+
+    def sql(*_args):
+        return "7 = 7", []
+
+    @api.get("/read")
+    async def read():
+        shapes = [
+            (lambda: events().filter(Exact(Lower("name"), "abc")), Exact),
+            (lambda: events().filter(Exact(Lower("name"), "abc")), Lower),
+            (lambda: events().filter(at__year=2024), YearExact),
+            (lambda: events().filter(name__regex="a"), Regex),
+            (lambda: events().annotate(x=Q(rank=1)), IntegerFieldExact),
+        ]
+        for shape, owner in shapes:
+            query = shape()
+            assert compile_rows(query) is not None, owner
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, "as_sql", sql)
+                assert compile_rows(query) is None, owner
+                assert compile_rows(shape()) is None, owner
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("name", ["year_lookup_bounds_for_datetime_field", "year_lookup_bounds_for_date_field"])
+def test_changed_year_bounds_stay_with_django(rows, monkeypatch, name):
+    query = events().filter(at__year=2024, day__year=2024)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        ops = connections[pg.ALIAS].ops
+        assert compile_rows(query.all()) is not None
+        for owner in (ops, type(ops)):
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, name, lambda *_args, **_kwargs: [MOMENT, MOMENT], raising=False)
+                assert compile_rows(query.all()) is None
+                assert compile_rows(events().filter(at__year=2024, day__year=2024)) is None
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_year_without_bounds_stays_with_django(rows):
+    """Django raises an error, or finds no row, for a year that a date cannot have."""
+
+    def outcome(query):
+        try:
+            return query.count()
+        except (OverflowError, ValueError) as error:
+            return type(error), str(error)
+
+    values = [0, 1, -5, 9999, 10000, None, 2024.0, True, "2024"]
+    expected = [outcome(events().filter(at__year=value)) for value in values]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        found = []
+        for value in values:
+            try:
+                found.append(await events().filter(at__year=value).acount())
+            except (OverflowError, ValueError) as error:
+                found.append((type(error), str(error)))
+        assert found == expected
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_union_uses_the_time_zone_and_the_years_of_its_operands(rows):
+    def shapes():
+        return [
+            events().filter(at__year=2024).union(events().filter(rank=5)),
+            events().filter(rank=5).union(events().filter(at__month=3), all=True),
+            events().filter(at__month=3).union(events().filter(day__year=2020), events().filter(rank=1)),
         ]
 
     check_sql(shapes(), ("all", "count"))

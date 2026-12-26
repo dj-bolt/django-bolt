@@ -160,6 +160,8 @@ pub(super) enum Op {
     IStartsWith,
     IContains,
     IEndsWith,
+    Regex,
+    IRegex,
 }
 
 impl Op {

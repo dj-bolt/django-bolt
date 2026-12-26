@@ -102,6 +102,8 @@ pub(super) fn render_test(
         Op::StartsWith | Op::EndsWith | Op::Contains => "::text LIKE %s",
         Op::IExact => "::text) = UPPER(%s)",
         Op::IStartsWith | Op::IEndsWith | Op::IContains => "::text) LIKE UPPER(%s)",
+        Op::Regex => "::text ~ %s",
+        Op::IRegex => "::text ~* %s",
         Op::In | Op::InOrNull => {
             sql.push_str(" IN (%s");
             for _ in 1..n {

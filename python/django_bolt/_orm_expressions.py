@@ -49,7 +49,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_calls, _orm_projection, _orm_relations, _orm_rows, _orm_schema
+from . import _core, _orm_calls, _orm_projection, _orm_relations, _orm_rows, _orm_schema, _orm_temporal
 from ._orm_aggregates import (
     _AGGREGATE_ATTRS,
     _AGGREGATE_CHECKS,
@@ -218,13 +218,19 @@ def _lookup(expr):
     operands = []
     for name, arg in zip(("lhs", "rhs"), args, strict=True):
         value = data[name]
-        if type(value) is not F and type(value) is not Value:
-            return None
-        tree = _scalar(value, 0)
-        if tree is None or (value is not arg and (tree[0] != "V" or tree[1] is not arg)):
+        if _raw_operand(name, value, data["lhs"]):
+            tree = "V", value
+        elif (tree := _operand(value, 0)) is None or (value is not arg and (tree[0] != "V" or tree[1] is not arg)):
             return None
         operands.append(tree)
+    # Django keeps a plain number beside a function with a fixed output field.
+    if operands[0][0] == "LENGTH" and operands[1][0] == "V" and type(data["rhs"]) is Value:
+        return None
     return _COMPARISONS[type(expr)], *operands
+
+
+def _raw_operand(name, value, lhs):
+    return name == "rhs" and type(value) is int and type(lhs) is Length
 
 
 def _operand(expr, depth):
@@ -250,6 +256,11 @@ def _copy_condition(condition):
 
     copied = map_filter((condition,), {}, copy)
     return None if copied is None else copied[0][0]
+
+
+def _condition_tree(value):
+    """Describe a comparison that a filter has in place of a keyword."""
+    return _lookup(value) if type(cls := type(value)) is type and cls in _COMPARISONS else None
 
 
 def _scalar(expr, depth, operand=None):
@@ -349,6 +360,7 @@ _OUTPUT_LOOKUPS = {
     "longtext": (object.__new__(TextField), _orm_schema._PLAIN),
     "bool": (object.__new__(BooleanField), _orm_schema._PLAIN),
 }
+_TRANSFORMS = frozenset(_orm_temporal.TRANSFORMS.values())
 _FEATURES = frozenset(
     (
         "allows_group_by_selected_pks",
@@ -519,7 +531,11 @@ def bindings(state, args, kwargs, select):
         elif cls is _core._OrmSubquery and alias is not None:
             function, tree, distinct, condition = None, ("S", expr), False, None
         else:
-            tree = _lookup(expr) if type(cls) is type and cls in _COMPARISONS else _operand(expr, 0)
+            if cls is Q:
+                condition = _copy_condition(expr)
+                tree = None if condition is None else ("Q", condition)
+            else:
+                tree = _condition_tree(expr) or _operand(expr, 0)
             if alias is None or tree is None:
                 return None
             function, distinct, condition = None, False, None
@@ -536,7 +552,7 @@ def bindings(state, args, kwargs, select):
 def _tree_fields(tree):
     if tree[0] == "F":
         yield tree[1]
-    elif tree[0] == "CASE" or tree[0] in _orm_calls.CLASSES:
+    elif tree[0] in ("CASE", "Q") or tree[0] in _orm_calls.CLASSES:
         yield from _orm_calls.fields(tree, _tree_fields)
     elif tree[0] != "V" and tree[0] != "S":
         yield from _tree_fields(tree[1])
@@ -718,16 +734,74 @@ def _resolved_lookup(expr, sources, base, joins):
         or not stock_output(data, BooleanField)
     ):
         return None
-    operands = [data.get("lhs"), data.get("rhs")]
-    if any(type(item) is not Col and type(item) is not Value for item in operands):
+    lhs, rhs = data.get("lhs"), data.get("rhs")
+    if (left := _resolved(lhs, sources, base, joins, 1)) is None:
         return None
-    lhs, rhs = (_resolved(item, sources, base, joins, 1) for item in operands)
-    return None if lhs is None or rhs is None else (_COMPARISONS[type(expr)], lhs, rhs)
+    right = ("V", rhs) if _raw_operand("rhs", rhs, lhs) else _resolved(rhs, sources, base, joins, 1)
+    return None if right is None else (_COMPARISONS[type(expr)], left, right)
 
 
 def operand(expr, sources, base):
     """Describe the right side of a lookup that Django resolved."""
     return _resolved(expr, sources, base, None) if _ANNOTATION_HOOKS.unchanged() else None
+
+
+def condition(expr, sources, base):
+    """Describe a resolved comparison that does not start with a column."""
+    if type(expr) not in _COMPARISONS or not _ANNOTATION_HOOKS.unchanged():
+        return None
+    return _resolved_lookup(expr, sources, base, None)
+
+
+def _resolved_condition(node, base, joins, hashed):
+    """Read a Q that Django selects as a boolean."""
+    if (data := _attributes(node)) is None or not stock_output(data, BooleanField):
+        return None
+    if hashed and not _plain_where(node):
+        return None
+    condition = base._checks.aggregate_filter(Q, node, _orm_schema.TERMINAL_COMPARISONS, base._targets, joins)
+    return None if condition is None else ("Q", condition)
+
+
+def _same_column(argument, lhs):
+    """Django replaces the column of a lookup, but not its argument, when it resolves an annotation again."""
+    if type(argument) is not type(lhs) or None in (first := _attributes(argument), second := _attributes(lhs)):
+        return False
+    if type(argument) is Col:
+        return all(first.get(name) is second.get(name) for name in ("alias", "target", "output_field"))
+    return (
+        type(argument) in _TRANSFORMS
+        and type(sources := second.get("source_expressions")) is list
+        and len(sources) == 1
+        and type(arguments := first.get("_constructor_args")) is tuple
+        and len(arguments) == 2
+        and type(arguments[0]) is tuple
+        and len(arguments[0]) == 1
+        and type(arguments[1]) is dict
+        and not arguments[1]
+        and _same_column(arguments[0][0], sources[0])
+    )
+
+
+def _plain_where(node):
+    """ORDER BY hashes the arguments of each lookup."""
+    if (data := _attributes(node)) is None or type(children := data.get("children")) is not list:
+        return False
+    for child in tuple(children):
+        if type(child) is WhereNode:
+            if not _plain_where(child):
+                return False
+        elif (
+            (data := _attributes(child)) is None
+            or type(arguments := data.get("_constructor_args")) is not tuple
+            or len(arguments) != 2
+            or type(arguments[0]) is not tuple
+            or len(arguments[0]) != 2
+            or not _same_column(arguments[0][0], data.get("lhs"))
+            or not _plain_argument(arguments[0][1])
+        ):
+            return False
+    return True
 
 
 def _resolved_filter(node, base):
@@ -837,7 +911,13 @@ def may_lower(annotations, operand=False):
     return all(
         # The live checks of a subquery cost more than its compilation. Only a set operation gains from them.
         type(cls := type(expr)) is type
-        and (cls in _RESOLVED or cls in _FUNCTIONS or cls in _COMPARISONS or (operand and cls in _SUBQUERIES))
+        and (
+            cls in _RESOLVED
+            or cls in _FUNCTIONS
+            or cls in _COMPARISONS
+            or cls is WhereNode
+            or (operand and cls in _SUBQUERIES)
+        )
         for expr in annotations.values()
     )
 
@@ -863,6 +943,11 @@ def resolved(annotations, sources, base, hashed, joins=None):
             function, tree, distinct, condition = item
         elif type(expr) is _core._OrmSubquery:
             inputs.append((alias, None, ("S", expr), False, None))
+            continue
+        elif type(expr) is WhereNode:
+            if (tree := _resolved_condition(expr, base, joins, hashed)) is None:
+                return None
+            inputs.append((alias, None, tree, False, None))
             continue
         elif (
             tree := (_resolved_lookup if type(expr) in _COMPARISONS else _resolved)(expr, sources, base, joins)
@@ -971,6 +1056,8 @@ def restore_filter(condition, restore_value):
         elif type(child) is tuple:
             key, value = child
             condition.children[index] = key, restore_value(value)
+        elif type(child) is _core._OrmOperand:
+            condition.children[index] = restore_value(child)
 
 
 def filter_operands(state, args, kwargs):
@@ -980,7 +1067,11 @@ def filter_operands(state, args, kwargs):
     trees = []
 
     def snapshot(key, value):
-        if (type(value) is F or type(value) is CombinedExpression) and (tree := _scalar(value, 0)) is not None:
+        if key is None:
+            tree = _condition_tree(value)
+        else:
+            tree = _scalar(value, 0) if type(value) is F or type(value) is CombinedExpression else None
+        if tree is not None:
             trees.append(tree)
             return _core._OrmOperand(tree)
         return value
@@ -1046,8 +1137,13 @@ def restore(tree, restore_lookups=None):
         return Value(tree[1])
     if tree[0] == "S":
         return tree[1].source
+    if tree[0] == "Q":
+        return _restore_condition(restore_lookups, tree[1])
     if tree[0] in _orm_schema._PLAIN:
-        return _orm_schema._PLAIN[tree[0]](restore(tree[1]), restore(tree[2]))
+        _, lhs, rhs = tree
+        return _orm_schema._PLAIN[tree[0]](
+            restore(lhs), rhs[1] if lhs[0] == "LENGTH" and rhs[0] == "V" else restore(rhs)
+        )
     return CombinedExpression(restore(tree[1], restore_lookups), tree[0], restore(tree[2], restore_lookups))
 
 

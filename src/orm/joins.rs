@@ -705,6 +705,11 @@ impl Joins {
         Some(self.requirements(predicate, false)?.1)
     }
 
+    /// Tell if one of these joins can give several rows.
+    pub fn is_many(&self, paths: u64) -> bool {
+        paths & self.many != 0
+    }
+
     pub fn field_nullable(&self, field: usize) -> bool {
         self.nullable[field]
     }

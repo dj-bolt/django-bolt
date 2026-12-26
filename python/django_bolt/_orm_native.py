@@ -1454,10 +1454,10 @@ def _adapters(state, plan, wrapper, checked=None, summary=None):
     lookups = plan.lookups()
     expressions = plan.expression_lookups() if plan.has_annotations else None
     checks = lookups
+    operands = ()
     if state.combinator:
-        if any(
-            _adapters(part, part.plan, wrapper, part.plan if checked else None) is None for part in state.sharing.parts
-        ):
+        operands = [_adapters(part, part.plan, wrapper, part.plan if checked else None) for part in state.sharing.parts]
+        if None in operands:
             return None
     elif state.subqueries:
         nested = _orm_subqueries.lookups(state.subqueries, wrapper)
@@ -1484,7 +1484,8 @@ def _adapters(state, plan, wrapper, checked=None, summary=None):
         return None
     if expressions is not None and not _orm_expressions.backend_ok(plan, wrapper, expressions):
         return None
-    return adapters, expressions
+    # Only the operand that uses a time zone or a year asks for the longer tuple.
+    return max((adapters, *(found for found, _ in operands)), key=len), expressions
 
 
 def _summary_plan(state, columns):

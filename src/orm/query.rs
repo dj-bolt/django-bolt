@@ -544,7 +544,7 @@ impl Query {
     fn has_functions(&self) -> bool {
         self.select.annotations.as_ref().is_some_and(|annotations| {
             let mut sources = annotations.items.iter().filter_map(|a| a.source.as_ref());
-            sources.any(|source| source.function)
+            sources.any(|source| source.function) || self.filters().any(Filter::has_functions)
         })
     }
 
@@ -573,6 +573,11 @@ impl Query {
                 .map(|&(kind, lookup)| (Some(kind.lookup_name()), lookup)),
         );
         // Explicit Lookups bypass field lookup registries.
+        lookups.extend(
+            self.filters()
+                .flat_map(Filter::conditions)
+                .map(|&lookup| (None, lookup)),
+        );
         if let Some(annotations) = &self.select.annotations {
             lookups.extend(
                 annotations
