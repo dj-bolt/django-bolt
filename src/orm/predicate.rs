@@ -6,11 +6,11 @@ use super::annotations::{
 use super::expressions::Expression;
 use super::having;
 use super::joins::JoinStep;
-use super::operand::{Operand, Rhs, Snapshot};
+use super::operand::{Operand, Pattern, Rhs, Snapshot};
 use super::plan::{Connector, Kind, Op, Predicate, Schema, Select};
 use super::query::{Existence, Subquery};
 use super::scope;
-use super::temporal::Transform;
+use super::temporal::{Transform, YearBound};
 use super::value::{Scalar, string};
 use ahash::AHashSet;
 use pyo3::exceptions::PyIndexError;
@@ -36,6 +36,8 @@ const LOOKUPS: &[(&str, Op)] = &[
     ("istartswith", Op::IStartsWith),
     ("icontains", Op::IContains),
     ("iendswith", Op::IEndsWith),
+    ("regex", Op::Regex),
+    ("iregex", Op::IRegex),
 ];
 
 // Without the GIL a writer can replace a list between two iterator steps.
@@ -49,6 +51,14 @@ fn list_items<'py>(list: &Bound<'py, PyList>) -> impl ExactSizeIterator<Item = B
     {
         list.iter()
     }
+}
+
+/// The reader of a replayed operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Django,
+    /// A new plan with the aliases of a subquery. It keeps the checked operands.
+    Plan,
 }
 
 enum Input {
@@ -97,9 +107,12 @@ impl Input {
         }
     }
 
-    fn replay<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn replay<'py>(&self, py: Python<'py>, source: Source) -> PyResult<Bound<'py, PyAny>> {
         if let Self::Subquery(operand) = self {
-            return operand.bind(py).get().replay(py);
+            return match source {
+                Source::Django => operand.bind(py).get().replay(py),
+                Source::Plan => Ok(operand.bind(py).clone().into_any()),
+            };
         }
         if let Self::Expression(_, tree) = self {
             return Ok(Bound::new(
@@ -139,12 +152,27 @@ struct AliasInputs {
     operands: bool,
     fields: u64,
     lookups: Vec<(Kind, &'static str)>,
+    /// The lookups that a caller built without a key.
+    conditions: Vec<&'static str>,
+    needs: u8,
 }
 
 // Python sequence indices never exceed isize::MAX. Reserve the top
 // indices for PostgreSQL transform parameters external to the user's input.
 const TRUNCATE_SECOND: usize = usize::MAX;
 const CURRENT_ZONE: usize = usize::MAX - 1;
+/// The ends of a year. Django calculates them for each compilation.
+const YEARS: usize = CURRENT_ZONE - YearBound::COUNT;
+/// Django binds the numbers of its XOR expansion. These parameters belong to
+/// no input, so the last indices of a filter name the numbers 0 to 2.
+const NUMBERS: usize = usize::MAX - 2;
+/// Django binds False in place of an EXISTS without rows.
+pub(super) const NEVER: usize = usize::MAX - 3;
+
+/// Name a parameter that contains a small number.
+pub(super) const fn number(value: usize) -> usize {
+    NUMBERS + value
+}
 
 /// A bind points to one original scalar. IN can omit nulls and duplicates.
 /// Keep all the inputs so replay needs no reference to a mutable Python object.
@@ -221,7 +249,7 @@ impl Inputs {
         {
             self.check_join_guards = true;
         }
-        let (lookup, mut op, kind, transform) =
+        let (lookup, mut op, kind, mut transform) =
             if let Some(&(lookup, op)) = LOOKUPS.iter().find(|(name, _)| *name == suffix) {
                 (lookup, op, kind, None)
             } else {
@@ -253,6 +281,8 @@ impl Inputs {
                     | Op::IStartsWith
                     | Op::EndsWith
                     | Op::IEndsWith
+                    | Op::Regex
+                    | Op::IRegex
             ) {
             Kind::Text
         } else if field >= ALIAS && kind == Kind::Float && value.is_exact_instance_of::<PyInt>() {
@@ -265,6 +295,7 @@ impl Inputs {
                 let inner = subquery.get();
                 if transform.is_some()
                     || field >= ALIAS
+                    || relation && !matches!(op, Op::In | Op::Eq)
                     || inner.form.operator() != Some(op)
                     || kind == Kind::Other
                     || scope::paths(&inner.statement.sql, schema)? != 0
@@ -298,7 +329,8 @@ impl Inputs {
                     .extend((0..inner.statement.binds.len()).map(|i| (leaf, i)));
                 return Some(Predicate::Comparison(Box::new(Operand {
                     field,
-                    operator: if op == Op::In { " IN " } else { " = " },
+                    operator: op.comparison().unwrap_or(" IN "),
+                    pattern: None,
                     rhs: Rhs::Subquery(inner.statement.clone()),
                     values: start..self.binds.len(),
                     guard: true,
@@ -328,6 +360,10 @@ impl Inputs {
         };
         let leaf = self.leaves.len();
         let start = self.binds.len();
+        let year = match (&mut transform, &input) {
+            (Some(extract), Input::One(Scalar::Int(year))) => extract.year(op, *year)?,
+            _ => None,
+        };
         if let Some(extract) = transform {
             if extract.truncate_seconds() {
                 self.binds.push((leaf, TRUNCATE_SECOND));
@@ -345,6 +381,12 @@ impl Inputs {
         };
         check_lookup(lookup);
         match (&input, op) {
+            _ if let Some((test, first, last)) = year => {
+                op = test;
+                self.binds.push((leaf, YEARS + first.index()));
+                self.binds
+                    .extend(last.map(|last| (leaf, YEARS + last.index())));
+            }
             (Input::One(Scalar::Null), Op::Eq | Op::IExact) if !relation || op == Op::Eq => {
                 check_lookup("isnull");
                 op = Op::IsNull;
@@ -358,7 +400,11 @@ impl Inputs {
             }
             (_, Op::In) => {
                 let mut seen = AHashSet::new();
-                let decimals = if kind == Kind::Decimal {
+                let zoned = input
+                    .values()
+                    .iter()
+                    .any(|item| matches!(item, Scalar::Zoned(_)));
+                let objects = if kind == Kind::Decimal || zoned {
                     Some(PySet::empty(value.py()).ok()?)
                 } else {
                     seen.reserve(input.values().len());
@@ -374,10 +420,11 @@ impl Inputs {
                         continue;
                     }
                     // Match Decimal equality without rounding or losing the first scale.
-                    if let Scalar::Decimal(amount) = item {
-                        let set = decimals.as_ref()?;
+                    // Two datetimes in different time zones can also be equal.
+                    if let Some(set) = &objects {
                         let previous = set.len();
-                        set.add(amount.bound.bind(value.py())).ok()?;
+                        set.add(item.bind(kind, &PyTuple::empty(value.py())).ok()?)
+                            .ok()?;
                         if set.len() != previous {
                             self.binds.push((leaf, i));
                         }
@@ -435,7 +482,11 @@ impl Inputs {
         target: usize,
         nullable: bool,
     ) -> Option<Predicate> {
-        let operator = op.comparison().filter(|_| kind != Kind::Other)?;
+        let pattern = Pattern::new(op).filter(|_| kind.is_text() && scope::is_bare(&rhs.sql));
+        let operator = match pattern {
+            Some(_) => "",
+            None => op.comparison().filter(|_| kind != Kind::Other)?,
+        };
         self.lookups.push((target, lookup));
         if nullable {
             self.lookups.push((target, "isnull"));
@@ -453,6 +504,7 @@ impl Inputs {
         Some(Predicate::Comparison(Box::new(Operand {
             field,
             operator,
+            pattern,
             rhs: Rhs::Expression(rhs),
             values: start..self.binds.len(),
             guard: true,
@@ -488,6 +540,7 @@ impl Inputs {
         let operand = Operand {
             field,
             operator: comparison.operator,
+            pattern: None,
             rhs,
             values: start..self.binds.len(),
             guard: field < ALIAS,
@@ -544,6 +597,35 @@ impl Inputs {
                 // A positional expression has no key.
                 key: String::new(),
                 input: Input::Subquery(subquery.clone().unbind()),
+                kind: Kind::Bool,
+                op: Op::True,
+            });
+            return Ok(Some(Predicate::Subquery(Box::new(test))));
+        }
+        if let Ok(snapshot) = node.cast_exact::<Snapshot>() {
+            let tree = &snapshot.get().tree;
+            let empty = Annotations::default();
+            let Some((lookup, expr)) =
+                annotations
+                    .unwrap_or(&empty)
+                    .lookup(schema, q_cls, tree.bind(node.py()))
+            else {
+                return Ok(None);
+            };
+            let joins = schema.joins.as_ref();
+            if joins.is_some_and(|joins| joins.is_many(expr.paths)) {
+                return Ok(None);
+            }
+            let aliases = self.aliases.get_or_insert_with(Default::default);
+            aliases.operands = true;
+            aliases.needs |= expr.needs;
+            aliases.conditions.push(lookup);
+            let test = Existence::lookup(expr.clone(), self.binds.len());
+            let leaf = self.leaves.len();
+            self.binds.extend((0..expr.parameters()).map(|i| (leaf, i)));
+            self.leaves.push(Leaf {
+                key: String::new(),
+                input: Input::Expression(expr, tree.clone_ref(node.py())),
                 kind: Kind::Bool,
                 op: Op::True,
             });
@@ -715,8 +797,10 @@ impl Filter {
         }
         if let (Some(aliases), Some(annotations)) = (&mut inputs.aliases, annotations) {
             aliases.split = having::partition(&predicate, annotations);
-            // Django groups by the outer columns of a subquery in HAVING.
-            if Self::contains_subquery(aliases.split.clause(&predicate, true)) {
+            // Django groups by the outer columns of a subquery in HAVING. It
+            // also groups by the part of a date, not by its column.
+            let having = aliases.split.clause(&predicate, true);
+            if Self::contains_subquery(having) || Self::contains_transform(having) {
                 return Ok(None);
             }
         }
@@ -774,8 +858,24 @@ impl Filter {
             .map_or(&[], |a| a.lookups.as_slice())
     }
 
+    pub(super) fn conditions(&self) -> &[&'static str] {
+        self.inputs
+            .aliases
+            .as_ref()
+            .map_or(&[], |a| a.conditions.as_slice())
+    }
+
+    /// The checks that the expressions of this filter need at each read.
+    pub(super) fn needs(&self) -> u8 {
+        self.inputs.aliases.as_ref().map_or(0, |a| a.needs)
+    }
+
     /// Tell if a lookup starts with this name.
     pub(super) fn mentions(&self, name: &str) -> bool {
+        // An expression without a key can contain each name.
+        if !self.conditions().is_empty() {
+            return true;
+        }
         self.inputs.leaves.iter().any(|leaf| {
             leaf.key
                 .strip_prefix(name)
@@ -792,6 +892,12 @@ impl Filter {
         index: usize,
         integers: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if index >= NUMBERS {
+            return integers.get_item(1)?.call1((index - NUMBERS,));
+        }
+        if index == NEVER {
+            return Ok(PyBool::new(integers.py(), false).to_owned().into_any());
+        }
         let &(leaf, item) = self
             .inputs
             .binds
@@ -811,6 +917,10 @@ impl Filter {
         }
         if let Input::Expression(expr, _) = &leaf.input {
             return expr.parameter(item, integers);
+        }
+        if item >= YEARS {
+            let year = leaf.input.values()[0].python(py)?;
+            return YearBound::at(item - YEARS).bind(year, integers);
         }
         let value = &leaf.input.values()[item];
         match value {
@@ -843,17 +953,28 @@ impl Filter {
     pub(super) fn replay<'py>(
         &self,
         q_cls: &Bound<'py, PyType>,
+        source: Source,
     ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
         let Predicate::Group { children, .. } = &self.predicate else {
             unreachable!()
         };
         let mut leaves = self.inputs.leaves.iter();
-        let args = replay_args(q_cls, &children[..self.positional], &mut leaves)?;
+        let args = replay_args(q_cls, &children[..self.positional], &mut leaves, source)?;
         let kwargs = PyDict::new(q_cls.py());
         for leaf in leaves {
-            kwargs.set_item(&leaf.key, leaf.input.replay(q_cls.py())?)?;
+            kwargs.set_item(&leaf.key, leaf.input.replay(q_cls.py(), source)?)?;
         }
         Ok((args, kwargs))
+    }
+}
+
+impl Filter {
+    fn contains_transform(predicate: &Predicate) -> bool {
+        match predicate {
+            Predicate::Test { transform, .. } => transform.is_some(),
+            Predicate::Group { children, .. } => children.iter().any(Self::contains_transform),
+            _ => false,
+        }
     }
 }
 
@@ -862,6 +983,7 @@ fn replay_args<'py>(
     q_cls: &Bound<'py, PyType>,
     nodes: &[Predicate],
     leaves: &mut std::slice::Iter<'_, Leaf>,
+    source: Source,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let py = q_cls.py();
     let mut args = Vec::with_capacity(nodes.len());
@@ -869,13 +991,13 @@ fn replay_args<'py>(
         args.push(match node {
             Predicate::Comparison(_) | Predicate::Test { .. } | Predicate::Exists(_) => {
                 let leaf = leaves.next().expect("each test has one input");
-                (&leaf.key, leaf.input.replay(py)?)
+                (&leaf.key, leaf.input.replay(py, source)?)
                     .into_pyobject(py)?
                     .into_any()
             }
             Predicate::Subquery(_) => {
                 let leaf = leaves.next().expect("each test has one input");
-                leaf.input.replay(py)?
+                leaf.input.replay(py, source)?
             }
             Predicate::Group {
                 connector,
@@ -890,7 +1012,7 @@ fn replay_args<'py>(
                 };
                 kwargs.set_item("_connector", name)?;
                 kwargs.set_item("_negated", *negated)?;
-                q_cls.call(replay_args(q_cls, children, leaves)?, Some(&kwargs))?
+                q_cls.call(replay_args(q_cls, children, leaves, source)?, Some(&kwargs))?
             }
         });
     }
@@ -954,7 +1076,7 @@ mod tests {
                     .collect::<PyResult<Vec<_>>>()?,
                 [4, 2, 1, 3]
             );
-            let (args, replay) = filter.replay(&q)?;
+            let (args, replay) = filter.replay(&q, Source::Django)?;
             assert!(args.is_empty());
             let expected = py.eval(
                 cr#"{

@@ -31,6 +31,7 @@ from . import (
     _orm_combined,
     _orm_correlated,
     _orm_expressions,
+    _orm_ordering,
     _orm_postgres,
     _orm_projection,
     _orm_relations,
@@ -729,7 +730,8 @@ def direct(qs, rows):
         return True
     schema = state.schema
     if qs._fields is None and type(schema) is _orm_relations.RelatedSchema and schema.children:
-        return related_shape(qs, schema.names, schema.children) is not None
+        children = _orm_projection.loaded_children(state.plan, schema)
+        return related_shape(qs, state.plan.loaded or schema.names, children) is not None
     return native_supported(qs, qs._fields or state.plan.loaded or schema.names)
 
 
@@ -1084,14 +1086,24 @@ def _filter_plan(state, args, kwargs, negate):
 
 
 def _order_plan(state, fields):
+    keys = args = fields
     plan = state.plan.order_by(fields)
-    if (
-        plan is None
-        and not state.plan.is_sliced
-        and (extended := _expand(state, _orm_relations.for_fields(state.schema, fields, order=True))) is not None
-    ):
-        state = extended
-        plan = state.plan.order_by(fields)
+    if plan is None and not state.plan.is_sliced:
+        order = "order_by"
+        args = (fields,)
+        if any(map(_orm_ordering.is_expression, fields)):
+            if (described := _orm_ordering.inputs(fields)) is None:
+                return state, None
+            order = "order_by_expressions"
+            args = fields, described, Q
+            keys = tuple(_orm_ordering.fields(described))
+            plan = state.plan.order_by_expressions(*args)
+        if (
+            plan is None
+            and (extended := _expand(state, _orm_relations.for_fields(state.schema, keys, order=True))) is not None
+        ):
+            state = extended
+            plan = getattr(state.plan, order)(*args)
     return state, plan
 
 
@@ -1169,10 +1181,9 @@ def _distinct_rows(self, *field_names):
 
 def _load_rows(qs, fields, defer):
     state = _branch(qs)
-    if state is None or qs._fields is not None or not fields or type(state.schema) is not _orm_schema.Schema:
+    if state is None or qs._fields is not None or not fields:
         return None
-    attributes = _orm_projection.loaded_attributes(state.schema, fields, defer)
-    plan = None if attributes is None else state.plan.load(fields, defer, attributes)
+    plan = _orm_projection.load(state.plan, state.schema, fields, defer)
     return None if plan is None else _copy(qs, state, plan)
 
 
@@ -1188,6 +1199,14 @@ def _defer_rows(self, *fields):
     return _defer(self, *fields) if clone is None else clone
 
 
+def _select_plan(state, fields):
+    plan = state.plan.select_related(fields)
+    if plan is None or (loading := plan.loading) is None:
+        return plan
+    attributes = _orm_projection.loaded_attributes(state.schema, *loading)
+    return None if attributes is None or attributes[1] is None else plan.load_related(attributes[1])
+
+
 @wraps(_select_related)
 def _related(self, *fields):
     state = _branch(self)
@@ -1195,7 +1214,7 @@ def _related(self, *fields):
         schema = _orm_relations.select_related(state.schema, fields)
         if schema is not state.schema:
             state = _expand(state, schema)
-        if state is not None and (plan := state.plan.select_related(fields)) is not None:
+        if state is not None and (plan := _select_plan(state, fields)) is not None:
             if not fields and django.VERSION >= (6, 1):
                 django_query.warn_about_external_use(
                     "Calling select_related() with no arguments is deprecated. Specify the fields to fetch instead.",
@@ -1370,6 +1389,11 @@ def _stable_rows(qs, schema):
         elif _orm_schema.schema_for(qs.model) is None:
             # Django does not sort a group by Meta.ordering, but it adds the joins.
             return False
+    if any(map(_orm_ordering.is_expression, order)):
+        # Django resolves a condition against the Query of the caller.
+        if (described := _orm_ordering.inputs(order)) is None or _orm_ordering.conditional(described):
+            return False
+        order = tuple(_orm_ordering.fields(described))
     for key in order:
         name = key.removeprefix("-")
         if name in data["annotations"]:
@@ -1462,13 +1486,15 @@ def _adapters(state, plan, wrapper, checked=None, summary=None):
     schema = state.schema
     if plan.loaded is not None and not _orm_projection.standard_loading():
         return None
+    if plan is not checked and not _orm_ordering.unchanged(plan):
+        return None
     lookups = plan.lookups()
     expressions = plan.expression_lookups() if plan.has_annotations else None
     checks = lookups
+    operands = ()
     if state.combinator:
-        if any(
-            _adapters(part, part.plan, wrapper, part.plan if checked else None) is None for part in state.sharing.parts
-        ):
+        operands = [_adapters(part, part.plan, wrapper, part.plan if checked else None) for part in state.sharing.parts]
+        if None in operands:
             return None
     elif state.subqueries:
         nested = _orm_subqueries.lookups(state.subqueries, wrapper)
@@ -1500,7 +1526,8 @@ def _adapters(state, plan, wrapper, checked=None, summary=None):
         return None
     if expressions is not None and not _orm_expressions.backend_ok(plan, wrapper, expressions):
         return None
-    return adapters, expressions
+    # Only the operand that uses a time zone or a year asks for the longer tuple.
+    return max((adapters, *(found for found, _ in operands)), key=len), expressions
 
 
 def _summary_plan(state, columns):
@@ -1517,7 +1544,10 @@ def _compile_summary(plan, summary, columns, wrapper, adapters):
     if not _orm_summary.supported(plan, summary, columns, wrapper):
         return None
     statement = plan.compile_summary(summary, adapters)
-    return (*statement, summary) if statement is not None else None
+    # Django sends a statement if an expression has no value for an empty result.
+    if statement is None or not (statement[0] or summary.known_empty):
+        return None
+    return *statement, summary
 
 
 def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False):
@@ -1625,7 +1655,8 @@ def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False
     if statement is None:
         return None
     if related:
-        shape = related_shape(qs, names, schema.children)
+        related = _orm_projection.loaded_children(plan, schema)
+        shape = related_shape(qs, names, related)
         if shape is None:
             return None
     else:

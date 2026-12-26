@@ -94,6 +94,8 @@ def correlated():
         authors.filter(Exists(written.filter(Exists(BlogPost.objects.filter(author=OuterRef(OuterRef("pk"))))))),
         posts.filter(author__in=authors.filter(Exists(written.filter(published=False)))),
         authors.filter(Exists(BlogPost.objects.filter(author_id=OuterRef("pk") + 0))),
+        authors.filter(Exists(written.filter(title__icontains=OuterRef("name")))),
+        posts.filter(title__gt=Subquery(posts.values("title")[:1])),
     ]
 
 
@@ -288,9 +290,7 @@ def declined():
         authors.filter(LoudExists(written)),
         authors.filter(Exists(written.none())),
         authors.filter(Exists(written.extra(where=["TRUE"]))),
-        authors.filter(Exists(written.filter(title__icontains=OuterRef("name")))),
         authors.filter(Exists(written.union(BlogPost.objects.filter(pk=1)))),
-        posts.filter(title__gt=Subquery(posts.values("title")[:1])),
         authors.annotate(latest=Subquery(written.values("pk")[:1], output_field=FloatField())),
         authors.annotate(latest=Subquery(written.none().values("pk")[:1])),
         authors.annotate(has=Exists(written.filter(pk__in=[]))),

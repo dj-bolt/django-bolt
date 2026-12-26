@@ -8,7 +8,7 @@ use super::operand::Rhs;
 use super::plan::{Order, Predicate, Schema, Select, Terminal, implicit_position};
 use super::predicate::Filter;
 use super::sql::{
-    AliasColumn, Clause, Statement, annotated_conjunction, hide_order_columns, limits,
+    AliasColumn, Clause, RANDOM, Statement, annotated_conjunction, hide_order_columns, limits,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyTuple};
@@ -18,6 +18,8 @@ use std::fmt::Write;
 #[derive(Clone, Copy)]
 enum GroupKey<'a> {
     Column(usize),
+    /// The column of a filter. Django gives it another output field than F().
+    Filtered(usize),
     Expression(&'a Expression),
     Exists(&'a Filter, &'a Exclusion),
 }
@@ -25,7 +27,9 @@ enum GroupKey<'a> {
 impl PartialEq for GroupKey<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Column(lhs), Self::Column(rhs)) => lhs == rhs,
+            (Self::Column(lhs), Self::Column(rhs)) | (Self::Filtered(lhs), Self::Filtered(rhs)) => {
+                lhs == rhs
+            }
             (Self::Expression(lhs), Self::Expression(rhs)) => lhs == rhs,
             (Self::Exists(_, lhs), Self::Exists(_, rhs)) => std::ptr::eq(*lhs, *rhs),
             _ => false,
@@ -34,13 +38,42 @@ impl PartialEq for GroupKey<'_> {
 }
 
 impl<'a> GroupKey<'a> {
-    fn expression(expr: &'a Expression) -> Self {
-        expr.field.map_or(Self::Expression(expr), Self::Column)
+    fn expression(schema: &Schema, expr: &'a Expression) -> Self {
+        let Some(field) = expr.field else {
+            return Self::Expression(expr);
+        };
+        Self::column(schema, field)
+    }
+
+    /// Django reads the primary key of a forward relation from the local column.
+    fn column(schema: &Schema, field: usize) -> Self {
+        let first = (field >= schema.width()).then(|| {
+            schema
+                .columns
+                .iter()
+                .position(|column| *column == schema.columns[field])
+        });
+        Self::Column(first.flatten().unwrap_or(field))
+    }
+
+    fn filtered(schema: &Schema, field: usize) -> Self {
+        let source = &schema.fields[field];
+        let aliased = match &schema.joins {
+            // Django copies each column when it gives a subquery its aliases.
+            _ if schema.is_nested() => false,
+            Some(joins) if field >= schema.width() => joins.is_aliased(field),
+            _ => !schema.columns[field].starts_with(schema.table.as_str()),
+        };
+        if aliased || source.name != source.attname {
+            Self::Filtered(field)
+        } else {
+            Self::column(schema, field)
+        }
     }
 
     fn sql(&self, schema: &'a Schema) -> &'a str {
         match *self {
-            Self::Column(field) => &schema.columns[field],
+            Self::Column(field) | Self::Filtered(field) => &schema.columns[field],
             Self::Expression(expr) => &expr.sql,
             Self::Exists(..) => "",
         }
@@ -62,6 +95,8 @@ struct Compiler<'a, 'py> {
 
 impl<'a, 'py> Compiler<'a, 'py> {
     fn expression(&mut self, field: usize, selected: bool) -> PyResult<()> {
+        // Django resolves each annotation of a subquery again.
+        let selected = selected && !self.schema.is_nested();
         if let Some(item) = self.annotations.get(field) {
             item.render(&mut self.sql, self.integers, &mut self.params, selected)?;
         } else {
@@ -109,7 +144,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
             self.sql.push_str(", ");
             self.expression(field, false)?;
         }
-        write!(self.sql, " FROM {}", self.schema.table).unwrap();
+        write!(self.sql, " FROM {}", self.schema.source).unwrap();
         Ok(())
     }
 
@@ -147,6 +182,11 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 &mut self.alias_params,
                 false,
             )?;
+            // Lookup.process_lhs() puts parentheses around another lookup.
+            if self.annotations.items[index].lookup.is_some() {
+                sql.insert(0, '(');
+                sql.push(')');
+            }
             self.aliases.push(AliasColumn {
                 field: ALIAS + index,
                 sql,
@@ -226,17 +266,34 @@ impl<'a, 'py> Compiler<'a, 'py> {
             && !self.annotations.group_reference(field)
     }
 
+    /// The key of a column or of an annotation that has no aggregate.
     fn group_key(&self, field: usize) -> Option<GroupKey<'a>> {
         match self.annotations.get(field) {
-            None => Some(GroupKey::Column(field)),
-            Some(a) if a.group_key() => {
+            None => Some(GroupKey::column(self.schema, field)),
+            Some(a) if a.group_key() && !a.has_operand_keys() => {
                 let source = a.source.as_ref()?;
                 Some(match source.wrapped.filter(|_| self.unwraps(field)) {
-                    Some(Wrapped::Column(column)) => GroupKey::Column(column),
-                    _ => GroupKey::expression(source),
+                    Some(Wrapped::Column(column)) => GroupKey::column(self.schema, column),
+                    _ => GroupKey::expression(self.schema, source),
                 })
             }
             _ => None,
+        }
+    }
+
+    fn group_keys(&self, field: usize) -> impl Iterator<Item = GroupKey<'a>> + use<'a, 'py> {
+        let columns = self.annotations.get(field).into_iter();
+        let columns = columns.flat_map(Annotation::group_columns);
+        self.group_key(field)
+            .into_iter()
+            .chain(columns.map(|field| GroupKey::column(self.schema, field)))
+    }
+
+    fn tested_keys(&self, field: usize) -> Vec<GroupKey<'a>> {
+        if field < ALIAS {
+            vec![GroupKey::filtered(self.schema, field)]
+        } else {
+            self.group_keys(field).collect()
         }
     }
 
@@ -249,11 +306,15 @@ impl<'a, 'py> Compiler<'a, 'py> {
         'a: 'b,
     {
         match predicate {
-            Predicate::Test { field, .. } => keys.extend(self.group_key(*field)),
+            Predicate::Test { field, .. } => keys.extend(self.tested_keys(*field)),
             Predicate::Comparison(test) => {
-                keys.extend(self.group_key(test.field));
+                keys.extend(self.tested_keys(test.field));
                 if let Rhs::Expression(expr) = &test.rhs {
-                    keys.extend(expr.group_keys().iter().map(|e| GroupKey::expression(e)));
+                    keys.extend(
+                        expr.group_keys()
+                            .iter()
+                            .map(|e| GroupKey::expression(self.schema, e)),
+                    );
                 }
             }
             Predicate::Exists(exclusion) => {
@@ -297,9 +358,13 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 self.filter_keys(filter, filter.clause(true), &mut keys);
             }
             if let Some(test) = comparison {
-                keys.extend(self.group_key(test.field));
+                keys.extend(self.group_keys(test.field));
                 if let Right::Expression(expr, _) = &test.value {
-                    keys.extend(expr.group_keys().iter().map(|e| GroupKey::expression(e)));
+                    keys.extend(
+                        expr.group_keys()
+                            .iter()
+                            .map(|e| GroupKey::expression(self.schema, e)),
+                    );
                 }
             }
             cursor = end;
@@ -337,6 +402,9 @@ impl<'a, 'py> Compiler<'a, 'py> {
         } else {
             minimal.as_slice()
         };
+        if having.contains(&GroupKey::Filtered(self.schema.pk_order.field)) {
+            return Ok(false);
+        }
         let mut groups = Vec::new();
         let pk = GroupKey::Column(self.schema.pk_order.field);
         let model_group = minimal.contains(&self.schema.pk_order.field);
@@ -366,7 +434,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
             return Ok(false);
         }
         for key in fields
-            .filter_map(|field| self.group_key(field))
+            .flat_map(|field| self.group_keys(field))
             .chain(having.iter().copied())
         {
             if (!model_group || retained(&key)) && !groups.contains(&key) {
@@ -375,6 +443,23 @@ impl<'a, 'py> Compiler<'a, 'py> {
         }
         if !model_group && groups.contains(&pk) {
             groups.retain(retained);
+        }
+        // A primary key also determines the other columns of a joined table.
+        if let Some(joins) = self.schema.joins.as_ref().filter(|_| groups.len() > 1) {
+            let sql = |key: &GroupKey<'_>| match key {
+                GroupKey::Column(field) | GroupKey::Filtered(field) => {
+                    self.schema.columns[*field].as_str()
+                }
+                _ => "",
+            };
+            for (pk, prefix) in joins.primary_keys() {
+                if groups.iter().any(|key| sql(key) == pk) {
+                    groups.retain(|key| {
+                        let sql = sql(key);
+                        sql == pk || !sql.starts_with(&prefix) || having.contains(key)
+                    });
+                }
+            }
         }
         // Django compares the constructor arguments of two expressions, not
         // their SQL. Lower("name") and Lower(F("name")) are different keys.
@@ -391,18 +476,29 @@ impl<'a, 'py> Compiler<'a, 'py> {
         }) {
             return Ok(false);
         }
+        let mut written = Vec::new();
         for (i, key) in groups.into_iter().enumerate() {
-            self.sql.push_str(if i == 0 { " GROUP BY " } else { ", " });
             let position = self.columns.iter().rposition(|c| {
                 (c.aliased || self.named)
                     && !self.unwraps(c.field)
                     && self.group_key(c.field) == Some(key)
             });
+            // Django writes equal SQL only one time.
+            if let (None, GroupKey::Column(field) | GroupKey::Filtered(field)) = (position, key) {
+                let column = &self.schema.columns[field];
+                if written.contains(&column) {
+                    continue;
+                }
+                written.push(column);
+            }
+            self.sql.push_str(if i == 0 { " GROUP BY " } else { ", " });
             if let Some(position) = position {
                 write!(self.sql, "{}", position + 1).unwrap();
             } else {
                 match key {
-                    GroupKey::Column(field) => self.sql.push_str(&self.schema.columns[field]),
+                    GroupKey::Column(field) | GroupKey::Filtered(field) => {
+                        self.sql.push_str(&self.schema.columns[field])
+                    }
                     // A key from ORDER BY has the resolved text. Django does not
                     // see that it is equal to the same key from values().
                     GroupKey::Expression(expr)
@@ -413,6 +509,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
                         return Ok(false);
                     }
                     GroupKey::Expression(expr) => {
+                        // Django does not resolve a key of a subquery again.
                         self.sql.push_str(&expr.sql);
                         expr.bind(self.integers, &mut self.params)?;
                     }
@@ -460,6 +557,8 @@ impl<'a, 'py> Compiler<'a, 'py> {
         subquery: bool,
     ) -> PyResult<bool> {
         let mut seen: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut texts: Vec<&str> = Vec::new();
+        let mut first = true;
         for key in order {
             let position = self
                 .columns
@@ -474,6 +573,28 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 })
                 .map(|index| select.order_position(self.schema, key, index));
             if seen.contains(&(key.field, position)) {
+                continue;
+            }
+            if !key.has_field() {
+                // Django compares this expression with the selected ones, and
+                // removes a second key that has the same SQL.
+                let sql = key.expression().map_or(RANDOM, |expr| expr.sql.as_str());
+                let selected = self
+                    .annotations
+                    .items
+                    .iter()
+                    .filter_map(|a| a.source.as_ref());
+                if texts.contains(&sql) || selected.into_iter().any(|source| source.sql == sql) {
+                    return Ok(false);
+                }
+                self.sql.push_str(if first { " ORDER BY " } else { ", " });
+                first = false;
+                texts.push(sql);
+                self.sql.push_str(sql);
+                if let Some(expr) = key.expression() {
+                    expr.bind(self.integers, &mut self.params)?;
+                }
+                key.direction(reverse, &mut self.sql);
                 continue;
             }
             // Django removes a second key that has the same SQL.
@@ -497,19 +618,15 @@ impl<'a, 'py> Compiler<'a, 'py> {
             {
                 return Ok(false);
             }
-            self.sql
-                .push_str(if seen.is_empty() { " ORDER BY " } else { ", " });
+            self.sql.push_str(if first { " ORDER BY " } else { ", " });
+            first = false;
             seen.push((key.field, position));
             if let Some(position) = position {
                 write!(self.sql, "{}", position + 1).unwrap();
             } else {
-                self.expression(key.field, false)?;
+                self.expression(key.field, !key.is_name())?;
             }
-            self.sql.push_str(if key.descending ^ reverse {
-                " DESC"
-            } else {
-                " ASC"
-            });
+            key.direction(reverse, &mut self.sql);
         }
         Ok(true)
     }
@@ -532,7 +649,7 @@ pub(super) fn compile<'py>(
     {
         return Ok(None);
     }
-    if select.distinct_on() && annotations.groups.is_some() {
+    if (select.distinct_on() || select.loaded.is_some()) && annotations.groups.is_some() {
         return Ok(None);
     }
     let Some(order) = select.orders(schema, terminal) else {
@@ -574,7 +691,7 @@ pub(super) fn compile<'py>(
     let subquery = summary.is_some_and(|s| s.nested)
         || terminal == Terminal::Count
             && (annotations.groups.is_some() || select.is_sliced() || select.distinct.is_some());
-    let mut columns = annotations.output(schema, select.projection.as_deref());
+    let mut columns = annotations.output(schema, select);
     if terminal == Terminal::Exists {
         if select.keep_columns(terminal) {
             // Query.exists() replaces any existing projection named "a".
@@ -661,7 +778,7 @@ pub(super) fn compile<'py>(
             if select.operand {
                 joins.named_related_columns(schema.width()).into()
             } else {
-                joins.related_columns.as_str().into()
+                select.related_columns(joins).into()
             }
         }),
         &extra,

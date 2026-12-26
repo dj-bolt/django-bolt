@@ -16,6 +16,8 @@ from zoneinfo import ZoneInfo
 from django import VERSION
 from django.conf import settings
 from django.db.models import (
+    AutoField,
+    BigAutoField,
     BigIntegerField,
     BooleanField,
     Case,
@@ -31,6 +33,7 @@ from django.db.models import (
     PositiveIntegerField,
     PositiveSmallIntegerField,
     Q,
+    SmallAutoField,
     SmallIntegerField,
     TextField,
     TimeField,
@@ -95,6 +98,10 @@ _FUNCTION_NAMES = {
 CLASSES = {name: cls for cls, name in NAMES.items()}
 # An output_field argument can only be an instance of these classes.
 OUTPUTS = {
+    # Django gives the field of an aggregate to the Value() of its default.
+    SmallAutoField: "smallauto",
+    AutoField: "auto",
+    BigAutoField: "bigauto",
     SmallIntegerField: "int2",
     IntegerField: "int4",
     BigIntegerField: "int8",
@@ -113,6 +120,7 @@ OUTPUTS = {
 }
 # The kind of a Value() without an output field. Rust knows the types of JSON.
 _INFERRED = {Decimal: "decimal", date: "date", time: "time", timedelta: "duration"}
+_FIELD_TYPES = (type, type(AutoField))
 # The PostgreSQL types that Rust renders for Cast. A backend can replace each name.
 _CASTS = {
     "SmallIntegerField": "smallint",
@@ -313,7 +321,7 @@ def supported(cls):
 
 def output_kind(field):
     """Name a standard output field. An instance can replace its converter or its lookups."""
-    if type(cls := type(field)) is not type or (kind := OUTPUTS.get(cls)) is None:
+    if type(cls := type(field)) not in _FIELD_TYPES or (kind := OUTPUTS.get(cls)) is None:
         return None
     attrs = _attributes(field)
     if attrs is None or not _FIELD_HOOKS.isdisjoint(attrs) or attrs.get("instance_lookups"):
@@ -471,21 +479,28 @@ def _when(case, depth, read, copy_filter):
 
 def fields(tree, operand):
     """Name the columns in the order in which Django resolves them. `operand` reads other trees."""
+    if tree[0] == "Q":
+        yield from condition_fields(tree[1], operand)
+        return
     if tree[0] != "CASE":
         for arg in tree[1]:
-            yield from _condition_fields(arg, operand) if type(arg) is Q else operand(arg)
+            yield from condition_fields(arg, operand) if type(arg) is Q else operand(arg)
         return
     for condition, result, _ in tree[1]:
-        yield from _condition_fields(condition, operand)
+        yield from condition_fields(condition, operand)
         yield from operand(result)
     yield from operand(tree[2])
 
 
-def _condition_fields(condition, operand):
-    for key, value in _leaves(condition):
+def condition_fields(condition, operand):
+    for leaf in _leaves(condition):
+        # An expression without a key stays with Django.
+        if type(leaf) is not tuple:
+            continue
+        key, value = leaf
         if type(value) is _core._OrmOperand:
             yield from operand(value.tree)
-        yield from _orm_relations.filter_keys(((key, value),), {})
+        yield from _orm_relations.filter_keys((leaf,), {})
 
 
 def _leaves(condition):

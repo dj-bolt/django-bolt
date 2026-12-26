@@ -199,6 +199,18 @@ def test_group_summaries(on_loop):
     compare(groups, group_columns)
 
 
+def test_group_summaries_with_expressions(on_loop):
+    def columns():
+        return [
+            {"both": Max("n") + Min("n")},
+            {"top": Max("n"), "next": F("top") + 1},
+            {"known": Coalesce(Max("n"), Value(0)), "low": Min("n")},
+        ]
+
+    # Django can find the result of the last group without a statement.
+    compare(lambda: groups()[:-1], columns)
+
+
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
 def test_slice_and_distinct_summaries(on_loop):
     compare(slices, slice_columns)
@@ -292,12 +304,9 @@ def refused():
     return [
         (counted, {"top": changed}),
         (counted, {"top": Doubled("n")}),
-        (counted, {"top": Max("n") + Min("n")}),
-        (counted, {"top": Max("n"), "bottom": F("top") + 1}),
         (counted, {"top": Max("n", output_field=IntegerField())}),
-        (counted, {"top": Coalesce(Max("n"), Value(0))}),
         (counted, {"top": Max("n", filter=Q(n__lt=F("id")))}),
-        (counted, {"top": Count("id", filter=Q(n__gt=0) ^ Q(id=1))}),
+        (counted, {"top": Count("id", filter=Q(n__in=[F("id"), 1]))}),
         (counted, {"top": Max("n", default=Value(4))}),
         (counted, {"total": Sum("n", default=Decimal("4.0"))}),
         # Django reads the column of a subquery annotation from another subquery.

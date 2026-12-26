@@ -8,6 +8,7 @@ Query. On a miss, Django still constructs the query and result metadata.
 from __future__ import annotations
 
 import sys
+from itertools import islice
 
 from django.db.models import ForeignKey, ForeignObject, OneToOneField, Q, expressions
 from django.db.models.expressions import Col
@@ -20,7 +21,16 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import NothingNode, WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_correlated, _orm_expressions, _orm_projection, _orm_relations, _orm_root, _orm_schema
+from . import (
+    _core,
+    _orm_correlated,
+    _orm_expressions,
+    _orm_ordering,
+    _orm_projection,
+    _orm_relations,
+    _orm_root,
+    _orm_schema,
+)
 from ._orm_eligibility import _COMPILERS, _ORDER_HOOKS, _SQL, standard_compiler
 from ._orm_hooks import constants, django_hooks, original
 
@@ -81,6 +91,9 @@ def _joined(base, aliases, fields):
     # The alias map follows WHERE construction, whereas select_related()
     # follows model field order. Don't infer one ordering from the other.
     sources = {base._table: ("", base)}
+    # A table between two models has no name in the plan.
+    tables = dict(sources)
+    links = _orm_relations.Links()
     nullable = {base._table: False}
     bindings = {}
     paths = []
@@ -96,14 +109,14 @@ def _joined(base, aliases, fields):
             or attrs.get("table_alias") is not alias
             or attrs.get("table_name") is not alias
             or type(parent := attrs.get("parent_alias")) is not str
-            or parent not in sources
+            or parent not in tables
             or type(kind := attrs.get("join_type")) is not str
             or kind not in ("INNER JOIN", "LEFT OUTER JOIN")
             or type(optional := attrs.get("nullable")) is not bool
             or attrs.get("filtered_relation", False) is not None
         ):
             return None
-        prefix, source = sources[parent]
+        prefix, source = tables[parent]
         if parent is not source._table or (edge := _orm_relations.edge(attrs.get("join_field"), source)) is None:
             return None
         name, table, pair, columns = edge
@@ -113,19 +126,25 @@ def _joined(base, aliases, fields):
             or not _orm_relations.single_pair(attrs.get("join_cols"), *columns)
         ):
             return None
-        path = prefix + name
-        paths.append(path)
+        path = links.path(alias, field := attrs["join_field"], parent, prefix, name, source, table)
+        if path is None:
+            return None
         kinds.append(kind == "INNER JOIN")
         nullable[alias] = optional or nullable[parent]
-        sources[alias] = (path + "__", table)
-        bindings[alias] = (path + "__", table._checks, table._targets, nullable[alias])
+        tables[alias] = (path + "__", table)
+        bindings[alias] = links.binding(alias, field, path, table, nullable[alias])
+        if path:
+            paths.append(path)
+            sources[alias] = tables[alias]
 
     schema = _orm_relations.existing(base, tuple(paths), fields)
     if schema is None or not schema.resolves_fields():
         return None
     # A second lookup can produce a different table schema after a
     # metadata change or cache eviction. Bind only these same columns.
-    if any(source is not schema.tables[i] for i, (_, source) in enumerate(sources.values())):
+    if len(tables) > len(schema.tables) or any(
+        source is not schema.tables[i] for i, (_, source) in enumerate(tables.values())
+    ):
         return None
     return schema, bindings, sources, kinds
 
@@ -194,11 +213,11 @@ def _tables(data, table, filtered):
             active += 1
         elif key in data["used_aliases"]:
             return None
-    # A trimmed alias can be reused during join resolution. select_related()
-    # does so in the order of the alias map.
-    if active and active != len(aliases) - 1:
-        return None
     return active
+
+
+def _ordered(plan, keys, described):
+    return plan.order_by(keys) if described is None else plan.order_by_expressions(keys, described, Q)
 
 
 def _ordered_columns(schema):
@@ -236,21 +255,17 @@ def _selection(tree):
 
 
 def _annotate(plan, inputs, group, mask, fields):
-    """Add annotations in Django's order. The keys of GROUP BY come before the aggregates."""
-    scalars = [item for item in inputs if item[1] is None]
-    aggregates = tuple(inputs[len(scalars) :])
-    if any(item[1] is None for item in aggregates) or bool(aggregates) != (group is not None):
-        return None
+    """Add annotations in Django's order. A name or True identifies an aggregate."""
+    if any(item[1] is not None for item in inputs) != (group is not None):
+        return None, None
     # A values() list replaces the selection later. Model rows keep it.
-    for item in scalars:
+    for item in inputs:
         if (plan := plan.annotate(Q, (item,), fields is not None or mask is None or item[0] in mask)) is None:
-            return None
-    if fields is not None and group is not None and (plan := plan.project(group)) is None:
-        return None
-    for item in aggregates:
-        if (plan := plan.annotate(Q, (item,), fields is not None or mask is None or item[0] in mask)) is None:
-            return None
-    return plan
+            return None, None
+    if fields is None or group is None:
+        return plan, None
+    columns = tuple(dict.fromkeys((*group, *(item[0] for item in inputs))))
+    return plan.group(columns, group), columns
 
 
 def _selected_annotations(data):
@@ -377,11 +392,7 @@ def lower(qs, terminal, repeated=False):
             loading = None
     # The other statements select no column of the model, except for distinct rows.
     rows = distinct is not None or terminal not in ("count", "exists", "aggregate")
-    if (
-        rows
-        and loading is not None
-        and (qs._fields is not None or annotations or distinct is not None or fields is not None)
-    ):
+    if rows and loading is not None and (qs._fields is not None or distinct is not None):
         return None
     children = vars(data["where"])["children"]
     # A combined query must still render an operand that has no rows.
@@ -403,6 +414,11 @@ def lower(qs, terminal, repeated=False):
     if terminal in ("count", "aggregate") or (terminal == "exists" and (distinct is None or not sliced)):
         fields = None
     if not _orm_correlated.may_lower(children, annotations):
+        return None
+    ordering = None
+    if any(map(_orm_ordering.is_expression, order)) and (
+        terminal in ("write", "operand") or (ordering := _orm_ordering.inputs(order)) is None
+    ):
         return None
     base = _orm_schema.schema_for(qs.model)
     graph = None
@@ -460,30 +476,26 @@ def lower(qs, terminal, repeated=False):
                     return None
             elif (group := _orm_expressions.group_names(group, annotations, sources)) is None:
                 return None
-            else:
-                names = group + tuple(item[0] for item in inputs if item[1] is not None)
-        plan = _annotate(plan, inputs, group, data.get("annotation_select_mask"), qs._fields)
+        plan, names = _annotate(plan, inputs, group, data.get("annotation_select_mask"), qs._fields)
         if plan is None:
             return None
     if order and not default and terminal == "operand" and (plan := plan.order_by(())) is None:
         return None
-    if order or not default:
-        if any(type(key) is not str for key in order):
+    # Resolve the ordering against the same graph as a fresh query.
+    # A concrete query with existing joins may reuse a different alias.
+    if (order or not default) and (plan := _ordered(plan, order, ordering)) is None:
+        if annotations or terminal == "write" or len(data["alias_map"]) > 1:
             return None
-        # Resolve the ordering against the same graph as a fresh query.
-        # A concrete query with existing joins may reuse a different alias.
-        if (plan := plan.order_by(order)) is None:
-            if annotations or terminal == "write" or len(data["alias_map"]) > 1:
-                return None
-            graph = _orm_relations.for_fields(schema, order, order=True)
-            if (
-                type(graph) is not _orm_relations.RelatedSchema
-                or graph is schema
-                or not graph.resolves_fields()
-                or (plan := graph.plan.order_by(order)) is None
-            ):
-                return None
-            schema = graph
+        keys = order if ordering is None else tuple(_orm_ordering.fields(ordering))
+        graph = _orm_relations.for_fields(schema, keys, order=True)
+        if (
+            type(graph) is not _orm_relations.RelatedSchema
+            or graph is schema
+            or not graph.resolves_fields()
+            or (plan := _ordered(graph.plan, order, ordering)) is None
+        ):
+            return None
+        schema = graph
     if (qs._fields is None and schema.conversions) or not schema.accepts(()):
         return None
     # DISTINCT ON can request joins before ORDER BY. Let Django
@@ -518,11 +530,19 @@ def lower(qs, terminal, repeated=False):
             return None
     elif ordered and not _ordered_columns(base):
         return None
-    if kinds and not plan.matches_joins([(bool(active), inner) for inner in kinds]):
+    if kinds and not plan.matches_joins(
+        [
+            (data["alias_refcount"][alias] > 0, inner)
+            for alias, inner in zip(islice(data["alias_map"], 1, None), kinds, strict=True)
+        ]
+    ):
         return None
-    if rows and loading is not None:
-        attributes = _orm_projection.loaded_attributes(base, *loading) if schema is base else None
-        if attributes is None or (plan := plan.load(tuple(sorted(loading[0])), loading[1], attributes)) is None:
+    if loading is not None:
+        if not rows:
+            # Django checks the names for each statement.
+            if not _orm_projection.named(base, *loading):
+                return None
+        elif (plan := _orm_projection.load(plan, schema, tuple(loading[0]), loading[1])) is None:
             return None
     if ordered and schema is not base and not all(_ordered_columns(table) for table in schema.tables[1:]):
         return None

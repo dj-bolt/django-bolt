@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList, PyTuple};
+use pyo3::types::{PyAny, PyList, PyTuple, PyType};
 
 use super::super::annotations::ALIAS;
 use super::super::plan::Order;
@@ -72,6 +72,14 @@ impl Query {
         let mut parts = Vec::with_capacity(others.len() + 1);
         let mut leaves = 0;
         for part in std::iter::once(self).chain(others.iter().map(|q| q.bind(py).get())) {
+            // Django reads these keys against the columns of each operand.
+            let select = &part.select;
+            if !select.orders_by_name()
+                || select.related.is_some()
+                || (select.loaded.is_some() && select.annotations.is_some())
+            {
+                return None;
+            }
             leaves += part.combined().map_or(1, |combined| combined.leaves);
             if leaves > 64 {
                 return None;
@@ -103,7 +111,7 @@ impl Query {
     }
 
     /// `Query.clear_ordering(force=False)` of Django 6.1. It also clears the operands.
-    fn unordered(&self, py: Python<'_>, keep_default: bool) -> Self {
+    pub(super) fn unordered(&self, py: Python<'_>, keep_default: bool) -> Self {
         let mut query = self.clone();
         if query.select.is_sliced() || query.select.distinct_on() {
             return query;
@@ -112,7 +120,7 @@ impl Query {
             && !query
                 .steps
                 .iter()
-                .any(|s| matches!(&**s, Step::Order(keys) if keys.bind(py).is_empty()));
+                .any(|s| matches!(&**s, Step::Order(keys, _) if keys.bind(py).is_empty()));
         query.select.reset_ordering(keep_default);
         query.clear_operands(py, keep_default);
         query
@@ -156,16 +164,12 @@ impl Query {
                 {
                     return None;
                 }
-                Some(Order {
-                    name: Some(name.into()),
-                    field,
-                    descending,
-                })
+                Some(Order::new(Some(name.into()), field, descending))
             })
             .collect::<Option<Vec<_>>>()?;
         let mut select = self.select.clone();
         select.set_ordering(order);
-        let mut query = self.push(select, Step::Order(keys.clone().unbind()))?;
+        let mut query = self.push(select, Step::Order(keys.clone().unbind(), None))?;
         if !self.combined()?.resolved {
             query.clear_operands(keys.py(), true);
         }
@@ -269,6 +273,33 @@ type Rendered<'py> = Option<(String, Vec<Bound<'py, PyAny>>)>;
 impl Combined {
     pub(super) fn parts(&self) -> &[Query] {
         &self.parts
+    }
+
+    /// Give each operand the aliases of a subquery.
+    pub(super) fn aliased(
+        &self,
+        query: &Query,
+        q_cls: &Bound<'_, PyType>,
+        level: usize,
+    ) -> PyResult<Option<Query>> {
+        let mut combined = self.clone();
+        for part in &mut combined.parts {
+            let Some(aliased) = part.aliased_copy(q_cls, level)? else {
+                return Ok(None);
+            };
+            *part = aliased;
+        }
+        let mut query = query.clone();
+        let Some(schema) = query.schema.scoped(level) else {
+            return Ok(None);
+        };
+        query.schema = schema;
+        // The result reads the columns of its first operand.
+        if query.select.annotations.is_some() {
+            query.select.annotations = combined.parts[0].select.annotations.clone();
+        }
+        query.steps[0] = Arc::new(Step::Combine(combined));
+        Ok(Some(query))
     }
 
     pub(super) fn first(&self) -> &Query {

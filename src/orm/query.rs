@@ -19,7 +19,7 @@ use super::annotations::{ALIAS, Annotations, Comparison, Input, Right};
 use super::expressions::FUNCTION;
 use super::joins::{JoinStep, Link};
 use super::plan::{Field, Kind, Predicate, Projection, Schema, Select, Terminal};
-use super::predicate::Filter;
+use super::predicate::{Filter, Source};
 use super::summary::Summary;
 use super::{sql, writes};
 
@@ -28,7 +28,8 @@ enum Step {
     Filter(Filter, bool),
     Annotate(Range<usize>, bool),
     Compare(Comparison),
-    Order(Py<PyTuple>),
+    /// The keys of order_by() and, if one of them is an expression, their description.
+    Order(Py<PyTuple>, Option<Py<PyTuple>>),
     Distinct(Py<PyTuple>),
     Reverse,
     Project(Py<PyTuple>, Arc<Projection>),
@@ -76,7 +77,13 @@ impl Query {
         if self.select.loaded.is_some()
             && !matches!(
                 step,
-                Step::Filter(..) | Step::Order(_) | Step::Reverse | Step::Slice(..)
+                Step::Filter(..)
+                    | Step::Annotate(..)
+                    | Step::Compare(_)
+                    | Step::Order(..)
+                    | Step::Related(_)
+                    | Step::Reverse
+                    | Step::Slice(..)
             )
         {
             return None;
@@ -86,7 +93,7 @@ impl Query {
             || self.combined().is_some()
                 && !matches!(
                     step,
-                    Step::Order(_) | Step::Reverse | Step::Project(..) | Step::Slice(..)
+                    Step::Order(..) | Step::Reverse | Step::Project(..) | Step::Slice(..)
                 )
         {
             return None;
@@ -203,23 +210,31 @@ impl Query {
         })
     }
 
-    #[pyo3(signature = (snapshot, form, level=None))]
+    #[pyo3(signature = (q_cls, snapshot, form, level=None))]
     fn as_subquery(
         &self,
+        q_cls: &Bound<'_, PyType>,
         snapshot: Py<PyAny>,
         form: &str,
         level: Option<usize>,
-    ) -> Option<Subquery> {
-        Subquery::new(self, snapshot, form, level)
+    ) -> PyResult<Option<Subquery>> {
+        Subquery::new(self, q_cls, snapshot, form, level)
     }
 
     /// Give the tables the aliases that Django gives a nested query.
-    fn aliased(&self, prefix: &str) -> Option<Self> {
+    #[pyo3(signature = (prefix, start=0))]
+    fn aliased(&self, prefix: &str, start: usize) -> Option<Self> {
         if !self.steps.is_empty() {
             return None;
         }
+        let level = super::scope::level(prefix)?;
+        let schema = if start == 0 {
+            self.schema.scoped(level)?
+        } else {
+            self.schema.renamed(super::scope::PREFIXES[level], start)?
+        };
         Some(Self {
-            schema: self.schema.scoped(super::scope::level(prefix)?)?,
+            schema,
             select: Select::default(),
             steps: Vec::new(),
         })
@@ -247,9 +262,6 @@ impl Query {
     fn with_joins(&self, expanded: &Self) -> Option<Self> {
         if self.combined().is_some() {
             return self.join_combined(expanded);
-        }
-        if self.select.loaded.is_some() {
-            return None;
         }
         // A new path can expose a column named like an earlier aggregate,
         // e.g. parent__count. Django gives the annotation precedence.
@@ -282,10 +294,10 @@ impl Query {
         attributes: &Bound<'_, PyTuple>,
     ) -> Option<Self> {
         let select = &self.select;
-        if self.schema.joins.is_some()
+        if select.loaded.is_some()
             || select.projection.is_some()
-            || select.annotations.is_some()
             || select.distinct.is_some()
+            || self.has_aggregates()
         {
             return None;
         }
@@ -300,6 +312,23 @@ impl Query {
         let mut plan = self.push(select.clone(), step)?;
         plan.select.loaded = Some(columns.into());
         Some(plan)
+    }
+
+    /// Load a subset of the columns of each model of select_related().
+    fn load_related(&self, models: Vec<Vec<String>>) -> Option<Self> {
+        let columns = self.schema.joins.as_ref()?.load(&models)?;
+        let mut query = self.clone();
+        query.select.related = Some(columns.into());
+        Some(query)
+    }
+
+    /// The arguments of only() or defer(), and a flag for defer().
+    #[getter]
+    fn loading(&self, py: Python<'_>) -> Option<(Py<PyTuple>, bool)> {
+        self.steps.iter().rev().find_map(|step| match &**step {
+            Step::Load(fields, defer, _) => Some((fields.clone_ref(py), *defer)),
+            _ => None,
+        })
     }
 
     /// The attributes of a row after only() or defer().
@@ -340,21 +369,32 @@ impl Query {
         nested: Option<&Bound<'py, PyAny>>,
         scoped: bool,
     ) -> PyResult<Option<Self>> {
-        let Some(args) = guard.conditions(
+        let Some((args, guards)) = guard.conditions(
             q_cls,
             children,
             classes,
             targets,
             joins,
             annotations,
-            self.has_aggregates(),
             nested,
             scoped,
         )?
         else {
             return Ok(None);
         };
-        self.filter(q_cls, &args, &PyDict::new(children.py()), false)
+        let Some(plan) = self.filter(q_cls, &args, &PyDict::new(children.py()), false)? else {
+            return Ok(None);
+        };
+        if guards.optional {
+            let mut tests = Vec::with_capacity(guards.tests.len());
+            let filter = plan.filters().last();
+            if !filter.is_some_and(|f| f.predicate.guards(&plan.schema, false, &mut tests))
+                || tests != guards.tests
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(plan))
     }
 
     fn filter(
@@ -521,6 +561,14 @@ impl Query {
             .is_some_and(|a| a.groups.is_some())
     }
 
+    #[getter]
+    fn has_windows(&self) -> bool {
+        self.select
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.items.iter().any(|item| item.is_window()))
+    }
+
     /// Tell if an annotation needs the checks of the database functions.
     #[getter]
     fn has_functions(&self) -> bool {
@@ -532,7 +580,10 @@ impl Query {
     fn needs(&self) -> u8 {
         let annotations = self.select.annotations.iter();
         let sources = annotations.flat_map(|a| a.items.iter().filter_map(|a| a.source.as_ref()));
-        let needs = sources.fold(0, |needs, source| needs | source.needs);
+        let ordered = self.select.ordered_expressions();
+        let needs = sources.chain(ordered).map(|expr| expr.needs);
+        let needs = needs.chain(self.filters().map(Filter::needs));
+        let needs = needs.fold(0, |all, needs| all | needs);
         self.combined().map_or(needs, |combined| {
             let parts = combined.parts().iter();
             parts.fold(needs, |needs, part| needs | part.needs())
@@ -546,9 +597,7 @@ impl Query {
         self.select
             .annotations
             .as_ref()
-            .map(|annotations| {
-                annotations.shape(&self.schema, self.select.projection.as_deref(), py)
-            })
+            .map(|annotations| annotations.shape(&self.schema, &self.select, py))
             .transpose()
     }
 
@@ -564,7 +613,18 @@ impl Query {
                 .map(|&(kind, lookup)| (Some(kind.lookup_name()), lookup)),
         );
         // Explicit Lookups bypass field lookup registries.
+        lookups.extend(
+            self.filters()
+                .flat_map(Filter::conditions)
+                .map(|&lookup| (None, lookup)),
+        );
         if let Some(annotations) = &self.select.annotations {
+            let conditions = (0..annotations.items.len()).flat_map(|i| annotations.conditions(i));
+            lookups.extend(
+                conditions
+                    .flat_map(|filter| filter.expression_lookups())
+                    .map(|&(kind, lookup)| (Some(kind.lookup_name()), lookup)),
+            );
             lookups.extend(
                 annotations
                     .items
@@ -603,7 +663,35 @@ impl Query {
         }
         let mut select = self.select.clone();
         select.order_by(&self.schema, names(keys)?)?;
-        self.push(select, Step::Order(keys.clone().unbind()))
+        self.push(select, Step::Order(keys.clone().unbind(), None))
+    }
+
+    /// Order by expressions. The inputs describe the keys, which only Django reads again.
+    fn order_by_expressions(
+        &self,
+        keys: &Bound<'_, PyTuple>,
+        inputs: &Bound<'_, PyTuple>,
+        q_cls: &Bound<'_, PyType>,
+    ) -> Option<Self> {
+        if self.combined().is_some() || keys.len() != inputs.len() {
+            return None;
+        }
+        let mut select = self.select.clone();
+        select.order_by_expressions(&self.schema, inputs, q_cls)?;
+        let step = Step::Order(keys.clone().unbind(), Some(inputs.clone().unbind()));
+        self.push(select, step)
+    }
+
+    /// The current keys of order_by() and their description, if one of them is an expression.
+    #[getter]
+    fn order_expressions(&self, py: Python<'_>) -> Option<(Py<PyTuple>, Py<PyTuple>)> {
+        if self.select.orders_by_name() {
+            return None;
+        }
+        self.steps.iter().rev().find_map(|step| match &**step {
+            Step::Order(keys, Some(inputs)) => Some((keys.clone_ref(py), inputs.clone_ref(py))),
+            _ => None,
+        })
     }
 
     fn distinct(&self, keys: &Bound<'_, PyTuple>) -> Option<Self> {
@@ -629,6 +717,15 @@ impl Query {
         select.project(&self.schema, names(columns)?)?;
         let projection = select.projection.clone()?;
         self.push(select, Step::Project(columns.clone().unbind(), projection))
+    }
+
+    /// Select columns, and group by the keys that a live query resolved.
+    fn group(&self, columns: &Bound<'_, PyTuple>, keys: &Bound<'_, PyTuple>) -> Option<Self> {
+        let mut query = self.project(columns)?;
+        let keys = names(keys)?;
+        let annotations = Arc::make_mut(query.select.annotations.as_mut()?);
+        annotations.group(&self.schema, &keys)?;
+        Some(query)
     }
 
     #[pyo3(signature = (start, stop))]
@@ -663,6 +760,9 @@ impl Query {
                     }
                     _ => {}
                 }
+            }
+            for expr in self.select.ordered_expressions() {
+                keys.extend(expr.filters.iter().flat_map(|f| f.lookups()).copied());
             }
             return PyTuple::new(py, keys.into_iter().map(logical));
         }
@@ -699,7 +799,7 @@ impl Query {
             match &**step {
                 Step::Combine(combined) => combined.replay(&ops)?,
                 Step::Filter(filter, negate) => {
-                    let (args, kwargs) = filter.replay(q_cls)?;
+                    let (args, kwargs) = filter.replay(q_cls, Source::Django)?;
                     let operation = match (*negate, filter.has_operands()) {
                         (false, false) => "filter",
                         (true, false) => "exclude",
@@ -710,7 +810,7 @@ impl Query {
                 }
                 Step::Annotate(range, select) => {
                     let items = self.select.annotations.as_ref().expect("annotated step");
-                    let bindings = items.replay(range.clone(), q_cls)?;
+                    let bindings = items.replay(range.clone(), q_cls, Source::Django)?;
                     ops.append((
                         if *select { "annotate" } else { "alias" },
                         bindings,
@@ -736,7 +836,7 @@ impl Query {
                     ops.append((operation, PyTuple::empty(py), kwargs))?;
                 }
                 Step::Reverse => ops.append(("reverse", PyTuple::empty(py), PyDict::new(py)))?,
-                Step::Order(keys) => ops.append(("order_by", keys.bind(py), PyDict::new(py)))?,
+                Step::Order(keys, _) => ops.append(("order_by", keys.bind(py), PyDict::new(py)))?,
                 Step::Distinct(keys) => ops.append(("distinct", keys.bind(py), PyDict::new(py)))?,
                 Step::Project(names, _) => {
                     ops.append(("values", names.bind(py), PyDict::new(py)))?
@@ -847,7 +947,7 @@ impl Query {
             || self.steps.iter().any(|step| {
                 !matches!(
                     &**step,
-                    Step::Filter(..) | Step::Order(_) | Step::Project(..) | Step::Reverse
+                    Step::Filter(..) | Step::Order(..) | Step::Project(..) | Step::Reverse
                 )
             })
         {
@@ -863,6 +963,12 @@ impl Query {
     ) -> PyResult<Option<(String, Bound<'py, PyTuple>)>> {
         if let Some(combined) = self.combined() {
             return combined.statement(self, terminal, integers);
+        }
+        if self.select.loaded.is_some()
+            && self.select.related.is_none()
+            && matches!(&self.schema.joins, Some(joins) if joins.selects_related())
+        {
+            return Ok(None);
         }
         let filters: Vec<_> = self.filters().collect();
         let empty = Annotations::default();

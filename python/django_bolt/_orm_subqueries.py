@@ -14,7 +14,17 @@ from django.db.models.sql.where import WhereNode
 from django.utils import tree
 from django.utils.functional import cached_property
 
-from . import _core, _orm_aggregates, _orm_correlated, _orm_expressions, _orm_relations, _orm_schema
+from . import (
+    _core,
+    _orm_aggregates,
+    _orm_correlated,
+    _orm_expressions,
+    _orm_postgres,
+    _orm_relations,
+    _orm_resolved_lookups,
+    _orm_schema,
+    _orm_temporal,
+)
 from ._orm_hooks import constants, django_hooks, original, stock
 
 if django.VERSION >= (6, 0):
@@ -339,17 +349,42 @@ def nested(operands):
 
 def annotations(state, kwargs):
     """Snapshot the subqueries that become columns. The other values stay the same."""
-    if not any(map(_orm_correlated.is_subquery, kwargs.values())):
+    if not any(map(_orm_correlated.contains_subquery, kwargs.values())):
         return state, kwargs
     scope = _orm_correlated.Scope.outer(state.schema)
     values = {}
     for name, value in kwargs.items():
-        if _orm_correlated.is_subquery(value) and (value := scope.snapshot(value, annotation=True)) is None:
+        if _orm_correlated.contains_subquery(value) and (value := scope.column(value)) is None:
             return state, None
         values[name] = value
     if len(scope.operands) + len(state.subqueries) > 64:
         return state, None
     return state._replace(subqueries=state.subqueries + nested(scope.operands)), values
+
+
+def _no_rows(rows):
+    """Read a plain none() on the right side of IN. A combined query can still have rows."""
+    from . import _orm_native, _orm_terminal  # noqa: PLC0415
+
+    if (
+        type(rows) is not QuerySet
+        or type(rows._query) is not Query
+        or not _orm_native.plain_read(rows, terminal="operand")
+        or not _orm_terminal.empty(rows)
+    ):
+        return None
+    schema = _orm_schema.schema_for(rows.model)
+    # Django also renders no part of a query that selects one annotation.
+    if rows._fields is not None and len(rows._fields) != 1:
+        return None
+    return _orm_native._Pending(rows.model, schema, schema.plan.none())
+
+
+def _parts(state):
+    """Find each operand of a set operation. The state itself has no lookups."""
+    for part in state.sharing.parts if state.combinator else ():
+        yield part
+        yield from _parts(part)
 
 
 def filter_plan(state, args, kwargs, negate, pending, joined=False):
@@ -362,10 +397,14 @@ def filter_plan(state, args, kwargs, negate, pending, joined=False):
     def replace(key, value):
         if key is None:
             return value if (operand := scope.snapshot(value)) is None else operand
-        if (inner := pending(value)) is None or (value._db is not None and type(value._db) is not str):
+        path, _, lookup = key.rpartition("__")
+        if lookup not in _orm_correlated.OPERATORS:
+            path, lookup = key, "exact"
+        if type(value) is expressions.Subquery:
+            return value if (operand := scope.snapshot(value, lookup=lookup)) is None else operand
+        inner = pending(value) or (_no_rows(value) if lookup == "in" else None)
+        if inner is None or (value._db is not None and type(value._db) is not str):
             return value
-        membership = key.endswith("__in")
-        path = key.removesuffix("__in" if membership else "__exact")
         if value._fields is not None and type(value._fields) is not tuple:
             return value
         if not value._fields:
@@ -375,11 +414,13 @@ def filter_plan(state, args, kwargs, negate, pending, joined=False):
             base = inner.schema.base if type(inner.schema) is _orm_relations.RelatedSchema else inner.schema
             if target is not None and target is not base._pk:
                 return value
-        snapshot = QuerySet(inner.model, inner, value._db)
-        if (operand := inner.plan.as_subquery(snapshot, "in" if membership else "exact")) is None:
+        snapshot = QuerySet(inner.model, inner, value._db) if type(value._query) is not Query else value._chain()
+        if (operand := inner.plan.as_subquery(Q, snapshot, lookup)) is None:
             return value
         operands.extend(inner.subqueries)
         operands.append((inner, value._db, None))
+        if inner.combinator:
+            operands.extend((part, value._db, None) for part in _parts(inner))
         return operand
 
     mapped = _orm_expressions.map_filter(args, kwargs, replace)
@@ -410,8 +451,30 @@ def lookups(operands, wrapper=None):
         # A column of an annotation uses the lookups of its own field.
         if output is not None and not _orm_correlated.stock_result(output):
             return None
+        if inner.combinator and wrapper is not None and not _orm_postgres.supports_combinations(wrapper):
+            return None
         keys = inner.plan.lookups()
         if not inner.schema.accepts(keys):
             return None
         checks.extend(keys)
+        # An outer reference in a text test uses the pattern operators of the backend.
+        if (
+            wrapper is not None
+            and any(name in _orm_resolved_lookups._PATTERNS for _, name in keys)
+            and not _orm_resolved_lookups.ordinary(wrapper)
+        ):
+            return None
+        if inner.plan.has_annotations:
+            tests = inner.plan.expression_lookups()
+            if not (
+                _orm_expressions.unchanged(inner.plan, tests)
+                if wrapper is None
+                else _orm_expressions.backend_ok(inner.plan, wrapper, tests)
+            ):
+                return None
+            checks.extend((0, name) for _, name in tests)
+            if wrapper is not None and (needs := inner.plan.needs):
+                if (zone := _orm_temporal.zone_lookups(needs, wrapper.ops)) is None:
+                    return None
+                checks.extend(zone)
     return tuple(checks)

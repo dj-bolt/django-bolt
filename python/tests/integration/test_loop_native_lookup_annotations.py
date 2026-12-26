@@ -83,13 +83,13 @@ def test_comparison_snapshot_and_fallback_preserve_django_semantics(on_loop):
         assert [x async for x in rows.filter(high=True)] == [True, True]
         groups = values.order_by().annotate(high=GreaterThan(F("score"), 5)).values("high").annotate(n=Count("*"))
         assert {r["high"]: r["n"] async for r in groups} == {False: 2, True: 2, None: 1}
+        for expression in (GreaterThan(F("score"), 1 << 40), Exact(F("score"), None)):
+            assert not _orm_native.is_plan(values.annotate(result=expression))
         for expression in (
-            GreaterThan(F("score"), 1 << 40),
             GreaterThan(F("score"), Value(2, output_field=IntegerField())),
-            Exact(F("score"), None),
             Exact(F("label"), "red"),
         ):
-            assert not _orm_native.is_plan(values.annotate(result=expression))
+            assert _orm_native.is_plan(values.annotate(result=expression))
         return {"ok": True}
 
     check(api)

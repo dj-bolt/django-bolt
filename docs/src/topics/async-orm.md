@@ -352,20 +352,23 @@ Each execution binds the current parameters and runs the query in PostgreSQL.
 | Filter rows | Local fields, foreign keys, nested `Q` conditions with AND, OR, XOR and NOT, and `exclude()` |
 | Join tables | Forward and reverse relationships, many-to-many paths, related ordering and nested `select_related()` |
 | Combine results | `union()`, `intersection()`, `difference()` and compatible QuerySet combinations |
-| Use another query | Subqueries, correlated `Exists()` expressions and membership filters |
+| Use another query | Subqueries, correlated `Exists()` expressions, membership filters and comparisons with `Subquery()`. The other query can have annotations or groups |
 | Calculate values | `F()` references, literal `Value()` expressions, arithmetic, date arithmetic, `ExpressionWrapper()`, `Case()`, `alias()` and `annotate()` |
 | Call text functions | `Lower`, `Upper`, `Length`, `Trim`, `LTrim`, `RTrim`, `Concat`, `Replace`, `Substr`, `Left`, `Right`, `LPad`, `RPad`, `Repeat`, `Reverse`, `StrIndex`, `Chr` and `Ord` |
 | Call date functions | `Now`, `Trunc`, `Extract` and their variants for each unit, such as `TruncMonth` and `ExtractYear` |
 | Call number functions | `Abs`, `Ceil`, `Floor`, `Round`, `Mod`, `Power`, `Sign`, `Sqrt`, `Exp` and `Ln` |
 | Call other functions | `Cast`, `Coalesce`, `NullIf`, `Greatest` and `Least` |
-| Group rows | `values().annotate()` with supported aggregates, filtered aggregates and filters on grouped values |
-| Compare values | Equality, inequalities, `in`, `range`, `isnull` and common text lookups on supported fields |
+| Group rows | `values().annotate()` with supported aggregates, filtered aggregates, expressions over aggregates and filters on grouped values |
+| Rank rows | `Window()` annotations with the ranking functions, `Lag`, `Lead`, `FirstValue`, `LastValue`, `NthValue` or an aggregate, and an optional frame |
+| Compare values | Equality, inequalities, `in`, `range`, `isnull`, common text lookups, `regex`, and the parts of a date or time such as `__date` and `__year` |
+| Order rows | Names, `"?"`, and functions, arithmetic or `F()` with `asc()`, `desc()`, `nulls_first` and `nulls_last` |
+| Load some columns | `only()` and `defer()`, also with `select_related()` or `annotate()` |
 | Select rows | Model instances, `values()`, ordinary, flat or named `values_list()`, `distinct()`, ordering, `reverse()` and slices without a step |
 | Read results | Async iteration, `aiterator()`, single-row reads, `ain_bulk()`, counts, membership and existence checks |
-| Summarize rows | `Avg`, `Count`, `Max`, `Min` and `Sum` over columns, arithmetic and annotations, with `filter`, `distinct` or a literal `default`. The QuerySet can have groups, joins, a slice or `distinct()` without fields |
+| Summarize rows | `Avg`, `Count`, `Max`, `Min`, `StdDev`, `Sum`, `Variance`, `StringAgg` and `ArrayAgg` over columns, arithmetic and annotations, with `filter`, `distinct` or a literal `default`. The QuerySet can have groups, joins, a slice or `distinct()` without fields |
 
-For dates and times, the builder accepts plain dates, UTC datetimes, times without a time zone, and durations.
-With `USE_TZ = False`, it also accepts naive datetimes. Django handles values that need time zone conversion.
+For dates and times, the builder accepts plain dates, datetimes with a standard time zone, times without a time zone, and durations.
+With `USE_TZ = False`, it also accepts naive datetimes. A lookup such as `__date` uses the current time zone of the read.
 
 Bolt can populate the relation caches of the selected models, including the reverse cache of a one-to-one relation.
 A missing optional relation gives `None`.
@@ -376,11 +379,12 @@ You can use `Case()` and these functions in filters, ordering, group keys and ag
 For example, `annotate(name_key=Lower("name")).values("name_key").annotate(total=Count("id"))` groups rows by name.
 You can also group rows by month with `annotate(month=TruncMonth("created")).values("month").annotate(total=Count("id"))`.
 A date function uses the time zone that is active when the query runs.
-Django handles a subclass, a custom output field, and a `When()` condition with XOR.
+Django handles a subclass and a custom output field.
 It also handles a filter on `ExtractYear()`, and a date lookup such as `month__year=2024` on an annotation.
 
 You can project a Boolean comparison with `annotate(above_target=GreaterThan(F("score"), F("target")))`.
 Use Django's comparison lookups on integer columns and numeric values.
+You can also use a `Q` object, as in `annotate(active=Q(score__gt=0))`, or give a lookup to `filter()`.
 Django handles grouped comparisons and filters on the Boolean alias.
 
 For an ordinary `JSONField`, Bolt applies Django's converter in the order of the selected columns.
@@ -397,8 +401,8 @@ For named tuples, Bolt uses Django's row class for the entire result, including 
 
 When you inspect `queryset.query` or add an operation outside the native builder,
 Bolt replays the earlier operations into a Django query. You can keep extending it.
-For example, a window annotation can use Django’s expression resolution and still
-use Rust to generate SQL for the window, its ordering and a filter on its result.
+For example, a filter on a window annotation can use Django’s expression resolution and still
+use Rust to generate SQL for the window, its ordering and the filter on its result.
 The same compiler handles eligible queries built before entering the loop.
 
 A shared QuerySet can still use the native builder. When it represents the

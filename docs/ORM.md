@@ -82,7 +82,12 @@ cloning or executing the parent cannot change its representation.
 
 For a filtered, projected, ordered or sliced QuerySet, `_orm_terminal.lower()` reads the
 live query. It recognizes comparisons, text patterns, ranges, null tests and
-membership tests, joined by AND, OR and NOT. The right side can be an `F()` column of the same table.
+membership tests, joined by AND, OR, XOR and NOT. A comparison can have a date, a time, a decimal or a UUID,
+and it can read a part of a date or time. The right side can be an `F()` column or arithmetic.
+Django adds `IS NOT NULL` tests for nullable columns below NOT. Bolt removes them, because the plan adds them again.
+Below an optional join, it compares the number of tests with the plan.
+`_orm_relations.Links` finds the many-to-many field of an automatic table. The subquery of an `exclude()`
+becomes a native `EXISTS`. Its aliases start after the tables that Django removed from the path.
 `_orm_projection` checks each selected column, alias and iterator. The plan
 preserves ordering, limits and repeated predicates. The caller can share and
 mutate a lookup between calls. Use a plan again only after `_orm_reuse.read()` compares the complete state.
@@ -106,13 +111,21 @@ It checks each column, literal, operator and cached output converter.
 `_orm_calls.py` lists the standard functions and checks their classes, their output fields and the type names of `Cast`.
 Rust renders two texts for a condition. Django adds parentheses when it resolves an annotation again,
 for example in a filter. A condition of an annotation can also change the join of an earlier filter.
-Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
-arithmetic on the right side of a lookup, and an annotation after an aggregate.
+An annotation can combine aggregates, or use the alias of an earlier aggregate. A filter on it goes to HAVING.
+The group keys of such an expression are its operands without an aggregate. Bolt accepts only plain columns as these keys.
+Bolt leaves these shapes to the resolved compiler: other database functions, a function on the right side
+of a lookup, and two `filter()` calls on one multi-valued relation.
 It also leaves a `Case` if no `When` remains, and a wrapper of a literal.
 The parameter of a date function contains the active time zone. Read the zone at each compilation, not when you build the plan.
 Django groups by the operand of an `ExpressionWrapper`, unless `values()` names the wrapper.
 An `ExpressionWrapper` also gives its output field to the operand. Bolt declines a group if that changes the SQL.
-Reject a shape that only a compiler can render, such as a window, before you read its schema.
+Reject a shape that only a compiler can render before you read its schema.
+
+`_orm_lists.py` describes `StringAgg` and `ArrayAgg`. It uses a contrib class only if the application loaded its module.
+The delimiter and the `ORDER BY` are options of the aggregate. `NULLS FIRST` and `NULLS LAST` stay in Django.
+`_orm_windows.py` describes `Window()`, and `src/orm/expressions/windows.rs` renders it.
+A window has no aggregate, so it does not group its query. A grouped query also groups by the partition and the order of the window.
+Bolt leaves these windows to Django: a filter on the window, a window in another expression, and a frame with an exclusion.
 
 `_orm_summary.inputs()` checks the arguments of `aggregate()` before Bolt reads the query.
 `src/orm/summary.rs` resolves them against the plan. The statement has one of two layouts:
@@ -122,24 +135,34 @@ Reject a shape that only a compiler can render, such as a window, before you rea
 - In the other cases, each aggregate reads a subquery. An annotation keeps its alias there.
   Each model column gets the alias `__col1`, `__col2` and so on, as in `Query.get_aggregation()`.
 
-A `Case` or a function can only name the columns of one table, and only in the first layout.
-Bolt leaves these arguments to Django: an expression that combines aggregates, an `F()` in a `filter`,
+An argument can combine aggregates, or use an earlier argument.
+Bolt leaves these arguments to Django: an `F()` in a `filter`, a `Case` that tests an earlier argument,
 a custom output field, a `Subquery()` annotation in the first layout, and an alias that an annotation also has. `distinct()` with fields is an error in Django.
 
 `_orm_correlated.Scope` reads the inner `Query` of a subquery with the same checks as the outer one.
-It accepts `__in` and exact operands, `Exists()` and a `Subquery()` annotation of one column.
-The first read of a prebuilt query with such an annotation goes to the resolved compiler, except in a set operation.
+It accepts `Exists()`, a `Subquery()` annotation of one column, and the operand of `__in`, `exact`, `gt`, `gte`, `lt` and `lte`.
+A query that the handler builds can also have annotations, a group or a set operation in its inner query.
+The inner plan replays its steps on a schema with the aliases of Django. See `Query::rescoped()`.
+The first read of a prebuilt query with a subquery annotation goes to the resolved compiler, except in a set operation.
 There, the live checks of the inner query cost more than the compilation. The next reads can reuse a plan.
 It turns each resolved `OuterRef()` into a column of the outer query. The depth has a limit.
 Callers can share an operand between clones, so read it again for each execution.
-Bolt leaves these inner queries to the resolved compiler: a lock, a group, a set operation,
-a query with no possible rows and a path through a multi-valued relation.
+Bolt leaves these inner queries to the resolved compiler: a lock, a path through a multi-valued relation,
+and a prebuilt query with a group, an annotation or a set operation.
+`none()` is an operand only for `__in`.
 Rust renders the inner statement with the alias prefix and the parameter order of Django.
 When you call a new Django method on a subquery, add its name to `_METHODS`.
 
-`only()` and `defer()` add one `load` step that selects a subset of the columns of one table.
-Joins, annotations, `distinct()`, `values()`, subqueries and a second `only()` or `defer()` reject that step.
-Django combines and validates the names there. `count()` and `exists()` ignore the names.
+`_orm_ordering` describes an ordering key that is not a name: an expression, its direction and the position of the nulls.
+The plan keeps the key of the application and compares the description again for each read.
+Bolt leaves an expression that is also a selected column to Django. It also leaves expressions
+in the ordering of distinct rows, of an operand and, in most cases, of a group.
+
+`only()` and `defer()` add one `load` step that selects a subset of the columns of the model.
+With `select_related()`, `load_related()` also selects a subset of the columns of each related model.
+Groups, `distinct()`, `values()`, subqueries and a second `only()` or `defer()` reject that step.
+Django combines and validates the names there. It also handles the names of a relation that the query does not select.
+`count()` and `exists()` select no column, but Django still validates the names.
 
 `none()` gives no rows with no statement, if its hooks are those of Django.
 `_orm_scalar` builds the final query of `count()` and `exists()` for the other shapes.
