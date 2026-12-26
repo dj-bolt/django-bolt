@@ -387,6 +387,8 @@ def test_a_required_key_without_a_constraint_keeps_an_outer_join(on_loop):
         class Shop(models.Model):
             name = models.TextField()
             region = models.ForeignKey(Region, models.DO_NOTHING, db_constraint=False)
+            owner = models.ForeignKey(Region, models.DO_NOTHING, null=True, db_constraint=False, related_name="+")
+            number = models.IntegerField(default=7)
 
             class Meta:
                 app_label = "native_relations"
@@ -401,7 +403,7 @@ def test_a_required_key_without_a_constraint_keeps_an_outer_join(on_loop):
         for model in (Region, Shop, Sale):
             editor.create_model(model)
     # The region of this shop does not exist.
-    shop = Shop.objects.using(pg.ALIAS).create(name="a", region_id=404)
+    shop = Shop.objects.using(pg.ALIAS).create(name="a", region_id=404, owner_id=7)
     sale = Sale.objects.using(pg.ALIAS).create(shop=shop)
     api = BoltAPI()
 
@@ -411,6 +413,10 @@ def test_a_required_key_without_a_constraint_keeps_an_outer_join(on_loop):
         assert [row.pk async for row in rows] == [sale.pk]
         assert await rows.acount() == 1
         assert await Sale.objects.using(pg.ALIAS).filter(shop__name="a").acount() == 1
+        # A comparison with a column also makes the join of the same key an inner join.
+        shops = Shop.objects.using(pg.ALIAS).filter(owner__id=F("number"))
+        assert [row.name async for row in shops] == ["a"]
+        assert [row.name async for row in shops.select_related("owner")] == []
         return {"ok": True}
 
     check(api)

@@ -214,6 +214,8 @@ The SQL text of a chained query can differ from Django's in these ways:
 
 - The order of independent joins, and the numbers of their aliases.
 - The columns of `GROUP BY` that a selected primary key already determines.
+- A second copy of a sort column that `distinct()` adds to `SELECT`. Bolt does not
+  return it.
 - An inner join in place of an outer join for a required foreign key that has a
   database constraint.
 

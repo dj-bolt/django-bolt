@@ -846,7 +846,10 @@ impl Joins {
         let mut required = select
             .annotations
             .as_ref()
-            .map_or(0, |a| a.comparison_required);
+            .map_or(0, |a| {
+                let fields = a.comparison_fields.iter();
+                fields.fold(a.comparison_required, |mask, &i| mask | self.votes[i])
+            });
         for expr in filters {
             let (paths, needs) = self.requirements(expr, false)?;
             used |= paths;

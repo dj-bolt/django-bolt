@@ -599,6 +599,8 @@ pub(super) struct Annotations {
     pub group_references: u64,
     pub comparison_paths: u64,
     pub comparison_required: u64,
+    /// A later join of the same foreign key must also be an inner join.
+    pub comparison_fields: Vec<usize>,
     /// Joins of earlier filters that the condition of an annotation makes OUTER.
     pub promoted: u64,
 }
