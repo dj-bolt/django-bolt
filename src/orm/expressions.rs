@@ -12,7 +12,9 @@ use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple, PyType};
 use std::sync::Arc;
 
 mod functions;
+mod windows;
 pub(super) use functions::ListOptions;
+pub(super) use windows::{Call, Window};
 
 // Filtered aggregates may be embedded anywhere in an arithmetic expression.
 // Keep bind order without converting PostgreSQL parameters until execution.

@@ -26,6 +26,7 @@ from django.db.models import (
     TextField,
     Value,
     When,
+    Window,
 )
 from django.db.models import aggregates as django_aggregates
 from django.db.models import expressions as django_expressions
@@ -49,7 +50,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_calls, _orm_lists, _orm_projection, _orm_relations, _orm_rows, _orm_schema
+from . import _core, _orm_calls, _orm_lists, _orm_projection, _orm_relations, _orm_rows, _orm_schema, _orm_windows
 from ._orm_aggregates import (
     _AGGREGATE_ATTRS,
     _AGGREGATE_CHECKS,
@@ -85,6 +86,7 @@ _RESOLVED_WHEN = _STATE | {"is_summary", "condition", "result"}
 _CACHED_FLAGS = frozenset((*_QUERY_FLAGS, "is_summary", "resolved"))
 _INFERRED = {int: IntegerField, float: FloatField, str: CharField, bool: BooleanField}
 _RESOLVED_AGGREGATE = _STATE | _AGGREGATE_ATTRS | {"convert_value", "is_summary"}
+_RESOLVED_WINDOW = _STATE | {"convert_value", "is_summary"}
 _SUBQUERIES = (Exists, NegatedExpression, Subquery, Query)
 _STAR = _STATE | {"is_summary"}
 _RESOLVED_REF = _STATE | {"refs", "source"}
@@ -379,6 +381,7 @@ def _annotation_guard():
 _ANNOTATION_HOOKS = _annotation_guard()
 # _ANNOTATION_HOOKS already checks the shared expression methods.
 _AGGREGATE_HOOKS = _core._OrmGuard((*_AGGREGATE_CHECKS, *_orm_lists.checks(_EXPRESSION_METHODS)))
+_WINDOW_HOOKS = _core._OrmGuard(tuple(_orm_windows.checks(_EXPRESSION_METHODS)))
 # Aggregate.resolve_expression() puts an aggregate that has a default in Coalesce.
 _DEFAULT_HOOKS = _core._OrmGuard(
     (
@@ -549,6 +552,7 @@ def unchanged(plan, lookups=None) -> bool:
         not _ANNOTATION_HOOKS.unchanged()
         or (plan.has_aggregates and not _standard_aggregates())
         or (plan.has_functions and not _orm_calls.standard())
+        or (plan.has_windows and not _standard_windows())
     ):
         return False
     if lookups is None:
@@ -569,6 +573,17 @@ def unchanged(plan, lookups=None) -> bool:
         ):
             return False
     return True
+
+
+def _standard_windows():
+    # A window can contain an aggregate and the standard functions.
+    return _WINDOW_HOOKS.unchanged() and _orm_calls.standard() and _standard_aggregates()
+
+
+def _window(expr):
+    return _orm_windows.describe(
+        expr, partial(_operand, depth=1), _CONSTRUCTOR, lambda data, _: "output_field" not in data
+    )
 
 
 def bindings(state, args, kwargs, select):
@@ -610,6 +625,8 @@ def bindings(state, args, kwargs, select):
             function, tree, distinct, condition = None, ("S", expr), False, None
         else:
             tree = _lookup(expr) if type(cls) is type and cls in _COMPARISONS else _operand(expr, 0)
+            if tree is None and cls is Window and _standard_windows():
+                tree = _window(expr)
             if alias is None or tree is None:
                 return None
             function, distinct, condition = None, False, None
@@ -636,6 +653,9 @@ def _tree_fields(tree):
         if tree[6] is not None:
             for key, _ in tree[6][1]:
                 yield from _tree_fields(key)
+    elif tree[0] == "WIN":
+        for item in _orm_windows.operands(tree):
+            yield from _tree_fields(item)
     elif tree[0] != "V" and tree[0] != "S":
         yield from _tree_fields(tree[1])
         yield from _tree_fields(tree[2])
@@ -948,6 +968,17 @@ def _resolved_aggregate(expr, sources, base, joins):
     return function, tree, distinct, condition
 
 
+def _resolved_window(expr, sources, base, joins, annotations):
+    """Read a window after Django resolved it. Its operands can name the aggregates of a group."""
+    if not _standard_windows():
+        return None
+
+    def read(item):
+        return _resolved(item, sources, base, joins, annotations, 1, True)
+
+    return _orm_windows.describe(expr, read, _RESOLVED_WINDOW, _cached_output)
+
+
 def _plain_argument(arg):
     if type(cls := type(arg)) is not type:
         # Django gives the primary key of an aggregate to the Coalesce() of its default.
@@ -970,6 +1001,7 @@ def _plain_argument(arg):
         (
             cls in (F, Value, CombinedExpression, When, OrderBy)
             or cls in _SINGLE
+            or cls in _orm_windows.NODES
             or _orm_calls.supported(cls)
             or _orm_lists.supported(cls)
         )
@@ -1001,7 +1033,13 @@ def may_lower(annotations, operand=False):
     return all(
         # The live checks of a subquery cost more than its compilation. Only a set operation gains from them.
         type(cls := type(expr)) is type
-        and (cls in _RESOLVED or cls in _SINGLE or (operand and cls in _SUBQUERIES) or _orm_lists.supported(cls))
+        and (
+            cls in _RESOLVED
+            or cls in _SINGLE
+            or cls is Window
+            or (operand and cls in _SUBQUERIES)
+            or _orm_lists.supported(cls)
+        )
         for expr in annotations.values()
     )
 
@@ -1028,7 +1066,13 @@ def resolved(annotations, sources, base, hashed, joins=None):
         elif type(expr) is _core._OrmSubquery:
             inputs.append((alias, None, ("S", expr), False, None))
             continue
-        elif (tree := _resolved(expr, sources, base, joins, annotations)) is None:
+        elif (
+            tree := (
+                _resolved(expr, sources, base, joins, annotations)
+                if type(expr) is not Window
+                else _resolved_window(expr, sources, base, joins, annotations)
+            )
+        ) is None:
             return None
         else:
             function, distinct, condition = None, False, None
@@ -1212,6 +1256,8 @@ def restore(tree, restore_lookups=None):
         return Value(tree[1])
     if tree[0] == "S":
         return tree[1].source
+    if tree[0] == "WIN":
+        return _orm_windows.restore(tree, partial(restore, restore_lookups=restore_lookups))
     if tree[0] == "AGG":
         _, function, source, distinct, condition, default, options = tree
         if condition is not None:
@@ -1314,7 +1360,10 @@ def backend_ok(plan, wrapper, lookups):
         return False
     if plan.has_functions and not _orm_calls.casts(wrapper):
         return False
-    if not plan.has_aggregates:
+    if plan.has_windows:
+        if not _orm_windows.backend_ok(wrapper):
+            return False
+    elif not plan.has_aggregates:
         return True
     features = wrapper.features
     return _FEATURES.isdisjoint(vars(features)) and check_cached(_features, type(features))

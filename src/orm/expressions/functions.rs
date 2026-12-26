@@ -81,19 +81,19 @@ fn output_kind(item: &Bound<'_, PyAny>) -> Option<Option<Kind>> {
 }
 
 /// Collect the parts that a parent takes from its sources.
-struct Parts {
+pub(super) struct Parts {
     sql: String,
     resolved: Option<String>,
     params: Vec<Parameter>,
     filters: Vec<Arc<Filter>>,
     paths: u64,
     nodes: usize,
-    groups: Option<Box<[Arc<Expression>]>>,
+    pub groups: Option<Box<[Arc<Expression>]>>,
     level: Option<usize>,
 }
 
 impl Parts {
-    fn new(sql: &str) -> Self {
+    pub fn new(sql: &str) -> Self {
         Self {
             sql: sql.to_owned(),
             resolved: None,
@@ -106,7 +106,7 @@ impl Parts {
         }
     }
 
-    fn text(&mut self, sql: &str) {
+    pub fn text(&mut self, sql: &str) {
         self.sql.push_str(sql);
         if let Some(resolved) = &mut self.resolved {
             resolved.push_str(sql);
@@ -117,7 +117,7 @@ impl Parts {
         self.resolved.get_or_insert_with(|| self.sql.clone())
     }
 
-    fn source(&mut self, item: &Expression) {
+    pub fn source(&mut self, item: &Expression) {
         if let Some(sql) = &item.resolved {
             self.resolved().push_str(sql);
         } else if let Some(resolved) = &mut self.resolved {
@@ -128,7 +128,7 @@ impl Parts {
     }
 
     /// Django resolves the names of each source, even if it does not render it.
-    fn track(&mut self, item: &Expression) -> Option<()> {
+    pub fn track(&mut self, item: &Expression) -> Option<()> {
         self.filters.extend_from_slice(&item.filters);
         self.paths |= item.paths;
         self.level = self.level.max(item.level);
@@ -136,7 +136,24 @@ impl Parts {
         (self.nodes <= 256).then_some(())
     }
 
-    fn finish(self, kind: Kind, output: Option<usize>) -> Option<Arc<Expression>> {
+    /// Write an operand and the text before it.
+    pub fn operand(&mut self, before: &str, item: &Expression) -> Option<()> {
+        self.text(before);
+        self.source(item);
+        self.track(item)
+    }
+
+    pub fn order(&mut self, keys: &[Key]) -> Option<()> {
+        for (i, (key, descending)) in keys.iter().enumerate() {
+            self.operand(if i == 0 { "ORDER BY " } else { ", " }, key)?;
+            if let Some(descending) = descending {
+                self.text(if *descending { " DESC" } else { " ASC" });
+            }
+        }
+        Some(())
+    }
+
+    pub fn finish(self, kind: Kind, output: Option<usize>) -> Option<Arc<Expression>> {
         supported(kind).then(|| {
             Arc::new(Expression {
                 sql: self.sql,
@@ -156,11 +173,13 @@ impl Parts {
     }
 }
 
+/// A key of ORDER BY. A key without a direction has no keyword.
+pub(super) type Key = (Arc<Expression>, Option<bool>);
+
 /// The options of STRING_AGG and ARRAY_AGG.
 pub(in crate::orm) struct ListOptions {
     delimiter: Option<Arc<Expression>>,
-    /// Each key of ORDER BY. A key without a direction has no keyword.
-    keys: Vec<(Arc<Expression>, Option<bool>)>,
+    keys: Vec<Key>,
 }
 
 impl ListOptions {
@@ -202,13 +221,9 @@ impl Expression {
             parts.text(", ");
             parts.source(delimiter);
         }
-        for (i, (key, descending)) in options.keys.iter().enumerate() {
-            parts.text(if i == 0 { " ORDER BY " } else { ", " });
-            parts.source(key);
-            parts.track(key)?;
-            if let Some(descending) = descending {
-                parts.text(if *descending { " DESC" } else { " ASC" });
-            }
+        if !options.keys.is_empty() {
+            parts.text(" ");
+            parts.order(&options.keys)?;
         }
         if options.keys.is_empty() && schema.features.pad_lists {
             parts.text(" ");

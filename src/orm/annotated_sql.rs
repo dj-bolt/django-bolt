@@ -250,7 +250,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
     fn group_key(&self, field: usize) -> Option<GroupKey<'a>> {
         match self.annotations.get(field) {
             None => Some(GroupKey::column(self.schema, field)),
-            Some(a) if a.group_key() && !a.has_aggregate() => {
+            Some(a) if a.group_key() && !a.has_operand_keys() => {
                 Some(GroupKey::expression(self.schema, a.source.as_ref()?))
             }
             _ => None,

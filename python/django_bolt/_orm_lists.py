@@ -40,17 +40,21 @@ _KEY = frozenset(("nulls_first", "nulls_last", "descending", "expression"))
 
 def checks(methods):
     """Protect the classes of Django that render these aggregates."""
-    names = (*methods, "__init__", "_parse_expressions")
-    return (
-        *django_hooks(_NODES, names).values(),
-        *(guard for cls in _NODES for guard in _orm_functions.guards(cls)),
+    return node_checks(_NODES, (*methods, "__init__", "_parse_expressions")) + (
         *django_hooks((TextField,), ("__new__", "__init__")).values(),
         *_CONSTRUCTORS,
     )
 
 
-def standard_nodes():
-    return all(_orm_functions.standard_template(cls) for cls in _NODES)
+def node_checks(classes, names):
+    """Protect the methods and the SQL text of some expressions."""
+    if not all(map(_orm_functions.standard_template, classes)):
+        # An application changed the SQL text before Bolt loaded. This check always fails.
+        return (constants({}, template=None),)
+    return (
+        *django_hooks(classes, names).values(),
+        *(guard for cls in classes for guard in _orm_functions.guards(cls)),
+    )
 
 
 def supported(cls):
@@ -103,11 +107,13 @@ def _delimiter(cls, source, read, allowed):
 
 
 def _order(order, read, allowed):
+    return () if order is None else order_keys(order, _ORDER, read, allowed)
+
+
+def order_keys(order, cls, read, allowed):
     """Return the operand and the direction of each key. None is a key without a direction."""
-    if order is None:
-        return ()
     if (
-        type(order) is not _ORDER
+        type(order) is not cls
         or (data := _attributes(order)) is None
         or not data.keys() <= allowed | {"source_expressions", "extra"}
         or type(extra := data.get("extra")) is not dict
@@ -115,7 +121,7 @@ def _order(order, read, allowed):
         or type(sources := data.get("source_expressions")) is not list
     ):
         return None
-    keys = []
+    found = []
     for item in tuple(sources):
         descending = None
         if type(item) is OrderBy:
@@ -130,8 +136,8 @@ def _order(order, read, allowed):
             item = data.get("expression")
         if (tree := read(item)) is None:
             return None
-        keys.append((tree, descending))
-    return tuple(keys)
+        found.append((tree, descending))
+    return tuple(found)
 
 
 def describe(expr, read, allowed):
@@ -180,7 +186,10 @@ def restore(function, source, options, read, **arguments):
     if delimiter is not None:
         # The constructor of Django 5.2 accepts only text.
         arguments["delimiter"] = read(delimiter) if cls in _CORE else delimiter[1]
-    order = [
-        read(tree) if descending is None else OrderBy(read(tree), descending=descending) for tree, descending in order
+    return cls(source, order_by=restore_keys(order, read), **arguments)
+
+
+def restore_keys(keys, read):
+    return [
+        read(tree) if descending is None else OrderBy(read(tree), descending=descending) for tree, descending in keys
     ]
-    return cls(source, order_by=order, **arguments)

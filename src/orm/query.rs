@@ -520,6 +520,14 @@ impl Query {
             .is_some_and(|a| a.groups.is_some())
     }
 
+    #[getter]
+    fn has_windows(&self) -> bool {
+        self.select
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.items.iter().any(|item| item.is_window()))
+    }
+
     /// Tell if an annotation needs the checks of the database functions.
     #[getter]
     fn has_functions(&self) -> bool {

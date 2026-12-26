@@ -17,14 +17,17 @@ from django.db.models import (
     Min,
     OuterRef,
     Q,
+    RowRange,
     StdDev,
     Subquery,
     Sum,
     Value,
+    ValueRange,
     Variance,
     When,
+    Window,
 )
-from django.db.models.functions import Coalesce, Lower
+from django.db.models.functions import Coalesce, DenseRank, Lag, LastValue, Lead, Lower, Ntile, Rank, RowNumber
 from django.db.models.lookups import GreaterThan, IContains
 
 from django_bolt import BoltAPI, _orm_native
@@ -326,6 +329,28 @@ def test_lowers_the_right_side_of_a_comparison(on_loop):
         check_sql([item])
 
 
+def test_keeps_the_state_of_an_ordered_inner_query(on_loop):
+    def states(compile_query):
+        rows = BlogPost.objects.using(pg.ALIAS).order_by()
+        for key in ("id", "-id", "title"):
+            outer = rows.filter(id__lt=BlogPost.objects.order_by(key).values("id")[:1])
+            assert outer.query
+            assert compile_query(outer) is not None
+            yield vars(outer.query.where.children[-1].rhs).keys()
+
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        connection = connections[pg.ALIAS]
+        native = states(lambda rows: _orm_native.compile_select(rows, connection, "all"))
+        # Django finds the base table only if ORDER BY has no position.
+        assert list(native) == list(states(query_sql))
+        return {"ok": True}
+
+    check(api)
+
+
 def test_reads_inner_queries_like_django(on_loop, loop_selects):
     posts()
     Author.objects.using(pg.ALIAS).create(name="n%", email="n@example.com")
@@ -476,6 +501,11 @@ def lists():
     ]
 
 
+def same_rows(got, wanted):
+    """Compare the values and their types. The order of the rows can be open."""
+    return sorted(map(repr, got)) == sorted(map(repr, wanted))
+
+
 def test_compiles_statistics_and_lists(on_loop):
     # Django compiles the subquery annotation of the last query itself.
     for rows in lists()[:-1]:
@@ -504,19 +534,15 @@ def test_reads_statistics_and_lists_like_django(on_loop, loop_selects):
     connection = connections[pg.ALIAS]
     api = BoltAPI()
 
-    def same(got, wanted):
-        # A group has no order.
-        return sorted(map(repr, got)) == sorted(map(repr, wanted))
-
     @api.get("/read")
     async def read():
         for item, wanted in zip(lists(), selected, strict=True):
-            assert same([row async for row in item.values()], wanted)
+            assert same_rows([row async for row in item.values()], wanted)
         for item, wanted in zip(prepared, selected, strict=False):
-            assert same([row async for row in item.values()], wanted)
+            assert same_rows([row async for row in item.values()], wanted)
             # The second read uses the Query that Django compiled.
             assert query_sql(item)
-            assert same([row async for row in item.values()], wanted)
+            assert same_rows([row async for row in item.values()], wanted)
         for index, wanted in enumerate(expected):
             for source, want in zip((rows, ordered[:2], empty), wanted, strict=True):
                 given = arguments()[index]
@@ -572,6 +598,147 @@ def test_checks_the_hooks_of_a_list(on_loop, monkeypatch):
             patch.setattr(StdDev, "as_postgresql", StdDev.as_sql, raising=False)
             assert compile_rows(spread) is None
         assert compile_rows(spread) is not None
+        return {"ok": True}
+
+    check(api)
+
+
+def number(**options):
+    return Window(RowNumber(), **options)
+
+
+def windows():
+    rows = BlogPost.objects.using(pg.ALIAS).filter(pk__gt=0)
+    authors = Author.objects.using(pg.ALIAS)
+    counted = rows.order_by().values("author_id").annotate(size=Count("id"))
+    return [
+        rows.annotate(place=number()),
+        rows.annotate(place=number(partition_by="author", order_by=["-published", "id"])),
+        rows.annotate(place=number(partition_by=[F("author"), F("id") + 1], order_by=Lower("title").desc())),
+        rows.annotate(place=number(order_by="author__name")).order_by("-place"),
+        rows.alias(place=number(order_by="-id")).order_by("place"),
+        rows.annotate(place=number(order_by=flag(published=True))).order_by("place", "id"),
+        rows.annotate(a=Window(Rank(), order_by="author"), b=Window(DenseRank(), order_by="author")),
+        rows.annotate(part=Window(Ntile(2), order_by="id")),
+        rows.annotate(last=Window(Lag("title"), order_by="id"), then=Window(Lead("id", 2, 0), order_by="id")),
+        rows.annotate(x=Window(LastValue("title"), partition_by="author", order_by="id", frame=ValueRange())),
+        rows.annotate(total=Window(Sum("id"), order_by="id", frame=RowRange(start=-1, end=0))),
+        rows.annotate(total=Window(Sum("id"), order_by="id", frame=RowRange(start=1, end=2))),
+        rows.annotate(mean=Window(Avg("id", filter=Q(published=True)), partition_by="author")),
+        rows.annotate(spread=Window(StdDev("id"), partition_by="author")).filter(published=True),
+        rows.values("title").annotate(place=number(order_by="id")).values("place"),
+        # A window does not change the group of its query.
+        counted.annotate(place=Window(Rank(), order_by=F("size").desc())),
+        counted.annotate(place=Window(Rank(), order_by=["-size", "title"]), total=Window(Lag("size"), order_by="size")),
+        authors.annotate(size=Count("posts")).annotate(place=Window(Rank(), order_by="-size")).filter(size__gte=1),
+    ]
+
+
+def test_compiles_windows(on_loop):
+    for rows in windows():
+        check_sql([rows], supported(rows) if rows.query.group_by is not None else TERMINALS)
+    fresh_sql(windows)
+    # Django keeps a window in the subquery of count() only if it names a column.
+    for rows in windows():
+        check_sql([rows.order_by("pk")[1:3]] if rows._fields is None else [], ("all", "count"))
+
+
+def test_reads_windows_like_django(on_loop, loop_selects):
+    posts()
+    expected = [list(rows.values()) for rows in windows()]
+    counts = [rows.count() for rows in windows()]
+    prepared = windows()
+    for rows in prepared:
+        assert rows.query
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for build, wanted, count in zip(windows(), expected, counts, strict=True):
+            assert await build.acount() == count
+            assert same_rows([row async for row in build.values()], wanted)
+        for rows, wanted in zip(prepared, expected, strict=True):
+            assert same_rows([row async for row in rows.values()], wanted)
+            # The second read uses the Query that Django compiled.
+            assert query_sql(rows)
+            assert same_rows([row async for row in rows.values()], wanted)
+        # A model row has the value as an attribute.
+        ranked = BlogPost.objects.using(pg.ALIAS).annotate(place=number(order_by="-id")).order_by("place")
+        assert [row.place async for row in ranked] == [*range(1, len(expected[0]) + 1)]
+        return {"ok": True}
+
+    check(api)
+
+
+def test_checks_the_hooks_of_a_window(on_loop, monkeypatch):
+    class Position(RowNumber):
+        pass
+
+    def build():
+        rows = BlogPost.objects.using(pg.ALIAS).order_by()
+        changed = RowNumber()
+        changed.function = "RANK"
+        placed = rows.annotate(place=number(order_by="id"))
+        return [
+            rows.annotate(place=Window(Position())),
+            rows.annotate(place=Window(changed)),
+            rows.annotate(place=number(order_by=F("id").desc(nulls_last=True))),
+            rows.annotate(total=Window(Sum("id", default=0))),
+            rows.annotate(total=Window(Sum("id"), output_field=IntegerField())),
+            rows.annotate(more=number() + 1),
+            # Django reads a filter on a window from another subquery.
+            placed.filter(place=1),
+            placed.annotate(more=F("place") + 1),
+            # Django groups by the window, and PostgreSQL refuses it.
+            placed.values("place").annotate(size=Count("id")),
+        ]
+
+    wanted = [query_sql(rows) for rows in build()]
+    for rows in build():
+        assert compile_rows(rows) is None
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        connection = connections[pg.ALIAS]
+        for index, (rows, want) in enumerate(zip(build(), wanted, strict=True)):
+            assert type(rows._query) is not _orm_native._Pending, index
+            assert query_sql(rows) == want
+        rows = BlogPost.objects.using(pg.ALIAS).annotate(
+            place=number(order_by="id"), total=Window(Sum("id"), frame=RowRange(end=0))
+        )
+        assert compile_rows(rows) is not None
+        for owner, name, value in (
+            (RowNumber, "function", "RANK"),
+            (Window, "template", "%(expression)s OVER(%(window)s)"),
+            (Window, "as_postgresql", Window.as_sql),
+            (RowRange, "frame_type", "RANGE"),
+            (Sum, "function", "MAX"),
+            (type(connection.ops), "CURRENT_ROW", "CURRENT  ROW"),
+            (connection.ops, "UNBOUNDED_PRECEDING", "UNBOUNDED  PRECEDING"),
+            (type(connection.features), "supports_over_clause", False),
+        ):
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, name, value, raising=False)
+                assert compile_rows(rows) is None, name
+            assert compile_rows(rows) is not None, name
+        return {"ok": True}
+
+    check(api)
+
+
+def test_a_window_keeps_the_errors_of_django(on_loop):
+    rows = BlogPost.objects.using(pg.ALIAS)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        for frame, message in (
+            (RowRange(start=2, end=1), "start cannot be greater than end"),
+            (ValueRange(start=1), "start argument must be a negative integer"),
+        ):
+            with pytest.raises(ValueError, match=message):
+                await rows.annotate(total=Window(Sum("id"), order_by="id", frame=frame)).afirst()
         return {"ok": True}
 
     check(api)
