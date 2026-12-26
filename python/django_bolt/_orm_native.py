@@ -1379,7 +1379,8 @@ def _stable_rows(qs, schema):
             # Django does not sort a group by Meta.ordering, but it adds the joins.
             return False
     if any(map(_orm_ordering.is_expression, order)):
-        if (described := _orm_ordering.inputs(order)) is None:
+        # Django resolves a condition against the Query of the caller.
+        if (described := _orm_ordering.inputs(order)) is None or _orm_ordering.conditional(described):
             return False
         order = tuple(_orm_ordering.fields(described))
     for key in order:

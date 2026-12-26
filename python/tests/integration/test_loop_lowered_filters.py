@@ -480,6 +480,33 @@ def test_fresh_filter_sql_and_replay(rows, shapes):
 
 
 @pytest.mark.parametrize("shapes", SHAPES)
+def test_public_iteration_leaves_the_state_of_django(rows, shapes):
+    """The application keeps the Query of a QuerySet that it iterates."""
+
+    def state(query):
+        _ = query.annotation_select
+        return sorted(vars(query)), query.alias_refcount, list(query.alias_map), tree(query.where)
+
+    expected, prepared = shapes(), shapes()
+    for query in expected.values():
+        django_sql(query, "all")
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        connection = connections[pg.ALIAS]
+        native = 0
+        for name, query in prepared.items():
+            if _orm_native.compile_select(query, connection, "all") is not None:
+                native += 1
+                assert state(query.query) == state(expected[name].query), name
+        assert native > len(prepared) / 3
+        return {"ok": True}
+
+    check(api)
+
+
+@pytest.mark.parametrize("shapes", SHAPES)
 def test_filter_rows(rows, loop_selects, shapes):
     prepared = shapes()
     expected = {

@@ -83,6 +83,11 @@ def fields(described):
             yield key
 
 
+def conditional(tree):
+    """Tell if a description contains a Case."""
+    return type(tree) is tuple and (tree[:1] == ("CASE",) or any(map(conditional, tree)))
+
+
 def unchanged(plan):
     """An application can change an expression after order_by(). Django reads it when it compiles the query."""
     if (found := plan.order_expressions) is None:
