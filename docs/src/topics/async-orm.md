@@ -352,14 +352,15 @@ Each execution binds the current parameters and runs the query in PostgreSQL.
 | Filter rows | Local fields, foreign keys, nested `Q` conditions with AND, OR, XOR and NOT, and `exclude()` |
 | Join tables | Forward and reverse relationships, many-to-many paths, related ordering and nested `select_related()` |
 | Combine results | `union()`, `intersection()`, `difference()` and compatible QuerySet combinations |
-| Use another query | Subqueries, correlated `Exists()` expressions and membership filters |
+| Use another query | Subqueries, correlated `Exists()` expressions, membership filters and comparisons with `Subquery()`. The other query can have annotations or groups |
 | Calculate values | `F()` references, literal `Value()` expressions, arithmetic, `Case()`, `alias()` and `annotate()` |
 | Call functions | `Lower`, `Upper`, `Length`, `Trim`, `LTrim`, `RTrim`, `Coalesce`, `NullIf`, `Greatest`, `Least`, `Abs`, `Ceil`, `Floor`, `Round` and `Cast` |
-| Group rows | `values().annotate()` with supported aggregates, filtered aggregates and filters on grouped values |
+| Group rows | `values().annotate()` with supported aggregates, filtered aggregates, expressions over aggregates and filters on grouped values |
+| Rank rows | `Window()` annotations with the ranking functions, `Lag`, `Lead`, `FirstValue`, `LastValue`, `NthValue` or an aggregate, and an optional frame |
 | Compare values | Equality, inequalities, `in`, `range`, `isnull` and common text lookups on supported fields |
 | Select rows | Model instances, `values()`, ordinary, flat or named `values_list()`, `distinct()`, ordering, `reverse()` and slices without a step |
 | Read results | Async iteration, `aiterator()`, single-row reads, `ain_bulk()`, counts, membership and existence checks |
-| Summarize rows | `Avg`, `Count`, `Max`, `Min` and `Sum` over columns, arithmetic and annotations, with `filter`, `distinct` or a literal `default`. The QuerySet can have groups, joins, a slice or `distinct()` without fields |
+| Summarize rows | `Avg`, `Count`, `Max`, `Min`, `StdDev`, `Sum`, `Variance`, `StringAgg` and `ArrayAgg` over columns, arithmetic and annotations, with `filter`, `distinct` or a literal `default`. The QuerySet can have groups, joins, a slice or `distinct()` without fields |
 
 For dates and times, the builder accepts plain dates, UTC datetimes, times without a time zone, and durations.
 With `USE_TZ = False`, it also accepts naive datetimes. Django handles values that need time zone conversion.
@@ -392,8 +393,8 @@ For named tuples, Bolt uses Django's row class for the entire result, including 
 
 When you inspect `queryset.query` or add an operation outside the native builder,
 Bolt replays the earlier operations into a Django query. You can keep extending it.
-For example, a window annotation can use Django’s expression resolution and still
-use Rust to generate SQL for the window, its ordering and a filter on its result.
+For example, a filter on a window annotation can use Django’s expression resolution and still
+use Rust to generate SQL for the window, its ordering and the filter on its result.
 The same compiler handles eligible queries built before entering the loop.
 
 A shared QuerySet can still use the native builder. When it represents the
