@@ -10,6 +10,7 @@ Each stage can defer to Django. The [user guide](src/topics/async-orm.md#build-a
 | --- | --- | --- |
 | Start a QuerySet | `python/django_bolt/_orm_native.py` | Install hooks only for enabled loop reads. Keep public methods and Django's lazy evaluation. |
 | Describe a model | `_orm_schema.py`, `_orm_hooks.py`, `src/orm/guard.rs` | Share field metadata and an empty plan. Check live hooks and lookup registrations. |
+| Reuse a plan | `_orm_reuse.py`, `src/orm/guard/reuse.rs` | Compare a prebuilt query with the state of its last inspection. |
 | Build a plan | `src/orm/plan.rs`, `predicate.rs`, `value.rs` | Resolve columns, copy mutable inputs, preserve null semantics and record the original operations. |
 | Resolve relationships | `_orm_relations.py`, `src/orm/joins.rs` | Map relation paths to tables and columns. Preserve alias scope, nullability, join promotion and ordering. |
 | Resolve expressions | `_orm_expressions.py`, `_orm_calls.py`, `_orm_summary.py`, `src/orm/expressions.rs`, `expressions/functions.rs`, `annotations.rs`, `annotated_sql.rs`, `summary.rs` | Resolve field references, aliases, output types, groups, aggregate filters and HAVING. |
@@ -84,7 +85,18 @@ live query. It recognizes comparisons, text patterns, ranges, null tests and
 membership tests, joined by AND, OR and NOT. The right side can be an `F()` column of the same table.
 `_orm_projection` checks each selected column, alias and iterator. The plan
 preserves ordering, limits and repeated predicates. The caller can share and
-mutate a lookup between calls, so the plan belongs to one execution.
+mutate a lookup between calls. Use a plan again only after `_orm_reuse.read()` compares the complete state.
+
+`_orm_reuse.py` and `src/orm/guard/reuse.rs` keep the plan of a query from its second read.
+Rust takes a snapshot of each value that one can reach from the `Query`, except the models behind a field.
+Each later read compares the live objects with it. It also checks the guards that the first inspection used,
+and the live schema. Any difference causes a full inspection.
+A snapshot needs a rule for the class of each value. Without a rule, each read makes the full inspection.
+Before you add a class to `_RULES`, find all other state that its inspection reads.
+A guard, `_live()` or `_adapters()` must cover that state.
+The table holds up to 1024 plans. It keeps scalars and classes, but no query, lookup or expression.
+Its entry belongs to the last filter and the last annotation of the query, which all clones share.
+Rust removes it when one of them is deleted. A query that one request builds leaves no entry.
 
 `lower()` also accepts resolved annotations: columns, literals, arithmetic, `Case`, standard functions and plain aggregates.
 A filter, an ordering or `alias()` can use an annotation. A group can have HAVING conditions.
@@ -112,8 +124,8 @@ a custom output field, a `Subquery()` annotation in the first layout, and an ali
 
 `_orm_correlated.Scope` reads the inner `Query` of a subquery with the same checks as the outer one.
 It accepts `__in` and exact operands, `Exists()` and a `Subquery()` annotation of one column.
-A prebuilt query with such an annotation goes to the resolved compiler, except in a set operation.
-There, the live checks of the inner query cost more than the compilation.
+The first read of a prebuilt query with such an annotation goes to the resolved compiler, except in a set operation.
+There, the live checks of the inner query cost more than the compilation. The next reads can reuse a plan.
 It turns each resolved `OuterRef()` into a column of the outer query. The depth has a limit.
 Callers can share an operand between clones, so read it again for each execution.
 Bolt leaves these inner queries to the resolved compiler: a lock, a group, a set operation,
