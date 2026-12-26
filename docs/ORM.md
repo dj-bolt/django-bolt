@@ -205,6 +205,19 @@ branch needs only a copy of the WHERE tree. For a set operation keep the
 original and public query together and follow the installed Django version
 when deciding which operands lose their ordering.
 
+A second `filter()` on a reverse or many-to-many relation adds a join. Django
+resolves the names of `order_by()` and `distinct()` at compilation, so they use
+the newest join. Move an earlier sort key to that join. A key that names a
+selected column keeps the join of the column.
+
+The SQL text of a chained query can differ from Django's in these ways:
+
+- The order of independent joins, and the numbers of their aliases.
+- The columns of `GROUP BY` that a selected primary key already determines.
+- An inner join in place of an outer join for a required foreign key.
+
+These differences do not change the rows.
+
 Build forward and reverse foreign key joins in the order of Django's existing
 aliases, with the join type of each alias, then add any paths required by `select_related()`. The selected columns
 follow model field order, which can differ from the join order. Check each
