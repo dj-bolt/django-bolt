@@ -291,11 +291,11 @@ impl<'a, 'py> Compiler<'a, 'py> {
         let GroupKey::Expression(expr) = key else {
             return false;
         };
-        expr.function
+        expr.is_function()
             && self.annotations.items.iter().any(|item| {
                 item.source
                     .as_deref()
-                    .is_some_and(|source| !std::ptr::eq(source, *expr) && source.sql == expr.sql)
+                    .is_some_and(|source| !std::ptr::eq(source, *expr) && !source.differs(expr))
             })
     }
 
@@ -426,13 +426,13 @@ impl<'a, 'py> Compiler<'a, 'py> {
             // Django removes a second key that has the same SQL.
             let function = |field| {
                 let source = self.annotations.get(field)?.source.as_ref()?;
-                source.function.then_some(source.sql.as_str())
+                source.is_function().then_some(source)
             };
             if position.is_none()
-                && let Some(sql) = function(key.field)
-                && seen
-                    .iter()
-                    .any(|&(field, position)| position.is_none() && function(field) == Some(sql))
+                && let Some(expr) = function(key.field)
+                && seen.iter().any(|&(field, position)| {
+                    position.is_none() && function(field).is_some_and(|other| !other.differs(expr))
+                })
             {
                 return Ok(false);
             }

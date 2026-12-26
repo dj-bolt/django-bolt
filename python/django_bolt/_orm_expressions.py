@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from decimal import Decimal
 from functools import lru_cache, partial
 from itertools import chain
@@ -16,13 +17,17 @@ from django.db.models import (
     Case,
     CharField,
     Count,
+    DateField,
+    DateTimeField,
     DecimalField,
+    DurationField,
     F,
     FloatField,
     IntegerField,
     Q,
     Sum,
     TextField,
+    TimeField,
     Value,
     When,
 )
@@ -38,7 +43,7 @@ from django.db.models.expressions import (
     Star,
     Subquery,
 )
-from django.db.models.functions import Length
+from django.db.models.functions.datetime import TruncBase
 from django.db.models.lookups import Lookup
 from django.db.models.options import Options
 from django.db.models.query import ModelIterable, NamedValuesListIterable, ValuesIterable, ValuesListIterable
@@ -47,7 +52,7 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.utils.functional import cached_property
 
-from . import _core, _orm_calls, _orm_projection, _orm_relations, _orm_rows, _orm_schema
+from . import _core, _orm_calls, _orm_projection, _orm_relations, _orm_rows, _orm_schema, _orm_temporal
 from ._orm_aggregates import (
     _AGGREGATE_ATTRS,
     _AGGREGATE_CHECKS,
@@ -73,8 +78,10 @@ _RESOLVED = {
     Value: _STATE | {"convert_value", "is_summary", "value", "for_save", "_output_field_resolved_to_none"},
     CombinedExpression: _STATE | {"convert_value", "is_summary", "lhs", "rhs", "connector"},
     Case: _STATE | {"convert_value", "is_summary", "cases", "default", "extra"},
-    **dict.fromkeys(_orm_calls.NAMES, _STATE | {"convert_value", "is_summary", "source_expressions", "extra"}),
+    **{cls: _STATE | {"convert_value", "is_summary"} | attrs for cls, attrs in _orm_calls.ATTRIBUTES.items()},
 }
+# The converter of these functions is a method. Only an application can put it on an instance.
+_RESOLVED |= {cls: names - {"convert_value"} for cls, names in _RESOLVED.items() if issubclass(cls, TruncBase)}
 _RESOLVED_WHEN = _STATE | {"is_summary", "condition", "result"}
 _INFERRED = {int: IntegerField, float: FloatField, str: CharField, bool: BooleanField}
 _RESOLVED_AGGREGATE = _STATE | _AGGREGATE_ATTRS | {"convert_value", "is_summary"}
@@ -155,7 +162,16 @@ def _lookup_guard():
 
 
 _LOOKUP_HOOKS = _lookup_guard()
-_RENDERERS = frozenset(("combine_expression", "unification_cast_sql"))
+_RENDERERS = frozenset(
+    (
+        "combine_expression",
+        "unification_cast_sql",
+        "date_trunc_sql",
+        "datetime_trunc_sql",
+        "time_trunc_sql",
+        "convert_trunc_expression",
+    )
+)
 
 
 def _standard_lookup(cls):
@@ -345,6 +361,11 @@ _OUTPUT_LOOKUPS = {
     "text": (object.__new__(CharField), _orm_schema._PLAIN),
     "longtext": (object.__new__(TextField), _orm_schema._PLAIN),
     "bool": (object.__new__(BooleanField), _orm_schema._PLAIN),
+    "date": (object.__new__(DateField), _orm_schema._PLAIN),
+    "datetime": (object.__new__(DateTimeField), _orm_schema._PLAIN),
+    "naive_datetime": (object.__new__(DateTimeField), _orm_schema._PLAIN),
+    "time": (object.__new__(TimeField), _orm_schema._PLAIN),
+    "duration": (object.__new__(DurationField), _orm_schema._PLAIN),
 }
 _FEATURES = frozenset(
     (
@@ -635,7 +656,7 @@ def _resolved_value(data):
     if (field := data.get("output_field")) is None:
         if "convert_value" in data:
             return None
-        return ("V", value, "decimal", None) if type(value) is Decimal else ("V", value)
+        return ("V", value) if (kind := _orm_calls.inferred(value)) is None else ("V", value, kind, None)
     kind = _orm_calls.output_kind(field)
     if kind is None or not stock_output(data, type(field)):
         return None
@@ -657,8 +678,8 @@ def _resolved_call(expr, data, sources, base, joins, depth):
     tree, field, probe = found
     if field is not None:
         valid = stock_output(data, type(field))
-    elif type(expr) is Length:
-        valid = stock_output({"output_field": _orm_calls.LENGTH_OUTPUT, **data}, IntegerField)
+    elif (shared := _orm_calls.OUTPUT_FIELDS.get(type(expr))) is not None:
+        valid = stock_output({"output_field": shared, **data}, type(shared))
     else:
         valid = _cached_output(data, probe)
     return tree if valid else None
@@ -760,6 +781,9 @@ def _plain_argument(arg):
         return False
     if cls in _orm_calls.PLAIN:
         return True
+    if cls is datetime:
+        # The hash of an aware datetime calls the methods of its time zone.
+        return arg.tzinfo is None or _plain_argument(arg.tzinfo)
     if cls is list or cls is tuple:
         return all(map(_plain_argument, tuple(arg)))
     if cls in _orm_calls.OUTPUTS:
@@ -1117,7 +1141,7 @@ class AnnotationRows:
     def __init__(self, shape, casts, base, extras, related):
         self.shape = shape
         self.related = related
-        self.casts = tuple((i, _CASTS[kind]) for i, kind in casts)
+        self.casts = tuple((i, _CASTS.get(kind) or _orm_temporal.converter(kind)) for i, kind in casts)
         self.base = base
         self.extras = extras
 

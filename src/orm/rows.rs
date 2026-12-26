@@ -15,13 +15,14 @@ fn check_width(width: usize, count: usize) -> PyResult<()> {
     Ok(())
 }
 
-type Cast<'py> = (usize, Bound<'py, PyType>);
+/// A Python type, or a function that converts a date.
+type Cast<'py> = (usize, Bound<'py, PyAny>);
 
 fn numeric_cast<'py>(
     value: Borrowed<'_, 'py, PyAny>,
-    convert: &Bound<'py, PyType>,
+    convert: &Bound<'py, PyAny>,
 ) -> PyResult<Option<Bound<'py, PyAny>>> {
-    if value.is_none() || value.is_exact_instance(convert) {
+    if value.is_none() || value.get_type().is(convert) {
         Ok(None)
     } else {
         convert.call1((value,)).map(Some)

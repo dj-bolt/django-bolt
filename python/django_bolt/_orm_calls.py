@@ -5,19 +5,23 @@ A description is a plain tuple. Rust checks the columns, the types and the condi
 
 from __future__ import annotations
 
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from itertools import chain
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
+from django.conf import settings
 from django.db.models import (
     BigIntegerField,
     BooleanField,
     Case,
     CharField,
+    DateField,
+    DateTimeField,
     DecimalField,
+    DurationField,
     FloatField,
-    Func,
     IntegerField,
     PositiveBigIntegerField,
     PositiveIntegerField,
@@ -25,15 +29,17 @@ from django.db.models import (
     Q,
     SmallIntegerField,
     TextField,
+    TimeField,
     Transform,
     Value,
     When,
     functions,
 )
 from django.db.models.expressions import BaseExpression, Expression
+from django.db.models.functions.datetime import TruncBase
 from django.utils.functional import cached_property
 
-from . import _core, _orm_functions, _orm_relations, _orm_schema
+from . import _core, _orm_functions, _orm_relations, _orm_schema, _orm_temporal
 from ._orm_aggregates import _FIELD_HOOKS, _attributes
 from ._orm_hooks import constants, django_hooks, original
 
@@ -53,6 +59,27 @@ NAMES = {
     functions.Greatest: "GREATEST",
     functions.Least: "LEAST",
     functions.Cast: "CAST",
+    functions.Concat: "CONCAT",
+    functions.ConcatPair: "CONCATPAIR",
+    functions.Replace: "REPLACE",
+    functions.Reverse: "REVERSE",
+    functions.Substr: "SUBSTRING",
+    functions.Left: "LEFT",
+    functions.Right: "RIGHT",
+    functions.LPad: "LPAD",
+    functions.RPad: "RPAD",
+    functions.Repeat: "REPEAT",
+    functions.StrIndex: "STRPOS",
+    functions.Chr: "CHR",
+    functions.Ord: "ASCII",
+    **{cls: cls.__name__ for cls in _orm_temporal.FUNCTIONS},
+}
+# The `function` attribute of the classes that Django does not render by that name.
+_FUNCTION_NAMES = {
+    functions.Concat: None,
+    functions.ConcatPair: "CONCAT",
+    functions.StrIndex: "INSTR",
+    **dict.fromkeys(_orm_temporal.FUNCTIONS),
 }
 CLASSES = {name: cls for cls, name in NAMES.items()}
 # An output_field argument can only be an instance of these classes.
@@ -68,7 +95,13 @@ OUTPUTS = {
     BooleanField: "bool",
     CharField: "text",
     TextField: "longtext",
+    DateField: "date",
+    DateTimeField: "datetime",
+    TimeField: "time",
+    DurationField: "duration",
 }
+# The kind of a Value() without an output field. Rust knows the types of JSON.
+_INFERRED = {Decimal: "decimal", date: "date", time: "time", timedelta: "duration"}
 # The PostgreSQL types that Rust renders for Cast. A backend can replace each name.
 _CASTS = {
     "SmallIntegerField": "smallint",
@@ -80,14 +113,20 @@ _CASTS = {
     "FloatField": "double precision",
     "BooleanField": "boolean",
     "TextField": "text",
+    "DateField": "date",
+    "DateTimeField": "timestamp with time zone",
+    "TimeField": "time",
+    "DurationField": "interval",
 }
 _TYPE_NAMES = ("cast_db_type", "db_type", "db_type_parameters", "get_internal_type")
-_LITERALS = frozenset((type(None), bool, int, float, str, Decimal))
+_LITERALS = frozenset((type(None), bool, int, float, str, Decimal, date, datetime, time, timedelta))
 # Hashing one of these values runs no application code.
-PLAIN = _LITERALS | {date, time, timedelta, UUID}
+PLAIN = _LITERALS - {datetime} | {UUID, ZoneInfo, timezone}
 _WHEN = frozenset(("_constructor_args", "condition", "result"))
 _CASE = frozenset(("_constructor_args", "cases", "default", "extra"))
 _FUNCTION = frozenset(("_constructor_args", "source_expressions", "extra"))
+# The attributes that the constructor of each function sets.
+ATTRIBUTES = {cls: _FUNCTION | _orm_temporal.ATTRIBUTES.get(cls, frozenset()) for cls in NAMES}
 _METHODS = (
     "__init__",
     "__getattribute__",
@@ -114,6 +153,9 @@ _METHODS = (
     "get_lookup",
     "get_transform",
     "get_lookups",
+    "get_tzname",
+    "pipes_concat_sql",
+    "coalesce",
 )
 # Only the base expression classes define these. A Transform
 # looks for a lookup in its own registry before that of its output field.
@@ -128,8 +170,7 @@ _INHERITED = frozenset(
         "output_field",
     )
 )
-# Django keeps the output field of Length on the class.
-LENGTH_OUTPUT = vars(functions.Length).get("output_field")
+_ARGUMENTS = ("arity", "bilateral", "tzinfo", "kind", "lookup_name")
 _SQL = {
     Case: ("CASE %(cases)s ELSE %(default)s END", "case_joiner", " "),
     When: ("WHEN %(condition)s THEN %(result)s", "conditional", False),
@@ -137,7 +178,22 @@ _SQL = {
 
 
 _OWNERS = {base for cls in (*NAMES, Case, When) for base in cls.__mro__[:-1]} - set(BaseExpression.__mro__)
-_REGISTRIES = tuple(cls for cls in _OWNERS if issubclass(cls, Transform))
+# Django registers the comparisons of a year. Rust accepts no lookup on these two classes.
+_YEARS = {functions.ExtractYear, functions.ExtractIsoYear}
+_REGISTRIES = tuple(cls for cls in _OWNERS - _YEARS if issubclass(cls, Transform))
+# Django keeps the output field of these functions on the class.
+_CLASS_OUTPUTS = {
+    owner: vars(owner)["output_field"] for owner in _OWNERS - {Expression} if "output_field" in vars(owner)
+}
+OUTPUT_FIELDS = {
+    cls: field
+    for cls in NAMES
+    if (field := next((_CLASS_OUTPUTS[c] for c in cls.__mro__ if c in _CLASS_OUTPUTS), None))
+}
+_SHARED = tuple(_CLASS_OUTPUTS.values())
+_SHARED_TYPES = [type(field) for field in _SHARED]
+_SHARED_STATE = [vars(field) for field in _SHARED]
+_SHARED_SIZES = [len(state) for state in _SHARED_STATE]
 _NO_REGISTRY = _core._OrmGuard(tuple(constants(cls, ("class_lookups",)) for cls in _REGISTRIES))
 
 
@@ -149,11 +205,24 @@ def _no_lookups():
     )
 
 
+def _plain_state(state):
+    return _FIELD_HOOKS.isdisjoint(state) and "instance_lookups" not in state
+
+
+def _standard_outputs():
+    """An application can add a converter or a lookup to a field that Django shares."""
+    return list(map(type, _SHARED)) == _SHARED_TYPES and (
+        list(map(len, _SHARED_STATE)) == _SHARED_SIZES or all(map(_plain_state, _SHARED_STATE))
+    )
+
+
 def _guard():
     for cls, name in NAMES.items():
-        arguments = "%(expressions)s AS %(db_type)s" if cls is functions.Cast else "%(expressions)s"
-        if _orm_functions.literal_defaults(cls, False) != (name, f"%(function)s({arguments})", ", "):
+        function = _FUNCTION_NAMES.get(cls, name)
+        if vars(cls).get("function", function) != function or not _orm_functions.standard_template(cls):
             return None
+    if not all(type(field) in OUTPUTS and _plain_state(vars(field)) for field in _SHARED):
+        return None
     checks = list(django_hooks((*NAMES, Case, When), _METHODS).values())
     for cls, (template, name, value) in _SQL.items():
         attrs = vars(cls)
@@ -162,16 +231,23 @@ def _guard():
         checks.append(constants(cls, template=attrs["template"], **{name: attrs[name]}))
     present = {
         Expression: {"identity": original(Expression, "identity", cached_property)},
-        functions.Length: {"output_field": LENGTH_OUTPUT},
+        TruncBase: {"convert_value": original(TruncBase, "convert_value")},
+        **{owner: {"output_field": field} for owner, field in _CLASS_OUTPUTS.items()},
     }
     for owner in _OWNERS:
         values = present.get(owner, {})
         absent = _INHERITED.difference(values)
-        checks.append(constants(owner, absent - {"class_lookups"} if owner in _REGISTRIES else absent, **values))
+        registered = owner in _REGISTRIES or owner in _YEARS
+        checks.append(constants(owner, absent - {"class_lookups"} if registered else absent, **values))
         checks.extend(_orm_functions.guards(owner))
-    checks.append(constants(functions.Round, arity=None))
-    checks.append(constants(Transform, arity=1, bilateral=False))
-    checks.append(constants(Func, arity=None))
+        attrs = vars(owner)
+        settled = {name: attrs[name] for name in _ARGUMENTS if name in attrs}
+        if any(type(value) not in (int, str, bool, type(None)) for value in settled.values()):
+            return None
+        checks.append(constants(owner, **settled))
+    for cls, unit in _orm_temporal.FUNCTIONS.items():
+        if unit and unit not in (vars(cls).get("kind"), vars(cls).get("lookup_name")):
+            return None
     fields = {base for field in OUTPUTS for base in field.__mro__[:-1]}
     checks.extend(_orm_schema._FIELD_CLASSES[base] for base in fields)
     checks.extend(django_hooks(OUTPUTS, ("__new__", "__init__", *_TYPE_NAMES)).values())
@@ -182,14 +258,7 @@ _HOOKS = _guard()
 
 
 def standard():
-    return (
-        _HOOKS is not None
-        and _HOOKS.unchanged()
-        and _no_lookups()
-        and type(LENGTH_OUTPUT) is IntegerField
-        and _FIELD_HOOKS.isdisjoint(vars(LENGTH_OUTPUT))
-        and "instance_lookups" not in vars(LENGTH_OUTPUT)
-    )
+    return _HOOKS is not None and _HOOKS.unchanged() and _no_lookups() and _standard_outputs()
 
 
 def casts(wrapper):
@@ -213,13 +282,26 @@ def output_kind(field):
     attrs = _attributes(field)
     if attrs is None or not _FIELD_HOOKS.isdisjoint(attrs) or attrs.get("instance_lookups"):
         return None
-    return kind
+    return _instant() if kind == "datetime" else kind
+
+
+def _instant():
+    return "datetime" if settings.USE_TZ else "naive_datetime"
+
+
+# The position of the output field among the arguments of these classes.
+_POSITIONS = {
+    Value: 1,
+    functions.Cast: 1,
+    functions.Trunc: 2,
+    **{cls: 1 for cls in _orm_temporal.FUNCTIONS if issubclass(cls, TruncBase) and cls is not functions.Trunc},
+}
 
 
 def _field(cls, constructor):
     """Find the output field in the arguments of a call."""
     args, options = constructor
-    position = 1 if cls is Value or cls is functions.Cast else len(args)
+    position = _POSITIONS.get(cls, len(args))
     return args[position] if len(args) > position else options.get("output_field")
 
 
@@ -268,18 +350,29 @@ def is_literal(value):
     return type(cls := type(value)) is type and cls in _LITERALS
 
 
+def inferred(value):
+    """Name the output field of a decimal or a date in a Value()."""
+    return _instant() if type(value) is datetime else _INFERRED.get(type(value))
+
+
+def _tree(cls, args, kind, data, constructor):
+    if cls in _orm_temporal.FUNCTIONS:
+        if (detail := _orm_temporal.describe(cls, data)) is None:
+            return None
+        return NAMES[cls], args, kind, detail, constructor
+    return NAMES[cls], args, kind, constructor
+
+
 def value(expr):
-    """Read a Value() that has an output field or a decimal."""
+    """Read a Value() that has an output field, a decimal or a date."""
     if (found := _unresolved(expr)) is None:
         return None
     data, constructor = found
     kind = _output(Value, data, constructor)
     if kind is False or data.keys() != {"_constructor_args", "value"} or not is_literal(value := data["value"]):
         return None
-    if kind is None:
-        if type(value) is not Decimal:
-            return "V", value
-        kind = "decimal"
+    if kind is None and (kind := inferred(value)) is None:
+        return "V", value
     return "V", value, kind, constructor
 
 
@@ -305,10 +398,10 @@ def call(expr, depth, read, copy_filter):
         if (default := read(data["default"], depth + 1)) is None:
             return None
         return "CASE", tuple(cases), default, kind, constructor
-    if data.keys() != _FUNCTION or type(sources := data["source_expressions"]) is not list:
+    if data.keys() != ATTRIBUTES[type(expr)] or type(sources := data["source_expressions"]) is not list:
         return None
     args = tuple(read(source, depth + 1) for source in tuple(sources))
-    return None if None in args else (NAMES[type(expr)], args, kind, constructor)
+    return None if None in args else _tree(type(expr), args, kind, data, constructor)
 
 
 def _when(case, depth, read, copy_filter):
@@ -347,15 +440,13 @@ def _leaves(condition):
             yield child
 
 
-def _rebuilt(expr, constructor):
+def _rebuilt(cls, constructor, **state):
     """Django keeps the original arguments of each expression to compare it with another."""
-    vars(expr)["_constructor_args"] = constructor
+    expr = object.__new__(cls)
+    vars(expr).update(state, _constructor_args=constructor)
+    if (field := _field(cls, constructor)) is not None:
+        expr.output_field = field
     return expr
-
-
-def _explicit(cls, constructor):
-    field = _field(cls, constructor)
-    return {} if field is None else {"output_field": field}
 
 
 def restore(tree, operand, restore_condition):
@@ -363,15 +454,19 @@ def restore(tree, operand, restore_condition):
     name = tree[0]
     constructor = tree[-1]
     if name == "V":
-        return _rebuilt(Value(tree[1], output_field=_field(Value, constructor)), constructor)
+        return _rebuilt(Value, constructor, value=tree[1])
     if name == "CASE":
         cases = [
-            _rebuilt(When(condition=restore_condition(condition), then=operand(result)), original)
+            _rebuilt(When, original, condition=restore_condition(condition), result=operand(result))
             for condition, result, original in tree[1]
         ]
-        return _rebuilt(Case(*cases, default=operand(tree[2]), **_explicit(Case, constructor)), constructor)
+        return _rebuilt(Case, constructor, cases=cases, default=operand(tree[2]), extra={})
     cls = CLASSES[name]
-    return _rebuilt(cls(*map(operand, tree[1]), **_explicit(cls, constructor)), constructor)
+    state = {"source_expressions": list(map(operand, tree[1])), "extra": {}}
+    if cls in _orm_temporal.FUNCTIONS:
+        unit, _, _, tzinfo = tree[3]
+        state |= {name: tzinfo if name == "tzinfo" else unit for name in _orm_temporal.ATTRIBUTES[cls]}
+    return _rebuilt(cls, constructor, **state)
 
 
 def resolved(expr, data, read, condition):
@@ -406,7 +501,8 @@ def resolved(expr, data, read, condition):
         args = tuple(map(read, sources))
         if None in args:
             return None
-        tree = NAMES[cls], args, kind, None
+        if (tree := _tree(cls, args, kind, data, None)) is None:
+            return None
         vars(probe).update(source_expressions=sources)
     if field is not None:
         probe = None

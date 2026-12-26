@@ -1,14 +1,14 @@
 //! Resolve annotations as they are added. The model schema stays immutable.
 //! Annotation IDs stay stable when later operations add joined model columns.
 
-use super::expressions::{Context, Expression};
+use super::expressions::{Context, Expression, Top};
 use super::plan::{Function, Kind, Projection, Schema, Select};
 use super::predicate::Filter;
 use super::query::Subquery;
 use super::sql::{Clause, Statement, condition};
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyTuple, PyType};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -174,6 +174,14 @@ impl Annotation {
         if let Some(comparable) = self.nested {
             return comparable.then_some((self.kind, None));
         }
+        if self.function.is_none()
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|source| matches!(source.top, Top::Year))
+        {
+            return None;
+        }
         let target = self.source.as_ref().and_then(|source| {
             (self.function != Some(Function::Count) && source.kind == Some(self.kind))
                 .then_some(source.output)
@@ -186,19 +194,42 @@ impl Annotation {
             }
         } else if !matches!(
             self.kind,
-            Kind::Int4 | Kind::Int8 | Kind::Float | Kind::Text | Kind::LongText | Kind::Bool
+            Kind::Int4
+                | Kind::Int8
+                | Kind::Float
+                | Kind::Text
+                | Kind::LongText
+                | Kind::Bool
+                | Kind::Date
+                | Kind::DateTime
+                | Kind::NaiveDateTime
+                | Kind::Time
+                | Kind::Duration
         ) {
             return None;
         }
         Some((self.kind, target))
     }
 
-    fn converter(&self) -> Option<&'static str> {
+    /// Name the conversion of a value. A time zone comes with its name.
+    fn converter<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let source = self.source.as_ref().filter(|_| self.function.is_none());
+        if let Some(Top::Aware(tzinfo)) = source.map(|source| &source.top) {
+            return Ok(Some(("aware", tzinfo).into_pyobject(py)?.into_any()));
+        }
+        let name = self.conversion();
+        Ok(name.map(|name| PyString::intern(py, name).into_any()))
+    }
+
+    fn conversion(&self) -> Option<&'static str> {
         if self.nested.is_some() {
             // The driver decodes the type of the inner column.
             return None;
         }
         let source = self.source.as_ref()?;
+        if let (None, Top::Convert(name)) = (self.function, &source.top) {
+            return Some(name);
+        }
         match (self.function, source.kind?) {
             (Some(Function::Count), _) => None,
             (Some(Function::Average), kind) if kind.is_integer() => Some("float"),
@@ -431,11 +462,14 @@ impl Annotations {
     ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyTuple>)> {
         let columns = self.output(schema, projection);
         let names = PyTuple::new(py, columns.iter().map(|c| c.name))?;
-        let casts = columns
-            .iter()
-            .enumerate()
-            .filter_map(|(index, column)| Some((index, self.get(column.field)?.converter()?)))
-            .collect::<Vec<_>>();
+        let mut casts = Vec::new();
+        for (index, column) in columns.iter().enumerate() {
+            if let Some(item) = self.get(column.field)
+                && let Some(convert) = item.converter(py)?
+            {
+                casts.push((index, convert));
+            }
+        }
         Ok((names, PyTuple::new(py, casts)?))
     }
 

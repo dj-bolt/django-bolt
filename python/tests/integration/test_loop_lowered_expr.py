@@ -28,11 +28,11 @@ from django.db.models import (
 )
 from django.db.models.expressions import CombinedExpression
 from django.db.models.functions import (
+    MD5,
     Abs,
     Cast,
     Ceil,
     Coalesce,
-    Concat,
     Floor,
     Greatest,
     Least,
@@ -40,9 +40,9 @@ from django.db.models.functions import (
     Lower,
     LTrim,
     NullIf,
-    Reverse,
     Round,
     RTrim,
+    Sin,
     Trim,
     Upper,
 )
@@ -292,7 +292,7 @@ def test_a_plan_keeps_the_values_of_the_call(on_loop):
         case.default.value = "changed"
         want = ["low", "low", "high"]
         assert [row.level async for row in rows.all()] == want
-        assert [row.level async for row in rows.annotate(back=Reverse("title"))] == want
+        assert [row.level async for row in rows.annotate(back=MD5("title"))] == want
         return {"ok": True}
 
     check(api)
@@ -332,8 +332,9 @@ def refused():
         "cast with a length": authors().annotate(x=Cast("name", CharField(max_length=2))),
         "cast to a decimal": authors().annotate(x=Cast("id", DecimalField(max_digits=5, decimal_places=1))),
         "round of a float": posts().annotate(x=Round(Cast("id", FloatField()))),
-        "operand": authors().annotate(x=Coalesce(Reverse("name"), "name")),
-        "concat": authors().annotate(x=Concat("name", Value("-"), "name")),
+        "operand": authors().annotate(x=Coalesce(MD5("name"), "name")),
+        "hash": authors().annotate(x=MD5("name")),
+        "trigonometric function": authors().annotate(x=Sin("id")),
         "xor": posts().annotate(x=Case(When(Q(id=1) ^ Q(published=True), then=1), default=0)),
         "no condition left": posts().annotate(x=Case(When(id__in=[], then=1), default=0)),
     }

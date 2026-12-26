@@ -267,6 +267,10 @@ impl Query {
 type Rendered<'py> = Option<(String, Vec<Bound<'py, PyAny>>)>;
 
 impl Combined {
+    pub(super) fn parts(&self) -> &[Query] {
+        &self.parts
+    }
+
     pub(super) fn first(&self) -> &Query {
         &self.parts[0]
     }

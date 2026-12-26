@@ -39,6 +39,7 @@ from . import (
     _orm_schema,
     _orm_subqueries,
     _orm_summary,
+    _orm_temporal,
     _orm_terminal,
 )
 from ._orm_hooks import Q_HOOKS, constants, django_hooks, stock
@@ -331,7 +332,8 @@ def _annotation_state(annotations, plan):
     """Track Django's shallow annotation clones, including nested scalar operands."""
     checks = []
     names, casts = plan.annotation_shape()
-    outputs = {id(annotations[names[i]]): _OUTPUT_FIELDS[kind] for i, kind in casts if names[i] in annotations}
+    # _OUTPUT_FIELDS has no entry for a function. The loop rejects each function.
+    outputs = {id(annotations[names[i]]): _OUTPUT_FIELDS.get(kind) for i, kind in casts if names[i] in annotations}
     pending = list(annotations.values())
     seen = set()
     while pending:
@@ -1468,6 +1470,11 @@ def _adapters(state, plan, wrapper, checked=None, summary=None):
         checks += tuple((0, name) for _, name in expressions)
     if summary is not None:
         checks += summary.lookups + tuple((0, name) for _, name in summary.expression_lookups)
+    if expressions is not None or summary is not None or state.combinator:
+        needs = plan.needs if summary is None else plan.needs | summary.needs
+        if needs and (zone := _orm_temporal.zone_lookups(needs, wrapper.ops)) is None:
+            return None
+        checks += zone if needs else ()
     adapters = _orm_postgres.integer_adapters(wrapper, checks)
     # A different plan or a pending QuerySet needs the full schema check.
     if adapters is None or (plan is not checked and not schema.accepts(lookups)):

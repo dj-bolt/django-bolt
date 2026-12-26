@@ -12,6 +12,7 @@ use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple, PyType};
 use std::sync::Arc;
 
 mod functions;
+mod temporal;
 
 // Filtered aggregates may be embedded anywhere in an arithmetic expression.
 // Keep bind order without converting PostgreSQL parameters until execution.
@@ -20,6 +21,10 @@ enum Parameter {
     Literal(Arc<Scalar>, Kind),
     Filter(Arc<Filter>, usize),
     Subquery(Arc<Py<Subquery>>, usize),
+    /// The unit of a date function.
+    Unit(&'static str),
+    /// None is the active time zone at the time of the read.
+    Zone(Option<Arc<str>>),
 }
 
 impl Eq for Parameter {}
@@ -30,9 +35,31 @@ impl PartialEq for Parameter {
             (Self::Literal(a, kind), Self::Literal(b, other)) => a == b && kind == other,
             (Self::Filter(a, i), Self::Filter(b, j)) => i == j && Arc::ptr_eq(a, b),
             (Self::Subquery(a, i), Self::Subquery(b, j)) => i == j && Arc::ptr_eq(a, b),
+            (Self::Unit(a), Self::Unit(b)) => a == b,
+            (Self::Zone(a), Self::Zone(b)) => a == b,
             _ => false,
         }
     }
+}
+
+/// The checks that an expression needs at each read: the database functions,
+/// the USE_TZ setting that it was made for, and the active time zone.
+pub(super) const FUNCTION: u8 = 1;
+const AWARE: u8 = 2;
+const NAIVE: u8 = 4;
+const ZONE: u8 = 8;
+
+/// What Django does with this expression, but not with one that contains it.
+#[derive(Default)]
+pub(super) enum Top {
+    #[default]
+    Plain,
+    /// Django replaces a comparison with a year by a range of dates.
+    Year,
+    /// Django makes the value aware again, in the given or the active time zone.
+    Aware(Option<Py<PyAny>>),
+    /// Django converts the value to this type.
+    Convert(&'static str),
 }
 
 pub(super) struct Expression {
@@ -53,7 +80,8 @@ pub(super) struct Expression {
     nodes: usize,
     /// The conditions of each nested CASE. Their lookups need the same checks as a filter.
     pub filters: Vec<Arc<Filter>>,
-    pub function: bool,
+    pub needs: u8,
+    pub top: Top,
 }
 
 impl Eq for Expression {}
@@ -116,7 +144,8 @@ impl Expression {
                 paths: schema.joins.as_ref().map_or(0, |j| j.path(field)),
                 nodes: 1,
                 filters: vec![],
-                function: false,
+                needs: 0,
+                top: Top::Plain,
             })
         })
     }
@@ -158,7 +187,8 @@ impl Expression {
             paths: 0,
             nodes: 1,
             filters: vec![],
-            function: false,
+            needs: 0,
+            top: Top::Plain,
         }))
     }
 
@@ -189,7 +219,8 @@ impl Expression {
             paths: lhs.paths | rhs.paths,
             nodes: 3,
             filters: vec![],
-            function: false,
+            needs: 0,
+            top: Top::Plain,
         }))
     }
 
@@ -221,7 +252,8 @@ impl Expression {
             paths: 0,
             nodes: 1,
             filters: vec![],
-            function: false,
+            needs: 0,
+            top: Top::Plain,
             groups: Some(Box::default()),
         })
     }
@@ -238,7 +270,8 @@ impl Expression {
             paths: 0,
             nodes: 2,
             filters: vec![],
-            function: false,
+            needs: 0,
+            top: Top::Plain,
             resolved: None,
         })
     }
@@ -260,13 +293,37 @@ impl Expression {
             paths: scope::paths(&inner.statement.sql, schema)?,
             nodes: 2,
             filters: vec![],
-            function: false,
+            needs: 0,
+            top: Top::Plain,
             resolved: None,
         }))
     }
 
     pub fn literal_only(&self) -> bool {
         self.nodes == 1 && self.field.is_none() && self.groups.is_none()
+    }
+
+    pub fn is_function(&self) -> bool {
+        self.needs & FUNCTION != 0
+    }
+
+    /// Tell if Python can also see that these expressions are different.
+    /// Two equal numbers can have different types.
+    pub fn differs(&self, other: &Self) -> bool {
+        self.sql != other.sql
+            || self
+                .params
+                .iter()
+                .zip(&other.params)
+                .any(|pair| match pair {
+                    (Parameter::Unit(a), Parameter::Unit(b)) => a != b,
+                    (Parameter::Literal(a, _), Parameter::Literal(b, _)) => match (&**a, &**b) {
+                        (Scalar::Text(a), Scalar::Text(b)) => a != b,
+                        (Scalar::Int(a), Scalar::Int(b)) => a != b,
+                        _ => false,
+                    },
+                    _ => false,
+                })
     }
 
     pub fn contains_aggregate(&self) -> bool {
@@ -319,6 +376,7 @@ impl Expression {
             ("O", 4) => scope::reference(item),
             ("CASE", 5) if context.functions => Self::case(item, context, depth),
             (name, 4) if context.functions => Self::call(name, item, context, depth),
+            (name, 5) if context.functions => Self::temporal(name, item, context, depth),
             (op @ ("+" | "-" | "*" | "/" | "%%" | "^"), 3) => {
                 let child = |i| {
                     Self::node(
@@ -352,7 +410,8 @@ impl Expression {
                     paths: lhs.paths | rhs.paths,
                     nodes,
                     filters: lhs.filters.iter().chain(&rhs.filters).cloned().collect(),
-                    function: lhs.function || rhs.function,
+                    needs: lhs.needs | rhs.needs,
+                    top: Top::Plain,
                 }))
             }
             _ => None,
@@ -375,6 +434,9 @@ impl Expression {
             Parameter::Subquery(inner, index) => {
                 inner.bind(integers.py()).get().bind(*index, integers)
             }
+            Parameter::Unit(name) => Ok(PyString::intern(integers.py(), name).into_any()),
+            Parameter::Zone(Some(name)) => Ok(PyString::new(integers.py(), name).into_any()),
+            Parameter::Zone(None) => integers.get_item(3),
         }
     }
 

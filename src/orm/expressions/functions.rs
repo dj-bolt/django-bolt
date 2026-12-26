@@ -4,8 +4,8 @@
 use super::super::plan::{Connector, Kind, Predicate};
 use super::super::predicate::Filter;
 use super::super::sql::{Clause, condition};
-use super::super::value::string;
-use super::{Context, Expression, Parameter};
+use super::super::value::{Scalar, string};
+use super::{Context, Expression, FUNCTION, Parameter, Top};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 use std::fmt::Write;
@@ -26,10 +26,9 @@ fn instance_of(kind: Kind, class: Kind) -> bool {
         }
 }
 
-/// PostgreSQL needs a cast of CASE to some types. Django cannot tell one
-/// class from another for a file. Leave both to Django.
+/// Django cannot tell one class from another for a file.
 fn supported(kind: Kind) -> bool {
-    !matches!(kind, Kind::Other | Kind::File | Kind::Time | Kind::Uuid)
+    !matches!(kind, Kind::Other | Kind::File)
 }
 
 /// Sources without a field do not take part. The output field is the
@@ -67,11 +66,15 @@ fn cast_type(kind: Kind) -> Option<&'static str> {
         Kind::Bool => "boolean",
         Kind::Text => "varchar",
         Kind::LongText => "text",
+        Kind::Date => "date",
+        Kind::DateTime | Kind::NaiveDateTime => "timestamp with time zone",
+        Kind::Time => "time",
+        Kind::Duration => "interval",
         _ => return None,
     })
 }
 
-fn output_kind(item: &Bound<'_, PyAny>) -> Option<Option<Kind>> {
+pub(super) fn output_kind(item: &Bound<'_, PyAny>) -> Option<Option<Kind>> {
     if item.is_none() {
         return Some(None);
     }
@@ -79,17 +82,19 @@ fn output_kind(item: &Bound<'_, PyAny>) -> Option<Option<Kind>> {
 }
 
 /// Collect the parts that a parent takes from its sources.
-struct Parts {
+pub(super) struct Parts {
     sql: String,
     resolved: Option<String>,
-    params: Vec<Parameter>,
+    pub params: Vec<Parameter>,
     filters: Vec<Arc<Filter>>,
     paths: u64,
-    nodes: usize,
+    pub nodes: usize,
+    pub needs: u8,
+    pub top: Top,
 }
 
 impl Parts {
-    fn new(sql: &str) -> Self {
+    pub fn new(sql: &str) -> Self {
         Self {
             sql: sql.to_owned(),
             resolved: None,
@@ -97,10 +102,12 @@ impl Parts {
             filters: Vec::new(),
             paths: 0,
             nodes: 1,
+            needs: FUNCTION,
+            top: Top::Plain,
         }
     }
 
-    fn text(&mut self, sql: &str) {
+    pub fn text(&mut self, sql: &str) {
         self.sql.push_str(sql);
         if let Some(resolved) = &mut self.resolved {
             resolved.push_str(sql);
@@ -111,7 +118,7 @@ impl Parts {
         self.resolved.get_or_insert_with(|| self.sql.clone())
     }
 
-    fn source(&mut self, item: &Expression) {
+    pub fn source(&mut self, item: &Expression) {
         if let Some(sql) = &item.resolved {
             self.resolved().push_str(sql);
         } else if let Some(resolved) = &mut self.resolved {
@@ -121,15 +128,35 @@ impl Parts {
         self.params.extend_from_slice(&item.params);
     }
 
+    /// NULL is an empty string in a concatenation. Django casts the other types to text.
+    fn joined(&mut self, item: &Expression) -> Option<()> {
+        self.text("COALESCE(");
+        if matches!(
+            item.kind?,
+            Kind::Text | Kind::LongText | Kind::Slug | Kind::Email | Kind::Url
+        ) {
+            self.source(item);
+        } else {
+            self.text("(");
+            self.source(item);
+            self.text(")::text");
+        }
+        self.text(", %s)");
+        let empty = Arc::new(Scalar::Text(String::new()));
+        self.params.push(Parameter::Literal(empty, Kind::Text));
+        Some(())
+    }
+
     /// Django resolves the names of each source, even if it does not render it.
-    fn track(&mut self, item: &Expression) -> Option<()> {
+    pub fn track(&mut self, item: &Expression) -> Option<()> {
         self.filters.extend_from_slice(&item.filters);
         self.paths |= item.paths;
         self.nodes += item.nodes;
+        self.needs |= item.needs;
         (self.nodes <= 256).then_some(())
     }
 
-    fn finish(self, kind: Kind, output: Option<usize>) -> Option<Arc<Expression>> {
+    pub fn finish(self, kind: Kind, output: Option<usize>) -> Option<Arc<Expression>> {
         supported(kind).then(|| {
             Arc::new(Expression {
                 sql: self.sql,
@@ -142,7 +169,8 @@ impl Parts {
                 paths: self.paths,
                 nodes: self.nodes,
                 filters: self.filters,
-                function: true,
+                needs: self.needs,
+                top: self.top,
             })
         })
     }
@@ -158,7 +186,7 @@ fn result(
     let first = args.first()?;
     let number = |kind: Kind| kind.is_integer() || matches!(kind, Kind::Float | Kind::Decimal);
     let inferred = match (name, args) {
-        ("LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM", [_]) => {
+        ("LOWER" | "UPPER" | "TRIM" | "LTRIM" | "RTRIM" | "REVERSE", [_]) => {
             let kind = first.kind.filter(|kind| kind.is_text())?;
             Some((kind, first.output))
         }
@@ -169,6 +197,10 @@ fn result(
         ("ABS" | "CEILING" | "FLOOR", [_]) => {
             Some((first.kind.filter(|&kind| number(kind))?, first.output))
         }
+        ("CHR", [_])
+        | ("LEFT" | "RIGHT" | "REPEAT" | "SUBSTRING", [_, _])
+        | ("LPAD" | "RPAD" | "SUBSTRING", [_, _, _]) => Some((Kind::Text, None)),
+        ("ASCII", [_]) | ("STRPOS", [_, _]) => Some((Kind::Int4, None)),
         // PostgreSQL has no ROUND(double precision, integer). Django adds a cast.
         ("ROUND", [_, precision])
             if precision.literal_only() && precision.kind == Some(Kind::Int4) =>
@@ -180,7 +212,10 @@ fn result(
         }
         ("CAST", [_]) => Some((explicit?, None)),
         // Django rejects mixed sources only if it must infer the field.
-        ("NULLIF", [_, _]) | ("COALESCE" | "GREATEST" | "LEAST", [_, _, ..]) => match explicit {
+        ("CONCAT", [_])
+        | ("NULLIF" | "CONCATPAIR", [_, _])
+        | ("REPLACE", [_, _, _])
+        | ("COALESCE" | "GREATEST" | "LEAST", [_, _, ..]) => match explicit {
             Some(kind) => Some((kind, None)),
             None => output(&args.iter().collect::<Vec<_>>()),
         },
@@ -211,13 +246,26 @@ impl Expression {
         } else {
             None
         };
-        let mut parts = Parts::new(if cast.is_some() { "" } else { name });
+        // Django joins the text with an operator that it puts in parentheses.
+        let pair = name == "CONCATPAIR";
+        let mut parts = Parts::new(if cast.is_some() || pair { "" } else { name });
+        if name == "CONCAT" {
+            // This function only contains the first pair.
+            parts = Parts::new("");
+            parts.source(&args[0]);
+            parts.track(&args[0])?;
+            return parts.finish(kind, output);
+        }
         parts.text("(");
         for (i, arg) in args.iter().enumerate() {
             if i != 0 {
-                parts.text(", ");
+                parts.text(if pair { " || " } else { ", " });
             }
-            parts.source(arg);
+            if pair {
+                parts.joined(arg)?;
+            } else {
+                parts.source(arg);
+            }
             parts.track(arg)?;
         }
         parts.text(")");
@@ -290,6 +338,10 @@ impl Expression {
             Some(kind) => (kind, None),
             None => output(&results.iter().chain([&default]).collect::<Vec<_>>())?,
         };
+        // Django casts a CASE of these types.
+        if matches!(kind, Kind::Time | Kind::Uuid) {
+            return None;
+        }
         parts.text(" ELSE ");
         parts.source(fallback.as_ref().unwrap_or(&default));
         parts.text(" END");

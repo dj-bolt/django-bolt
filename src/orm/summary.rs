@@ -2,7 +2,7 @@
 //! of Query.get_aggregation(). Its inner SELECT supplies the operands by name.
 
 use super::annotations::{ALIAS, Annotations};
-use super::expressions::{Context, Expression};
+use super::expressions::{Context, Expression, FUNCTION};
 use super::plan::{Connector, Function, Kind, Predicate, Schema, Select};
 use super::predicate::Filter;
 use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction};
@@ -441,8 +441,13 @@ impl Summary {
 
     #[getter]
     fn has_functions(&self) -> bool {
-        let mut sources = self.items.iter().filter_map(|item| item.source.as_ref());
-        sources.any(|source| source.function)
+        self.needs() & FUNCTION != 0
+    }
+
+    #[getter]
+    fn needs(&self) -> u8 {
+        let sources = self.items.iter().filter_map(|item| item.source.as_ref());
+        sources.fold(0, |needs, source| needs | source.needs)
     }
 
     #[getter]

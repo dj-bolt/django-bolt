@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from datetime import timezone as FixedOffset
+from functools import partial
 from types import FunctionType
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import models
+from django.db.backends.utils import split_tzname_delta
 from django.db.models import expressions
 from django.db.models.functions import datetime as dt
 from django.db.models.sql.query import Query
@@ -107,6 +110,73 @@ def timezone_name(explicit=None):
         return None
     name = timezone.get_current_timezone_name() if explicit is None else timezone._get_timezone_name(active)
     return name if type(name) is str and name else None
+
+
+# The functions that the native compiler describes. None is a unit that the caller gives.
+FUNCTIONS = {
+    dt.Now: "",
+    dt.Extract: None,
+    dt.ExtractYear: "year",
+    dt.ExtractIsoYear: "iso_year",
+    dt.Trunc: None,
+    **{getattr(dt, f"Trunc{unit.title()}"): unit for unit in ("year", "quarter", "month", "week", "day")},
+    **{cls: unit for unit, cls in TRANSFORMS.items()},
+    **{getattr(dt, f"Trunc{unit.title()}"): unit for unit in TIME},
+}
+# The names of the instance attributes that these functions add to those of Func.
+ATTRIBUTES = {
+    cls: frozenset(() if cls is dt.Now else ("tzinfo",) if unit is not None else ("tzinfo", key))
+    for cls, unit in FUNCTIONS.items()
+    for key in ("lookup_name" if issubclass(cls, dt.Extract) else "kind",)
+}
+# These bits of a plan tell which settings it depends on.
+AWARE, NAIVE, ZONE = 2, 4, 8
+
+
+def describe(cls, data):
+    """Return the unit, USE_TZ and the time zone of a date function. The active time zone is read later."""
+    if (unit := FUNCTIONS[cls]) is None:
+        unit = data["lookup_name" if cls is dt.Extract else "kind"]
+    tzinfo = data.get("tzinfo")
+    zone = None
+    if type(unit) is not str:
+        return None
+    if tzinfo is not None:
+        if (zone := timezone_name(tzinfo)) is None:
+            return None
+        # PostgreSQL reverses the sign of a fixed offset.
+        zone, sign, offset = split_tzname_delta(zone)
+        if offset:
+            zone = f"{zone}{'-' if sign == '+' else '+'}{offset}"
+    return unit, bool(settings.USE_TZ), zone, tzinfo
+
+
+def zone_lookups(needs, ops):
+    """Return a lookup that requests the active time zone, or None if a setting changed."""
+    if needs & (NAIVE if settings.USE_TZ else AWARE):
+        return None
+    if needs & (NAIVE | AWARE) and not _standard_unit_pattern(ops):
+        return None
+    return ((0, "date"),) if needs & ZONE else ()
+
+
+def _aware(tzinfo, value):
+    return timezone.make_aware(value.replace(tzinfo=None), tzinfo)
+
+
+def _date(value):
+    return value.date() if isinstance(value, datetime) else value
+
+
+def _time(value):
+    return value.time() if isinstance(value, datetime) else value
+
+
+def converter(kind):
+    """Return the function that does the work of TruncBase.convert_value()."""
+    if type(kind) is tuple:
+        return partial(_aware, timezone.get_current_timezone() if kind[1] is None else kind[1])
+    return _date if kind == "date" else _time
 
 
 _TEMPORAL_NODES = tuple(

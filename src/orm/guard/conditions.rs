@@ -6,13 +6,24 @@ use super::{Guard, SchemaGuard, matches};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::critical_section::with_critical_section;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{
+    PyBool, PyDate, PyDateTime, PyDelta, PyDict, PyFloat, PyInt, PyList, PyString, PyTime, PyTuple,
+    PyType,
+};
 
 fn primitive(value: &Bound<'_, PyAny>) -> bool {
     value.is_exact_instance_of::<PyInt>()
         || value.is_exact_instance_of::<PyString>()
         || value.is_exact_instance_of::<PyBool>()
         || value.is_exact_instance_of::<PyFloat>()
+}
+
+/// The plan reads the time zone of a datetime again.
+fn temporal(value: &Bound<'_, PyAny>) -> bool {
+    value.is_exact_instance_of::<PyDateTime>()
+        || value.is_exact_instance_of::<PyDate>()
+        || value.is_exact_instance_of::<PyTime>()
+        || value.is_exact_instance_of::<PyDelta>()
 }
 
 /// The two sides of a lookup, and whether Django found an aggregate in it.
@@ -48,8 +59,8 @@ fn annotated_value(name: &str, rhs: &Bound<'_, PyAny>) -> bool {
     let number = rhs.is_exact_instance_of::<PyInt>() || rhs.is_exact_instance_of::<PyFloat>();
     let flag = rhs.is_exact_instance_of::<PyBool>();
     match name {
-        "exact" => number || text || flag,
-        "gt" | "gte" | "lt" | "lte" => number || text,
+        "exact" => number || text || flag || temporal(rhs),
+        "gt" | "gte" | "lt" | "lte" => number || text || temporal(rhs),
         "iexact" | "contains" | "icontains" | "startswith" | "istartswith" | "endswith"
         | "iendswith" => text,
         "isnull" => flag,
@@ -414,7 +425,12 @@ impl SchemaGuard {
             if (depth != 0 && aggregates) || !annotated_value(op, &rhs) {
                 return Ok(None);
             }
-            let Some(rhs) = literal(op, rhs) else {
+            let rhs = if temporal(&rhs) {
+                Some(rhs)
+            } else {
+                literal(op, rhs)
+            };
+            let Some(rhs) = rhs else {
                 return Ok(None);
             };
             let alias = alias.cast_exact::<PyString>()?.to_str()?;

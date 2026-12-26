@@ -16,6 +16,7 @@ use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
 use super::annotated_sql;
 use super::annotations::{ALIAS, Annotations, Comparison, Input, Right};
+use super::expressions::FUNCTION;
 use super::joins::{JoinStep, Link};
 use super::plan::{Field, Kind, Predicate, Projection, Schema, Select, Terminal};
 use super::predicate::Filter;
@@ -523,9 +524,18 @@ impl Query {
     /// Tell if an annotation needs the checks of the database functions.
     #[getter]
     fn has_functions(&self) -> bool {
-        self.select.annotations.as_ref().is_some_and(|annotations| {
-            let mut sources = annotations.items.iter().filter_map(|a| a.source.as_ref());
-            sources.any(|source| source.function)
+        self.needs() & FUNCTION != 0
+    }
+
+    /// The checks that the annotations of this query and of its operands need.
+    #[getter]
+    fn needs(&self) -> u8 {
+        let annotations = self.select.annotations.iter();
+        let sources = annotations.flat_map(|a| a.items.iter().filter_map(|a| a.source.as_ref()));
+        let needs = sources.fold(0, |needs, source| needs | source.needs);
+        self.combined().map_or(needs, |combined| {
+            let parts = combined.parts().iter();
+            parts.fold(needs, |needs, part| needs | part.needs())
         })
     }
 
