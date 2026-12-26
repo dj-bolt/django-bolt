@@ -36,11 +36,9 @@ fn aggregate(node: &Predicate, annotations: &Annotations) -> bool {
             matches!(&test.rhs, super::operand::Rhs::Expression(expr) if expr.contains_aggregate())
                 || annotations
                     .get(test.field)
-                    .is_some_and(|a| a.function.is_some())
+                    .is_some_and(|a| a.has_aggregate())
         }
-        Predicate::Test { field, .. } => annotations
-            .get(*field)
-            .is_some_and(|a| a.function.is_some()),
+        Predicate::Test { field, .. } => annotations.get(*field).is_some_and(|a| a.has_aggregate()),
         Predicate::Group { children, .. } => children.iter().any(|c| aggregate(c, annotations)),
     }
 }

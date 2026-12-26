@@ -222,7 +222,7 @@ def test_annotated_joins_keep_live_constructor_hooks(sender):
 def test_unsupported_aggregate_shapes_and_hooks_defer_without_resolution(monkeypatch):
     state = pending()
     for value in (
-        Sum("size", default=42),
+        Sum("size", default=F("size")),
         Sum(F("size"), output_field=FloatField()),
         Count("missing"),
         Count("size", filter=Q(missing=1)),

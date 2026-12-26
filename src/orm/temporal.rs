@@ -75,8 +75,12 @@ impl YearBound {
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = PyDict::new(adapters.py());
         options.set_item(intern!(adapters.py(), "iso_year"), self.iso)?;
-        adapters
-            .get_item(4 + usize::from(self.date))?
+        let bounds = adapters.get_item(4 + usize::from(self.date))?;
+        if bounds.is_none() {
+            // Subquery::new() reads only the text of the statement.
+            return Ok(year);
+        }
+        bounds
             .call((year,), Some(&options))?
             .get_item(usize::from(self.last))
     }

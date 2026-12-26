@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyList, PyTuple};
+use pyo3::types::{PyAny, PyList, PyTuple, PyType};
 
 use super::super::annotations::ALIAS;
 use super::super::plan::Order;
@@ -111,7 +111,7 @@ impl Query {
     }
 
     /// `Query.clear_ordering(force=False)` of Django 6.1. It also clears the operands.
-    fn unordered(&self, py: Python<'_>, keep_default: bool) -> Self {
+    pub(super) fn unordered(&self, py: Python<'_>, keep_default: bool) -> Self {
         let mut query = self.clone();
         if query.select.is_sliced() || query.select.distinct_on() {
             return query;
@@ -273,6 +273,33 @@ type Rendered<'py> = Option<(String, Vec<Bound<'py, PyAny>>)>;
 impl Combined {
     pub(super) fn parts(&self) -> &[Query] {
         &self.parts
+    }
+
+    /// Give each operand the aliases of a subquery.
+    pub(super) fn aliased(
+        &self,
+        query: &Query,
+        q_cls: &Bound<'_, PyType>,
+        level: usize,
+    ) -> PyResult<Option<Query>> {
+        let mut combined = self.clone();
+        for part in &mut combined.parts {
+            let Some(aliased) = part.aliased_copy(q_cls, level)? else {
+                return Ok(None);
+            };
+            *part = aliased;
+        }
+        let mut query = query.clone();
+        let Some(schema) = query.schema.scoped(level) else {
+            return Ok(None);
+        };
+        query.schema = schema;
+        // The result reads the columns of its first operand.
+        if query.select.annotations.is_some() {
+            query.select.annotations = combined.parts[0].select.annotations.clone();
+        }
+        query.steps[0] = Arc::new(Step::Combine(combined));
+        Ok(Some(query))
     }
 
     pub(super) fn first(&self) -> &Query {

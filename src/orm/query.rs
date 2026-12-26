@@ -19,7 +19,7 @@ use super::annotations::{ALIAS, Annotations, Comparison, Input, Right};
 use super::expressions::FUNCTION;
 use super::joins::{JoinStep, Link};
 use super::plan::{Field, Kind, Predicate, Projection, Schema, Select, Terminal};
-use super::predicate::Filter;
+use super::predicate::{Filter, Source};
 use super::summary::Summary;
 use super::{sql, writes};
 
@@ -210,14 +210,15 @@ impl Query {
         })
     }
 
-    #[pyo3(signature = (snapshot, form, level=None))]
+    #[pyo3(signature = (q_cls, snapshot, form, level=None))]
     fn as_subquery(
         &self,
+        q_cls: &Bound<'_, PyType>,
         snapshot: Py<PyAny>,
         form: &str,
         level: Option<usize>,
-    ) -> Option<Subquery> {
-        Subquery::new(self, snapshot, form, level)
+    ) -> PyResult<Option<Subquery>> {
+        Subquery::new(self, q_cls, snapshot, form, level)
     }
 
     /// Give the tables the aliases that Django gives a nested query.
@@ -375,7 +376,6 @@ impl Query {
             targets,
             joins,
             annotations,
-            self.has_aggregates(),
             nested,
             scoped,
         )?
@@ -561,6 +561,14 @@ impl Query {
             .is_some_and(|a| a.groups.is_some())
     }
 
+    #[getter]
+    fn has_windows(&self) -> bool {
+        self.select
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.items.iter().any(|item| item.is_window()))
+    }
+
     /// Tell if an annotation needs the checks of the database functions.
     #[getter]
     fn has_functions(&self) -> bool {
@@ -611,6 +619,12 @@ impl Query {
                 .map(|&lookup| (None, lookup)),
         );
         if let Some(annotations) = &self.select.annotations {
+            let conditions = (0..annotations.items.len()).flat_map(|i| annotations.conditions(i));
+            lookups.extend(
+                conditions
+                    .flat_map(|filter| filter.expression_lookups())
+                    .map(|&(kind, lookup)| (Some(kind.lookup_name()), lookup)),
+            );
             lookups.extend(
                 annotations
                     .items
@@ -705,6 +719,15 @@ impl Query {
         self.push(select, Step::Project(columns.clone().unbind(), projection))
     }
 
+    /// Select columns, and group by the keys that a live query resolved.
+    fn group(&self, columns: &Bound<'_, PyTuple>, keys: &Bound<'_, PyTuple>) -> Option<Self> {
+        let mut query = self.project(columns)?;
+        let keys = names(keys)?;
+        let annotations = Arc::make_mut(query.select.annotations.as_mut()?);
+        annotations.group(&self.schema, &keys)?;
+        Some(query)
+    }
+
     #[pyo3(signature = (start, stop))]
     fn slice(&self, start: usize, stop: Option<usize>) -> Option<Self> {
         let mut select = self.select.clone();
@@ -776,7 +799,7 @@ impl Query {
             match &**step {
                 Step::Combine(combined) => combined.replay(&ops)?,
                 Step::Filter(filter, negate) => {
-                    let (args, kwargs) = filter.replay(q_cls)?;
+                    let (args, kwargs) = filter.replay(q_cls, Source::Django)?;
                     let operation = match (*negate, filter.has_operands()) {
                         (false, false) => "filter",
                         (true, false) => "exclude",
@@ -787,7 +810,7 @@ impl Query {
                 }
                 Step::Annotate(range, select) => {
                     let items = self.select.annotations.as_ref().expect("annotated step");
-                    let bindings = items.replay(range.clone(), q_cls)?;
+                    let bindings = items.replay(range.clone(), q_cls, Source::Django)?;
                     ops.append((
                         if *select { "annotate" } else { "alias" },
                         bindings,

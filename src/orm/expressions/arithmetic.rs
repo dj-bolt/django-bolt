@@ -4,7 +4,7 @@
 use super::super::plan::Kind;
 use super::super::value::string;
 use super::functions::{Parts, output_kind};
-use super::{Context, Expression, FUNCTION, Top, Wrapped};
+use super::{Context, Expression, FUNCTION, Top, Wrapped, groups};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 use std::sync::Arc;
@@ -64,10 +64,10 @@ fn is_moment(kind: Option<Kind>) -> bool {
 impl Expression {
     /// `untyped` accepts operands for which Django has no common type.
     /// An ExpressionWrapper does not use the type of its operand.
-    pub(super) fn arithmetic(
+    pub(super) fn arithmetic<'py>(
         op: &str,
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
         untyped: bool,
     ) -> Option<Arc<Self>> {
@@ -114,13 +114,7 @@ impl Expression {
                 let (lhs, rhs) = (lhs.resolved_sql(), rhs.resolved_sql());
                 format!("{open}{lhs} {op} {rhs}{close}")
             }),
-            groups: aggregate.then(|| {
-                lhs.group_keys()
-                    .iter()
-                    .chain(rhs.group_keys())
-                    .cloned()
-                    .collect()
-            }),
+            groups: groups([&lhs, &rhs].into_iter()),
             params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
             kind: Some(kind),
             field: None,
@@ -131,12 +125,13 @@ impl Expression {
             needs,
             top: Top::Plain,
             wrapped: None,
+            level: lhs.level.max(rhs.level),
         }))
     }
 
-    fn operand(
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+    fn operand<'py>(
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
         untyped: bool,
     ) -> Option<Arc<Self>> {
@@ -148,9 +143,9 @@ impl Expression {
     }
 
     /// Django gives an output field to the operand, but it does not change the SQL.
-    pub(super) fn wrapper(
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+    pub(super) fn wrapper<'py>(
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
     ) -> Option<Arc<Self>> {
         let kind = output_kind(&item.get_item(2).ok()?)??;

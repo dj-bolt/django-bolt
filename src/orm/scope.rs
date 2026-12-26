@@ -44,6 +44,11 @@ impl Features {
 }
 
 impl Schema {
+    /// Tell if the tables have the aliases of a subquery.
+    pub fn is_nested(&self) -> bool {
+        self.prefix.is_some()
+    }
+
     /// Give all tables the aliases of a subquery. Field numbers do not change.
     pub fn scoped(&self, level: usize) -> Option<Arc<Self>> {
         self.scopes

@@ -4,7 +4,7 @@
 use super::super::plan::Kind;
 use super::super::value::string;
 use super::functions::{Parts, output_kind};
-use super::{AWARE, Context, Expression, NAIVE, Parameter, Top, ZONE};
+use super::{AWARE, Context, Expression, NAIVE, Parameter, Top, ZONE, groups};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyTuple};
 use std::sync::Arc;
@@ -51,10 +51,10 @@ fn truncates(unit: &str, input: Kind, output: Kind) -> bool {
 }
 
 impl Expression {
-    pub(super) fn temporal(
+    pub(super) fn temporal<'py>(
         name: &str,
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
     ) -> Option<Arc<Self>> {
         let args = item.get_item(1).ok()?.cast_into_exact::<PyTuple>().ok()?;
@@ -158,6 +158,7 @@ impl Expression {
         parts.text(close);
         parts.track(&source)?;
         parts.top = top;
+        parts.groups = groups(std::iter::once(&source));
         parts.finish(kind, output)
     }
 }

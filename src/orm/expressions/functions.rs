@@ -1,13 +1,15 @@
 //! Render CASE and the standard database functions from trusted names.
 //! Infer the output type with Django's rule for mixed sources.
 
-use super::super::plan::Kind;
+use super::super::annotations::ALIAS;
+use super::super::operand::Rhs;
+use super::super::plan::{Function, Kind, Predicate, Schema};
 use super::super::predicate::Filter;
-use super::super::sql::{Clause, Statement, condition};
+use super::super::sql::{AliasColumn, Clause, condition};
 use super::super::value::{Scalar, string};
-use super::{Context, Expression, FUNCTION, Parameter, Top, Wrapped};
+use super::{Context, Expression, FUNCTION, Parameter, Top, Wrapped, groups};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyTuple;
 use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -88,6 +90,17 @@ pub(super) struct Parts {
     pub top: Top,
     pub wrapped: Option<Wrapped>,
     pub groups: Option<Box<[Arc<Expression>]>>,
+    level: Option<usize>,
+}
+
+/// A rendered Q, with the parameters of the annotations that it repeats.
+struct Condition {
+    filter: Arc<Filter>,
+    sql: String,
+    params: Vec<Parameter>,
+    clause: Clause,
+    /// Django adds parentheses when it resolves the condition again.
+    single: bool,
 }
 
 impl Parts {
@@ -103,6 +116,7 @@ impl Parts {
             top: Top::Plain,
             wrapped: None,
             groups: None,
+            level: None,
         }
     }
 
@@ -147,40 +161,50 @@ impl Parts {
     }
 
     /// Copy and render a Q. Its columns take part even if Django does not render it.
-    fn condition(
-        &mut self,
-        context: &Context<'_, '_>,
-        q: &Bound<'_, PyAny>,
-    ) -> Option<(Arc<Filter>, Statement, Clause, bool)> {
+    fn condition(&mut self, context: &Context<'_, '_>, q: &Bound<'_, PyAny>) -> Option<Condition> {
         let filter = Arc::new(context.condition(q)?);
-        let (statement, clause, single) = condition(context.schema, &filter.predicate)?;
+        let aliases = context.aliases(&filter)?;
+        let (statement, clause, single) =
+            condition(context.schema, &filter.predicate, &aliases.columns)?;
         if let Some(joins) = &context.schema.joins {
             self.paths |= joins.condition_paths(&filter.predicate)?;
         }
         self.needs |= filter.needs();
         self.filters.push(filter.clone());
-        Some((filter, statement, clause, single))
+        let binds = statement.binds.iter().map(|&(source, index)| {
+            if source == ALIAS {
+                aliases.params[index].clone()
+            } else {
+                Parameter::Filter(filter.clone(), index)
+            }
+        });
+        Some(Condition {
+            params: binds.collect(),
+            filter,
+            sql: statement.sql,
+            clause,
+            single,
+        })
     }
 
-    fn terms(&mut self, filter: &Arc<Filter>, statement: &Statement, single: bool) {
-        if single {
-            write!(self.resolved(), "({})", statement.sql).unwrap();
-            self.sql.push_str(&statement.sql);
+    fn terms(&mut self, condition: &Condition) {
+        if condition.single {
+            write!(self.resolved(), "({})", condition.sql).unwrap();
+            self.sql.push_str(&condition.sql);
         } else {
-            self.text(&statement.sql);
+            self.text(&condition.sql);
         }
-        let binds = statement.binds.iter();
-        self.params
-            .extend(binds.map(|&(_, index)| Parameter::Filter(filter.clone(), index)));
+        self.params.extend_from_slice(&condition.params);
     }
 
     /// Render a Q that depends on the row.
     pub fn predicate(&mut self, context: &Context<'_, '_>, q: &Bound<'_, PyAny>) -> Option<()> {
-        let (filter, statement, clause, single) = self.condition(context, q)?;
-        if !matches!(clause, Clause::Terms(_)) {
+        let condition = self.condition(context, q)?;
+        // Django groups by the annotations that this condition names.
+        if !matches!(condition.clause, Clause::Terms(_)) || condition.filter.alias_fields() != 0 {
             return None;
         }
-        self.terms(&filter, &statement, single);
+        self.terms(&condition);
         Some(())
     }
 
@@ -188,9 +212,27 @@ impl Parts {
     pub fn track(&mut self, item: &Expression) -> Option<()> {
         self.filters.extend_from_slice(&item.filters);
         self.paths |= item.paths;
+        self.level = self.level.max(item.level);
         self.nodes += item.nodes;
         self.needs |= item.needs;
         (self.nodes <= 256).then_some(())
+    }
+
+    /// Write an operand and the text before it.
+    pub fn operand(&mut self, before: &str, item: &Expression) -> Option<()> {
+        self.text(before);
+        self.source(item);
+        self.track(item)
+    }
+
+    pub fn order(&mut self, keys: &[Key]) -> Option<()> {
+        for (i, (key, descending)) in keys.iter().enumerate() {
+            self.operand(if i == 0 { "ORDER BY " } else { ", " }, key)?;
+            if let Some(descending) = descending {
+                self.text(if *descending { " DESC" } else { " ASC" });
+            }
+        }
+        Some(())
     }
 
     pub fn finish(self, kind: Kind, output: Option<usize>) -> Option<Arc<Expression>> {
@@ -209,8 +251,68 @@ impl Parts {
                 needs: self.needs,
                 top: self.top,
                 wrapped: self.wrapped,
+                level: self.level,
             })
         })
+    }
+}
+
+/// A key of ORDER BY. A key without a direction has no keyword.
+pub(super) type Key = (Arc<Expression>, Option<bool>);
+
+/// The options of STRING_AGG and ARRAY_AGG.
+pub(in crate::orm) struct ListOptions {
+    delimiter: Option<Arc<Expression>>,
+    keys: Vec<Key>,
+}
+
+impl ListOptions {
+    /// Read the options that _orm_lists.describe() returned.
+    pub fn parse<'py>(
+        options: &Bound<'py, PyAny>,
+        function: Function,
+        read: impl Fn(&Bound<'py, PyTuple>) -> Option<Arc<Expression>>,
+    ) -> Option<Option<Self>> {
+        if options.is_none() {
+            return (!function.is_list()).then_some(None);
+        }
+        let (delimiter, items) = options
+            .extract::<(Option<Bound<'_, PyTuple>>, Bound<'_, PyTuple>)>()
+            .ok()?;
+        if !function.is_list() || delimiter.is_some() != (function == Function::StringList) {
+            return None;
+        }
+        let delimiter = match &delimiter {
+            Some(tree) => Some(read(tree)?),
+            None => None,
+        };
+        let mut keys = Vec::with_capacity(items.len());
+        for item in items {
+            let (tree, descending) = item.extract::<(Bound<'_, PyTuple>, Option<bool>)>().ok()?;
+            keys.push((read(&tree)?, descending));
+        }
+        Some(Some(Self { delimiter, keys }))
+    }
+}
+
+impl Expression {
+    /// Write the delimiter and the ORDER BY after the operand of a list.
+    pub fn with_options(&self, options: &ListOptions, schema: &Schema) -> Option<Arc<Self>> {
+        let mut parts = Parts::new("");
+        parts.source(self);
+        parts.track(self)?;
+        if let Some(delimiter) = &options.delimiter {
+            parts.operand(", ", delimiter)?;
+        }
+        if !options.keys.is_empty() {
+            parts.text(" ");
+            parts.order(&options.keys)?;
+        }
+        if options.keys.is_empty() && schema.features.pad_lists {
+            parts.text(" ");
+        }
+        // The caller reads no type from the arguments.
+        parts.finish(Kind::Text, None)
     }
 }
 
@@ -265,10 +367,10 @@ fn result(
 }
 
 impl Expression {
-    pub(super) fn call(
+    pub(super) fn call<'py>(
         name: &str,
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
     ) -> Option<Arc<Self>> {
         let args = item
@@ -295,9 +397,10 @@ impl Expression {
         // Django joins the text with an operator that it puts in parentheses.
         let pair = name == "CONCATPAIR";
         let mut parts = Parts::new(if cast.is_some() || pair { "" } else { name });
+        parts.groups = groups(args.iter());
         if name == "CONCAT" {
             // This function only contains the first pair.
-            parts = Parts::new("");
+            parts.sql.clear();
             parts.source(&args[0]);
             parts.track(&args[0])?;
             return parts.finish(kind, output);
@@ -326,12 +429,12 @@ impl Expression {
         parts.finish(kind, output)
     }
 
-    pub(super) fn case(
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+    pub(super) fn case<'py>(
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
     ) -> Option<Arc<Self>> {
-        let tree = |value: Bound<'_, PyAny>| {
+        let tree = |value: Bound<'py, PyAny>| {
             Self::node(value.cast_exact::<PyTuple>().ok()?, context, depth + 1)
         };
         let mut parts = Parts::new("CASE");
@@ -339,18 +442,18 @@ impl Expression {
         // The result of a condition that is always true replaces the default.
         let mut fallback = None;
         let mut rendered = false;
+        let mut filters = Vec::new();
         for case in item.get_item(1).ok()?.cast_exact::<PyTuple>().ok()? {
             let case = case.cast_exact::<PyTuple>().ok()?;
             let result = tree(case.get_item(1).ok()?)?;
-            let (filter, statement, clause, single) =
-                parts.condition(context, &case.get_item(0).ok()?)?;
+            let condition = parts.condition(context, &case.get_item(0).ok()?)?;
             parts.track(&result)?;
-            match clause {
+            match condition.clause {
                 _ if fallback.is_some() => {}
                 Clause::Terms(_) => {
                     rendered = true;
                     parts.text(" WHEN ");
-                    parts.terms(&filter, &statement, single);
+                    parts.terms(&condition);
                     parts.text(" THEN ");
                     parts.source(&result);
                 }
@@ -358,6 +461,7 @@ impl Expression {
                 Clause::Constant(true) => fallback = Some(result.clone()),
                 Clause::Omitted => return None,
             }
+            filters.push(condition.filter);
             results.push(result);
         }
         // Django renders only the default here, with a cast in some versions.
@@ -366,6 +470,7 @@ impl Expression {
         }
         let default = tree(item.get_item(2).ok()?)?;
         parts.track(&default)?;
+        parts.groups = context.case_groups(&filters, &results, &default)?;
         let (kind, field) = match output_kind(&item.get_item(3).ok()?)? {
             Some(kind) => (kind, None),
             None => output(&results.iter().chain([&default]).collect::<Vec<_>>())?,
@@ -381,16 +486,98 @@ impl Expression {
     }
 }
 
+/// The annotations of one condition, with the parameters that they repeat.
+struct Aliases {
+    columns: Vec<AliasColumn>,
+    params: Vec<Parameter>,
+}
+
 impl Context<'_, '_> {
+    /// Describe the annotations that a condition repeats.
+    fn aliases(&self, filter: &Filter) -> Option<Aliases> {
+        let mut aliases = Aliases {
+            columns: Vec::new(),
+            params: Vec::new(),
+        };
+        let mut fields = filter.alias_fields();
+        while fields != 0 {
+            let field = ALIAS + fields.trailing_zeros() as usize;
+            fields &= fields - 1;
+            let expression = self.annotations?.reference(field)?;
+            let start = aliases.params.len();
+            aliases.params.extend_from_slice(expression.params());
+            aliases.columns.push(AliasColumn {
+                field,
+                sql: expression.resolved_sql().to_owned(),
+                params: start..aliases.params.len(),
+            });
+        }
+        Some(aliases)
+    }
+
+    /// Group a CASE that contains an aggregate by the operands of its conditions and results.
+    fn case_groups(
+        &self,
+        filters: &[Arc<Filter>],
+        results: &[Arc<Expression>],
+        default: &Arc<Expression>,
+    ) -> Option<Option<Box<[Arc<Expression>]>>> {
+        if !default.contains_aggregate()
+            && !filters.iter().any(|filter| filter.has_having())
+            && !results.iter().any(|result| result.contains_aggregate())
+        {
+            return Some(None);
+        }
+        let mut sources = Vec::new();
+        for (filter, result) in filters.iter().zip(results) {
+            self.operands(&filter.predicate, &mut sources)?;
+            sources.push(result.clone());
+        }
+        sources.push(default.clone());
+        Some(groups(sources.iter()))
+    }
+
+    fn operands(&self, predicate: &Predicate, sources: &mut Vec<Arc<Expression>>) -> Option<()> {
+        let source = |field: usize| {
+            if field < ALIAS {
+                // Django does not see that a filter on a relation is equal to F().
+                let source = self.schema.fields.get(field)?;
+                (source.name == source.attname).then(|| Expression::column(self.schema, field))?
+            } else {
+                self.annotations?.reference(field)
+            }
+        };
+        match predicate {
+            // Django groups by the part of a date, not by its column.
+            Predicate::Test {
+                field,
+                transform: None,
+                ..
+            } => sources.push(source(*field)?),
+            Predicate::Comparison(test) => {
+                sources.push(source(test.field)?);
+                let Rhs::Expression(expr) = &test.rhs else {
+                    return None;
+                };
+                sources.push(expr.clone());
+            }
+            Predicate::Group { children, .. } => {
+                for child in children {
+                    self.operands(child, sources)?;
+                }
+            }
+            Predicate::Test { .. } | Predicate::Exists(_) | Predicate::Subquery(_) => return None,
+        }
+        Some(())
+    }
+
     /// Copy the values of one Q. An application can change the Q later.
     pub(super) fn condition(&self, q: &Bound<'_, PyAny>) -> Option<Filter> {
         let q_cls = self.q_cls?;
         if !q.is_exact_instance(q_cls) {
             return None;
         }
-        let py = q.py();
-        let args = PyTuple::new(py, [q]).ok()?;
         // Django raises the error again if the caller changed the Q to an invalid state.
-        Filter::parse(self.schema, q_cls, &args, &PyDict::new(py), false).ok()?
+        Filter::parse_condition(self.schema, self.annotations, q_cls, q).ok()?
     }
 }

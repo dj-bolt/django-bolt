@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
 from itertools import chain
 
 import django
-from django.db.models import IntegerField, Q, Value, aggregates
-from django.db.models.functions import Coalesce
+from django.db.models import IntegerField, Q
 from django.db.models.sql.query import Query
 
 from . import _core, _orm_calls, _orm_expressions, _orm_schema
-from ._orm_aggregates import _COUNT_OUTPUT, _FIELD_HOOKS, _FUNCTIONS, _SUMMARY_HOOKS
+from ._orm_aggregates import _COUNT_OUTPUT, _FIELD_HOOKS, _SUMMARY_HOOKS
 from ._orm_hooks import check_cached, constants, django_hooks, original
 
 _SUBSET = {"orderby_issubset_groupby": original(Query, "orderby_issubset_groupby", property)}
@@ -28,21 +26,6 @@ _SUBQUERY_HOOKS = _core._OrmGuard(
         ),
     )
 )
-# Aggregate.resolve_expression() puts an aggregate that has a default in Coalesce.
-_DEFAULT_HOOKS = _core._OrmGuard(
-    (
-        *django_hooks((Coalesce, Value), (*_orm_expressions._EXPRESSION_METHODS, "__init__")).values(),
-        constants(vars(aggregates), Coalesce=Coalesce, Value=Value),
-        constants(
-            Coalesce,
-            ("__new__", "arg_joiner", "arity", "template", *_orm_expressions._ATTRIBUTES),
-            function="COALESCE",
-            empty_result_set_value=original(Coalesce, "empty_result_set_value", property),
-        ),
-        constants(Value, empty_result_set_value=original(Value, "empty_result_set_value", property)),
-    )
-)
-_DEFAULTS = frozenset((int, float, str, Decimal))
 
 
 def inputs(model, args, kwargs):
@@ -59,19 +42,30 @@ def inputs(model, args, kwargs):
         return None
     columns = {}
     simple = True
+    checked = False
     for alias, expr in chain(kwargs.copy().items(), ((None, arg) for arg in args)):
-        if type(cls := type(expr)) is not type or cls not in _FUNCTIONS:
-            return None
+        if type(cls := type(expr)) is not type or cls not in _orm_expressions._SINGLE:
+            # Rust checks that the expression contains an aggregate.
+            if (
+                type(alias) is not str
+                or not alias.isidentifier()
+                or not (checked or (checked := _orm_expressions.unchanged_aggregates()))
+                or (tree := _orm_expressions._operand(expr, 0)) is None
+            ):
+                return None
+            simple = False
+            columns[alias] = alias, None, tree, False, None, None
+            continue
         if (aggregate := _orm_expressions._aggregate(expr)) is None:
             return None
         function, tree, distinct, condition, default = aggregate
         if alias is None:
             if tree is None or tree[0] != "F" or condition is not None:
                 return None
-            alias = f"{tree[1]}__{function.lower()}"
+            alias = f"{tree[1]}__{cls.name.lower()}"
         elif type(alias) is not str or not alias.isidentifier():
             return None
-        if default is not None and (type(default) not in _DEFAULTS or not _DEFAULT_HOOKS.unchanged()):
+        if default is not None and not _orm_expressions.standard_default(default):
             return None
         simple = simple and condition is None and default is None and (tree is None or tree[0] == "F")
         columns[alias] = alias, function, tree, distinct, condition, default
@@ -94,7 +88,8 @@ def empty(qs, columns):
     if vars(qs._query).get("distinct_fields"):
         return None
     schema = _orm_schema.schema_for(qs.model)
-    return resolve(schema, schema.plan, columns)
+    summary = resolve(schema, schema.plan, columns)
+    return summary if summary is not None and summary.known_empty else None
 
 
 def paths(columns):
@@ -110,11 +105,10 @@ def supported(plan, summary, columns, wrapper):
     lookups = summary.expression_lookups
     if lookups and not _orm_expressions.unchanged(plan, lookups):
         return False
-    if any(tree is not None and tree[0] not in ("F", "V") for _, _, tree, *_ in columns) and (
-        not _orm_expressions._standard_ops(wrapper)
-    ):
+    compound = any(tree is not None and tree[0] not in ("F", "V") for _, _, tree, *_ in columns)
+    if compound and not _orm_expressions._standard_ops(wrapper):
         return False
-    if all(column[4] is None for column in columns):
+    if not compound and not summary.has_filters:
         return True
     features = wrapper.features
     return _orm_expressions._FEATURES.isdisjoint(vars(features)) and check_cached(

@@ -755,6 +755,21 @@ impl Joins {
             })
     }
 
+    /// Tell if a joined column has a table alias that is not the table name.
+    pub fn is_aliased(&self, field: usize) -> bool {
+        let table = self.tables.iter().rev().find(|t| t.offset <= field);
+        table.is_some_and(|table| table.alias != table.link.child.table)
+    }
+
+    /// The SQL of the primary key of each joined table, with the prefix of the other columns.
+    pub fn primary_keys(&self) -> impl Iterator<Item = (String, String)> {
+        self.tables.iter().map(|table| {
+            let key = &table.link.child.fields[table.link.child.pk_order.field].column;
+            let prefix = format!("{}.", table.alias);
+            (format!(r#"{prefix}"{key}""#), prefix)
+        })
+    }
+
     /// The columns of select_related(), in the order of the statement.
     pub fn related_fields(&self) -> impl Iterator<Item = usize> {
         self.selected.iter().flat_map(|&index| {

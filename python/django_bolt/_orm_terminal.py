@@ -255,21 +255,17 @@ def _selection(tree):
 
 
 def _annotate(plan, inputs, group, mask, fields):
-    """Add annotations in Django's order. The keys of GROUP BY come before the aggregates."""
-    scalars = [item for item in inputs if item[1] is None]
-    aggregates = tuple(inputs[len(scalars) :])
-    if any(item[1] is None for item in aggregates) or bool(aggregates) != (group is not None):
-        return None
+    """Add annotations in Django's order. A name or True identifies an aggregate."""
+    if any(item[1] is not None for item in inputs) != (group is not None):
+        return None, None
     # A values() list replaces the selection later. Model rows keep it.
-    for item in scalars:
+    for item in inputs:
         if (plan := plan.annotate(Q, (item,), fields is not None or mask is None or item[0] in mask)) is None:
-            return None
-    if fields is not None and group is not None and (plan := plan.project(group)) is None:
-        return None
-    for item in aggregates:
-        if (plan := plan.annotate(Q, (item,), fields is not None or mask is None or item[0] in mask)) is None:
-            return None
-    return plan
+            return None, None
+    if fields is None or group is None:
+        return plan, None
+    columns = tuple(dict.fromkeys((*group, *(item[0] for item in inputs))))
+    return plan.group(columns, group), columns
 
 
 def _selected_annotations(data):
@@ -480,9 +476,7 @@ def lower(qs, terminal, repeated=False):
                     return None
             elif (group := _orm_expressions.group_names(group, annotations, sources)) is None:
                 return None
-            else:
-                names = group + tuple(item[0] for item in inputs if item[1] is not None)
-        plan = _annotate(plan, inputs, group, data.get("annotation_select_mask"), qs._fields)
+        plan, names = _annotate(plan, inputs, group, data.get("annotation_select_mask"), qs._fields)
         if plan is None:
             return None
     if order and not default and terminal == "operand" and (plan := plan.order_by(())) is None:

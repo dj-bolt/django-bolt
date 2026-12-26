@@ -6,7 +6,7 @@ use super::annotations::{
 use super::expressions::Expression;
 use super::having;
 use super::joins::JoinStep;
-use super::operand::{Operand, Rhs, Snapshot};
+use super::operand::{Operand, Pattern, Rhs, Snapshot};
 use super::plan::{Connector, Kind, Op, Predicate, Schema, Select};
 use super::query::{Existence, Subquery};
 use super::scope;
@@ -51,6 +51,14 @@ fn list_items<'py>(list: &Bound<'py, PyList>) -> impl ExactSizeIterator<Item = B
     {
         list.iter()
     }
+}
+
+/// The reader of a replayed operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Django,
+    /// A new plan with the aliases of a subquery. It keeps the checked operands.
+    Plan,
 }
 
 enum Input {
@@ -99,9 +107,12 @@ impl Input {
         }
     }
 
-    fn replay<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn replay<'py>(&self, py: Python<'py>, source: Source) -> PyResult<Bound<'py, PyAny>> {
         if let Self::Subquery(operand) = self {
-            return operand.bind(py).get().replay(py);
+            return match source {
+                Source::Django => operand.bind(py).get().replay(py),
+                Source::Plan => Ok(operand.bind(py).clone().into_any()),
+            };
         }
         if let Self::Expression(_, tree) = self {
             return Ok(Bound::new(
@@ -284,6 +295,7 @@ impl Inputs {
                 let inner = subquery.get();
                 if transform.is_some()
                     || field >= ALIAS
+                    || relation && !matches!(op, Op::In | Op::Eq)
                     || inner.form.operator() != Some(op)
                     || kind == Kind::Other
                     || scope::paths(&inner.statement.sql, schema)? != 0
@@ -317,7 +329,8 @@ impl Inputs {
                     .extend((0..inner.statement.binds.len()).map(|i| (leaf, i)));
                 return Some(Predicate::Comparison(Box::new(Operand {
                     field,
-                    operator: if op == Op::In { " IN " } else { " = " },
+                    operator: op.comparison().unwrap_or(" IN "),
+                    pattern: None,
                     rhs: Rhs::Subquery(inner.statement.clone()),
                     values: start..self.binds.len(),
                     guard: true,
@@ -469,7 +482,11 @@ impl Inputs {
         target: usize,
         nullable: bool,
     ) -> Option<Predicate> {
-        let operator = op.comparison().filter(|_| kind != Kind::Other)?;
+        let pattern = Pattern::new(op).filter(|_| kind.is_text() && scope::is_bare(&rhs.sql));
+        let operator = match pattern {
+            Some(_) => "",
+            None => op.comparison().filter(|_| kind != Kind::Other)?,
+        };
         self.lookups.push((target, lookup));
         if nullable {
             self.lookups.push((target, "isnull"));
@@ -487,6 +504,7 @@ impl Inputs {
         Some(Predicate::Comparison(Box::new(Operand {
             field,
             operator,
+            pattern,
             rhs: Rhs::Expression(rhs),
             values: start..self.binds.len(),
             guard: true,
@@ -522,6 +540,7 @@ impl Inputs {
         let operand = Operand {
             field,
             operator: comparison.operator,
+            pattern: None,
             rhs,
             values: start..self.binds.len(),
             guard: field < ALIAS,
@@ -779,9 +798,9 @@ impl Filter {
         if let (Some(aliases), Some(annotations)) = (&mut inputs.aliases, annotations) {
             aliases.split = having::partition(&predicate, annotations);
             // Django groups by the outer columns of a subquery in HAVING. It
-            // also groups by the column of a relation lookup a second time.
+            // also groups by the part of a date, not by its column.
             let having = aliases.split.clause(&predicate, true);
-            if Self::contains_subquery(having) || Self::contains_relation(having, schema) {
+            if Self::contains_subquery(having) || Self::contains_transform(having) {
                 return Ok(None);
             }
         }
@@ -934,34 +953,26 @@ impl Filter {
     pub(super) fn replay<'py>(
         &self,
         q_cls: &Bound<'py, PyType>,
+        source: Source,
     ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyDict>)> {
         let Predicate::Group { children, .. } = &self.predicate else {
             unreachable!()
         };
         let mut leaves = self.inputs.leaves.iter();
-        let args = replay_args(q_cls, &children[..self.positional], &mut leaves)?;
+        let args = replay_args(q_cls, &children[..self.positional], &mut leaves, source)?;
         let kwargs = PyDict::new(q_cls.py());
         for leaf in leaves {
-            kwargs.set_item(&leaf.key, leaf.input.replay(q_cls.py())?)?;
+            kwargs.set_item(&leaf.key, leaf.input.replay(q_cls.py(), source)?)?;
         }
         Ok((args, kwargs))
     }
 }
 
 impl Filter {
-    fn contains_relation(predicate: &Predicate, schema: &Schema) -> bool {
-        let relation = |field: usize| {
-            schema
-                .fields
-                .get(field)
-                .is_some_and(|attr| attr.name != attr.attname)
-        };
+    fn contains_transform(predicate: &Predicate) -> bool {
         match predicate {
-            Predicate::Test { field, .. } => relation(*field),
-            Predicate::Comparison(test) => relation(test.field),
-            Predicate::Group { children, .. } => children
-                .iter()
-                .any(|child| Self::contains_relation(child, schema)),
+            Predicate::Test { transform, .. } => transform.is_some(),
+            Predicate::Group { children, .. } => children.iter().any(Self::contains_transform),
             _ => false,
         }
     }
@@ -972,6 +983,7 @@ fn replay_args<'py>(
     q_cls: &Bound<'py, PyType>,
     nodes: &[Predicate],
     leaves: &mut std::slice::Iter<'_, Leaf>,
+    source: Source,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let py = q_cls.py();
     let mut args = Vec::with_capacity(nodes.len());
@@ -979,13 +991,13 @@ fn replay_args<'py>(
         args.push(match node {
             Predicate::Comparison(_) | Predicate::Test { .. } | Predicate::Exists(_) => {
                 let leaf = leaves.next().expect("each test has one input");
-                (&leaf.key, leaf.input.replay(py)?)
+                (&leaf.key, leaf.input.replay(py, source)?)
                     .into_pyobject(py)?
                     .into_any()
             }
             Predicate::Subquery(_) => {
                 let leaf = leaves.next().expect("each test has one input");
-                leaf.input.replay(py)?
+                leaf.input.replay(py, source)?
             }
             Predicate::Group {
                 connector,
@@ -1000,7 +1012,7 @@ fn replay_args<'py>(
                 };
                 kwargs.set_item("_connector", name)?;
                 kwargs.set_item("_negated", *negated)?;
-                q_cls.call(replay_args(q_cls, children, leaves)?, Some(&kwargs))?
+                q_cls.call(replay_args(q_cls, children, leaves, source)?, Some(&kwargs))?
             }
         });
     }
@@ -1064,7 +1076,7 @@ mod tests {
                     .collect::<PyResult<Vec<_>>>()?,
                 [4, 2, 1, 3]
             );
-            let (args, replay) = filter.replay(&q)?;
+            let (args, replay) = filter.replay(&q, Source::Django)?;
             assert!(args.is_empty());
             let expected = py.eval(
                 cr#"{

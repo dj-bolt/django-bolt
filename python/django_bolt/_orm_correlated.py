@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from itertools import islice
 
+import django
 from django.db.models import BooleanField, FloatField, IntegerField, Q, Value
 from django.db.models.base import ModelBase
 from django.db.models.expressions import (
@@ -20,11 +21,11 @@ from django.db.models.expressions import (
     ResolvedOuterRef,
     Subquery,
 )
-from django.db.models.fields.related_lookups import RelatedIn
-from django.db.models.lookups import Exact, In
+from django.db.models.functions import Coalesce
+from django.db.models.lookups import Exact
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import Query
-from django.db.models.sql.where import WhereNode
+from django.db.models.sql.where import NothingNode, WhereNode
 from django.utils.functional import cached_property
 
 from . import _core, _orm_expressions, _orm_relations, _orm_root, _orm_schema
@@ -96,6 +97,8 @@ _REFERENCE = frozenset(("name", "_constructor_args", "possibly_multivalued"))
 _SUBQUERY = _EXISTS
 SUBQUERIES = (Exists, NegatedExpression, Subquery, Query)
 _NOOP = vars(BaseExpression).get("_convert_value_noop")
+# The lookups that accept a subquery on the right side.
+OPERATORS = frozenset(("in", "exact", "gt", "gte", "lt", "lte"))
 _COMPARISONS = ("exact", "gt", "gte", "lt", "lte", "isnull", "in")
 _AGGREGATE_FLAGS = ("contains_aggregate", "contains_over_clause")
 
@@ -116,22 +119,44 @@ def standard():
     )
 
 
+_RIGHT = frozenset(
+    cls
+    for lookups in (_orm_schema._PLAIN, _orm_schema._INTEGER, _orm_schema._RELATED)
+    for name, cls in lookups.items()
+    if name in OPERATORS
+)
+
+
+def contains_subquery(value):
+    """Find a subquery that is an annotation, or an operand of Coalesce()."""
+    return is_subquery(value) or (
+        type(value) is Coalesce
+        and type(sources := vars(value).get("source_expressions")) is list
+        and any(map(is_subquery, sources))
+    )
+
+
 def _member(expr, name):
     return data.get(name) if type(data := vars(expr)) is dict else None
 
 
 def may_lower(children, annotations):
-    """Reject an inner query with a lock, a group or a set operation before the other checks."""
+    """Reject an inner query with a lock, a group or a set operation before the other checks.
+
+    The resolved compiler is faster than a plan for an inner query with annotations.
+    """
     for expr in (*children, *annotations.values()):
-        if type(expr) is Exact:
-            expr = _member(expr, "lhs")
-        elif type(expr) is In or type(expr) is RelatedIn:
-            expr = _member(expr, "rhs")
+        if type(expr) in _RIGHT:
+            value = _member(expr, "rhs")
+            # Exists() is the left side of its own test.
+            expr = _member(expr, "lhs") if value is True or value is False else value
         if type(expr) is Exists or type(expr) is Subquery:
             expr = _member(expr, "query")
         if type(expr) is Query and (
             type(data := vars(expr)) is not dict
             or any(type(key) is not str or key not in _orm_root._NESTED for key in data)
+            or type(inner := data.get("annotations")) is not dict
+            or not inner.keys() <= {"a"}
         ):
             return False
     return True
@@ -187,14 +212,29 @@ def _same_value(data):
     )
 
 
+def _is_ordered(data, base):
+    return data.get("order_by") or (data.get("default_ordering", True) and base._ordering)
+
+
+def _orders_columns(data, base):
+    """Tell if ORDER BY contains a column. Django writes the position of a selected value."""
+    selected = data.get("selected") or ()
+    return any(type(key) is not str or key.lstrip("-") not in selected for key in _is_ordered(data, base) or ())
+
+
 def _result(data, sources, output, converters):
     """Return the field and the lookups of the one column of a query."""
-    field = vars(data["select"][0])["target"]
-    prefix, table = sources[vars(data["select"][0])["alias"]]
-    i = table._checks.position(field)
-    column = table._fields[i][2]
-    if table.conversions and column[1] in table.conversions:
-        return None
+    if data["select"]:
+        field = vars(data["select"][0])["target"]
+        prefix, table = sources[vars(data["select"][0])["alias"]]
+        i = table._checks.position(field)
+        column, allowed = table._fields[i][2:]
+        if table.conversions and column[1] in table.conversions:
+            return None
+    else:
+        # resolved() accepted the class of this expression and its output field.
+        field = data["annotations"][next(iter(data["annotation_select_mask"]))].output_field
+        allowed = _orm_schema._INTEGER if isinstance(field, IntegerField) else _orm_schema._PLAIN
     if output is not None and output is not field and type(output) is not type(field):
         return None
     for source in (field, output):
@@ -208,7 +248,7 @@ def _result(data, sources, output, converters):
             )
         ):
             return None
-    result = field, table._fields[i][3]
+    result = field, allowed
     return result if stock_result(result) else None
 
 
@@ -220,9 +260,9 @@ def stock_result(result):
     )
 
 
-def _constant(annotations):
+def _constant(value):
     """Exists() replaces the selection of its query with the number one."""
-    if len(annotations) != 1 or type(value := annotations.get("a")) is not Value:
+    if type(value) is not Value:
         return False
     data = _attributes(value)
     return (
@@ -290,10 +330,24 @@ class Scope:
         """Describe a deferred plan. It has paths, but no aliases yet."""
         return cls(dict(enumerate(_orm_relations.forward_tables(schema))), [], None, False)
 
-    def snapshot(self, expr, *, annotation=False):
-        """Read a new Exists(). Replay a copy, because the caller can keep the expression."""
+    def column(self, expr):
+        """Read a new annotation. An operand of Coalesce() can be a subquery."""
+        if type(expr) is not Coalesce:
+            return self.snapshot(expr, annotation=True)
+        sources = [
+            self.snapshot(source, annotation=True) if is_subquery(source) else source
+            for source in vars(expr)["source_expressions"]
+        ]
+        if None in sources:
+            return None
+        clone = object.__new__(Coalesce)
+        vars(clone).update(vars(expr), source_expressions=sources)
+        return clone
+
+    def snapshot(self, expr, *, annotation=False, lookup=None):
+        """Read a new expression. Replay a copy, because the caller can keep the expression."""
         cls = type(expr)
-        if cls is not Exists and cls is not NegatedExpression and not (annotation and cls is Subquery):
+        if cls is not Exists and cls is not NegatedExpression and not ((annotation or lookup) and cls is Subquery):
             return None
         if not standard():
             return None
@@ -304,6 +358,8 @@ class Scope:
             clone.expression = inner.copy()
         else:
             clone = expr.copy()
+        if lookup:
+            return self.scalar(clone, clone, lookup)
         return self.annotation(clone, clone) if annotation else self.exists(clone, clone)
 
     def annotation(self, expr, snapshot=None):
@@ -317,6 +373,11 @@ class Scope:
         if cls is Query and snapshot is None:
             # Django 6.0 replaces a resolved Subquery() with its query.
             return self.operand(expr, "scalar", None)
+        return self.scalar(expr, snapshot, "scalar")
+
+    def scalar(self, expr, snapshot, form):
+        """Read Subquery(). ``form`` is the lookup that compares its result."""
+        cls = type(expr)
         if (
             cls is not Subquery
             or (data := _attributes(expr)) is None
@@ -328,7 +389,7 @@ class Scope:
             or template != _SCALAR
         ):
             return None
-        return self.operand(data.get("query"), "scalar", snapshot, data)
+        return self.operand(data.get("query"), form, snapshot, data)
 
     def annotations(self, items):
         """Replace each subquery with its operand. The other annotations stay the same."""
@@ -354,9 +415,9 @@ class Scope:
             tree = _orm_expressions.condition(node, self.sources, base)
             return None if tree is None else _core._OrmOperand(tree)
         if type(node) is Query:
-            if lookup not in ("in", "exact"):
-                return None
-            return self.operand(node, lookup, None)
+            return self.operand(node, lookup, None) if lookup in OPERATORS else None
+        if type(node) is Subquery:
+            return self.scalar(node, None, lookup) if lookup in OPERATORS else None
         if self.parent is None:
             return self._local(node, negated)
         tree = self.tree(node, negated)
@@ -423,16 +484,30 @@ class Scope:
         start = _trimmed(data) if exists and aliased else 0
         if start and (base := _excluded(data, start)) is None:
             return None
+        annotations = data["annotations"]
+        if exists:
+            annotations = {name: expr for name, expr in annotations.items() if name != "a"}
+        # The compiler of the outer query reads a resolved inner annotation as fast as a plan.
+        if (annotations or "group_by" in data) and resolved:
+            return None
+        if form == "in" and wrapper is not None and django.VERSION < (6, 0) and _is_ordered(data, base):
+            # In() clears the ordering of a Query, but not of a Subquery().
+            return None
         if not self._selects(data, exists) or (graph := _graph(data, base, start)) is None:
             return None
         schema, sources, bindings, joins = graph
         plan = schema.plan
         if aliased and (plan := plan.aliased(prefix, start)) is None:
             return None
+        inner = Scope(sources, self.operands, self, resolved)
+        if annotations and (plan := inner.annotated(plan, data, annotations, base, bindings)) is None:
+            return None
         if (plan := _shape(plan, data, base, exists)) is None:
             return None
-        if children := vars(data["where"])["children"]:
-            inner = Scope(sources, self.operands, self, resolved)
+        children = vars(data["where"])["children"]
+        if form == "in" and len(children) == 1 and type(children[0]) is NothingNode:
+            plan = plan.none()
+        elif children:
             plan = plan.filter_resolved(
                 Q,
                 base._checks,
@@ -440,6 +515,7 @@ class Scope:
                 _orm_schema.TERMINAL_COMPARISONS,
                 base._targets,
                 bindings,
+                annotations or None,
                 nested=inner,
                 scoped=True,
             )
@@ -457,9 +533,9 @@ class Scope:
         # EXISTS always reads one row.
         if (low or (high is not None and not exists)) and (plan := plan.slice(low, high)) is None:
             return None
-        operand = plan.as_subquery(snapshot, form, _PREFIXES.index(prefix))
+        operand = plan.as_subquery(Q, snapshot, form, _PREFIXES.index(prefix))
         if operand is not None:
-            if not scalar and (data.get("order_by") or (data.get("default_ordering", True) and base._ordering)):
+            if not scalar and _orders_columns(data, base):
                 # Django caches this name for ORDER BY. All clones share the operand.
                 _ = query.base_table
             output = None
@@ -471,27 +547,39 @@ class Scope:
             self.operands.append((query.model, schema, plan, data.get("_db"), output))
         return operand
 
+    def annotated(self, plan, data, annotations, base, bindings):
+        """Add the annotations and the group of this query to its plan."""
+        from . import _orm_terminal  # noqa: PLC0415
+
+        described = self.annotations(annotations)
+        if described is None:
+            return None
+        inputs = _orm_expressions.resolved(described, self.sources, base, True, bindings)
+        if inputs is None:
+            return None
+        group = data.get("group_by")
+        if group is not None and (group := _orm_expressions.group_names(group, annotations, self.sources)) is None:
+            return None
+        return _orm_terminal._annotate(plan, inputs, group, data["annotation_select_mask"], ())[0]
+
     @staticmethod
     def _selects(data, exists):
         """Check the state that Exists() or a lookup leaves on its query."""
+        from . import _orm_terminal  # noqa: PLC0415
+
         annotations = data["annotations"]
         mask = data.get("annotation_select_mask")
         # The compiler caches the selected annotations of a query in SELECT.
-        cache = data.get("_annotation_select_cache")
-        if cache is not None and (
-            type(cache) is not dict
-            or cache.keys() != annotations.keys()
-            or any(cache[name] is not value for name, value in annotations.items())
-        ):
+        if not _orm_terminal._selected_annotations(data):
             return False
         if data.get("select_related", False) is not False or type(data.get("select", ())) is not tuple:
             return False
         if not exists:
-            return not annotations and not mask and data.get("default_cols") is False and len(data["select"]) == 1
+            return data.get("default_cols") is False and len(data["select"]) + len(mask or ()) == 1
         return (
-            _constant(annotations)
+            _constant(annotations.get("a"))
             and type(mask) is set
-            and len(mask) == 1
+            and mask == {"a"}
             and data.get("default_cols") is False
             and not data["select"]
             and data.get("selected") is None
@@ -686,10 +774,14 @@ def _shape(plan, data, base, exists):
 
 def _project(plan, data, base, sources):
     """Select the one column of an operand. Django gives no name to the default primary key."""
+    selected = data.get("selected")
+    if not data["select"]:
+        name = next(iter(data["annotation_select_mask"]))
+        # Without GROUP BY, the value of this annotation can be in SELECT already.
+        return plan.project((name,)) if type(selected) is dict and tuple(selected.items()) == ((name, name),) else None
     if (found := _column(data["select"][0], sources)) is None:
         return None
     prefix, column = found
-    selected = data.get("selected")
     if selected is None:
         return plan if not prefix and column is base._fields[base._checks.position(base._pk)][2] else None
     if type(selected) is not dict or len(selected) != 1:

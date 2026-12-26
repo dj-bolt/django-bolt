@@ -165,8 +165,8 @@ struct Context<'a, 'py> {
     targets: &'a Bound<'py, PyDict>,
     joins: Option<&'a Bound<'py, PyDict>>,
     annotations: Option<&'a Bound<'py, PyDict>>,
-    /// Django splits a group that contains an aggregate into WHERE and HAVING.
-    aggregates: bool,
+    /// Name the annotation that a WHEN tests. Django can put a copy of it in the condition.
+    alias_of: Option<&'a Bound<'py, PyAny>>,
     /// Read a subquery, or an operand of a subquery. None rejects the query.
     nested: Option<&'a Bound<'py, PyAny>>,
     /// The columns have the aliases of a subquery. ``joins`` has all tables.
@@ -339,7 +339,6 @@ impl SchemaGuard {
         targets: &Bound<'py, PyDict>,
         joins: Option<&Bound<'py, PyDict>>,
         annotations: Option<&Bound<'py, PyDict>>,
-        aggregates: bool,
         nested: Option<&Bound<'py, PyAny>>,
         scoped: bool,
     ) -> PyResult<Option<(Bound<'py, PyTuple>, Guards)>> {
@@ -351,7 +350,7 @@ impl SchemaGuard {
             targets,
             joins,
             annotations,
-            aggregates,
+            alias_of: None,
             nested,
             scoped,
             copies: false,
@@ -361,7 +360,7 @@ impl SchemaGuard {
     }
 
     /// Build the Q of an aggregate's own filter or of a WHEN. Without `joins`
-    /// it can use only the base table.
+    /// it can use only the base table. Only a WHEN can test an annotation.
     pub(in crate::orm) fn aggregate_filter<'py>(
         &self,
         q_cls: &Bound<'py, PyType>,
@@ -369,6 +368,7 @@ impl SchemaGuard {
         classes: &Bound<'py, PyDict>,
         targets: &Bound<'py, PyDict>,
         joins: Option<&Bound<'py, PyDict>>,
+        alias_of: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Option<Bound<'py, PyAny>>> {
         let context = Context {
             guards: RefCell::default(),
@@ -378,7 +378,7 @@ impl SchemaGuard {
             targets,
             joins,
             annotations: None,
-            aggregates: false,
+            alias_of,
             nested: None,
             scoped: false,
             copies: true,
@@ -508,6 +508,10 @@ impl SchemaGuard {
                     "negated" => flag = value.cast_into_exact::<PyBool>().ok(),
                     "contains_aggregate" | "contains_over_clause"
                         if value.is(PyBool::new(py, false)) => {}
+                    // The plan finds the aggregate in the annotations of this condition.
+                    "contains_aggregate"
+                        if (context.annotations.is_some() || context.alias_of.is_some())
+                            && value.is(PyBool::new(py, true)) => {}
                     // A condition that is also an annotation has these.
                     "output_field" if boolean(&value) => {}
                     "resolved" if value.is(PyBool::new(py, true)) => {}
@@ -562,7 +566,6 @@ impl SchemaGuard {
             targets,
             joins,
             annotations,
-            aggregates,
             scoped,
             copies,
             ..
@@ -606,18 +609,25 @@ impl SchemaGuard {
             };
         }
         let mut direct = left.is_exact_instance(col_type);
-        if !direct
-            && let Some(annotations) = annotations
-            && let Some(alias) = with_critical_section(annotations, || {
-                annotations
-                    .iter()
-                    .find_map(|(alias, expr)| expr.is(&left).then_some(alias))
+        let alias = if direct {
+            None
+        } else if let Some(alias_of) = context.alias_of {
+            let alias = alias_of.call1((&left,))?;
+            (!alias.is_none()).then_some(alias)
+        } else {
+            annotations.and_then(|annotations| {
+                with_critical_section(annotations, || {
+                    annotations
+                        .iter()
+                        .find_map(|(alias, expr)| expr.is(&left).then_some(alias))
+                })
             })
-        {
+        };
+        if let Some(alias) = alias {
             // The plan has the same expression under this alias. It rejects a
             // value whose type does not agree with the output field.
             let op = name.to_str()?;
-            if (depth != 0 && aggregates) || !annotated_value(op, &rhs) {
+            if !annotated_value(op, &rhs) {
                 return Ok(None);
             }
             let Some(rhs) = literal(op, rhs) else {
