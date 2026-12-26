@@ -719,7 +719,10 @@ impl Select {
         let target = expanded.joins.as_ref()?;
         if let Some(order) = &mut self.ordering {
             for key in Arc::make_mut(order) {
-                if key.expression().is_some_and(|expr| target.is_many(expr.paths)) {
+                if key
+                    .expression()
+                    .is_some_and(|expr| target.is_many(expr.paths))
+                {
                     return None;
                 }
                 if joins.path(key.field) != 0 {
