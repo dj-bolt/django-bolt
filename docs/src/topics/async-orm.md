@@ -353,8 +353,11 @@ Each execution binds the current parameters and runs the query in PostgreSQL.
 | Join tables | Forward and reverse relationships, many-to-many paths, related ordering and nested `select_related()` |
 | Combine results | `union()`, `intersection()`, `difference()` and compatible QuerySet combinations |
 | Use another query | Subqueries, correlated `Exists()` expressions and membership filters |
-| Calculate values | `F()` references, literal `Value()` expressions, arithmetic, `Case()`, `alias()` and `annotate()` |
-| Call functions | `Lower`, `Upper`, `Length`, `Trim`, `LTrim`, `RTrim`, `Coalesce`, `NullIf`, `Greatest`, `Least`, `Abs`, `Ceil`, `Floor`, `Round` and `Cast` |
+| Calculate values | `F()` references, literal `Value()` expressions, arithmetic, date arithmetic, `ExpressionWrapper()`, `Case()`, `alias()` and `annotate()` |
+| Call text functions | `Lower`, `Upper`, `Length`, `Trim`, `LTrim`, `RTrim`, `Concat`, `Replace`, `Substr`, `Left`, `Right`, `LPad`, `RPad`, `Repeat`, `Reverse`, `StrIndex`, `Chr` and `Ord` |
+| Call date functions | `Now`, `Trunc`, `Extract` and their variants for each unit, such as `TruncMonth` and `ExtractYear` |
+| Call number functions | `Abs`, `Ceil`, `Floor`, `Round`, `Mod`, `Power`, `Sign`, `Sqrt`, `Exp` and `Ln` |
+| Call other functions | `Cast`, `Coalesce`, `NullIf`, `Greatest` and `Least` |
 | Group rows | `values().annotate()` with supported aggregates, filtered aggregates and filters on grouped values |
 | Compare values | Equality, inequalities, `in`, `range`, `isnull` and common text lookups on supported fields |
 | Select rows | Model instances, `values()`, ordinary, flat or named `values_list()`, `distinct()`, ordering, `reverse()` and slices without a step |
@@ -371,8 +374,10 @@ Django handles deferred keys and checks for unsaved objects.
 
 You can use `Case()` and these functions in filters, ordering, group keys and aggregates.
 For example, `annotate(name_key=Lower("name")).values("name_key").annotate(total=Count("id"))` groups rows by name.
+You can also group rows by month with `annotate(month=TruncMonth("created")).values("month").annotate(total=Count("id"))`.
+A date function uses the time zone that is active when the query runs.
 Django handles a subclass, a custom output field, and a `When()` condition with XOR.
-It also handles `Round()` of a float, and `Cast()` to a decimal or to a field with `max_length`.
+It also handles a filter on `ExtractYear()`, and a date lookup such as `month__year=2024` on an annotation.
 
 You can project a Boolean comparison with `annotate(above_target=GreaterThan(F("score"), F("target")))`.
 Use Django's comparison lookups on integer columns and numeric values.

@@ -188,7 +188,7 @@ def test_other_resolved_annotations_stay_on_django(on_loop):
     posts = BlogPost.objects.using(pg.ALIAS).filter(pk__gt=0)
     prepared = [
         authors.annotate(score=F("pk") + 1).values("score").distinct(),
-        authors.annotate(score=models.ExpressionWrapper(F("pk") + 1, output_field=models.FloatField())),
+        authors.annotate(score=models.ExpressionWrapper(models.Value(1), output_field=models.FloatField())),
         posts.select_related("author").annotate(score=F("pk") + 1),
     ]
     for rows in prepared:

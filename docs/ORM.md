@@ -95,7 +95,10 @@ Rust renders two texts for a condition. Django adds parentheses when it resolves
 for example in a filter. A condition of an annotation can also change the join of an earlier filter.
 Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
 arithmetic on the right side of a lookup, and an annotation after an aggregate.
-It also leaves a `Case` if no `When` remains, `Round` of a float, and a `Cast` with a length or a precision.
+It also leaves a `Case` if no `When` remains, and a wrapper of a literal.
+The parameter of a date function contains the active time zone. Read the zone at each compilation, not when you build the plan.
+Django groups by the operand of an `ExpressionWrapper`, unless `values()` names the wrapper.
+An `ExpressionWrapper` also gives its output field to the operand. Bolt declines a group if that changes the SQL.
 Reject a shape that only a compiler can render, such as a window, before you read its schema.
 
 `_orm_summary.inputs()` checks the arguments of `aggregate()` before Bolt reads the query.
