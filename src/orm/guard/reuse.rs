@@ -497,7 +497,9 @@ impl Reuse {
             }
             let value = variant.value.bind(py);
             if !live.call1((value, subject))?.is_truthy()? {
-                return full();
+                // A setting or a model changed. Make a new plan, which can then be reused.
+                locked(&entry.variants).retain(|v| !Arc::ptr_eq(v, variant));
+                break;
             }
             if index != 0 {
                 let mut order = locked(&entry.variants);

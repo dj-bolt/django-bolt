@@ -97,14 +97,29 @@ def delegates(name, lookup):
     return type(merged) is dict and lookup not in merged
 
 
+def _time_zone_functions(*names):
+    """Guard Django's functions. A guard also applies to each later read of a reused plan."""
+    attrs = vars(timezone)
+    present = {
+        name: fn
+        for name in names
+        if type(fn := attrs.get(name)) is FunctionType and fn.__globals__ is attrs and fn.__name__ == name
+    }
+    return constants(attrs, set(names).difference(present), **present)
+
+
+_ZONE_NAMES = _core._OrmGuard(
+    (
+        constants(vars(dt), timezone=timezone),
+        _time_zone_functions("get_current_timezone", "get_current_timezone_name", "_get_timezone_name"),
+    )
+)
+
+
 def timezone_name(explicit=None):
     """Read the active or explicit time zone without invoking a custom tzinfo."""
-    if vars(dt).get("timezone") is not timezone:
+    if not _ZONE_NAMES.unchanged():
         return None
-    for name in ("get_current_timezone", "get_current_timezone_name", "_get_timezone_name"):
-        fn = vars(timezone).get(name)
-        if type(fn) is not FunctionType or fn.__globals__ is not vars(timezone) or fn.__name__ != name:
-            return None
     active = timezone.get_current_timezone() if explicit is None else explicit
     if type(active) is not ZoneInfo and type(active) is not FixedOffset:
         return None
@@ -136,7 +151,7 @@ AWARE, NAIVE, ZONE = 2, 4, 8
 def describe(cls, data):
     """Return the unit, USE_TZ and the time zone of a date function. The active time zone is read later."""
     if (unit := FUNCTIONS[cls]) is None:
-        unit = data["lookup_name" if cls is dt.Extract else "kind"]
+        unit = data.get("lookup_name" if cls is dt.Extract else "kind")
     tzinfo = data.get("tzinfo")
     zone = None
     if type(unit) is not str:

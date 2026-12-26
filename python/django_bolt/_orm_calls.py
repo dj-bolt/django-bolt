@@ -540,6 +540,8 @@ def resolved(expr, data, read, condition):
     if field is not None and (data.get("output_field") is not field or (kind := output_kind(field)) is None):
         return None
     if cls is ExpressionWrapper:
+        if field is None:
+            return None
         inner = data.get("expression")
         inner = condition(inner) if type(inner) is WhereNode else read(inner)
         return None if inner is None else (("WRAP", (inner,), kind, None), field, None)

@@ -6,16 +6,47 @@ import copy
 import gc
 import threading
 import weakref
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+from datetime import UTC, date, datetime, timedelta, timezone
 from types import FunctionType
+from zoneinfo import ZoneInfo
 
 import pytest
 from asgiref.sync import sync_to_async
 from django.db import connections
-from django.db.models import Count, Exists, F, Field, IntegerField, Max, OuterRef, QuerySet, Subquery, Value
-from django.db.models.expressions import Col, CombinedExpression
+from django.db.models import (
+    BooleanField,
+    CharField,
+    Count,
+    DecimalField,
+    Exists,
+    ExpressionWrapper,
+    F,
+    Field,
+    FloatField,
+    IntegerField,
+    Max,
+    OuterRef,
+    Q,
+    QuerySet,
+    Subquery,
+    Value,
+)
+from django.db.models.expressions import Col, CombinedExpression, DurationExpression, TemporalSubtraction
 from django.db.models.fields.reverse_related import ForeignObjectRel
-from django.db.models.functions import Lower
+from django.db.models.functions import (
+    Cast,
+    Concat,
+    ExtractDay,
+    ExtractMonth,
+    Left,
+    Lower,
+    Mod,
+    Now,
+    Trunc,
+    TruncDate,
+    TruncMonth,
+)
 from django.db.models.lookups import Exact, GreaterThan, Lookup
 from django.db.models.sql.constants import LOUTER
 from django.db.models.sql.datastructures import BaseTable, Join
@@ -23,8 +54,9 @@ from django.db.models.sql.query import Query
 from django.db.models.sql.where import WhereNode
 from django.test import override_settings
 from django.test.utils import register_lookup
+from django.utils import timezone as active
 
-from django_bolt import BoltAPI, _orm_native, _orm_reuse
+from django_bolt import BoltAPI, _orm_calls, _orm_native, _orm_reuse
 from tests.test_models import Author, BlogPost, Comment
 
 from . import test_async_orm_on_loop_postgres as pg
@@ -33,6 +65,22 @@ from .test_loop_private_lowering import TERMINALS, compile_rows, django_sql
 
 pytestmark = pytest.mark.postgres
 on_loop = pg.on_loop
+TOKYO = ZoneInfo("Asia/Tokyo")
+NOON = datetime(2020, 1, 31, 12, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _no_registries():
+    """register_lookup() leaves an empty registry on a function. Bolt then makes each full inspection."""
+
+    def remove():
+        for cls in _orm_calls._REGISTRIES:
+            if vars(cls).get("class_lookups") == {}:
+                del cls.class_lookups
+
+    remove()
+    yield
+    remove()
 
 
 def _authors():
@@ -85,7 +133,32 @@ def _selected():
     return _authors().filter(pk__gt=0).annotate(latest=latest, has=Exists(_written()))
 
 
+def _dated():
+    rows = _authors().annotate(month=TruncMonth("created_at"), day=ExtractDay("created_at", tzinfo=TOKYO))
+    return rows.annotate(on=TruncDate("created_at"), noon=Value(NOON)).filter(month__gte=NOON).order_by("id")
+
+
+def _timed():
+    week = Trunc("created_at", "week", tzinfo=timezone(timedelta(hours=-3)))
+    rows = _posts().annotate(age=F("updated_at") - F("created_at"), due=F("created_at") + timedelta(days=1), week=week)
+    return rows.annotate(now=Now()).filter(due__gt=NOON)
+
+
+def _worded():
+    label = Concat("name", Value(" "), "email", output_field=CharField())
+    rows = _authors().annotate(label=label, code=Cast("pk", CharField(max_length=4)), start=Left("name", 2))
+    return rows.filter(label__contains="a").order_by("label")
+
+
+def _wrapped():
+    half = ExpressionWrapper(F("pk") * 1.5, output_field=FloatField())
+    late = ExpressionWrapper(Q(name__gt="B"), output_field=BooleanField())
+    cost = Cast("pk", DecimalField(max_digits=8, decimal_places=2))
+    return _authors().annotate(half=half, late=late, cost=cost, rest=Mod("pk", 3)).filter(half__gt=1)
+
+
 SHAPES = [_filtered, _scored, _marked, _named, _grouped, _joined, _related, _operand, _selected]
+SHAPES += [_dated, _timed, _worded, _wrapped]
 
 
 def _leaf(query, index=0):
@@ -154,6 +227,22 @@ EDITS = {
         _named,
         lambda q: q.annotations["low"].set_source_expressions([Col("django_bolt_author", _leaf(q).lhs.target)]),
     ),
+    "time zone": (_dated, _set((lambda q: q.annotations["day"], "tzinfo"), ZoneInfo("America/Lima"))),
+    "lost time zone": (_dated, _set((lambda q: q.annotations["day"], "tzinfo"), None)),
+    "date": (_dated, _set((lambda q: q.annotations["noon"], "value"), NOON + timedelta(days=1))),
+    "date of a lookup": (_dated, _set((_leaf, "rhs"), NOON + timedelta(hours=1))),
+    "unit": (_timed, _set((lambda q: q.annotations["week"], "kind"), "month")),
+    "duration": (_timed, _set((lambda q: q.annotations["due"].rhs, "value"), timedelta(days=2))),
+    "text of a function": (
+        _worded,
+        lambda q: setattr(
+            q.annotations["label"].source_expressions[0].source_expressions[1].source_expressions[0], "value", "-"
+        ),
+    ),
+    "size of a type": (_worded, _set((lambda q: q.annotations["code"].output_field, "max_length"), 9)),
+    "scale of a type": (_wrapped, _set((lambda q: q.annotations["cost"].output_field, "decimal_places"), 1)),
+    "content of a wrapper": (_wrapped, lambda q: setattr(q.annotations["half"], "expression", Value(2.5))),
+    "condition of a wrapper": (_wrapped, _set((lambda q: q.annotations["late"].expression, "negated"), True)),
     "columns": (_named, lambda q: q.set_values(["email"])),
     "group_by": (_grouped, lambda q: setattr(q, "group_by", (*q.group_by, _leaf(q).lhs))),
     "distinct aggregate": (_grouped, _set((lambda q: q.annotations["size"], "distinct"), True)),
@@ -335,6 +424,10 @@ def _others(value):
         return [(), None, value[:-1], (*value, *value[-1:]), value[::-1]]
     if type(value) in (dict, list, set):
         return [type(value)(), None]
+    if type(value) in (datetime, timedelta):
+        return [value + timedelta(days=1), None]
+    if type(value) in (ZoneInfo, timezone):
+        return [ZoneInfo("Europe/Paris"), timezone(timedelta(hours=1)), "x", None]
     if isinstance(value, (Field, FunctionType, type, BaseTable, Join)):
         return []
     return [None]
@@ -440,6 +533,7 @@ def test_a_hook_that_changes_after_the_first_read_applies(on_loop, monkeypatch):
     named = _authors().filter(name="Ada")
     scored = _scored().filter(score__gt=1)
     grouped, low, operand, selected = _grouped(), _named(), _operand(), _selected()
+    dated, timed, worded, wide = _dated(), _timed(), _worded(), _wrapped()
 
     async def step():
         cases = [
@@ -461,6 +555,21 @@ def test_a_hook_that_changes_after_the_first_read_applies(on_loop, monkeypatch):
             (low, wrapped(Lower, "as_sql")),
             (operand, wrapped(Exists, "as_sql")),
             (selected, wrapped(Subquery, "as_sql")),
+            (dated, wrapped(TruncMonth, "as_sql")),
+            (dated, wrapped(TruncDate, "as_sql")),
+            (dated, (TruncMonth, "kind", "year")),
+            (dated, wrapped(ExtractDay, "get_tzname")),
+            (dated, (ExtractDay, "lookup_name", "month")),
+            (dated, (active, "_get_timezone_name", lambda *_: "Asia/Seoul")),
+            (timed, wrapped(TemporalSubtraction, "as_sql")),
+            (timed, wrapped(DurationExpression, "compile")),
+            (timed, (Now, "template", "NOW()")),
+            (worded, wrapped(Concat, "as_sql")),
+            (worded, wrapped(Cast, "as_postgresql")),
+            (worded, wrapped(Left, "as_sql")),
+            (worded, wrapped(CharField, "cast_db_type")),
+            (wide, wrapped(ExpressionWrapper, "as_sql")),
+            (wide, (Mod, "function", "REM")),
         ]
         for rows, (owner, attribute, value) in cases:
             plan = _warm(rows)
@@ -479,14 +588,81 @@ def test_a_hook_that_changes_after_the_first_read_applies(on_loop, monkeypatch):
         with override_settings(USE_TZ=False):
             assert _orm_native.filtered_plan(named.all(), "all") is not plan
         connection = connections[pg.ALIAS]
-        for owner, attribute, value in [
-            (connection.ops, "quote_name", lambda name: name),
-            (connection.features, "supports_order_by_nulls_modifier", False),
-            (connection, "operators", {}),
+        for rows, owner, attribute, value in [
+            (named, connection.ops, "quote_name", lambda name: name),
+            (named, connection.features, "supports_order_by_nulls_modifier", False),
+            (named, connection, "operators", {}),
+            (dated, connection.ops, "datetime_trunc_sql", lambda *_: ("NOW()", ())),
+            (dated, connection.ops, "datetime_extract_sql", lambda *_: ("1", ())),
+            (dated, connection.ops, "_prepare_tzname_delta", lambda *_: "Asia/Seoul"),
+            # All extractions share this field.
+            (dated, ExtractDay.output_field, "get_lookup", lambda _: Custom),
+            (worded, connection, "data_types", connection.data_types | {"CharField": "text"}),
         ]:
+            _warm(rows)
             with monkeypatch.context() as patch:
                 patch.setattr(owner, attribute, value, raising=False)
-                assert _native(named.all()) in (None, _django(named.all())), attribute
+                assert _native(rows.all()) in (None, _django(rows.all())), attribute
+
+        _warm(dated)
+        with register_lookup(ExtractMonth, Custom, lookup_name="exact"):
+            assert _native(dated.all()) in (None, _django(dated.all()))
+
+    _run(step)
+
+
+def test_a_reused_plan_follows_the_time_zone(on_loop):
+    """Django reads the active time zone and the settings when it compiles the query."""
+    monthly = _authors().values(month=TruncMonth("created_at"))
+    shapes = [_dated(), _timed(), monthly.annotate(size=Count("id")).order_by("month")]
+    shapes.append(_posts().annotate(on=TruncDate("created_at")).values_list("on", flat=True))
+    zones = ["Asia/Tokyo", "America/St_Johns", timezone(timedelta(hours=5, minutes=30))]
+    states = [nullcontext, *(lambda zone=zone: active.override(zone) for zone in zones)]
+    states += [lambda: override_settings(TIME_ZONE="America/Lima"), nullcontext]
+
+    def values(rows):
+        # Two equal dates can have different time zones. The time of the statement is always new.
+        rows = [{**vars(row), "now": None, "_state": None} if hasattr(row, "_state") else row for row in rows]
+        return list(map(repr, rows))
+
+    async def step():
+        for number, rows in enumerate(shapes):
+            for terminal in ("all", "exists"):
+                # Django's compiler leaves caches in the objects that all clones share. Thus it is first.
+                _django(rows.all(), terminal)
+                await sync_to_async(list)(rows.all())
+                plan, seen = _warm(rows, terminal), set()
+                for state in states:
+                    with state():
+                        assert _orm_native.filtered_plan(rows.all(), terminal) is plan
+                        for _ in range(2):
+                            assert _native(rows.all(), terminal) == _django(rows.all(), terminal)
+                        seen.add(repr(_django(rows.all(), terminal)))
+                        if terminal == "all":
+                            assert values([row async for row in rows.all()]) == values(
+                                await sync_to_async(list)(rows.all())
+                            )
+                # The second query has an explicit time zone.
+                if terminal == "all" and number != 1:
+                    assert len(seen) == len(states) - 1
+                with override_settings(USE_TZ=False):
+                    for _ in range(3):
+                        assert _orm_native.filtered_plan(rows.all(), terminal) is not plan
+                        assert _native(rows.all(), terminal) in (None, _django(rows.all(), terminal))
+                assert _native(rows.all(), terminal) == _django(rows.all(), terminal)
+
+    _run(step)
+
+
+def test_a_plan_without_time_zone_support_ends_with_the_setting(on_loop):
+    """The rows of this query have no date that depends on the setting."""
+    rows = _authors().annotate(month=TruncMonth(Value(date(2020, 1, 31))), now=Now())
+
+    async def step():
+        for use_tz in (True, False, True, False):
+            with override_settings(USE_TZ=use_tz):
+                _warm(rows)
+                assert _native(rows.all()) == _django(rows.all())
 
     _run(step)
 

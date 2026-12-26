@@ -4,17 +4,29 @@ Rust takes a snapshot of the complete state of a Query on its second read, and
 compares it on each later read. A snapshot needs a rule for each class. Without
 a rule, each read makes the full inspection.
 
-Add a class here only if a guard, ``_live()`` or the final check of the plan
-covers all other state that its inspection reads. The current time zone, a
-setting or a lookup registry is such state.
+Add a class here only after an audit. Read each function that inspects it or its
+operands, and find all the state that they read:
+
+* The attributes of the object belong to the snapshot. Each class that they can
+  hold also needs a rule. A ``scalar`` must be immutable.
+* An ``_OrmGuard`` records itself. ``trace()`` sees only ``unchanged()`` calls, so
+  a check of a class, a module or a registry in Python must be a guard, or
+  ``_adapters()`` in ``_orm_native.py`` must make it again at each read.
+* A model, a field of a model or ``USE_TZ`` belongs to ``_live()``.
+* All other state must not reach the plan. The active time zone is an example.
+  The plan only tells that it needs the zone, and each read finds the zone.
+
+Then add a query with the class to ``test_loop_prebuilt_reuse.py``. Its tests
+change each value of the query and compare the next read with Django.
 """
 
 from __future__ import annotations
 
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from types import FunctionType, NoneType
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import django
 from django.conf import settings
@@ -23,6 +35,7 @@ from django.db.models import (
     Case,
     Count,
     Exists,
+    ExpressionWrapper,
     F,
     Max,
     Min,
@@ -35,7 +48,16 @@ from django.db.models import (
     functions,
     lookups,
 )
-from django.db.models.expressions import Col, CombinedExpression, NegatedExpression, Ref, ResolvedOuterRef, Star
+from django.db.models.expressions import (
+    Col,
+    CombinedExpression,
+    DurationExpression,
+    NegatedExpression,
+    Ref,
+    ResolvedOuterRef,
+    Star,
+    TemporalSubtraction,
+)
 from django.db.models.fields import related_lookups
 from django.db.models.sql.datastructures import BaseTable, Join
 from django.db.models.sql.query import Query
@@ -51,7 +73,10 @@ else:
     _FILTERS = ()
 
 _RULES = {
-    "scalar": (NoneType, bool, int, float, str, Decimal, date, time, timedelta, UUID),
+    "scalar": (
+        *(NoneType, bool, int, float, str, Decimal, UUID),
+        *(date, datetime, time, timedelta, timezone, ZoneInfo),
+    ),
     "function": (FunctionType,),
     # Query.clone() copies the first two. The other two have no identity in SQL.
     "container": (Query, WhereNode, BaseTable, Join),
@@ -61,6 +86,17 @@ _RULES = {
         *(functions.Lower, functions.Upper, functions.Trim, functions.LTrim, functions.RTrim, functions.Length),
         *(functions.Abs, functions.Ceil, functions.Floor, functions.Round, functions.Cast),
         *(functions.Coalesce, functions.NullIf, functions.Greatest, functions.Least),
+        *(functions.Concat, functions.ConcatPair, functions.Replace, functions.Reverse, functions.Substr),
+        *(functions.Left, functions.Right, functions.LPad, functions.RPad, functions.Repeat),
+        *(functions.StrIndex, functions.Chr, functions.Ord),
+        *(functions.Sign, functions.Sqrt, functions.Exp, functions.Ln, functions.Mod, functions.Power),
+        *(ExpressionWrapper, DurationExpression, TemporalSubtraction, functions.Now),
+        *(functions.Extract, functions.ExtractYear, functions.ExtractIsoYear, functions.ExtractQuarter),
+        *(functions.ExtractMonth, functions.ExtractWeek, functions.ExtractWeekDay, functions.ExtractIsoWeekDay),
+        *(functions.ExtractDay, functions.ExtractHour, functions.ExtractMinute, functions.ExtractSecond),
+        *(functions.Trunc, functions.TruncYear, functions.TruncQuarter, functions.TruncMonth, functions.TruncWeek),
+        *(functions.TruncDay, functions.TruncDate, functions.TruncTime),
+        *(functions.TruncHour, functions.TruncMinute, functions.TruncSecond),
     ),
     # The original arguments can be a QuerySet or a model instance. No inspection reads them.
     "opaque": (
