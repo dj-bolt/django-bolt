@@ -410,8 +410,9 @@ If you created a QuerySet before entering the loop, Bolt can read its
 current filters, ordering, limits, `distinct()` fields and `select_related()`
 paths directly. This works for single-row reads such as `aget()` and `afirst()`, as well as `acount()`, `aexists()` and
 supported aggregates. You can also select local columns with `values()` or
-`values_list()`. Each call gets a fresh plan, so changes to the query and its
-parameters are visible on the next call. Django’s result cache rules still apply.
+`values_list()`. Bolt can keep the plan of a query that you read again.
+Before each read, it compares the complete query with that plan. Thus, changes to the query and
+its parameters are visible on the next call. Django’s result cache rules still apply.
 
 The query can also contain subqueries. Bolt supports a QuerySet in an `__in`
 filter, `Exists()` with `OuterRef()`, and `Subquery()` in `annotate()`. You can

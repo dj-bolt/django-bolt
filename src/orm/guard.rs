@@ -1,6 +1,7 @@
 //! Check live Django class dictionaries without binding their descriptors.
 
 mod conditions;
+mod reuse;
 mod tree;
 #[cfg(not(Py_GIL_DISABLED))]
 mod watch;
@@ -13,6 +14,7 @@ use pyo3::types::{
     PyBool, PyDict, PyFrozenSet, PyIterator, PyList, PyMappingProxy, PySet, PyString, PyTuple,
     PyType,
 };
+use std::sync::Arc;
 
 type Entries = Vec<(Py<PyString>, Py<PyAny>)>;
 type Input<'py> = (Bound<'py, PyAny>, Bound<'py, PyFrozenSet>, Entries);
@@ -25,15 +27,18 @@ struct Hooks {
     present: Entries,
 }
 
-#[pyclass(frozen, name = "_OrmGuard", module = "django_bolt._core")]
-struct Guard {
-    checks: Vec<Hooks>,
+struct Checks {
+    rows: Vec<Hooks>,
     #[cfg(not(Py_GIL_DISABLED))]
     classes: pyo3::sync::PyOnceLock<watch::Classes>,
     // One Django entry point may be intercepted by Bolt itself. Only the
     // exact captured object and its own replacement are interchangeable.
     replacement: Option<(Py<PyAny>, Py<PyAny>)>,
 }
+
+// A reused plan keeps the checks of its first inspection.
+#[pyclass(frozen, name = "_OrmGuard", module = "django_bolt._core")]
+struct Guard(Arc<Checks>);
 
 #[pymethods]
 impl Guard {
@@ -63,22 +68,30 @@ impl Guard {
                 present,
             });
         }
-        Ok(Self {
-            checks,
+        Ok(Self(Arc::new(Checks {
+            rows: checks,
             #[cfg(not(Py_GIL_DISABLED))]
             classes: pyo3::sync::PyOnceLock::new(),
             replacement,
-        })
+        })))
     }
 
     fn unchanged(&self, py: Python<'_>) -> PyResult<bool> {
+        let unchanged = self.0.unchanged(py)?;
+        reuse::trace(&self.0, unchanged);
+        Ok(unchanged)
+    }
+}
+
+impl Checks {
+    fn unchanged(&self, py: Python<'_>) -> PyResult<bool> {
         #[cfg(not(Py_GIL_DISABLED))]
-        if let Some(classes) = watch::Classes::get(py, &self.classes, &self.checks)? {
+        if let Some(classes) = watch::Classes::get(py, &self.classes, &self.rows)? {
             let writes = classes.writes();
             let epoch = classes.epoch();
             if classes.valid(epoch) {
                 for index in classes.live() {
-                    if !self.check(py, &self.checks[index])? {
+                    if !self.check(py, &self.rows[index])? {
                         return Ok(false);
                     }
                 }
@@ -93,11 +106,9 @@ impl Guard {
         }
         self.check_all(py)
     }
-}
 
-impl Guard {
     fn check_all(&self, py: Python<'_>) -> PyResult<bool> {
-        for row in &self.checks {
+        for row in &self.rows {
             if !self.check(py, row)? {
                 return Ok(false);
             }
@@ -880,6 +891,7 @@ pub(super) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(not(Py_GIL_DISABLED))]
     m.add_function(wrap_pyfunction!(watch::_orm_watch_classes, m)?)?;
     m.add_function(wrap_pyfunction!(_orm_registered, m)?)?;
+    m.add_class::<reuse::Reuse>()?;
     m.add_class::<tree::TreeGuard>()?;
     m.add_class::<ModelGuard>()?;
     m.add_class::<SchemaGuard>()?;

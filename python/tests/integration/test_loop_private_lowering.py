@@ -62,13 +62,15 @@ def check_sql(prepared, terminals=TERMINALS):
     @api.get("/read")
     async def read():
         for rows, (_, terminal), (sql, params) in zip(fresh, cases, expected, strict=True):
-            snapshot = vars(rows.query).copy()
-            compiled = compile_rows(rows, terminal)
-            assert compiled is not None, (terminal, sql)
-            assert compiled[:2] == (sql, params)
-            # DB-API adapters can wrap an int, but the class must be the class that Django sends.
-            assert [type(p) for p in compiled[1]] == [type(p) for p in params]
-            assert vars(rows.query) == snapshot
+            # The third read can reuse the plan of the second one.
+            for view in (rows, rows.all(), rows.all()):
+                snapshot = vars(view.query).copy()
+                compiled = compile_rows(view, terminal)
+                assert compiled is not None, (terminal, sql)
+                assert compiled[:2] == (sql, params)
+                # DB-API adapters can wrap an int, but the class must be the class that Django sends.
+                assert [type(p) for p in compiled[1]] == [type(p) for p in params]
+                assert vars(view.query) == snapshot
         return {"ok": True}
 
     check(api)

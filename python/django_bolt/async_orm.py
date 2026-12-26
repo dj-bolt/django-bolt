@@ -2644,7 +2644,7 @@ async def _aget(self: QuerySet, *args: Any, **kwargs: Any) -> Any:
         database = _row_database(self)
         if database is None:
             return await _orm_transaction.fallback(_django_aget, self, *args, **kwargs)
-        if _orm_native.can_derive(self, database.pool.pg_version is not None):
+        if _orm_native.can_derive(self, database.pool.pg_version is not None, "get"):
             items = await _native_select(self, database, "get", args, kwargs)
             if items is not _MISSING:
                 return _one(self.model, items)
@@ -2732,7 +2732,7 @@ async def _first_row(queryset: QuerySet, method: str, django_method: Any, fields
         database = _row_database(queryset)
         if database is None:
             return await _orm_transaction.fallback(django_method, queryset, *(fields or ()))
-        if _orm_native.can_derive(queryset, database.pool.pg_version is not None):
+        if _orm_native.can_derive(queryset, database.pool.pg_version is not None, method):
             items = await _native_select(queryset, database, method, fields or ())
             if items is not _MISSING:
                 if fields is not None:
@@ -3029,8 +3029,9 @@ def _to_the_statement(queryset: QuerySet, alias: str, ops: Any, method: Any, arg
 
 async def _scalar(queryset: QuerySet, database: _Database, *, exists: bool) -> Any:
     """Return a simple count or existence result, _MISSING for full compilation, or None for a thread."""
-    if _orm_native.can_derive(queryset, database.pool.pg_version is not None):
-        result = await _native_select(queryset, database, "exists" if exists else "count")
+    terminal = "exists" if exists else "count"
+    if _orm_native.can_derive(queryset, database.pool.pg_version is not None, terminal):
+        result = await _native_select(queryset, database, terminal)
         if result is not _MISSING:
             return result
     if not exists and not standard_aggregation():
@@ -3206,7 +3207,7 @@ async def _aaggregate(self: QuerySet, *args: Any, **kwargs: Any) -> dict[str, An
     database = _query_database(self) if type(self).aggregate is _django_aggregate else None
     if database is None:
         return await _orm_transaction.fallback(_django_aaggregate, self, *args, **kwargs)
-    if _orm_native.can_derive(self, database.pool.pg_version is not None):
+    if _orm_native.can_derive(self, database.pool.pg_version is not None, "aggregate"):
         result = await _native_select(self, database, "aggregate", args, kwargs)
         if result is not _MISSING:
             return result

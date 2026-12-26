@@ -310,8 +310,11 @@ def empty(qs):
     )
 
 
-def lower(qs, terminal):
-    """Read a concrete query once. Public iteration also checks which aliases it retains."""
+def lower(qs, terminal, repeated=False):
+    """Read a concrete query once. Public iteration also checks which aliases it retains.
+
+    ``repeated`` accepts a query whose checks cost more than its compilation, because the next read reuses the plan.
+    """
     if (
         (
             data := _orm_root.read_state(
@@ -339,7 +342,10 @@ def lower(qs, terminal):
         or extra
         or type(default := data.get("default_ordering", True)) is not bool
         or type(standard := data.get("standard_ordering", True)) is not bool
-        or ((annotations := data["annotations"]) and not _orm_expressions.may_lower(annotations, terminal == "operand"))
+        or (
+            (annotations := data["annotations"])
+            and not _orm_expressions.may_lower(annotations, repeated or terminal == "operand")
+        )
     ):
         return None
     sliced = low != 0 or high is not None
