@@ -3,7 +3,7 @@
 
 use super::annotations::{ALIAS, Annotations};
 use super::expressions::{Context, Expression};
-use super::plan::{Connector, Function, Kind, Predicate, Schema, Select};
+use super::plan::{Function, Kind, Predicate, Schema, Select};
 use super::predicate::Filter;
 use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction};
 use super::value::{Scalar, decimal_type, string};
@@ -149,11 +149,6 @@ impl Operands<'_> {
                 }
                 self.column(*field);
             }
-            // The native XOR has a shorter form than Django's.
-            Predicate::Group {
-                connector: Connector::Xor,
-                ..
-            } => return None,
             Predicate::Group { children, .. } => {
                 for child in children {
                     self.references(child, aliases)?;

@@ -211,6 +211,63 @@ impl std::hash::Hash for Decimal {
     }
 }
 
+/// A datetime in a named or fixed time zone. Python compares the instants,
+/// so the snapshot keeps the original object and compares by identity.
+pub(super) struct Zoned(Py<PyAny>);
+
+impl Zoned {
+    /// A custom tzinfo can run code. Accept only the two stock classes.
+    fn read(value: &Bound<'_, PyDateTime>, zone: &Bound<'_, PyTzInfo>) -> Option<Self> {
+        static ZONES: PyOnceLock<[Py<PyType>; 2]> = PyOnceLock::new();
+        let py = value.py();
+        let classes = ZONES
+            .get_or_try_init(py, || -> PyResult<_> {
+                let class = |module: &str, name: &str| {
+                    Ok::<_, PyErr>(
+                        py.import(module)?
+                            .getattr(name)?
+                            .cast_into_exact::<PyType>()?,
+                    )
+                };
+                Ok([
+                    class("zoneinfo", "ZoneInfo")?.unbind(),
+                    class("datetime", "timezone")?.unbind(),
+                ])
+            })
+            .ok()?;
+        classes
+            .iter()
+            .any(|class| zone.is_exact_instance(class.bind(py)))
+            .then(|| Self(value.clone().into_any().unbind()))
+    }
+}
+
+impl Eq for Zoned {}
+
+impl PartialEq for Zoned {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is(&other.0)
+    }
+}
+
+impl std::hash::Hash for Zoned {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.as_ptr().hash(state);
+    }
+}
+
+/// Tell if a value of a resolved lookup has a type that Scalar can read.
+/// Scalar::read() then checks it against the kind of the column.
+pub(super) fn immutable(value: &Bound<'_, PyAny>) -> bool {
+    value.is_exact_instance_of::<PyDateTime>()
+        || value.is_exact_instance_of::<PyDate>()
+        || value.is_exact_instance_of::<PyTime>()
+        || value.is_exact_instance_of::<PyDelta>()
+        || decimal_type(value.py()).is_ok_and(|class| value.is_exact_instance(class))
+        || uuid_slots(value.py())
+            .is_ok_and(|slots| value.is_exact_instance(slots.class.bind(value.py())))
+}
+
 #[derive(PartialEq, Eq, Hash)]
 pub(super) enum Scalar {
     Null,
@@ -222,6 +279,7 @@ pub(super) enum Scalar {
     Uuid(Uuid),
     Date(NaiveDate),
     DateTime(DateTime<Utc>),
+    Zoned(Zoned),
     NaiveDateTime(NaiveDateTime),
     Time(NaiveTime),
     Duration(Duration),
@@ -258,14 +316,22 @@ impl Scalar {
                 .map(Self::Duration),
             Kind::DateTime | Kind::NaiveDateTime => {
                 let dt = value.cast_exact::<PyDateTime>().ok()?;
+                let zone = dt.get_tzinfo();
+                let utc = PyTzInfo::utc(value.py()).ok()?;
+                // Check identity first. A custom tzinfo can run code even during equality.
+                if let Some(tz) = &zone
+                    && !tz.is(utc)
+                {
+                    // Without USE_TZ, Django makes each aware value naive.
+                    return (kind == Kind::DateTime)
+                        .then(|| Zoned::read(dt, tz).map(Self::Zoned))
+                        .flatten();
+                }
                 if dt.get_fold() {
                     return None;
                 }
-                // Check identity first. A custom tzinfo can run code even during equality.
-                match dt.get_tzinfo() {
-                    Some(tz) if tz.is(PyTzInfo::utc(value.py()).ok()?) => {
-                        dt.extract().ok().map(Self::DateTime)
-                    }
+                match zone {
+                    Some(_) => dt.extract().ok().map(Self::DateTime),
                     // With USE_TZ, Django warns and interprets naive values in local time.
                     None if kind == Kind::NaiveDateTime => {
                         dt.extract().ok().map(Self::NaiveDateTime)
@@ -328,6 +394,7 @@ impl Scalar {
 
     pub(super) fn python<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(match self {
+            Self::Zoned(value) => value.0.clone_ref(py).into_bound(py),
             Self::Null => py.None().into_bound(py),
             Self::Bool(b) => PyBool::new(py, *b).to_owned().into_any(),
             Self::Int(n) => n.into_pyobject(py)?.into_any(),

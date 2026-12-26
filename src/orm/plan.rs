@@ -270,12 +270,14 @@ pub(super) struct Features {
     pub propagate_combined_ordering: bool,
     respect_cleared_ordering: bool,
     preserve_group_ordering_in_count: bool,
+    pub cast_case_default: bool,
 }
 
 impl Features {
     fn for_django(version: (u8, u8)) -> Option<Self> {
         match version {
             (5, 2) | (6, 0) => Some(Self {
+                cast_case_default: version != (5, 2),
                 exclude_null_in: false,
                 quote_join_aliases: false,
                 bind_null_update: false,
@@ -285,6 +287,7 @@ impl Features {
                 preserve_group_ordering_in_count: false,
             }),
             (6, 1) => Some(Self {
+                cast_case_default: true,
                 exclude_null_in: true,
                 quote_join_aliases: true,
                 bind_null_update: true,
@@ -308,7 +311,7 @@ pub(super) struct Schema {
     pub(super) table: String,
     pub(super) source: String,
     /// The alias prefix of a subquery, and the same schema with such aliases.
-    pub(super) prefix: Option<char>,
+    pub(super) prefix: Option<(char, usize)>,
     pub(super) scopes: super::scope::Scopes,
     pub(super) columns: Vec<String>,
     pub(super) all: String,

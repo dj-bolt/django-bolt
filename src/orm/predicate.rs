@@ -143,6 +143,16 @@ struct AliasInputs {
 // indices for PostgreSQL transform parameters external to the user's input.
 const TRUNCATE_SECOND: usize = usize::MAX;
 const CURRENT_ZONE: usize = usize::MAX - 1;
+/// Django binds the numbers of its XOR expansion. These parameters belong to
+/// no input, so the last indices of a filter name the numbers 0 to 2.
+const NUMBERS: usize = usize::MAX - 2;
+/// Django binds False in place of an EXISTS without rows.
+pub(super) const NEVER: usize = usize::MAX - 3;
+
+/// Name a parameter that contains a small number.
+pub(super) const fn number(value: usize) -> usize {
+    NUMBERS + value
+}
 
 /// A bind points to one original scalar. IN can omit nulls and duplicates.
 /// Keep all the inputs so replay needs no reference to a mutable Python object.
@@ -350,7 +360,11 @@ impl Inputs {
             }
             (_, Op::In) => {
                 let mut seen = AHashSet::new();
-                let decimals = if kind == Kind::Decimal {
+                let zoned = input
+                    .values()
+                    .iter()
+                    .any(|item| matches!(item, Scalar::Zoned(_)));
+                let objects = if kind == Kind::Decimal || zoned {
                     Some(PySet::empty(value.py()).ok()?)
                 } else {
                     seen.reserve(input.values().len());
@@ -366,10 +380,11 @@ impl Inputs {
                         continue;
                     }
                     // Match Decimal equality without rounding or losing the first scale.
-                    if let Scalar::Decimal(amount) = item {
-                        let set = decimals.as_ref()?;
+                    // Two datetimes in different time zones can also be equal.
+                    if let Some(set) = &objects {
                         let previous = set.len();
-                        set.add(amount.bound.bind(value.py())).ok()?;
+                        set.add(item.bind(kind, &PyTuple::empty(value.py())).ok()?)
+                            .ok()?;
                         if set.len() != previous {
                             self.binds.push((leaf, i));
                         }
@@ -707,8 +722,10 @@ impl Filter {
         }
         if let (Some(aliases), Some(annotations)) = (&mut inputs.aliases, annotations) {
             aliases.split = having::partition(&predicate, annotations);
-            // Django groups by the outer columns of a subquery in HAVING.
-            if Self::contains_subquery(aliases.split.clause(&predicate, true)) {
+            // Django groups by the outer columns of a subquery in HAVING. It
+            // also groups by the column of a relation lookup a second time.
+            let having = aliases.split.clause(&predicate, true);
+            if Self::contains_subquery(having) || Self::contains_relation(having, schema) {
                 return Ok(None);
             }
         }
@@ -784,6 +801,12 @@ impl Filter {
         index: usize,
         integers: &Bound<'py, PyTuple>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        if index >= NUMBERS {
+            return integers.get_item(1)?.call1((index - NUMBERS,));
+        }
+        if index == NEVER {
+            return Ok(PyBool::new(integers.py(), false).to_owned().into_any());
+        }
         let &(leaf, item) = self
             .inputs
             .binds
@@ -846,6 +869,25 @@ impl Filter {
             kwargs.set_item(&leaf.key, leaf.input.replay(q_cls.py())?)?;
         }
         Ok((args, kwargs))
+    }
+}
+
+impl Filter {
+    fn contains_relation(predicate: &Predicate, schema: &Schema) -> bool {
+        let relation = |field: usize| {
+            schema
+                .fields
+                .get(field)
+                .is_some_and(|attr| attr.name != attr.attname)
+        };
+        match predicate {
+            Predicate::Test { field, .. } => relation(*field),
+            Predicate::Comparison(test) => relation(test.field),
+            Predicate::Group { children, .. } => children
+                .iter()
+                .any(|child| Self::contains_relation(child, schema)),
+            _ => false,
+        }
     }
 }
 

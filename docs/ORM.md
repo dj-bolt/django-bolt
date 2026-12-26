@@ -81,7 +81,12 @@ cloning or executing the parent cannot change its representation.
 
 For a filtered, projected, ordered or sliced QuerySet, `_orm_terminal.lower()` reads the
 live query. It recognizes comparisons, text patterns, ranges, null tests and
-membership tests, joined by AND, OR and NOT. The right side can be an `F()` column of the same table.
+membership tests, joined by AND, OR, XOR and NOT. A comparison can have a date, a time, a decimal or a UUID,
+and it can read a part of a date or time. The right side can be an `F()` column or arithmetic.
+Django adds `IS NOT NULL` tests for nullable columns below NOT. Bolt removes them, because the plan adds them again.
+Below an optional join, it compares the number of tests with the plan.
+`_orm_relations.Links` finds the many-to-many field of an automatic table. The subquery of an `exclude()`
+becomes a native `EXISTS`. Its aliases start after the tables that Django removed from the path.
 `_orm_projection` checks each selected column, alias and iterator. The plan
 preserves ordering, limits and repeated predicates. The caller can share and
 mutate a lookup between calls, so the plan belongs to one execution.
@@ -93,8 +98,8 @@ It checks each column, literal, operator and cached output converter.
 `_orm_calls.py` lists the standard functions and checks their classes, their output fields and the type names of `Cast`.
 Rust renders two texts for a condition. Django adds parentheses when it resolves an annotation again,
 for example in a filter. A condition of an annotation can also change the join of an earlier filter.
-Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
-arithmetic on the right side of a lookup, and an annotation after an aggregate.
+Bolt leaves these shapes to the resolved compiler: other database functions, a function on the right side
+of a lookup, two `filter()` calls on one multi-valued relation, and an annotation after an aggregate.
 It also leaves a `Case` if no `When` remains, `Round` of a float, and a `Cast` with a length or a precision.
 Reject a shape that only a compiler can render, such as a window, before you read its schema.
 

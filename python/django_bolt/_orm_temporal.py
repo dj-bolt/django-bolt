@@ -56,28 +56,27 @@ _METHODS = (
 )
 
 
-def _guard(name, cls):
+def _checks(name, cls):
     base = dt.TruncBase if name in CASTS else dt.Extract
     extra = {"kind": name} if name in CASTS else {}
     checks = class_hooks(cls, _METHODS, lookup_name=name, bilateral=False, arity=1, **extra)
     if checks is None:
         return None
     owner = cls if name in CASTS else base
-    return _core._OrmGuard(
-        (
-            *checks,
-            *django_hooks((Query,), ("try_transform",)).values(),
-            *django_hooks((expressions.Col,), ("get_transform",)).values(),
-            constants(cls, ("lhs", "__new__") if cls is owner else ("lhs", "__new__", "output_field")),
-            constants(base, ("lhs", "__new__")),
-            constants(owner, output_field=OUTPUTS[name][0]),
-            constants(dt.TimezoneMixin, ("lhs", "__new__")),
-            constants(models.Transform, ("__new__",), lhs=original(models.Transform, "lhs", property)),
-        )
+    return (
+        *checks,
+        *django_hooks((Query,), ("try_transform",)).values(),
+        *django_hooks((expressions.Col,), ("get_transform",)).values(),
+        constants(cls, ("lhs", "__new__") if cls is owner else ("lhs", "__new__", "output_field")),
+        constants(base, ("lhs", "__new__")),
+        constants(owner, output_field=OUTPUTS[name][0]),
+        constants(dt.TimezoneMixin, ("lhs", "__new__")),
+        constants(models.Transform, ("__new__",), lhs=original(models.Transform, "lhs", property)),
     )
 
 
-GUARDS = {cls: _guard(name, cls) for name, cls in TRANSFORMS.items()}
+CHECKS = {cls: _checks(name, cls) for name, cls in TRANSFORMS.items()}
+GUARDS = {cls: None if checks is None else _core._OrmGuard(checks) for cls, checks in CHECKS.items()}
 
 
 def delegates(name, lookup):

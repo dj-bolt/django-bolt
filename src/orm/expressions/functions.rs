@@ -1,7 +1,7 @@
 //! Render CASE and the standard database functions from trusted names.
 //! Infer the output type with Django's rule for mixed sources.
 
-use super::super::plan::{Connector, Kind, Predicate};
+use super::super::plan::Kind;
 use super::super::predicate::Filter;
 use super::super::sql::{Clause, condition};
 use super::super::value::string;
@@ -43,18 +43,6 @@ fn output(sources: &[&Arc<Expression>]) -> Option<(Kind, Option<usize>)> {
     fields
         .all(|(other, _)| instance_of(kind, other))
         .then_some((kind, output))
-}
-
-/// Django renders XOR as an expression that contains another CASE.
-fn contains_xor(predicate: &Predicate) -> bool {
-    match predicate {
-        Predicate::Group {
-            connector,
-            children,
-            ..
-        } => *connector == Connector::Xor || children.iter().any(contains_xor),
-        _ => false,
-    }
 }
 
 /// Name the PostgreSQL type of a Cast. Django adds the precision of a decimal.
@@ -245,9 +233,6 @@ impl Expression {
             let case = case.cast_exact::<PyTuple>().ok()?;
             let result = tree(case.get_item(1).ok()?)?;
             let filter = Arc::new(context.condition(&case.get_item(0).ok()?)?);
-            if contains_xor(&filter.predicate) {
-                return None;
-            }
             let (statement, clause, single) = condition(context.schema, &filter.predicate)?;
             if let Some(joins) = &context.schema.joins {
                 parts.paths |= joins.condition_paths(&filter.predicate)?;

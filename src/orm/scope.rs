@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 const OUTER: char = '\0';
 /// One mark for each further query between the reference and its table.
 const UP: char = '^';
-const PREFIXES: [char; 4] = ['U', 'V', 'W', 'X'];
+pub(super) const PREFIXES: [char; 4] = ['U', 'V', 'W', 'X'];
 
 /// Django increments the prefix once for each level of nested queries.
 pub(super) fn level(prefix: &str) -> Option<usize> {
@@ -49,18 +49,20 @@ impl Schema {
         self.scopes
             .0
             .get(level)?
-            .get_or_init(|| self.renamed(PREFIXES[level]))
+            .get_or_init(|| self.renamed(PREFIXES[level], 0))
             .clone()
     }
 
-    fn renamed(&self, prefix: char) -> Option<Arc<Self>> {
+    /// Number the aliases from ``start``. Django trims the first tables of an
+    /// excluded relation, but the other tables keep their numbers.
+    pub fn renamed(&self, prefix: char, start: usize) -> Option<Arc<Self>> {
         if self.prefix.is_some() {
             return None;
         }
         if self.joins.is_some() {
-            return self.rename_joins(prefix);
+            return self.rename_joins(prefix, start);
         }
-        let table = self.features.alias(prefix, 0);
+        let table = self.features.alias(prefix, start);
         let columns: Vec<_> = self
             .fields
             .iter()
@@ -69,7 +71,7 @@ impl Schema {
         Some(Arc::new(Self {
             source: format!("{} {table}", self.table),
             table,
-            prefix: Some(prefix),
+            prefix: Some((prefix, start)),
             all: columns.join(", "),
             columns,
             ..self.clone()

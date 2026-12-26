@@ -107,15 +107,19 @@ impl Schema {
     }
 
     /// Rebuild the graph on the aliased root of a subquery.
-    pub(super) fn rename_joins(&self, prefix: char) -> Option<Arc<Self>> {
+    pub(super) fn rename_joins(&self, prefix: char, start: usize) -> Option<Arc<Self>> {
         let joins = self.joins.as_ref()?;
         // Django numbers the aliases of a repeated join in filter order.
         if joins.aliases.is_some() || !joins.selected.is_empty() {
             return None;
         }
-        let root = joins
-            .root
-            .scoped(super::scope::level(&prefix.to_string())?)?;
+        let root = if start == 0 {
+            joins
+                .root
+                .scoped(super::scope::level(&prefix.to_string())?)?
+        } else {
+            joins.root.renamed(prefix, start)?
+        };
         let links = joins.tables.iter().map(|table| table.link.clone());
         let mut schema = Self::from_links(&root, links.collect(), vec![], None, None)?;
         schema.ordering.clone_from(&self.ordering);
@@ -182,9 +186,9 @@ impl Schema {
             let optional = link.reverse || left.nullable;
             let path_nullable = optional || nullable[link.parent];
             let mut sql = child.table.clone();
-            let alias = if let Some(prefix) = root.prefix {
+            let alias = if let Some((prefix, start)) = root.prefix {
                 // Query.bump_prefix() numbers all aliases of a subquery.
-                let name = root.features.alias(prefix, i + 1);
+                let name = root.features.alias(prefix, start + i + 1);
                 write!(sql, " {name}").unwrap();
                 name
             } else if aliases.contains(&child.table) {

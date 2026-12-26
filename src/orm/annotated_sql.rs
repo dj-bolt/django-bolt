@@ -139,6 +139,11 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 &mut self.alias_params,
                 false,
             )?;
+            // Lookup.process_lhs() puts parentheses around another lookup.
+            if self.annotations.items[index].lookup.is_some() {
+                sql.insert(0, '(');
+                sql.push(')');
+            }
             self.aliases.push(AliasColumn {
                 field: ALIAS + index,
                 sql,

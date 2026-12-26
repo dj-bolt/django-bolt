@@ -7,6 +7,8 @@ states, because a caller can also give a new Exists() to filter().
 
 from __future__ import annotations
 
+from itertools import islice
+
 from django.db.models import BooleanField, FloatField, IntegerField, Q, Value
 from django.db.models.base import ModelBase
 from django.db.models.expressions import (
@@ -351,9 +353,20 @@ class Scope:
             if lookup not in ("in", "exact"):
                 return None
             return self.operand(node, lookup, None)
+        if self.parent is None:
+            return self._local(node, negated)
         tree = self.tree(node, negated)
-        # A plan without an outer reference has its own rules for F().
-        return None if tree is None or (self.parent is None) else _core._OrmOperand(tree)
+        return None if tree is None else _core._OrmOperand(tree)
+
+    def _local(self, node, negated):
+        """Read the right side of a comparison in a query without an outer query."""
+        cls = type(node)
+        # Django adds a null test for a nullable column below NOT.
+        if type(cls) is not type or cls is Value or (cls is Col and negated):
+            return None
+        base = next(iter(self.sources.values()))[1]
+        tree = _orm_expressions.operand(node, self.sources, base)
+        return None if tree is None else _core._OrmOperand(tree)
 
     def exists(self, expr, snapshot, flag=True):
         negated = False
@@ -403,11 +416,14 @@ class Scope:
         ):
             return None
         prefix, aliased, resolved = names
-        if not self._selects(data, exists) or (graph := _graph(data, base)) is None:
+        start = _trimmed(data) if exists and aliased else 0
+        if start and (base := _excluded(data, start)) is None:
+            return None
+        if not self._selects(data, exists) or (graph := _graph(data, base, start)) is None:
             return None
         schema, sources, bindings, joins = graph
         plan = schema.plan
-        if aliased and (plan := plan.aliased(prefix)) is None:
+        if aliased and (plan := plan.aliased(prefix, start)) is None:
             return None
         if (plan := _shape(plan, data, base, exists)) is None:
             return None
@@ -546,16 +562,41 @@ class Scope:
         return connector, lhs, rhs
 
 
-def _graph(data, base):
+def _trimmed(data):
+    """Count the leading tables that Django removed from the subquery of an exclude()."""
+    refs = data["alias_refcount"]
+    return next((i for i, alias in enumerate(data["alias_map"]) if refs.get(alias) != 0), 0)
+
+
+def _key(data):
+    """Return the column that links the subquery of an exclude() to its outer query."""
+    children = vars(data["where"])["children"]
+    column = _member(children[-1], "lhs") if children else None
+    return _member(column, "target") if type(column) is Col else None
+
+
+def _excluded(data, start):
+    """Find the table of an exclude() that Django selects. The last condition names its model."""
+    entry = tuple(data["alias_map"].values())[start]
+    field = _key(data)
+    model = None if field is None else vars(field).get("model")
+    if type(entry) is not BaseTable or type(model) is not ModelBase:
+        return None
+    base = _orm_schema.schema_for(model)
+    return base if base is not None and base._table == entry.table_name and base.resolves_fields() else None
+
+
+def _graph(data, base, start=0):
     """Return the schema, its tables by alias, and the state of each join."""
     aliases, refs = data["alias_map"], data["alias_refcount"]
     if not aliases:
         return base, {}, {}, None
-    sources, bindings, optional = {}, {}, {}
+    sources, tables, bindings, optional = {}, {}, {}, {}
+    links = _orm_relations.Links()
     paths, joins = [], []
     if len(aliases) > 65 or len(refs) != len(aliases) or any(type(key) is not str for key in refs):
         return None
-    for alias, entry in aliases.items():
+    for alias, entry in islice(aliases.items(), start, None):
         attrs = _attributes(entry)
         if attrs is None or attrs.get("table_alias") != alias or type(count := refs.get(alias)) is not int:
             return None
@@ -564,23 +605,25 @@ def _graph(data, base):
                 return None
             if count < 0 or (not count and len(aliases) > 1):
                 return None
-            sources[alias] = ("", base)
+            sources[alias] = tables[alias] = ("", base)
             optional[alias] = False
             bindings[alias] = ("", base._checks, base._targets, False)
+            if start and (relation := _key(data)) is not None:
+                bindings[alias] += (None, vars(relation).get("remote_field"))
             continue
         if (
             type(entry) is not Join
             or len(attrs) != 9
             or attrs.get("filtered_relation", False) is not None
             or type(parent := attrs.get("parent_alias")) is not str
-            or parent not in sources
+            or parent not in tables
             or type(kind := attrs.get("join_type")) is not str
             or kind not in ("INNER JOIN", "LEFT OUTER JOIN")
             or type(nullable := attrs.get("nullable")) is not bool
             or count < 0
         ):
             return None
-        prefix, source = sources[parent]
+        prefix, source = tables[parent]
         if (found := _orm_relations.edge(attrs.get("join_field"), source)) is None:
             return None
         name, table, pair, columns = found
@@ -590,19 +633,25 @@ def _graph(data, base):
             or not _orm_relations.single_pair(attrs.get("join_cols"), *columns)
         ):
             return None
-        path = prefix + name
-        paths.append(path)
+        path = links.path(alias, field := attrs["join_field"], parent, prefix, name, source, table)
+        if path is None:
+            return None
         joins.append((count > 0, kind == "INNER JOIN"))
         optional[alias] = nullable or optional[parent]
-        sources[alias] = (path + "__", table)
-        bindings[alias] = (path + "__", table._checks, table._targets, optional[alias])
+        tables[alias] = (path + "__", table)
+        bindings[alias] = links.binding(alias, field, path, table, optional[alias])
+        if path:
+            paths.append(path)
+            sources[alias] = tables[alias]
     if not any(active for active, _ in joins):
         # A trimmed join takes an alias, but no clause names it.
         return base, sources, bindings, None
     schema = _orm_relations.existing(base, tuple(paths), None)
     if schema is None or not schema.resolves_fields():
         return None
-    if any(source is not schema.tables[i] for i, (_, source) in enumerate(sources.values())):
+    if len(tables) > len(schema.tables) or any(
+        source is not schema.tables[i] for i, (_, source) in enumerate(tables.values())
+    ):
         return None
     return schema, sources, bindings, joins
 

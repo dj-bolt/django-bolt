@@ -371,7 +371,7 @@ Django handles deferred keys and checks for unsaved objects.
 
 You can use `Case()` and these functions in filters, ordering, group keys and aggregates.
 For example, `annotate(name_key=Lower("name")).values("name_key").annotate(total=Count("id"))` groups rows by name.
-Django handles a subclass, a custom output field, and a `When()` condition with XOR.
+Django handles a subclass and a custom output field.
 It also handles `Round()` of a float, and `Cast()` to a decimal or to a field with `max_length`.
 
 You can project a Boolean comparison with `annotate(above_target=GreaterThan(F("score"), F("target")))`.

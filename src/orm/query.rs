@@ -213,12 +213,19 @@ impl Query {
     }
 
     /// Give the tables the aliases that Django gives a nested query.
-    fn aliased(&self, prefix: &str) -> Option<Self> {
+    #[pyo3(signature = (prefix, start=0))]
+    fn aliased(&self, prefix: &str, start: usize) -> Option<Self> {
         if !self.steps.is_empty() {
             return None;
         }
+        let level = super::scope::level(prefix)?;
+        let schema = if start == 0 {
+            self.schema.scoped(level)?
+        } else {
+            self.schema.renamed(super::scope::PREFIXES[level], start)?
+        };
         Some(Self {
-            schema: self.schema.scoped(super::scope::level(prefix)?)?,
+            schema,
             select: Select::default(),
             steps: Vec::new(),
         })
@@ -339,7 +346,7 @@ impl Query {
         nested: Option<&Bound<'py, PyAny>>,
         scoped: bool,
     ) -> PyResult<Option<Self>> {
-        let Some(args) = guard.conditions(
+        let Some((args, guards)) = guard.conditions(
             q_cls,
             children,
             classes,
@@ -353,7 +360,19 @@ impl Query {
         else {
             return Ok(None);
         };
-        self.filter(q_cls, &args, &PyDict::new(children.py()), false)
+        let Some(plan) = self.filter(q_cls, &args, &PyDict::new(children.py()), false)? else {
+            return Ok(None);
+        };
+        if guards.optional {
+            let mut tests = Vec::with_capacity(guards.tests.len());
+            let filter = plan.filters().last();
+            if !filter.is_some_and(|f| f.predicate.guards(&plan.schema, false, &mut tests))
+                || tests != guards.tests
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(plan))
     }
 
     fn filter(

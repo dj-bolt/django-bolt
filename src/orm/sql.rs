@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use super::annotations::ALIAS;
 use super::plan::{Connector, Op, Order, Predicate, Schema, Select, Terminal, implicit_position};
+use super::predicate::number;
 use super::temporal::Transform;
 
 #[derive(Debug, Default)]
@@ -125,15 +126,45 @@ pub(super) fn render_test(
     Some(Clause::Terms(1))
 }
 
+impl Predicate {
+    /// Count the IS NOT NULL tests that the plan adds to each comparison.
+    pub(super) fn guards(&self, schema: &Schema, negated: bool, tests: &mut Vec<usize>) -> bool {
+        match self {
+            Self::Subquery(_) => {}
+            // Django already replaced this comparison in a resolved query.
+            Self::Exists(_) => return false,
+            Self::Comparison(test) => tests.push(test.guards(schema, negated)),
+            Self::Test {
+                field, op, guard, ..
+            } => tests.push(usize::from(
+                negated
+                    && *guard
+                    && *field < ALIAS
+                    && schema.fields[*field].nullable
+                    && !matches!(op, Op::IsNull | Op::IsNotNull),
+            )),
+            Self::Group {
+                negated: invert,
+                children,
+                ..
+            } => {
+                return children
+                    .iter()
+                    .all(|child| child.guards(schema, negated ^ invert, tests));
+            }
+        }
+        true
+    }
+}
+
 impl Conditions<'_> {
     fn indexed(filter: usize, children: &[Predicate]) -> impl Iterator<Item = (usize, &Predicate)> {
         children.iter().map(move |child| (filter, child))
     }
 
-    /// PostgreSQL has no logical XOR. As in Django, count only TRUE
-    /// operands, including when a nullable comparison evaluates to UNKNOWN.
-    /// Odd parity implies at least one TRUE, so the predicates and their
-    /// bindings only need to appear once.
+    /// PostgreSQL has no logical XOR. Django expands it to
+    /// (a OR b ...) AND 1 = (CASE ... + CASE ...), and renders each operand
+    /// twice. Its sum counts only TRUE operands, not UNKNOWN ones.
     fn xor(
         &mut self,
         filter: usize,
@@ -142,44 +173,142 @@ impl Conditions<'_> {
         negated: bool,
     ) -> Option<Clause> {
         let start = self.statement.sql.len();
-        self.statement.sql.push_str("MOD(");
+        let bind_start = self.statement.binds.len();
+        let negated = negated ^ negate;
         let mut terms = 0;
-        let mut constant = None;
+        let mut arity = 0;
+        // None means that at least one operand is always true.
+        let mut any = Some(false);
         for child in children {
-            let before = self.statement.sql.len();
-            if terms != 0 {
-                self.statement.sql.push_str(" + ");
+            // Django flattens this group when it builds the condition.
+            if matches!(
+                child,
+                Predicate::Group {
+                    connector: Connector::Xor,
+                    negated: false,
+                    ..
+                }
+            ) {
+                return None;
             }
-            self.statement.sql.push_str("CASE WHEN ");
-            let clause = self.group(
-                std::iter::once((filter, child)),
-                false,
-                false,
-                None,
-                negated ^ negate,
-            )?;
-            match clause {
+            let before = self.statement.sql.len();
+            let before_binds = self.statement.binds.len();
+            if terms != 0 {
+                self.statement.sql.push_str(" OR ");
+            }
+            match self.operand(filter, child, negated)? {
                 Clause::Terms(_) => {
-                    self.statement.sql.push_str(" THEN 1 ELSE 0 END");
+                    arity += 1;
                     terms += 1;
                 }
                 other => {
                     self.statement.sql.truncate(before);
+                    self.statement.binds.truncate(before_binds);
                     if let Clause::Constant(value) = other {
-                        constant = Some(constant.unwrap_or(false) ^ value);
+                        arity += 1;
+                        if value {
+                            any = None;
+                        }
                     }
                 }
             }
         }
-        if terms == 0 {
-            self.statement.sql.truncate(start);
-            return Some(constant.map_or(Clause::Omitted, |v| Clause::Constant(v ^ negate)));
+        if arity < 2 {
+            return None;
         }
-        let even = negate ^ constant.unwrap_or(false);
+        if any.is_none() {
+            self.statement.sql.truncate(start);
+            self.statement.binds.truncate(bind_start);
+            terms = 0;
+        } else if terms == 0 {
+            // No operand can be true.
+            return Some(Clause::Constant(negate));
+        }
+        if terms > 1 {
+            self.statement.sql.insert(start, '(');
+            self.statement.sql.push(')');
+        }
+        if terms > 0 {
+            self.statement.sql.push_str(" AND ");
+        }
+        self.number(filter, 1);
+        self.statement.sql.push_str(" = ");
+        if arity > 2 {
+            self.statement.sql.push_str("(MOD(");
+        }
         self.statement
             .sql
-            .push_str(if even { ", 2) = 0" } else { ", 2) = 1" });
+            .extend(std::iter::repeat_n('(', arity - 1));
+        let mut count = 0;
+        for child in children {
+            let before = self.statement.sql.len();
+            let before_binds = self.statement.binds.len();
+            if count != 0 {
+                self.statement.sql.push_str(" + ");
+            }
+            let case = self.statement.sql.len();
+            self.statement.sql.push_str("CASE WHEN ");
+            match self.operand(filter, child, negated)? {
+                Clause::Terms(_) => {
+                    self.statement.sql.push_str(" THEN ");
+                    self.number(filter, 1);
+                    self.statement.sql.push_str(" ELSE ");
+                    self.number(filter, 0);
+                    self.statement.sql.push_str(" END");
+                }
+                Clause::Constant(value) => {
+                    // A CASE without a condition is only its default.
+                    self.statement.sql.truncate(case);
+                    self.statement.binds.truncate(before_binds);
+                    let cast = self.schema.features.cast_case_default;
+                    if cast {
+                        self.statement.sql.push('(');
+                    }
+                    self.number(filter, usize::from(value));
+                    if cast {
+                        self.statement.sql.push_str(")::integer");
+                    }
+                }
+                Clause::Omitted => {
+                    self.statement.sql.truncate(before);
+                    self.statement.binds.truncate(before_binds);
+                    continue;
+                }
+            }
+            if count != 0 {
+                self.statement.sql.push(')');
+            }
+            count += 1;
+        }
+        if arity > 2 {
+            self.statement.sql.push_str(", ");
+            self.number(filter, 2);
+            self.statement.sql.push_str("))");
+        }
+        if negate {
+            self.statement.sql.insert_str(start, "NOT (");
+            self.statement.sql.push(')');
+        } else if terms > 0 {
+            self.statement.sql.insert(start, '(');
+            self.statement.sql.push(')');
+        }
         Some(Clause::Terms(1))
+    }
+
+    /// Render one operand of an XOR, with its own parentheses.
+    fn operand(&mut self, filter: usize, child: &Predicate, negated: bool) -> Option<Clause> {
+        self.group(
+            std::iter::once((filter, child)),
+            false,
+            false,
+            None,
+            negated,
+        )
+    }
+
+    fn number(&mut self, filter: usize, value: usize) {
+        self.statement.sql.push_str("%s");
+        self.statement.binds.push((filter, number(value)));
     }
 
     fn group<'p>(
@@ -573,23 +702,18 @@ pub(super) fn condition(
         return None;
     };
     let or = *connector == Connector::Or;
+    // Django expands an XOR to a new group, which has its own parentheses.
     let single = !negated
-        && (*connector == Connector::Xor
-            || matches!(
-                Conditions {
-                    schema,
-                    statement: &mut Statement::default(),
-                    aliases: &[],
-                }
-                .group(
-                    Conditions::indexed(0, children),
-                    or,
-                    false,
-                    Some(or),
-                    false
-                )?,
-                Clause::Terms(1)
-            ));
+        && *connector != Connector::Xor
+        && matches!(
+            Conditions {
+                schema,
+                statement: &mut Statement::default(),
+                aliases: &[],
+            }
+            .group(Conditions::indexed(0, children), or, false, Some(or), false)?,
+            Clause::Terms(1)
+        );
     Some((statement, clause, single))
 }
 

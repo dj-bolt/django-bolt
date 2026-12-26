@@ -8,6 +8,7 @@ Query. On a miss, Django still constructs the query and result metadata.
 from __future__ import annotations
 
 import sys
+from itertools import islice
 
 from django.db.models import ForeignKey, ForeignObject, OneToOneField, Q, expressions
 from django.db.models.expressions import Col
@@ -81,6 +82,9 @@ def _joined(base, aliases, fields):
     # The alias map follows WHERE construction, whereas select_related()
     # follows model field order. Don't infer one ordering from the other.
     sources = {base._table: ("", base)}
+    # A table between two models has no name in the plan.
+    tables = dict(sources)
+    links = _orm_relations.Links()
     nullable = {base._table: False}
     bindings = {}
     paths = []
@@ -96,14 +100,14 @@ def _joined(base, aliases, fields):
             or attrs.get("table_alias") is not alias
             or attrs.get("table_name") is not alias
             or type(parent := attrs.get("parent_alias")) is not str
-            or parent not in sources
+            or parent not in tables
             or type(kind := attrs.get("join_type")) is not str
             or kind not in ("INNER JOIN", "LEFT OUTER JOIN")
             or type(optional := attrs.get("nullable")) is not bool
             or attrs.get("filtered_relation", False) is not None
         ):
             return None
-        prefix, source = sources[parent]
+        prefix, source = tables[parent]
         if parent is not source._table or (edge := _orm_relations.edge(attrs.get("join_field"), source)) is None:
             return None
         name, table, pair, columns = edge
@@ -113,19 +117,25 @@ def _joined(base, aliases, fields):
             or not _orm_relations.single_pair(attrs.get("join_cols"), *columns)
         ):
             return None
-        path = prefix + name
-        paths.append(path)
+        path = links.path(alias, field := attrs["join_field"], parent, prefix, name, source, table)
+        if path is None:
+            return None
         kinds.append(kind == "INNER JOIN")
         nullable[alias] = optional or nullable[parent]
-        sources[alias] = (path + "__", table)
-        bindings[alias] = (path + "__", table._checks, table._targets, nullable[alias])
+        tables[alias] = (path + "__", table)
+        bindings[alias] = links.binding(alias, field, path, table, nullable[alias])
+        if path:
+            paths.append(path)
+            sources[alias] = tables[alias]
 
     schema = _orm_relations.existing(base, tuple(paths), fields)
     if schema is None or not schema.resolves_fields():
         return None
     # A second lookup can produce a different table schema after a
     # metadata change or cache eviction. Bind only these same columns.
-    if any(source is not schema.tables[i] for i, (_, source) in enumerate(sources.values())):
+    if len(tables) > len(schema.tables) or any(
+        source is not schema.tables[i] for i, (_, source) in enumerate(tables.values())
+    ):
         return None
     return schema, bindings, sources, kinds
 
@@ -194,10 +204,6 @@ def _tables(data, table, filtered):
             active += 1
         elif key in data["used_aliases"]:
             return None
-    # A trimmed alias can be reused during join resolution. select_related()
-    # does so in the order of the alias map.
-    if active and active != len(aliases) - 1:
-        return None
     return active
 
 
@@ -512,7 +518,12 @@ def lower(qs, terminal):
             return None
     elif ordered and not _ordered_columns(base):
         return None
-    if kinds and not plan.matches_joins([(bool(active), inner) for inner in kinds]):
+    if kinds and not plan.matches_joins(
+        [
+            (data["alias_refcount"][alias] > 0, inner)
+            for alias, inner in zip(islice(data["alias_map"], 1, None), kinds, strict=True)
+        ]
+    ):
         return None
     if rows and loading is not None:
         attributes = _orm_projection.loaded_attributes(base, *loading) if schema is base else None

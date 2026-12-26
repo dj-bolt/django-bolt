@@ -416,6 +416,52 @@ def edge(field, parent):
     return column[0], table, (field, live[0]), (column[2], table._fields[j][2][2])
 
 
+class Links:
+    """Follow the tables between two models. Only the many-to-many field has a public name."""
+
+    __slots__ = ("through",)
+
+    def __init__(self):
+        self.through = {}
+
+    def path(self, alias, field, parent, prefix, name, source, table):
+        """Return the path of this alias. It is empty for a table between two models."""
+        if (link := self.through.get(parent)) is not None:
+            return link[0] if link[1] is field else None
+        if not name.endswith("+"):
+            return prefix + name
+        # This is the automatic table of a many-to-many field.
+        if type(field) is not ManyToOneRel or type(meta := vars(table._model).get("_meta")) is not Options:
+            return None
+        if type(owner := vars(meta).get("auto_created")) is not ModelBase:
+            return None
+        for many in owner._meta.local_many_to_many:
+            if type(many) is not models.ManyToManyField or type(remote := many.remote_field) is not ManyToManyRel:
+                continue
+            if remote.through is not table._model or (pair := _through_fields(many, table, [])) is None:
+                continue
+            first, second = pair
+            if field.field is first and source._model is many.model:
+                name = many.name
+            elif field.field is second and source._model is remote.model:
+                name, second = remote.name, first
+            else:
+                return None
+            if type(name) is not str or name.endswith("+"):
+                return None
+            self.through[alias] = prefix + name, second
+            return ""
+        return None
+
+    def binding(self, alias, field, path, table, nullable):
+        """Describe the columns of one table for the filter reader."""
+        if path:
+            columns = path + "__", table._checks, table._targets, nullable
+            return (*columns, None, field) if type(field) in _REVERSE else columns
+        name, second = self.through[alias]
+        return "", table._checks, table._targets, nullable, {table._checks.position(second): name}
+
+
 def forward_tables(schema):
     """Return the prefix and the schema of each table that has at most one row per base row."""
     if type(schema) is not RelatedSchema:

@@ -560,9 +560,9 @@ def test_resolved_condition_reads_live_state_and_hooks(on_loop, monkeypatch):
 def test_resolved_queries_that_stay_on_django(on_loop):
     authors = Author.objects.using(pg.ALIAS)
     prepared = [
-        authors.filter(Q(name="Ada") ^ Q(email="x")),
-        authors.filter(pk__lt=F("pk") + 1),
-        BlogPost.objects.using(pg.ALIAS).filter(tags__name="a"),
+        authors.filter(name=Reverse("name")),
+        authors.filter(pk__in=[F("pk"), 1]),
+        BlogPost.objects.using(pg.ALIAS).filter(tags__name="rust").filter(tags__name="django"),
         authors.annotate(size=Count("posts")).filter(posts__published=False),
     ]
     expected = [sorted(row.pk for row in rows.all()) for rows in prepared]

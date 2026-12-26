@@ -116,6 +116,12 @@ impl Operand {
         nullable.then_some(field)
     }
 
+    /// Count the null tests below a negated group.
+    pub fn guards(&self, schema: &Schema, negated: bool) -> usize {
+        let lhs = self.guard && self.field < ALIAS && schema.fields[self.field].nullable;
+        usize::from(negated && lhs) + usize::from(negated && self.nullable_rhs(schema).is_some())
+    }
+
     pub fn render(
         &self,
         schema: &Schema,

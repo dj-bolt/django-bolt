@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from decimal import Decimal
 from functools import lru_cache, partial
 from itertools import chain
 from types import FunctionType
+from zoneinfo import ZoneInfo
 
 import django
 from django.core.exceptions import FieldError
@@ -75,6 +77,7 @@ _RESOLVED = {
     Case: _STATE | {"convert_value", "is_summary", "cases", "default", "extra"},
     **dict.fromkeys(_orm_calls.NAMES, _STATE | {"convert_value", "is_summary", "source_expressions", "extra"}),
 }
+_RESOLVED_LOOKUP = _STATE | {"convert_value", "is_summary", "lhs", "rhs", "bilateral_transforms"}
 _RESOLVED_WHEN = _STATE | {"is_summary", "condition", "result"}
 _INFERRED = {int: IntegerField, float: FloatField, str: CharField, bool: BooleanField}
 _RESOLVED_AGGREGATE = _STATE | _AGGREGATE_ATTRS | {"convert_value", "is_summary"}
@@ -701,6 +704,32 @@ def _resolved(expr, sources, base, joins, depth=0):
     return (connector, lhs, rhs) if _cached_output(data, expr) else None
 
 
+def _resolved_lookup(expr, sources, base, joins):
+    """Read a comparison of two columns or values that Django selects as a boolean."""
+    data = _attributes(expr)
+    if (
+        not _standard_lookup(type(expr))
+        or data is None
+        or not data.keys() <= _RESOLVED_LOOKUP
+        or data.get("is_summary") is not False
+        or any(data.get(flag, False) is not False for flag in _QUERY_FLAGS)
+        or type(bilateral := data.get("bilateral_transforms")) is not list
+        or bilateral
+        or not stock_output(data, BooleanField)
+    ):
+        return None
+    operands = [data.get("lhs"), data.get("rhs")]
+    if any(type(item) is not Col and type(item) is not Value for item in operands):
+        return None
+    lhs, rhs = (_resolved(item, sources, base, joins, 1) for item in operands)
+    return None if lhs is None or rhs is None else (_COMPARISONS[type(expr)], lhs, rhs)
+
+
+def operand(expr, sources, base):
+    """Describe the right side of a lookup that Django resolved."""
+    return _resolved(expr, sources, base, None) if _ANNOTATION_HOOKS.unchanged() else None
+
+
 def _resolved_filter(node, base):
     """Read the condition of an aggregate. Django 6.0 puts it in an AggregateFilter."""
     if node is None:
@@ -755,6 +784,9 @@ def _resolved_aggregate(expr, sources, base, joins):
     return _FUNCTIONS[type(expr)], tree, distinct, condition
 
 
+_ZONES = (type(None), timezone, ZoneInfo)
+
+
 def _plain_argument(arg):
     if type(cls := type(arg)) is not type:
         return False
@@ -762,6 +794,9 @@ def _plain_argument(arg):
         return True
     if cls is list or cls is tuple:
         return all(map(_plain_argument, tuple(arg)))
+    if cls is datetime:
+        # The hash of a datetime reads its time zone.
+        return type(arg.tzinfo) in _ZONES
     if cls in _orm_calls.OUTPUTS:
         return _orm_calls.output_kind(arg) is not None
     if type(arg) is Q:
@@ -801,7 +836,8 @@ def may_lower(annotations, operand=False):
     """Reject an unsupported expression before any other check of its query."""
     return all(
         # The live checks of a subquery cost more than its compilation. Only a set operation gains from them.
-        type(cls := type(expr)) is type and (cls in _RESOLVED or cls in _FUNCTIONS or (operand and cls in _SUBQUERIES))
+        type(cls := type(expr)) is type
+        and (cls in _RESOLVED or cls in _FUNCTIONS or cls in _COMPARISONS or (operand and cls in _SUBQUERIES))
         for expr in annotations.values()
     )
 
@@ -828,7 +864,9 @@ def resolved(annotations, sources, base, hashed, joins=None):
         elif type(expr) is _core._OrmSubquery:
             inputs.append((alias, None, ("S", expr), False, None))
             continue
-        elif (tree := _resolved(expr, sources, base, joins)) is None:
+        elif (
+            tree := (_resolved_lookup if type(expr) in _COMPARISONS else _resolved)(expr, sources, base, joins)
+        ) is None:
             return None
         else:
             function, distinct, condition = None, False, None

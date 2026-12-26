@@ -31,7 +31,7 @@ from ._orm_eligibility import (
     _WHERE_MEMBERS,
     ordinary_options,
 )
-from ._orm_hooks import class_hooks, custom_scalar, django_hooks
+from ._orm_hooks import class_hooks, constants, custom_scalar, django_hooks
 
 # Django adapts signed integers to psycopg's typed integers. Auto fields
 # keep the original integer. Positive fields have a different lower bound.
@@ -306,8 +306,33 @@ TERMINAL_COMPARISONS = {
     for mapping in (_INTEGER, _PLAIN, _RELATED)
     for name, cls in mapping.items()
 }
+# A date or time function between the column and the lookup. A resolved
+# lookup reads the values through the output field of this function.
+TERMINAL_COMPARISONS.update(
+    (
+        cls,
+        (
+            name,
+            None
+            if (checks := _orm_temporal.CHECKS[cls]) is None
+            else _core._OrmGuard(
+                (
+                    *checks,
+                    *(_FIELD_CLASSES[base] for base in _orm_temporal.OUTPUTS[name][1].__mro__[:-1]),
+                    constants(vars(_orm_temporal.OUTPUTS[name][0]), _FIELD_OVERRIDES),
+                )
+            ),
+            TRANSFORM_LOOKUPS[name],
+        ),
+    )
+    for name, cls in _orm_temporal.TRANSFORMS.items()
+)
 # A nested OR or NOT group has no lookup rule. Rust reads its children.
 TERMINAL_COMPARISONS[WhereNode] = None
+
+
+def _standard_decimal():
+    return vars(models.fields).get("decimal") is decimal and vars(decimal).get("Decimal") is _DECIMAL
 
 
 def _registries(cls):
@@ -409,6 +434,7 @@ class Schema:
     __slots__ = (
         "_bases",
         "_checks",
+        "_decimal",
         "_fields",
         "_graph_guard",
         "_indirect",
@@ -442,6 +468,7 @@ class Schema:
         # A field class can share several base classes with another column.
         self._bases = frozenset(base for cls in classes for base in cls.__mro__[:-1])
         self._graph_guard = None
+        self._decimal = models.DecimalField in classes
         hooks, self.write_checks = _class_guards(self._bases, root=True, writes=classes <= WRITE_FIELDS)
         self._checks = self._guard(hooks)
 
@@ -528,9 +555,7 @@ class Schema:
                     return False
                 if not _transform_lookup(lookups, pos):
                     return False
-            if column[3] == "decimal" and (
-                vars(models.fields).get("decimal") is not decimal or vars(decimal).get("Decimal") is not _DECIMAL
-            ):
+            if column[3] == "decimal" and not _standard_decimal():
                 return False
             if column[3] == "naive_datetime" and settings.USE_TZ:
                 # A queryset can outlive override_settings(). Django must warn
@@ -557,6 +582,9 @@ class Schema:
         for field, target, cls in self._targets.values():
             if not _same_target(field, target, cls):
                 return False
+        # A prebuilt filter has no lookups here, but it can have a Decimal.
+        if self._decimal and not lookups and not _standard_decimal():
+            return False
         return self._extra_lookups(lookups, False) if valid is None else valid
 
 
