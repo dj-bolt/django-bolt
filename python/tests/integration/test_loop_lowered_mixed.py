@@ -269,7 +269,9 @@ def zone(request):
 
 @pytest.mark.parametrize("shapes", [groups, windows, rows_of, inner, targets, declined])
 def test_mixed_shapes_keep_django_sql(shifts, zone, shapes):  # noqa: F811 - the imported fixture
-    terminals = ("all", "count") if shapes in (groups, targets, declined) else ("all", "first", "last", "count", "exists")
+    terminals = (
+        ("all", "count") if shapes in (groups, targets, declined) else ("all", "first", "last", "count", "exists")
+    )
     expected, results = {}, {}
     with zone():
         for name in shapes(shifts()):
