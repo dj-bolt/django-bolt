@@ -8,6 +8,7 @@ mod handler;
 mod logging;
 mod native;
 mod normalize;
+mod orm;
 #[cfg(unix)]
 mod pg;
 mod response_body;
@@ -49,6 +50,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // stream, or connection.
 #[pymodule(gil_used = false)]
 fn _core(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    orm::register(m)?;
     m.add_function(wrap_pyfunction!(response_helpers::format_cookie_date, m)?)?;
     m.add_function(wrap_pyfunction!(
         response_helpers::resolve_response_file,

@@ -43,6 +43,11 @@ python manage.py runbolt --host 127.0.0.1 --processes 8
 
 With more than 1 process, `runbolt` becomes a supervisor. It forks the workers, and each worker binds the same port with `SO_REUSEPORT`.
 On Linux, the kernel spreads the connections across the workers.
+A persistent connection stays with the process that accepted it.
+At startup, each Linux worker gives the others up to one second to bind their sockets before it starts to listen.
+This helps distribute connections when a client opens its whole pool at startup.
+Replacement workers listen immediately after they bind.
+
 On macOS, the kernel sends each connection to one process, so more processes add no throughput there.
 
 Each process loads your project and holds its own database connections.

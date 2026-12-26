@@ -8,11 +8,17 @@ must use the ORM thread pool, as with the setting off.
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import ctypes
+import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
 
+import psycopg
 import pytest
+from asgiref import local
+from asgiref.sync import AsyncToSync
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, models
 from django.db.models import QuerySet
@@ -73,6 +79,46 @@ def _api() -> BoltAPI:
         }
 
     return api
+
+
+def test_empty_context_avoids_the_shared_executor_lock_but_keeps_live_executors(on_loop, monkeypatch):
+    api = BoltAPI()
+
+    @api.get("/affinity")
+    async def affinity():
+        executors = AsyncToSync.executors
+        context = contextvars.Context()
+        lookups = []
+
+        def trace(frame, event, arg):
+            if event == "call" and frame.f_code.co_name == "__getattr__" and frame.f_locals.get("self") is executors:
+                lookups.append(frame.f_locals.get("key"))
+
+        previous = sys.getprofile()
+        sys.setprofile(trace)
+        try:
+            assert context.run(async_orm.can_run_on_loop)
+        finally:
+            sys.setprofile(previous)
+        if type(executors) is getattr(local, "_DefaultLocal", None):
+            assert "current" not in lookups
+        context.run(setattr, executors, "current", object())
+        assert not context.run(async_orm.can_run_on_loop)
+        assert contextvars.Context().run(async_orm.can_run_on_loop)
+        context.run(delattr, executors, "current")
+        assert context.run(async_orm.can_run_on_loop)
+        with monkeypatch.context() as patch:
+            patch.setattr(AsyncToSync, "executors", SimpleNamespace(current=object()))
+            assert not contextvars.Context().run(async_orm.can_run_on_loop)
+        with monkeypatch.context() as patch:
+            patch.setattr(type(executors), "current", property(lambda obj: obj), raising=False)
+            assert not contextvars.Context().run(async_orm.can_run_on_loop)
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/affinity")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"ok": True}
 
 
 @pytest.mark.django_db(transaction=True)
@@ -155,6 +201,7 @@ def test_close_cursor_releases_both_slots_when_execute_raises():
         closed = False
         in_flight = 1
         encoding = "utf-8"
+        binding = None
 
         def merge(self, sql: Any, params: Any) -> str:
             raise RuntimeError("mogrify failed")
@@ -205,3 +252,29 @@ def test_pool_shutdown_and_cursor_completion_close_each_connection_once():
     assert sorted(closed) == ["first", "second"]
     assert pool.opened == 0
     assert not pool.links
+
+
+def test_sqlite_only_keeps_django_query_construction(on_loop):
+    original = (QuerySet.__init__, QuerySet._clone, QuerySet._filter_or_exclude, QuerySet.order_by)
+    with TestClient(_api()):
+        assert (QuerySet.__init__, QuerySet._clone, QuerySet._filter_or_exclude, QuerySet.order_by) == original
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_native_setting_requires_a_bool(value):
+    with (
+        override_settings(BOLT_ASYNC_ORM_NATIVE=value),
+        pytest.raises(ImproperlyConfigured, match="BOLT_ASYNC_ORM_NATIVE must be a bool"),
+    ):
+        TestClient(_api())
+    concurrency.check_pool_environment()
+
+
+def test_batch_flush_uses_the_deferred_sync_function_when_available():
+    """The libpq entry point can add Sync without an implicit socket write on 17+."""
+    pq = psycopg.pq
+    implementation = sys.modules[pq.PGconn.__module__]
+    library = implementation.impl.pq if pq.__impl__ == "python" else ctypes.CDLL(implementation.__file__)
+    sync = getattr(library, "PQsendPipelineSync", library.PQpipelineSync)
+    addresses = async_orm._libpq_addresses(psycopg)
+    assert addresses["PQpipelineSync"] == ctypes.cast(sync, ctypes.c_void_p).value

@@ -35,7 +35,7 @@ from asgiref.sync import async_to_sync, sync_to_async
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.contrib.contenttypes.models import ContentType
-from django.db import connections, models, transaction
+from django.db import DataError, OperationalError, ProgrammingError, connections, models, transaction
 from django.db.backends.signals import connection_created
 from django.db.backends.utils import CursorWrapper
 from django.db.models import Avg, Count, Func, IntegerField, Max, Min, QuerySet, Sum
@@ -55,7 +55,7 @@ from django_bolt.middleware import DjangoMiddlewareStack
 from django_bolt.serializers import Serializer, computed_field, field_validator
 from django_bolt.testing import TestClient
 from tests.test_debug_toolbar_integration import TOOLBAR, toolbar_settings  # noqa: F401 - a fixture
-from tests.test_models import Author, BlogPost, Tag
+from tests.test_models import Author, BlogPost, Tag, User, UserProfile
 from tests.thread_pools import shutdown_closing_connections
 
 from .test_dead_connection_recovery_server_integration import backend_pids, terminate_backends
@@ -182,6 +182,14 @@ def _seed() -> None:
     LoopProbe.objects.using(ALIAS).create(label="b")
 
 
+def _close_orm_threads() -> None:
+    """Drain only the executor that the test fixture owns."""
+    pool = concurrency._orm_executor
+    if pool is not None:
+        concurrency._orm_executor = None
+        shutdown_closing_connections(pool)
+
+
 def _add_database(postgres_database, monkeypatch, django_db_blocker, options: dict[str, Any]) -> Any:
     """Add a PostgreSQL database to Django, with the tables and the rows of the tests.
 
@@ -218,9 +226,7 @@ def _add_database(postgres_database, monkeypatch, django_db_blocker, options: di
             yield LoopDb(postgres_database, application_name)
         finally:
             try:
-                orm_pool = concurrency._orm_executor
-                if orm_pool is not None:
-                    shutdown_closing_connections(orm_pool)
+                _close_orm_threads()
             finally:
                 connections[ALIAS].close()
                 # With ``OPTIONS["pool"]``, Django keeps a connection pool for the alias.
@@ -457,7 +463,7 @@ ONE_ROW_QUERIES: dict[str, Callable[[], Any]] = {
     # ``first`` and ``last`` refuse an aggregation with no order.
     "aggregation_with_no_order": lambda: Author.objects.using(ALIAS).values("name").annotate(Count("posts")),
     "distinct": lambda: _posts().order_by("published").values_list("published", flat=True).distinct(),
-    # The prefetch queries are sync code, so this QuerySet stays on the thread path.
+    # Direct many-to-many prefetches can run both queries on the loop.
     "prefetch": lambda: _posts().prefetch_related("tags").order_by("id"),
     # Django needs a connection to compile this QuerySet, so its query runs on the thread path.
     "needs_a_connection_to_compile": lambda: _probes().annotate(value=_OpensConnection()).filter(value=7),
@@ -744,6 +750,10 @@ OWN_METHODS: dict[str, Callable[[QuerySet], Any]] = {
     "_fetch_all": lambda authors: _names(authors),
     "get": lambda authors: authors.aget(),
     "first": lambda authors: authors.afirst(),
+    "earliest": lambda authors: authors.aearliest("id"),
+    "latest": lambda authors: authors.alatest("id"),
+    "contains": lambda authors: authors.acontains(Author(pk=1)),
+    "in_bulk": lambda authors: authors.ain_bulk(),
     "last": lambda authors: authors.alast(),
     "exists": lambda authors: authors.aexists(),
     "exists_with_rows": lambda authors: _exists_with_rows(authors),
@@ -1546,7 +1556,10 @@ def test_a_wrapper_that_a_connection_created_receiver_installs_gets_the_query_an
             seen.clear()
             error = client.get("/division-by-zero").json()
             connections[ALIAS].close()
-            # The loop connection that showed the wrapper is closed.
+            # The requests can use different workers. A worker that ran only
+            # /threads may still hold a healthy connection. Close the workers'
+            # Django connections before checking the independent loop connection.
+            _close_orm_threads()
             on_loop.wait_for_backends(0)
     finally:
         connection_created.disconnect(install)
@@ -1737,7 +1750,7 @@ def test_aiterator_without_server_side_cursors_reads_the_rows_in_one_statement(o
 
 
 def test_aiterator_with_prefetch_related_loads_its_relations(on_loop):
-    """The prefetch queries are sync code, so such a QuerySet stays on the thread path."""
+    """Django populates the relation caches from the already fetched rows."""
     with TestClient(_api()) as client:
         response = client.get("/chunks-with-prefetch")
 
@@ -2031,7 +2044,7 @@ def test_a_second_async_for_reads_the_cache_of_the_queryset(on_loop):
 
 
 def test_a_queryset_with_prefetch_related_loads_its_relations(on_loop):
-    """The prefetch queries are sync code, so such a QuerySet stays on the thread path."""
+    """Django populates the relation caches from the already fetched rows."""
     with TestClient(_api()) as client:
         response = client.get("/tags")
 
@@ -2477,16 +2490,13 @@ def test_a_log_line_tells_where_the_reads_of_a_database_run(on_loop, caplog):
 
 
 @pytest.mark.parametrize("on_loop", [{"server_side_binding": True}], indirect=True, ids=["server_side_binding"])
-def test_a_database_with_server_side_binding_reads_on_the_orm_pool(on_loop, caplog):
-    """The server merges the parameters. Rust sends only a statement with its parameters in it."""
+def test_a_database_with_server_side_binding_reads_on_the_loop(on_loop, caplog):
     caplog.set_level(logging.INFO, logger="django_bolt.async_orm")
     with TestClient(_api()) as client:
         threads = client.get("/threads").json()
 
-    assert _built_on_orm_threads(threads), threads
-    assert _loop_log(caplog) == [
-        f"The async ORM reads of the database {ALIAS!r} use the ORM thread pool: server_side_binding is on."
-    ]
+    assert _built_on_the_handler_thread(threads), threads
+    assert _loop_log(caplog) == [f"The async ORM reads of the database {ALIAS!r} run on the event loop."]
 
 
 def test_a_database_with_autocommit_off_reads_on_the_orm_pool(on_loop, monkeypatch, caplog):
@@ -2899,6 +2909,107 @@ def test_a_database_with_a_cursor_factory_reads_on_the_orm_pool(on_loop, caplog)
     ]
 
 
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+@pytest.mark.parametrize("source", ["options", "receiver"])
+def test_custom_row_factory_changes_models_and_projections(on_loop, source, monkeypatch):
+    seen = []
+
+    def factory(cursor):
+        names = [column.name for column in cursor.description or ()]
+        if "name" not in names:
+            return tuple
+
+        def make_row(values):
+            data = list(values)
+            i = names.index("name")
+            seen.append(data[i])
+            data[i] = f"wrapped:{data[i]}"
+            return tuple(data)
+
+        return make_row
+
+    def install(sender, connection, **kwargs):
+        if connection.alias == ALIAS:
+            connection.connection.row_factory = factory
+
+    api = BoltAPI()
+
+    @api.get("/factory")
+    async def names():
+        rows = Author.objects.using(ALIAS).order_by("pk")
+        first = await rows.aget(name="Ada")
+        values = [value async for value in rows.values_list("name", flat=True)]
+        return {"model": first.name, "values": values}
+
+    if source == "options":
+        monkeypatch.setitem(connections.settings[ALIAS]["OPTIONS"], "row_factory", factory)
+    else:
+        connection_created.connect(install)
+    try:
+        with TestClient(api) as client:
+            response = client.get("/factory")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"model": "wrapped:Ada", "values": ["wrapped:Ada", "wrapped:Bob", "wrapped:Cy"]}
+        assert seen == ["Ada", "Ada", "Bob", "Cy"]
+    finally:
+        connection_created.disconnect(install)
+
+
+@pytest.mark.parametrize("hook", ["execute", "proxy", "instance", "fetchmany"])
+def test_connection_receiver_can_change_which_rows_a_cursor_returns(on_loop, hook):
+    def install(sender, connection, **kwargs):
+        if connection.alias != ALIAS:
+            return
+        db = connection.connection
+        original = db.cursor_factory
+
+        def rewrite(execute, sql, params=None, **kwargs):
+            if params and tuple(params) == ("Ada",):
+                params = ("Bob",)
+            return execute(sql, params, **kwargs)
+
+        class Custom(original):
+            def execute(self, *args, **kwargs):
+                return rewrite(super().execute, *args, **kwargs)
+
+        class Proxy:
+            def __init__(self, *args, **kwargs):
+                self.cursor = Custom(*args, **kwargs)
+
+            def __getattr__(self, name):
+                if name == "row_factory":
+                    raise AttributeError(name)
+                return getattr(self.cursor, name)
+
+        class Fetch(original):
+            def fetchmany(self, *args, **kwargs):
+                rows = super().fetchmany(*args, **kwargs)
+                return [tuple("Bob" if value == "Ada" else value for value in row) for row in rows]
+
+        def changed(*args, **kwargs):
+            cursor = original(*args, **kwargs)
+            execute = cursor.execute
+            cursor.execute = lambda *a, **kw: rewrite(execute, *a, **kw)
+            return cursor
+
+        db.cursor_factory = {"execute": Custom, "proxy": Proxy, "instance": changed, "fetchmany": Fetch}[hook]
+
+    api = BoltAPI()
+
+    @api.get("/cursor")
+    async def read():
+        return {"name": (await Author.objects.using(ALIAS).aget(name="Ada")).name}
+
+    connection_created.connect(install)
+    try:
+        with TestClient(api) as client:
+            response = client.get("/cursor")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"name": "Bob"}
+    finally:
+        connection_created.disconnect(install)
+
+
 def test_auser_gives_a_user_whose_model_queries_when_it_builds_an_instance(users):
     """Without the thread, the load fails, and the backend then gives no user for a valid token."""
     user_model = get_user_model()
@@ -3285,3 +3396,632 @@ def test_debug_toolbar_with_default_django_middleware_and_request_panel(on_loop,
     stats = get_store().panel(response.headers["djdt-request-id"], "SQLPanel")
     queries = [query["sql"] for query in stats["queries"] if "django_bolt_loopprobe" in query["sql"]]
     assert len(queries) == 1, stats["queries"]
+
+
+@pytest.mark.parametrize("method", ["earliest", "latest"])
+def test_date_ordering_matches_django_for_projections_slices_and_empty_queries(on_loop, method):
+    api = BoltAPI()
+
+    @api.get("/ordered")
+    async def ordered():
+        outcomes = {}
+        for name, make in ONE_ROW_QUERIES.items():
+            read = getattr(make(), "a" + method)
+            outcomes[name] = await _one_row_outcome_async(lambda read=read: read("pk"))
+        outcomes["no_fields"] = await _one_row_outcome_async(getattr(_probes(), "a" + method))
+        return outcomes
+
+    expected = {
+        name: _one_row_outcome(lambda make=make: getattr(make(), method)("pk"))
+        for name, make in ONE_ROW_QUERIES.items()
+    }
+    expected["no_fields"] = _one_row_outcome(getattr(_probes(), method))
+    with TestClient(api) as client:
+        response = client.get("/ordered")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+
+
+def test_membership_and_bulk_reads_match_django(on_loop):
+    def make_api():
+        api = BoltAPI()
+
+        @api.get("/reads")
+        async def reads():
+            probes = _probes().order_by("pk")
+            a = await probes.aget(label="a")
+            cached = [row async for row in probes]
+            keys = [cached[-1].pk, a.pk, a.pk, -1]
+            return {
+                "cached": await probes.acontains(a),
+                "missing": await _probes().acontains(LoopProbe(pk=-1)),
+                "wrong_model": await _probes().acontains(Author(pk=a.pk)),
+                "unsaved": await _one_row_outcome_async(lambda: probes.acontains(LoopProbe())),
+                "values": await _one_row_outcome_async(lambda: probes.values("pk").acontains(a)),
+                "sliced": await _one_row_outcome_async(lambda: _probes()[:1].acontains(a)),
+                "empty": await probes.ain_bulk([]),
+                "ids": [obj.label for obj in (await probes.ain_bulk(keys)).values()],
+                "iterator": [obj.label for obj in (await probes.ain_bulk(iter(keys))).values()],
+                "unique": sorted(await Tag.objects.using(ALIAS).ain_bulk(field_name="name")),
+                "bad_field": await _one_row_outcome_async(lambda: probes.ain_bulk(field_name="label")),
+                "bad_slice": await _one_row_outcome_async(lambda: _probes()[:1].ain_bulk()),
+            }
+
+        return api
+
+    expected = _with_the_setting_off(make_api, "/reads")
+    with TestClient(make_api()) as client:
+        response = client.get("/reads")
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+
+
+def test_prefetch_existence_and_unique_bulk_lookup_run_on_loop(on_loop):
+    api = BoltAPI()
+
+    @api.get("/exists")
+    async def exists():
+        # A read on an ORM thread goes into that thread's query log.
+        connection = connections[ALIAS]
+        posts = _posts().prefetch_related("tags")
+        tags = await Tag.objects.using(ALIAS).ain_bulk(["rust", "missing"], field_name="name")
+        assert len(connection.queries) == 1
+        found = await posts.aexists()
+        assert len(connection.queries) == 2
+        contains = await posts.acontains(BlogPost(pk=-1))
+        assert len(connection.queries) == 3
+        return {"exists": found, "contains": contains, "tags": list(tags)}
+
+    with override_settings(DEBUG=True), TestClient(api) as client:
+        response = client.get("/exists")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"exists": True, "contains": False, "tags": ["rust"]}
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+def test_unparameterized_statements_keep_psycopg_semantics(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    api = BoltAPI()
+
+    @api.get("/no-parameters")
+    async def no_parameters():
+        for params in (None, ()):
+            assert await async_orm.fetch(ALIAS, "SELECT 42::int", params) == [(42,)]
+            assert await async_orm.fetch(ALIAS, "SELECT 'Å'::text", params) == [("Å",)]
+        assert await async_orm.fetch(ALIAS, "SELECT '%%'::text", None) == [("%%",)]
+        assert await async_orm.fetch(ALIAS, "SELECT '%%'::text", ()) == [("%",)]
+        with pytest.raises(ProgrammingError):
+            await async_orm.fetch(ALIAS, "SELECT %s::int", ())
+        assert await async_orm.fetch(ALIAS, "SELECT %s::int", (19,)) == [(19,)]
+        rows = await async_orm.fetch(
+            ALIAS,
+            "/* inspect */ SELECT generic_plans + custom_plans FROM pg_prepared_statements "
+            "WHERE statement = 'SELECT 42::int' AND left(name, 6) = '_bolt_'",
+            None,
+        )
+        return {"plans": [row[0] for row in rows]}
+
+    with TestClient(api) as client:
+        response = client.get("/no-parameters")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"plans": [2] if connections[ALIAS].features.uses_server_side_binding else []}
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+def test_unparameterized_statements_keep_custom_cursor_conversion(on_loop, monkeypatch):
+    convert = psycopg.Cursor._convert_query
+
+    def convert_query(cursor, query, params):
+        if query == "SELECT 42::int":
+            query = "SELECT 84::int"
+        return convert(cursor, query, params)
+
+    monkeypatch.setattr(psycopg.Cursor, "_convert_query", convert_query)
+    api = BoltAPI()
+
+    @api.get("/custom-conversion")
+    async def custom_conversion():
+        for params in (None, ()):
+            assert await async_orm.fetch(ALIAS, "SELECT 42::int", params) == [(84,)]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/custom-conversion")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True}
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+def test_warm_session_observes_live_cursor_conversion(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    convert = psycopg.Cursor._convert_query
+
+    def replacement(cursor, query, params):
+        if query.startswith("SELECT 42"):
+            query = query.replace("42", "84")
+        return convert(cursor, query, params)
+
+    api = BoltAPI()
+
+    @api.get("/custom")
+    async def changed():
+        sql = "SELECT 42::int"
+        sql2 = "SELECT 42::int + %s::int"
+        args = [(sql, None), (sql, ()), (sql2, (1,))]
+
+        async def values():
+            return [(await async_orm.fetch(ALIAS, s, p))[0][0] for s, p in args]
+
+        before = await values()
+        with monkeypatch.context() as patch:
+            patch.setattr(psycopg.Cursor, "_convert_query", replacement)
+            during = await values()
+        after = await values()
+        return {"results": [before, during, after]}
+
+    with TestClient(api) as client:
+        response = client.get("/custom")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"results": [[42, 42, 43], [84, 84, 85], [42, 42, 43]]}
+
+
+@pytest.mark.parametrize("on_loop", [{"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_bound_reads_prepare_by_sql_and_parameter_types_and_evict_on_the_same_session(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    api = BoltAPI()
+
+    def small_cache(sender, connection, **kwargs):
+        if connection.alias == ALIAS:
+            connection.connection.prepared_max = 2
+
+    @api.get("/plans")
+    async def plans():
+        async def statements():
+            rows = await async_orm.fetch(
+                ALIAS,
+                "/* inspect */ SELECT statement, parameter_types::text, generic_plans + custom_plans "
+                "FROM pg_prepared_statements WHERE left(name, 6) = '_bolt_' ORDER BY name",
+                None,
+            )
+            return rows
+
+        async def read(value):
+            return await async_orm.fetch(ALIAS, "SELECT %s::bigint", (value,))
+
+        assert await read(1) == [(1,)]
+        assert await statements() == []
+        assert await read(2) == [(2,)]
+        assert await read(3) == [(3,)]
+        assert await statements() == [("SELECT $1::bigint", "{smallint}", 2)]
+        for value in (50000, 50001):
+            assert await read(value) == [(value,)]
+        assert await read(4) == [(4,)]  # Refresh the smallint entry.
+        for value in (2**40, 2**41):
+            assert await read(value) == [(value,)]
+        return {"plans": await statements()}
+
+    connection_created.connect(small_cache)
+    try:
+        with TestClient(api) as client:
+            assert client.get("/plans").json() == {
+                "plans": [["SELECT $1::bigint", "{smallint}", 3], ["SELECT $1::bigint", "{bigint}", 1]]
+            }
+    finally:
+        connection_created.disconnect(small_cache)
+
+
+@pytest.mark.parametrize("on_loop", [{"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+def test_parameter_buffers_are_isolated_in_a_pipeline_and_errors_are_not_replayed(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    api = BoltAPI()
+
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute("CREATE SEQUENCE attempts")
+
+    @api.get("/pipeline")
+    async def pipeline():
+        async def read(index):
+            params = {"data": bytes([0, index, 255]), "text": f"café '{index}' %", "empty": None}
+            rows = await async_orm.fetch(
+                ALIAS, "SELECT %(data)s::bytea, %(text)s::text, %(empty)s::int, %(text)s::text", params
+            )
+            assert rows == [(params["data"], params["text"], None, params["text"])]
+
+        await asyncio.gather(*(read(i) for i in range(32)))
+        sql = "SELECT nextval('attempts') / %s, pg_backend_pid()"
+        [(value, pid)] = await async_orm.fetch(ALIAS, sql, [1])
+        assert value == 1
+        with pytest.raises(DataError):
+            await async_orm.fetch(ALIAS, sql, [0])
+        # Sequence increments survive errors. Retrying the failed read would give 4.
+        [(value, new_pid)] = await async_orm.fetch(ALIAS, sql, [1])
+        assert value == 3 and new_pid != pid
+        with pytest.raises(ProgrammingError, match="missing_column"):
+            await async_orm.fetch(ALIAS, "SELECT missing_column", None)
+        qs = _probes().filter(label__in=["a", "b"]).order_by("id")
+        return {"labels": [obj.label async for obj in qs.aiterator(chunk_size=1)]}
+
+    with TestClient(api) as client:
+        assert client.get("/pipeline").json() == {"labels": ["a", "b"]}
+
+
+def test_native_loader_preserves_custom_adapters_and_mixed_rows(on_loop, monkeypatch):
+    class CustomInt(psycopg.adapt.Loader):
+        def load(self, data):
+            return f"custom:{int(data)}"
+
+    def install_loader(sender, connection, **kwargs):
+        if connection.alias == ALIAS:
+            connection.connection.adapters.register_loader("int4", CustomInt)
+
+    api = BoltAPI()
+    fetchall = async_orm._Statement.fetchall
+    decoded = []
+
+    def record(statement):
+        decoded.append(statement.result[0] is None)
+        return fetchall(statement)
+
+    monkeypatch.setattr(async_orm._Statement, "fetchall", record)
+
+    @api.get("/types")
+    async def read_types():
+        rows = await async_orm.fetch(
+            ALIAS,
+            "SELECT true, false, -32768::int, 'é'::text, NULL::int, 1.5::real",
+            None,
+        )
+        assert rows == [(True, False, "custom:-32768", "é", None, 1.5)]
+        rows = await async_orm.fetch(
+            ALIAS,
+            "SELECT true, false, 32767::smallint, '-9223372036854775808'::bigint, '🦀'::varchar, NULL::text, "
+            "1.25::real, '-Infinity'::float8",
+            None,
+        )
+        assert rows == [(True, False, 32767, -(2**63), "🦀", None, 1.25, float("-inf"))]
+        return {"decoded": decoded}
+
+    connection_created.connect(install_loader)
+    try:
+        with TestClient(api) as client:
+            assert client.get("/types").json() == {"decoded": [False, True]}
+    finally:
+        connection_created.disconnect(install_loader)
+
+
+@pytest.mark.parametrize("on_loop", [{"server_side_binding": True}], indirect=True)
+def test_server_side_binding_defaults_to_unnamed_statements(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    api = BoltAPI()
+
+    @api.get("/unnamed")
+    async def unnamed():
+        for i in range(8):
+            assert await async_orm.fetch(ALIAS, "SELECT %s::int", [i]) == [(i,)]
+        with pytest.raises(OperationalError, match="65535"):
+            await async_orm.fetch(ALIAS, "SELECT 1 IN (" + ",".join(["%s"] * 65536) + ")", [1] * 65536)
+        rows = await async_orm.fetch(
+            ALIAS, "SELECT count(*) FROM pg_prepared_statements WHERE left(name, 6) = '_bolt_'", None
+        )
+        return {"count": rows[0][0]}
+
+    with TestClient(api) as client:
+        assert client.get("/unnamed").json() == {"count": 0}
+
+
+@pytest.mark.parametrize("on_loop", [{"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
+def test_cancelling_a_prepared_query_retires_the_session_after_draining(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    with TestClient(_api()) as client:
+        response = client.get("/cancelled-query")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"same_connection": False}
+
+
+@pytest.mark.parametrize("on_loop", [{"server_side_binding": True}], indirect=True)
+def test_bound_query_logging_uses_djangos_sync_cursor(on_loop):
+    with override_settings(DEBUG=True), TestClient(_api()) as client:
+        threads = client.get("/threads").json()
+    assert _built_on_orm_threads(threads), threads
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_select_cache_reuses_sql_and_binds_live_values(on_loop, monkeypatch):
+    api = BoltAPI()
+    from django_bolt import _orm_compiler  # noqa: PLC0415
+
+    monkeypatch.setattr(_orm_compiler, "_LIMIT", 3)
+    compiles = []
+    original = _orm_compiler.SQLCompiler.get_select
+
+    def count(compiler, *args, **kwargs):
+        if compiler.query.model is Tag:
+            compiles.append(compiler.query.model)
+        return original(compiler, *args, **kwargs)
+
+    monkeypatch.setattr(_orm_compiler.SQLCompiler, "get_select", count)
+
+    @api.get("/compiled")
+    async def compiled():
+        tags = Tag.objects.using(ALIAS)
+        for name in ("rust", "django", "unused-5"):
+            assert (await tags.aget(name=name)).name == name
+        assert len(compiles) == 1
+        with pytest.raises(Tag.DoesNotExist):
+            await tags.aget(name="rust' OR TRUE --")
+        assert len(compiles) == 1
+        ordered = tags.order_by("name")
+        assert (await ordered.afirst()).name == "django"
+        assert (await ordered.alast()).name == "unused-9"
+        assert len(compiles) == 3
+        assert [t.name async for t in ordered[1:2]] == ["rust"]
+        assert (await tags.aget(name="rust")).name == "rust"
+        assert len(compiles) == 5  # Evicted the original shape.
+        for names in (["rust"], ["django"], ["rust", "django"], ["rust", "rust"], []):
+            rows = tags.filter(name__in=names).order_by("name").values_list("name", flat=True)
+            assert [name async for name in rows] == sorted(set(names))
+        assert [t async for t in tags.filter(id__in=[]).aiterator()] == []
+        for order in (("name", "id"), ("id", "name")):
+            row = await tags.values(*order).aget(name="rust")
+            assert tuple(row) == order and row["name"] == "rust"
+        # Custom SQL and parameters must always go through the regular compiler.
+        for n in (12, 21):
+            assert (await tags.annotate(number=RawSQL("%s", [n])).aget(name="rust")).number == n
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/compiled").json() == {"ok": True}
+
+
+def test_direct_prefetch_and_chunked_prefetch_fetch_related_rows_on_loop(on_loop, monkeypatch):
+    api = BoltAPI()
+    reads = []
+    fetchall = async_orm._Statement.fetchall
+
+    def record(statement):
+        reads.append(statement.query)
+        return fetchall(statement)
+
+    monkeypatch.setattr(async_orm._Statement, "fetchall", record)
+
+    @api.get("/loaded")
+    async def loaded():
+        posts = _posts().order_by("id")
+        assert [p.author.name async for p in posts.prefetch_related("author")] == ["Ada", "Ada", "Bob"]
+        assert len(reads) == 2
+        qs = posts.prefetch_related(models.Prefetch("tags", to_attr="loaded_tags"))
+        for _ in range(2):
+            assert [len(p.loaded_tags) async for p in qs] == [2, 1, 2]
+        assert len(reads) == 4
+        sizes = [len(p.loaded_tags) async for p in qs.aiterator(chunk_size=2)]
+        assert len(reads) == 8
+        return {"sizes": sizes}
+
+    with TestClient(api) as client:
+        assert client.get("/loaded").json() == {"sizes": [2, 1, 2]}
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_many_parameters_reuse_only_placeholder_layout(on_loop, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    api = BoltAPI()
+
+    @api.get("/params")
+    async def many():
+        sql = "SELECT " + ", ".join(["%s::text"] * 60)
+        for value in ["a' --", None, "界", "a%b"]:
+            assert await async_orm.fetch(ALIAS, sql, (value,) * 60) == [(value,) * 60]
+        with pytest.raises(ProgrammingError):
+            await async_orm.fetch(ALIAS, sql, ("missing",) * 59)
+        tags = Tag.objects.using(ALIAS)
+        for i in range(1, 5):
+            ids = [i, *range(100, 180)]
+            assert [t.pk async for t in tags.filter(id__in=ids)] == [i]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/params").json() == {"ok": True}
+
+
+@pytest.fixture
+def loop_selects(monkeypatch):
+    queries = []
+    fetchall = async_orm._Statement.fetchall
+
+    def observe(statement):
+        rows = fetchall(statement)
+        queries.append((statement.link.pool.alias, statement.query))
+        return rows
+
+    monkeypatch.setattr(async_orm._Statement, "fetchall", observe)
+    return queries
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_related_reads_share_paths_and_reuse_parent_objects(on_loop, loop_selects):
+    api = BoltAPI()
+
+    @api.get("/relations")
+    async def relations():
+        authors = Author.objects.using(ALIAS).order_by("id")
+        rows = [a async for a in authors.prefetch_related("posts__tags", "posts__author", "posts__tags")]
+        assert [len(a.posts.all()) for a in rows] == [2, 1, 0]
+        assert all(p.author is a for a in rows for p in a.posts.all())
+        assert sorted(len(p.tags.all()) for a in rows for p in a.posts.all()) == [1, 2, 2]
+        assert [alias for alias, _ in loop_selects] == [ALIAS] * 3
+
+        first = models.Prefetch("posts", queryset=_posts().order_by("id")[:1], to_attr="first_posts")
+        limited = [a async for a in authors.prefetch_related(first, "first_posts__tags")]
+        assert [[p.title for p in a.first_posts] for a in limited] == [["Loops"], ["Pools"], []]
+        assert [len(p.tags.all()) for a in limited for p in a.first_posts] == [2, 2]
+        assert len(loop_selects) == 6
+
+        published = _posts().filter(published=True).prefetch_related("tags")
+        custom = models.Prefetch("posts", queryset=published, to_attr="published_posts")
+        filtered = [a async for a in authors.prefetch_related(custom, "published_posts__tags")]
+        assert [len(p.tags.all()) for a in filtered for p in a.published_posts] == [2, 2]
+        assert len(loop_selects) == 9
+        with pytest.raises(ValueError, match="already seen with a different queryset"):
+            _ = [a async for a in authors.prefetch_related("posts__tags", models.Prefetch("posts", queryset=published))]
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/relations").json() == {"ok": True}
+
+
+def test_one_to_one_prefetch_populates_both_caches_and_missing_values(on_loop, loop_selects):
+    with connections[ALIAS].schema_editor() as editor:
+        editor.create_model(User)
+        editor.create_model(UserProfile)
+    user = User.objects.using(ALIAS).create(username="ada", email="ada@example.org")
+    User.objects.using(ALIAS).create(username="bob", email="bob@example.org")
+    UserProfile.objects.using(ALIAS).create(user=user, bio="hello")
+    api = BoltAPI()
+
+    @api.get("/profiles")
+    async def profiles():
+        users = User.objects.using(ALIAS).order_by("id").prefetch_related("profile")
+        ada, bob = [u async for u in users]
+        assert ada.profile.user is ada
+        with pytest.raises(UserProfile.DoesNotExist):
+            _ = bob.profile
+        profile = await UserProfile.objects.using(ALIAS).prefetch_related("user").aget()
+        assert profile.user.profile is profile
+        assert [alias for alias, _ in loop_selects] == [ALIAS] * 4
+        return {"name": profile.user.username}
+
+    with TestClient(api) as client:
+        assert client.get("/profiles").json() == {"name": "ada"}
+
+
+@pytest.mark.parametrize(("depth", "size"), [(1, 1), (1, 2), (4, 1)])
+def test_nested_cursor_prefetch_does_not_wait_for_its_own_slot(on_loop, loop_selects, monkeypatch, depth, size):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", str(size))
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", str(depth))
+    api = BoltAPI()
+
+    @api.get("/cursor")
+    async def chunks():
+        qs = Author.objects.using(ALIAS).order_by("id").prefetch_related("posts__tags")
+        async with asyncio.timeout(5):
+            return [sorted(len(p.tags.all()) for p in a.posts.all()) async for a in qs.aiterator(chunk_size=2)]
+
+    with TestClient(api) as client:
+        assert client.get("/cursor").json() == [[1, 2], [2], []]
+    assert len(loop_selects) == (2 if size == depth == 1 else 5)
+
+
+def test_nested_cursor_prefetch_when_two_cursors_hold_all_slots(recorded_link, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", "2")
+    api = BoltAPI()
+
+    @api.get("/concurrent")
+    async def concurrent():
+        ready = asyncio.Barrier(2)
+
+        async def collect():
+            qs = Author.objects.using(ALIAS).order_by("id").prefetch_related("posts__tags")
+            rows = []
+            async for author in qs.aiterator():
+                if not rows:
+                    # Keep the first cursor open until the other has also prefetched its rows.
+                    await ready.wait()
+                rows.append(sorted(len(p.tags.all()) for p in author.posts.all()))
+            return rows
+
+        async with asyncio.timeout(5):
+            return await asyncio.gather(collect(), collect())
+
+    with TestClient(api) as client:
+        recorded_link.traffic.clear()
+        response = client.get("/concurrent")
+    assert response.status_code == 200, response.text
+    assert response.json() == [[[1, 2], [2], []]] * 2
+    sent = b"".join(data for side, data in recorded_link.traffic if side == "client")
+    assert sent.count(b"FETCH FORWARD ") == 2
+    before_close = sent.partition(b'CLOSE "_bolt_curs_')[0]
+    assert before_close.count(b'DECLARE "_bolt_curs_') == 2
+    both_open = before_close.rpartition(b'DECLARE "_bolt_curs_')[2]
+    assert both_open.count(b'FROM "django_bolt_blogpost"') == 2
+    assert both_open.count(b'FROM "django_bolt_tag"') == 2
+
+
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 1}], indirect=True)
+def test_scalar_reads_reuse_sql_but_not_rows_or_values(on_loop, loop_selects, monkeypatch):
+    from django_bolt import _orm_compiler  # noqa: PLC0415
+
+    api = BoltAPI()
+    compiles = []
+    original = _orm_compiler.SQLCompiler.get_select
+
+    def track(compiler, *args, **kwargs):
+        if compiler.query.model is BlogPost:
+            compiles.append(compiler.query.model)
+        return original(compiler, *args, **kwargs)
+
+    monkeypatch.setattr(_orm_compiler.SQLCompiler, "get_select", track)
+    monkeypatch.setattr(_orm_compiler, "_LIMIT", 3)
+
+    @api.get("/scalars")
+    async def scalars():
+        for prefix, total in (("L", 2), ("P", 1), ("%", 0), ("' OR TRUE --", 0), ("L", 2)):
+            qs = _posts().filter(title__startswith=prefix)
+            assert await qs.acount() == total
+            assert await qs.aexists() is bool(total)
+            assert qs._result_cache is None
+        assert len(loop_selects) == 10
+        assert len(compiles) == 2
+
+        # A plain projection on a model with a foreign key needn't join.
+        for prefix in ("L", "P"):
+            qs = _posts().filter(title__startswith=prefix).order_by("title")
+            assert [p.title async for p in qs] == (["Lanes", "Loops"] if prefix == "L" else ["Pools"])
+        assert len(compiles) == 3
+        assert await _posts().filter(title__in=["Loops", "Pools"]).acount() == 2
+        assert await _posts().filter(title__startswith="L").acount() == 2
+        assert len(compiles) == 5  # Scalar and row reads share the LRU limit.
+
+        # A WHERE clause that cannot match needs no SQL.
+        before = len(loop_selects)
+        assert not await _posts().filter(pk__in=[]).aexists()
+        assert await _posts().filter(pk__in=[]).acount() == 0
+        assert len(loop_selects) == before
+
+        assert await _posts().filter(title__startswith="L").aupdate(title="Revised") == 2
+        assert await _posts().filter(title__startswith="L").acount() == 0
+        assert not await _posts().filter(title__startswith="L").aexists()
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/scalars").json() == {"ok": True}
+
+
+def test_scalar_cache_does_not_change_complex_or_sliced_reads(on_loop, loop_selects):
+    api = BoltAPI()
+
+    @api.get("/shapes")
+    async def shapes():
+        for _ in range(2):
+            for qs, total in (
+                (_posts(), 3),
+                (_posts()[1:2], 1),
+                (_posts()[3:], 0),
+                (_posts().values("author").distinct(), 2),
+                (_posts().values("author").annotate(n=Count("id")).filter(n__gt=1), 1),
+                (_posts().filter(tags__name="django"), 2),
+                (_posts().filter(author__name="Cy"), 0),
+                (_posts().filter(models.Q(title="Loops") | models.Q(title="Pools")), 2),
+                (_posts().exclude(title="Lanes"), 2),
+                (_posts().filter(title__in=_posts().filter(published=True).values("title")), 2),
+                (_posts().filter(title=RawSQL("%s", ["Pools"])), 1),
+            ):
+                assert await qs.acount() == total
+                assert await qs.aexists() is bool(total)
+        assert len(loop_selects) == 44
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/shapes").json() == {"ok": True}

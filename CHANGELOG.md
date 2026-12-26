@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Add `"django_bolt.orm"` to `INSTALLED_APPS` to run eligible PostgreSQL reads on the event loop in an ordinary Django project. Bolt can compile joins, annotations and grouped aggregates in Rust. It can also build plain models and populate related objects. Enable supported writes separately with `BOLT_ASYNC_ORM_WRITES_ON_LOOP = True`. Set `BOLT_ASYNC_ORM_NATIVE = False` to keep Django's compiler with loop execution. See [Async ORM](docs/src/topics/async-orm.md#use-the-orm-in-a-standard-django-project). (#1025)
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

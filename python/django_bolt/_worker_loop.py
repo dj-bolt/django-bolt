@@ -127,12 +127,12 @@ class WorkerLoop(asyncio.SelectorEventLoop):
         # hot path (a queued coroutine still fails, just later and noisier).
         if self._debug and (asyncio.iscoroutine(callback) or inspect.iscoroutinefunction(callback)):
             raise TypeError(f"coroutines cannot be used with call_soon(): {callback!r}")
-        handle = asyncio.Handle(callback, args, self, context=context)
+        handle = asyncio.Handle(callback, args, self, context)
         self._scheduler.call_soon(handle)
         return handle
 
-    def call_soon_threadsafe(self, callback, *args, context=None):
-        return self.call_soon(callback, *args, context=context)
+    # The Rust queue accepts work from any thread. Avoid packing the arguments twice.
+    call_soon_threadsafe = call_soon
 
     def call_at(self, when, callback, *args, context=None):
         self._check_closed()
@@ -153,7 +153,7 @@ class WorkerLoop(asyncio.SelectorEventLoop):
         # of retaining them (and their captured arguments) until the deadline.
         self._scheduler.timer_cancelled()
 
-    def create_task(self, coro, *, name=None, context=None, **kwargs):
+    def create_task(self, coro, *, name=None, context=None, eager_start=False, **kwargs):
         self._check_closed()
         if self._task_factory is not None:
             if context is None:
@@ -165,7 +165,9 @@ class WorkerLoop(asyncio.SelectorEventLoop):
             if name is not None:
                 task.set_name(name)
             return task
-        return asyncio.Task(coro, loop=self, name=name, context=context, **kwargs)
+        if kwargs:
+            return asyncio.Task(coro, loop=self, name=name, context=context, eager_start=eager_start, **kwargs)
+        return asyncio.Task(coro, loop=self, name=name, context=context, eager_start=eager_start)
 
     # Descriptor watching: the stdlib selector loop's transports, sock_*
     # helpers, pipes, and child watchers all reduce to these four calls. The
@@ -231,50 +233,25 @@ def make_worker_loop(scheduler):
     return WorkerLoop(scheduler)
 
 
-def _with_running_loop(loop, callback):
+def start_worker_task(dispatch, request, loop, resolver, task_sink=None):
+    """Start a request. MCP also keeps the Task so it can cancel a disconnected request."""
     previous = _get_running_loop()
     _set_running_loop(loop)
     try:
-        return callback()
-    finally:
-        _set_running_loop(previous)
-
-
-def _worker_dispatch_start(dispatch, request, loop, resolver, task_sink=None):
-    def start():
-        try:
-            coro = dispatch(request)
-            # Python 3.12 eager-start Tasks execute inline while establishing
-            # real Task identity first. AnyIO/httpx cancellation scopes depend
-            # on current_task() being non-None from the first instruction.
-            task = loop.create_task(coro, eager_start=loop.get_task_factory() is None)
-        except BaseException as exc:
-            resolver.set_exception(exc)
-            return
+        coro = dispatch(request)
+        # The eager task runs inline with a valid current_task() from its first instruction.
+        task = loop.create_task(coro, eager_start=loop.get_task_factory() is None)
+    except BaseException as exc:
+        resolver.set_exception(exc)
+    else:
         if task_sink is not None:
             task_sink.set_task(task)
         if task.done():
-            _resolve_task(task, resolver)
+            resolver(task)
         else:
-            task.add_done_callback(lambda done: _resolve_task(done, resolver))
-
-    _with_running_loop(loop, start)
-
-
-def worker_dispatch_start(dispatch, request, loop, resolver):
-    """Start one request and arrange for its resolver to complete."""
-    _worker_dispatch_start(dispatch, request, loop, resolver)
-
-
-def worker_dispatch_start_cancellable(dispatch, request, loop, resolver, task_sink):
-    """Like worker_dispatch_start, but hands the created Task to `task_sink`.
-
-    Used by MCP dispatch: rmcp cancels the request's CancellationToken on
-    client disconnect, and Rust then schedules `task.cancel()` through the
-    task's loop. Plain HTTP routes deliberately keep the non-cancelling path.
-    """
-
-    _worker_dispatch_start(dispatch, request, loop, resolver, task_sink)
+            task.add_done_callback(resolver)
+    finally:
+        _set_running_loop(previous)
 
 
 def worker_sync_dispatch(dispatch, request, loop):
@@ -286,13 +263,6 @@ def worker_sync_dispatch(dispatch, request, loop):
         return dispatch(request)
     finally:
         _set_running_loop(previous)
-
-
-def _resolve_task(task, resolver):
-    try:
-        resolver.set_result(task.result())
-    except BaseException as exc:
-        resolver.set_exception(exc)
 
 
 def mcp_resolve_future(fut, value):

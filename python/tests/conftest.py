@@ -319,5 +319,17 @@ def pytest_unconfigure(config):
     """
     from django.db import connections  # noqa: PLC0415
 
+    from django_bolt import concurrency  # noqa: PLC0415
+
+    from .thread_pools import shutdown_closing_connections  # noqa: PLC0415
+
+    # A session can open SQLite on both long-lived pools, for example when
+    # SessionMiddleware saves a response. The main thread cannot see those
+    # connections. Close them on their owners before removing the database.
+    for name in ("_orm_executor", "_default_executor"):
+        pool = getattr(concurrency, name)
+        if pool is not None:
+            setattr(concurrency, name, None)
+            shutdown_closing_connections(pool)
     connections.close_all()
     shutil.rmtree(_DB_DIR, ignore_errors=True)
