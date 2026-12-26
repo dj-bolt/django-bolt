@@ -654,6 +654,36 @@ def test_a_reused_plan_follows_the_time_zone(on_loop):
     _run(step)
 
 
+@pytest.mark.parametrize("name", ["get_current_timezone", "get_current_timezone_name", "_get_timezone_name"])
+def test_a_replaced_time_zone_function_applies(on_loop, monkeypatch, name):
+    """An application can replace each function that Django uses to name the active time zone."""
+    zone = TOKYO if name == "get_current_timezone" else "Asia/Tokyo"
+
+    def shape():
+        return _authors().annotate(month=TruncMonth("created_at"), day=ExtractDay("created_at"))
+
+    prebuilt, reused = shape(), shape()
+
+    async def step():
+        _warm(reused)
+        before = _django(reused.all())
+        with monkeypatch.context() as patch:
+            patch.setattr(active, name, lambda *_: zone)
+            expected = _django(shape())
+            assert expected != before
+            for rows in (shape(), prebuilt, reused):
+                for _ in range(4):
+                    # None is a read that Django compiles.
+                    assert _native(rows.all()) in (None, expected)
+                assert await sync_to_async(list)(rows.all()) == [row async for row in rows.all()]
+                assert [row.day async for row in rows.all()] == [
+                    row.day for row in await sync_to_async(list)(rows.all())
+                ]
+        assert _native(reused.all()) == _django(reused.all()) == before
+
+    _run(step)
+
+
 def test_a_plan_without_time_zone_support_ends_with_the_setting(on_loop):
     """The rows of this query have no date that depends on the setting."""
     rows = _authors().annotate(month=TruncMonth(Value(date(2020, 1, 31))), now=Now())

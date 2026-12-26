@@ -111,7 +111,7 @@ def _time_zone_functions(*names):
 _ZONE_NAMES = _core._OrmGuard(
     (
         constants(vars(dt), timezone=timezone),
-        _time_zone_functions("get_current_timezone", "_get_timezone_name"),
+        _time_zone_functions("get_current_timezone", "get_current_timezone_name", "_get_timezone_name"),
     )
 )
 
