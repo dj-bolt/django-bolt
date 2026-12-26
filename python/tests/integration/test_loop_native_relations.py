@@ -375,6 +375,47 @@ def test_ordering_follows_the_newest_many_to_many_join(on_loop):
     check(api)
 
 
+def test_a_required_key_without_a_constraint_keeps_an_outer_join(on_loop):
+    with isolate_apps():
+
+        class Region(models.Model):
+            name = models.TextField()
+
+            class Meta:
+                app_label = "native_relations"
+
+        class Shop(models.Model):
+            name = models.TextField()
+            region = models.ForeignKey(Region, models.DO_NOTHING, db_constraint=False)
+
+            class Meta:
+                app_label = "native_relations"
+
+        class Sale(models.Model):
+            shop = models.ForeignKey(Shop, models.CASCADE, null=True)
+
+            class Meta:
+                app_label = "native_relations"
+
+    with connections[pg.ALIAS].schema_editor() as editor:
+        for model in (Region, Shop, Sale):
+            editor.create_model(model)
+    # The region of this shop does not exist.
+    shop = Shop.objects.using(pg.ALIAS).create(name="a", region_id=404)
+    sale = Sale.objects.using(pg.ALIAS).create(shop=shop)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        rows = Sale.objects.using(pg.ALIAS).filter(Q(shop__name="a") | Q(shop__region__name="b"))
+        assert [row.pk async for row in rows] == [sale.pk]
+        assert await rows.acount() == 1
+        assert await Sale.objects.using(pg.ALIAS).filter(shop__name="a").acount() == 1
+        return {"ok": True}
+
+    check(api)
+
+
 def test_late_lookup_registration_and_branch_replay(on_loop):
     class Rewrite(Exact):
         def get_prep_lookup(self):

@@ -221,6 +221,9 @@ class _Graph:
     def add(self, path, parent, field, reverse, child):
         if child is None or len(self.links) >= 64:
             return None
+        if parent and not reverse and not field.null and not field.db_constraint:
+            # The target can be missing. Django keeps an outer join if the parent had one when it added this join.
+            return None
         source, target = (child, self.tables[parent]) if reverse else (self.tables[parent], child)
         left = _column(source, field)
         if left not in source._targets:

@@ -214,7 +214,8 @@ The SQL text of a chained query can differ from Django's in these ways:
 
 - The order of independent joins, and the numbers of their aliases.
 - The columns of `GROUP BY` that a selected primary key already determines.
-- An inner join in place of an outer join for a required foreign key.
+- An inner join in place of an outer join for a required foreign key that has a
+  database constraint.
 
 These differences do not change the rows.
 
