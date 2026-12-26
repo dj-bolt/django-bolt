@@ -117,6 +117,7 @@ _OPERATIONS = frozenset(
         "integer_field_range",
         "max_in_list_size",
         "conditional_expression_supported_in_where_clause",
+        "combine_expression",
     }
 )
 _OPS_OVERRIDES = _OPERATIONS | {"compiler_module", "integerfield_type_map", "integer_field_ranges"}
@@ -125,6 +126,7 @@ _FEATURES = {
     "interprets_empty_strings_as_nulls": False,
     "supports_boolean_expr_in_select_clause": True,
     "supports_order_by_nulls_modifier": True,
+    "supports_logical_xor": False,
 }
 if django.VERSION >= (6, 1):
     _FEATURES["pattern_lookup_needs_param_pattern"] = True

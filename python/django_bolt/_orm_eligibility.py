@@ -342,6 +342,7 @@ _SQL = {
         (
             *django_hooks((cls,), _SQL_HOOKS.union(_NODE_MEMBERS.get(cls, ()))).values(),
             *(_COLUMN_CONSTRUCTION if cls is expressions.Col else ()),
+            *((constants(cls, conditional=True),) if cls is WhereNode else ()),
             *_orm_functions.guards(cls),
         ),
         replacement=_orm_nested.REPLACEMENT if cls in _COMPILERS else None,

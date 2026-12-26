@@ -157,6 +157,8 @@ _SCALAR_CHECKS = (
     constants(BaseExpression, is_summary=False),
     constants(CombinedExpression, _ATTRIBUTES),
     constants(vars(F), ("name",)),
+    # Django converts a constant with the field of its type.
+    *(_orm_schema._FIELD_CLASSES[base] for base in {base for cls in _INFERRED.values() for base in cls.__mro__[:-1]}),
 )
 _SCALAR_HOOKS = _core._OrmGuard(_SCALAR_CHECKS)
 
@@ -630,7 +632,7 @@ def unchanged(plan, lookups=None) -> bool:
 
 def _standard_windows():
     # A window can contain an aggregate and the standard functions.
-    return _WINDOW_HOOKS.unchanged() and _orm_calls.standard() and _standard_aggregates()
+    return _WINDOW_HOOKS.unchanged() and _orm_windows.standard() and _orm_calls.standard() and _standard_aggregates()
 
 
 def _window(expr):

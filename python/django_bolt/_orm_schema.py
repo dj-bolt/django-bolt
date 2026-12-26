@@ -274,6 +274,7 @@ _LOOKUP_METHODS = (
     "process_rhs",
     "get_rhs_op",
     "rhs_is_direct_value",
+    "get_group_by_cols",
 )
 
 
