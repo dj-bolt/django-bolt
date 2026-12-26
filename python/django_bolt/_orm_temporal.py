@@ -111,7 +111,7 @@ def _time_zone_functions(*names):
 _ZONE_NAMES = _core._OrmGuard(
     (
         constants(vars(dt), timezone=timezone),
-        _time_zone_functions("get_current_timezone", "get_current_timezone_name", "_get_timezone_name"),
+        _time_zone_functions("get_current_timezone", "_get_timezone_name"),
     )
 )
 
@@ -123,7 +123,7 @@ def timezone_name(explicit=None):
     active = timezone.get_current_timezone() if explicit is None else explicit
     if type(active) is not ZoneInfo and type(active) is not FixedOffset:
         return None
-    name = timezone.get_current_timezone_name() if explicit is None else timezone._get_timezone_name(active)
+    name = timezone._get_timezone_name(active)
     return name if type(name) is str and name else None
 
 
