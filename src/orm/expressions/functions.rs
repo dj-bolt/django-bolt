@@ -1,7 +1,7 @@
 //! Render CASE and the standard database functions from trusted names.
 //! Infer the output type with Django's rule for mixed sources.
 
-use super::super::plan::{Connector, Kind, Predicate};
+use super::super::plan::Kind;
 use super::super::predicate::Filter;
 use super::super::sql::{Clause, Statement, condition};
 use super::super::value::{Scalar, string};
@@ -43,18 +43,6 @@ fn output(sources: &[&Arc<Expression>]) -> Option<(Kind, Option<usize>)> {
     fields
         .all(|(other, _)| instance_of(kind, other))
         .then_some((kind, output))
-}
-
-/// Django renders XOR as an expression that contains another CASE.
-fn contains_xor(predicate: &Predicate) -> bool {
-    match predicate {
-        Predicate::Group {
-            connector,
-            children,
-            ..
-        } => *connector == Connector::Xor || children.iter().any(contains_xor),
-        _ => false,
-    }
 }
 
 /// Name the PostgreSQL type of a Cast. `sizes` is a length, or a precision and a scale.
@@ -165,13 +153,11 @@ impl Parts {
         q: &Bound<'_, PyAny>,
     ) -> Option<(Arc<Filter>, Statement, Clause, bool)> {
         let filter = Arc::new(context.condition(q)?);
-        if contains_xor(&filter.predicate) {
-            return None;
-        }
         let (statement, clause, single) = condition(context.schema, &filter.predicate)?;
         if let Some(joins) = &context.schema.joins {
             self.paths |= joins.condition_paths(&filter.predicate)?;
         }
+        self.needs |= filter.needs();
         self.filters.push(filter.clone());
         Some((filter, statement, clause, single))
     }
@@ -397,7 +383,7 @@ impl Expression {
 
 impl Context<'_, '_> {
     /// Copy the values of one Q. An application can change the Q later.
-    fn condition(&self, q: &Bound<'_, PyAny>) -> Option<Filter> {
+    pub(super) fn condition(&self, q: &Bound<'_, PyAny>) -> Option<Filter> {
         let q_cls = self.q_cls?;
         if !q.is_exact_instance(q_cls) {
             return None;

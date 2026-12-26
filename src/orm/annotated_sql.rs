@@ -8,7 +8,7 @@ use super::operand::Rhs;
 use super::plan::{Order, Predicate, Schema, Select, Terminal, implicit_position};
 use super::predicate::Filter;
 use super::sql::{
-    AliasColumn, Clause, Statement, annotated_conjunction, hide_order_columns, limits,
+    AliasColumn, Clause, RANDOM, Statement, annotated_conjunction, hide_order_columns, limits,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyTuple};
@@ -147,6 +147,11 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 &mut self.alias_params,
                 false,
             )?;
+            // Lookup.process_lhs() puts parentheses around another lookup.
+            if self.annotations.items[index].lookup.is_some() {
+                sql.insert(0, '(');
+                sql.push(')');
+            }
             self.aliases.push(AliasColumn {
                 field: ALIAS + index,
                 sql,
@@ -460,6 +465,8 @@ impl<'a, 'py> Compiler<'a, 'py> {
         subquery: bool,
     ) -> PyResult<bool> {
         let mut seen: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut texts: Vec<&str> = Vec::new();
+        let mut first = true;
         for key in order {
             let position = self
                 .columns
@@ -474,6 +481,28 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 })
                 .map(|index| select.order_position(self.schema, key, index));
             if seen.contains(&(key.field, position)) {
+                continue;
+            }
+            if !key.has_field() {
+                // Django compares this expression with the selected ones, and
+                // removes a second key that has the same SQL.
+                let sql = key.expression().map_or(RANDOM, |expr| expr.sql.as_str());
+                let selected = self
+                    .annotations
+                    .items
+                    .iter()
+                    .filter_map(|a| a.source.as_ref());
+                if texts.contains(&sql) || selected.into_iter().any(|source| source.sql == sql) {
+                    return Ok(false);
+                }
+                self.sql.push_str(if first { " ORDER BY " } else { ", " });
+                first = false;
+                texts.push(sql);
+                self.sql.push_str(sql);
+                if let Some(expr) = key.expression() {
+                    expr.bind(self.integers, &mut self.params)?;
+                }
+                key.direction(reverse, &mut self.sql);
                 continue;
             }
             // Django removes a second key that has the same SQL.
@@ -497,19 +526,15 @@ impl<'a, 'py> Compiler<'a, 'py> {
             {
                 return Ok(false);
             }
-            self.sql
-                .push_str(if seen.is_empty() { " ORDER BY " } else { ", " });
+            self.sql.push_str(if first { " ORDER BY " } else { ", " });
+            first = false;
             seen.push((key.field, position));
             if let Some(position) = position {
                 write!(self.sql, "{}", position + 1).unwrap();
             } else {
-                self.expression(key.field, false)?;
+                self.expression(key.field, !key.is_name())?;
             }
-            self.sql.push_str(if key.descending ^ reverse {
-                " DESC"
-            } else {
-                " ASC"
-            });
+            key.direction(reverse, &mut self.sql);
         }
         Ok(true)
     }
@@ -532,7 +557,7 @@ pub(super) fn compile<'py>(
     {
         return Ok(None);
     }
-    if select.distinct_on() && annotations.groups.is_some() {
+    if (select.distinct_on() || select.loaded.is_some()) && annotations.groups.is_some() {
         return Ok(None);
     }
     let Some(order) = select.orders(schema, terminal) else {
@@ -574,7 +599,7 @@ pub(super) fn compile<'py>(
     let subquery = summary.is_some_and(|s| s.nested)
         || terminal == Terminal::Count
             && (annotations.groups.is_some() || select.is_sliced() || select.distinct.is_some());
-    let mut columns = annotations.output(schema, select.projection.as_deref());
+    let mut columns = annotations.output(schema, select);
     if terminal == Terminal::Exists {
         if select.keep_columns(terminal) {
             // Query.exists() replaces any existing projection named "a".
@@ -661,7 +686,7 @@ pub(super) fn compile<'py>(
             if select.operand {
                 joins.named_related_columns(schema.width()).into()
             } else {
-                joins.related_columns.as_str().into()
+                select.related_columns(joins).into()
             }
         }),
         &extra,

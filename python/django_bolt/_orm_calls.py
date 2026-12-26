@@ -471,6 +471,9 @@ def _when(case, depth, read, copy_filter):
 
 def fields(tree, operand):
     """Name the columns in the order in which Django resolves them. `operand` reads other trees."""
+    if tree[0] == "Q":
+        yield from _condition_fields(tree[1], operand)
+        return
     if tree[0] != "CASE":
         for arg in tree[1]:
             yield from _condition_fields(arg, operand) if type(arg) is Q else operand(arg)
@@ -482,10 +485,14 @@ def fields(tree, operand):
 
 
 def _condition_fields(condition, operand):
-    for key, value in _leaves(condition):
+    for leaf in _leaves(condition):
+        # An expression without a key stays with Django.
+        if type(leaf) is not tuple:
+            continue
+        key, value = leaf
         if type(value) is _core._OrmOperand:
             yield from operand(value.tree)
-        yield from _orm_relations.filter_keys(((key, value),), {})
+        yield from _orm_relations.filter_keys((leaf,), {})
 
 
 def _leaves(condition):

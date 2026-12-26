@@ -2,6 +2,7 @@
 //! operand. Keep its parameter references separate so the execution-time
 //! adapters also bind inner values.
 
+use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use pyo3::exceptions::PyIndexError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
+use super::super::expressions::Expression;
 use super::super::plan::{Kind, Op, Projection};
 use super::super::scope;
 use super::super::sql::{Clause, Statement};
@@ -62,23 +64,37 @@ pub(in crate::orm) struct Subquery {
     output: (Kind, bool),
 }
 
-/// EXISTS as a condition of its own.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
+enum Body {
+    Exists(Arc<Statement>),
+    NotExists(Arc<Statement>),
+    Lookup(Arc<Expression>),
+}
+
+/// EXISTS or a comparison of two expressions, as a condition of its own.
+#[derive(Clone)]
 pub(in crate::orm) struct Existence {
-    statement: Arc<Statement>,
-    negated: bool,
+    body: Body,
     values: Range<usize>,
     /// The joins that the outer references need.
     pub paths: u64,
 }
 
+impl fmt::Debug for Existence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Existence")
+            .field("values", &self.values)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Existence {
     pub fn new(operand: &Subquery, start: usize, schema: &Schema) -> Option<Self> {
+        let statement = operand.statement.clone();
         Some(Self {
-            statement: operand.statement.clone(),
-            negated: match operand.form {
-                Form::Exists => false,
-                Form::NotExists => true,
+            body: match operand.form {
+                Form::Exists => Body::Exists(statement),
+                Form::NotExists => Body::NotExists(statement),
                 _ => return None,
             },
             values: start..start + operand.parameters(),
@@ -86,13 +102,26 @@ impl Existence {
         })
     }
 
+    pub fn lookup(expr: Arc<Expression>, start: usize) -> Self {
+        Self {
+            values: start..start + expr.parameters(),
+            paths: expr.paths,
+            body: Body::Lookup(expr),
+        }
+    }
+
     pub fn render(&self, schema: &Schema, out: &mut Statement, filter: usize) -> Option<Clause> {
-        out.sql.push_str(if self.negated {
-            "NOT EXISTS("
-        } else {
-            "EXISTS("
-        });
-        scope::embed(&self.statement.sql, schema, &mut out.sql)?;
+        let (open, statement) = match &self.body {
+            Body::Exists(statement) => ("EXISTS(", statement),
+            Body::NotExists(statement) => ("NOT EXISTS(", statement),
+            Body::Lookup(expr) => {
+                out.sql.push_str(&expr.sql);
+                out.binds.extend(self.values.clone().map(|i| (filter, i)));
+                return Some(Clause::Terms(1));
+            }
+        };
+        out.sql.push_str(open);
+        scope::embed(&statement.sql, schema, &mut out.sql)?;
         out.sql.push(')');
         out.binds.extend(self.values.clone().map(|i| (filter, i)));
         Some(Clause::Terms(1))
@@ -117,6 +146,7 @@ impl Subquery {
             || plan.comparisons().next().is_some()
             || select.distinct_on()
             || select.loaded.is_some()
+            || !select.orders_by_name()
             || plan.combined().is_some()
         {
             return None;

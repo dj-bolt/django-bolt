@@ -8,6 +8,7 @@ use std::fmt::Write;
 use super::{JoinStep, Joins, Op, Predicate, Schema, Select};
 use crate::orm::annotations::Right;
 use crate::orm::expressions::Expression;
+use crate::orm::predicate::{NEVER, number};
 use crate::orm::sql::{Clause, Statement, render_test};
 
 #[derive(Debug, Clone)]
@@ -297,18 +298,26 @@ impl Joins {
         };
         let op = if *op == Op::InOrNull { Op::In } else { *op };
         if op == Op::In && values.len() == transform.map_or(0, |part| part.parameters()) {
-            return Some(Clause::Constant(false));
+            // Django binds the value of an EXISTS that has no rows.
+            statement.sql.push_str("%s");
+            statement.binds.push((filter, NEVER));
+            return Some(Clause::Terms(1));
         }
         let inner = exclusion.source;
         let path = self.path(*field);
-        // A local subquery alias must never shadow an outer reference.
+        // The inner query of Django joins only the tables of this lookup.
         let alias = |table: usize| {
-            let mut name = format!(r#""U{table}""#);
-            while schema.table == name || self.tables.iter().any(|t| t.alias == name) {
-                name.insert(1, 'U');
-            }
-            name
+            let joined = path & 1u64.checked_shl(table as u32).unwrap_or(0).wrapping_sub(1);
+            schema.features.alias('U', joined.count_ones() as usize)
         };
+        // Leave a table with the name of such an alias to Django.
+        let collides = |name: &str| {
+            let name = name.trim_matches('"');
+            (0..=path.count_ones()).any(|number| name == format!("U{number}"))
+        };
+        if collides(&schema.table) || self.tables.iter().any(|t| collides(&t.alias)) {
+            return None;
+        }
         let first = alias(inner);
         let sql = &mut statement.sql;
         if nullable.is_some() {
@@ -316,10 +325,11 @@ impl Joins {
         }
         write!(
             sql,
-            "EXISTS(SELECT 1 FROM {} {first}",
+            r#"EXISTS(SELECT %s AS "a" FROM {} {first}"#,
             self.model(inner).table
         )
         .unwrap();
+        statement.binds.push((filter, number(1)));
         let mut parent = first.clone();
         let mut remaining = path & !(1u64.checked_shl(inner as u32).unwrap_or(0).wrapping_sub(1));
         while remaining != 0 {
@@ -347,14 +357,14 @@ impl Joins {
         let table = &self.tables[(u64::BITS - path.leading_zeros() - 1) as usize];
         let suffix = schema.columns[*field].strip_prefix(&table.alias)?;
         let column = format!("{parent}{suffix}");
-        sql.push_str(" WHERE ");
+        sql.push_str(" WHERE (");
         render_test(
             statement, &column, false, filter, op, values, false, false, *transform,
         )?;
         let key = &self.model(inner).fields[exclusion.key].column;
         write!(
             statement.sql,
-            r#" AND {first}."{key}" = {} LIMIT 1)"#,
+            r#" AND {first}."{key}" = ({})) LIMIT 1)"#,
             schema.columns[exclusion.outer]
         )
         .unwrap();

@@ -6,9 +6,11 @@ use super::plan::{Kind, Schema};
 use super::predicate::Filter;
 use super::query::Subquery;
 use super::scope;
+use super::sql::{Clause, condition};
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyFloat, PyInt, PyString, PyTuple, PyType};
+use std::fmt;
 use std::sync::Arc;
 
 mod arithmetic;
@@ -94,6 +96,12 @@ pub(super) struct Expression {
     pub top: Top,
     /// Set for an ExpressionWrapper.
     pub wrapped: Option<Wrapped>,
+}
+
+impl fmt::Debug for Expression {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Expression").field(&self.sql).finish()
+    }
 }
 
 impl Eq for Expression {}
@@ -183,14 +191,15 @@ impl Expression {
         // A lookup with an unresolved F() wraps numeric literals in Value().
         // Preserve those parameters even outside the other column's range.
         for input in [lhs, rhs] {
-            if input.nodes != 1
-                || !(input.kind?.is_integer()
-                    || (input.field.is_none() && input.kind == Some(Kind::Float)))
+            if matches!(input.kind?, Kind::Other | Kind::File)
+                || input.resolved.is_some()
+                || !input.filters.is_empty()
+                || input.contains_aggregate()
             {
                 return None;
             }
         }
-        let sql = if rhs.field.is_some() {
+        let sql = if rhs.wrap_rhs() {
             format!("{}{operator}({})", lhs.sql, rhs.sql)
         } else {
             format!("{}{operator}{}", lhs.sql, rhs.sql)
@@ -204,11 +213,44 @@ impl Expression {
             field: None,
             output: None,
             paths: lhs.paths | rhs.paths,
-            nodes: 3,
+            nodes: lhs.nodes + rhs.nodes + 1,
             filters: vec![],
-            needs: 0,
+            needs: lhs.needs | rhs.needs,
             top: Top::Plain,
             wrapped: None,
+        }))
+    }
+
+    /// A Q that Django selects as a boolean.
+    fn condition(q: &Bound<'_, PyAny>, context: &Context<'_, '_>) -> Option<Arc<Self>> {
+        let filter = Arc::new(context.condition(q)?);
+        let (statement, clause, single) = condition(context.schema, &filter.predicate)?;
+        // Django selects a constant in place of a condition without SQL.
+        if !matches!(clause, Clause::Terms(_)) {
+            return None;
+        }
+        let paths = match &context.schema.joins {
+            Some(joins) => joins.condition_paths(&filter.predicate)?,
+            None => 0,
+        };
+        Some(Arc::new(Self {
+            resolved: single.then(|| format!("({})", statement.sql)),
+            sql: statement.sql,
+            params: statement
+                .binds
+                .iter()
+                .map(|&(_, index)| Parameter::Filter(filter.clone(), index))
+                .collect(),
+            groups: None,
+            kind: Some(Kind::Bool),
+            field: None,
+            output: None,
+            paths,
+            nodes: 2,
+            needs: filter.needs(),
+            top: Top::Plain,
+            wrapped: None,
+            filters: vec![filter],
         }))
     }
 
@@ -365,6 +407,7 @@ impl Expression {
                 Self::literal(&item.get_item(1).ok()?, Some(kind))
             }
             ("O", 4) => scope::reference(item),
+            ("Q", 2) if depth == 0 => Self::condition(&item.get_item(1).ok()?, context),
             ("CASE", 5) if context.functions => Self::case(item, context, depth),
             ("WRAP", 4) if context.functions => Self::wrapper(item, context, depth),
             (name, 4) | (name @ "CAST", 5) if context.functions => {

@@ -82,6 +82,8 @@ _OPERATORS = {
     "icontains": "LIKE UPPER(%s)",
     "istartswith": "LIKE UPPER(%s)",
     "iendswith": "LIKE UPPER(%s)",
+    "regex": "~ %s",
+    "iregex": "~* %s",
 }
 _OPERATIONS = frozenset(
     {
@@ -110,6 +112,8 @@ _OPERATIONS = frozenset(
         "adapt_decimalfield_value",
         "adapt_integerfield_value",
         "adapt_ipaddressfield_value",
+        "year_lookup_bounds_for_date_field",
+        "year_lookup_bounds_for_datetime_field",
         "integer_field_range",
         "max_in_list_size",
         "conditional_expression_supported_in_where_clause",
@@ -215,7 +219,7 @@ def _backend(cls):
 
 
 def integer_adapters(wrapper, lookups: tuple[tuple[int, str], ...], *, worker_in=False) -> tuple | None:
-    """Return psycopg integer types plus a session-local zone for temporal extracts."""
+    """Return psycopg integer types, a session-local zone for temporal extracts, and the bounds of a year."""
     cls = type(wrapper)
     if type(cls) is not type or (backend := _backend(cls)) is None:
         return None
@@ -235,7 +239,7 @@ def integer_adapters(wrapper, lookups: tuple[tuple[int, str], ...], *, worker_in
         or ((cache := state.get("_cache")) is not None and cache is not pg)
     ):
         return None
-    temporal = False
+    temporal = years = False
     for _, name in lookups:
         if (expected := _OPERATORS.get(name)) is not None:
             actual = operators.get(name)
@@ -243,14 +247,20 @@ def integer_adapters(wrapper, lookups: tuple[tuple[int, str], ...], *, worker_in
                 return None
         elif name in _orm_temporal.TRANSFORMS:
             temporal = True
+            years = years or name in _orm_temporal.YEARS
+    zone = None
     if temporal and settings.USE_TZ:
         zone = _orm_temporal.timezone_name()
         if zone is None:
             return None
         # PostgreSQL reverses the sign of fixed offsets. The same statement
         # can be compiled under several timezone.override() contexts.
-        return (*adapters, ops._prepare_tzname_delta(zone))
-    return adapters
+        zone = ops._prepare_tzname_delta(zone)
+    if years:
+        if zone is not None and not _orm_temporal.standard_moments():
+            return None
+        return *adapters, zone, ops.year_lookup_bounds_for_datetime_field, ops.year_lookup_bounds_for_date_field
+    return adapters if zone is None else (*adapters, zone)
 
 
 @lru_cache(maxsize=1)

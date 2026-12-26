@@ -3,6 +3,10 @@
 //! of the same plan, so a count or first never changes a shared QuerySet.
 
 use super::annotations::Annotations;
+use super::expressions::Expression;
+use super::value::string;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyTuple, PyType};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -160,6 +164,8 @@ pub(super) enum Op {
     IStartsWith,
     IContains,
     IEndsWith,
+    Regex,
+    IRegex,
 }
 
 impl Op {
@@ -250,13 +256,83 @@ impl Function {
     }
 }
 
+/// How the caller wrote a key of order_by().
+#[derive(Clone, Debug)]
+pub(super) enum Source {
+    Name,
+    /// An F(). Django does not follow the ordering of a relation, and it does
+    /// not resolve an annotation again.
+    Reference,
+    Expression(Arc<Expression>),
+    /// The key "?". Django ignores reverse() for it.
+    Random,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Nulls {
+    First,
+    Last,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Order {
     // Only an explicit key can refer to an alias in the outer SELECT.
     // Related Meta.ordering resolves columns on the joined table.
     pub(super) name: Option<String>,
+    /// This index has no column for an expression.
     pub(super) field: usize,
     pub(super) descending: bool,
+    pub(super) source: Source,
+    pub(super) nulls: Option<Nulls>,
+}
+
+impl Order {
+    pub(super) fn new(name: Option<String>, field: usize, descending: bool) -> Self {
+        Self {
+            name,
+            field,
+            descending,
+            source: Source::Name,
+            nulls: None,
+        }
+    }
+
+    fn unnamed(source: Source) -> Self {
+        Self {
+            source,
+            ..Self::new(None, usize::MAX, false)
+        }
+    }
+
+    pub(super) fn is_name(&self) -> bool {
+        matches!(self.source, Source::Name)
+    }
+
+    pub(super) fn expression(&self) -> Option<&Arc<Expression>> {
+        match &self.source {
+            Source::Expression(expr) => Some(expr),
+            _ => None,
+        }
+    }
+
+    /// Tell if this key is a column or an annotation.
+    pub(super) fn has_field(&self) -> bool {
+        matches!(self.source, Source::Name | Source::Reference)
+    }
+
+    pub(super) fn direction(&self, reverse: bool, sql: &mut String) {
+        let reverse = reverse && !matches!(self.source, Source::Random);
+        sql.push_str(if self.descending ^ reverse {
+            " DESC"
+        } else {
+            " ASC"
+        });
+        sql.push_str(match self.nulls {
+            None => "",
+            Some(nulls) if (nulls == Nulls::First) ^ reverse => " NULLS FIRST",
+            Some(_) => " NULLS LAST",
+        });
+    }
 }
 
 /// Select the release behavior once, when Django supplies model metadata.
@@ -270,12 +346,14 @@ pub(super) struct Features {
     pub propagate_combined_ordering: bool,
     respect_cleared_ordering: bool,
     preserve_group_ordering_in_count: bool,
+    pub cast_case_default: bool,
 }
 
 impl Features {
     fn for_django(version: (u8, u8)) -> Option<Self> {
         match version {
             (5, 2) | (6, 0) => Some(Self {
+                cast_case_default: version != (5, 2),
                 exclude_null_in: false,
                 quote_join_aliases: false,
                 bind_null_update: false,
@@ -285,6 +363,7 @@ impl Features {
                 preserve_group_ordering_in_count: false,
             }),
             (6, 1) => Some(Self {
+                cast_case_default: true,
                 exclude_null_in: true,
                 quote_join_aliases: true,
                 bind_null_update: true,
@@ -308,7 +387,7 @@ pub(super) struct Schema {
     pub(super) table: String,
     pub(super) source: String,
     /// The alias prefix of a subquery, and the same schema with such aliases.
-    pub(super) prefix: Option<char>,
+    pub(super) prefix: Option<(char, usize)>,
     pub(super) scopes: super::scope::Scopes,
     pub(super) columns: Vec<String>,
     pub(super) all: String,
@@ -362,11 +441,7 @@ impl Schema {
             scopes: Default::default(),
             all: columns.join(", "),
             columns,
-            pk_order: Order {
-                name: Some("pk".into()),
-                field: pk,
-                descending: false,
-            },
+            pk_order: Order::new(Some("pk".into()), pk, false),
             ordering: vec![],
         };
         schema.ordering = schema.orders(ordering, None)?;
@@ -399,11 +474,7 @@ impl Schema {
                 {
                     return None;
                 }
-                Some(Order {
-                    name: Some(name.into()),
-                    field,
-                    descending,
-                })
+                Some(Order::new(Some(name.into()), field, descending))
             })
             .collect()
     }
@@ -424,6 +495,8 @@ pub(super) struct Select {
     pub(super) projection: Option<Arc<Projection>>,
     /// The columns of the model rows after only() or defer().
     pub(super) loaded: Option<Arc<[usize]>>,
+    /// The columns of select_related() after only() or defer().
+    pub(super) related: Option<Arc<str>>,
     /// An empty list selects distinct rows. A nonempty list selects the
     /// first row per set of PostgreSQL DISTINCT ON fields.
     pub(super) distinct: Option<Arc<[usize]>>,
@@ -475,6 +548,10 @@ impl Select {
         Some(())
     }
 
+    pub fn related_columns<'a>(&'a self, joins: &'a Joins) -> &'a str {
+        self.related.as_deref().unwrap_or(&joins.related_columns)
+    }
+
     pub fn reverse(&mut self) -> Option<()> {
         if self.is_sliced() {
             return None;
@@ -489,6 +566,79 @@ impl Select {
         }
         self.ordering = Some(schema.orders(keys, self.annotations.as_deref())?.into());
         Some(())
+    }
+
+    /// Read the keys of order_by(). A key that is not a string is a tuple of
+    /// its expression, its direction and its position for nulls.
+    pub fn order_by_expressions(
+        &mut self,
+        schema: &Schema,
+        keys: &Bound<'_, PyTuple>,
+        q_cls: &Bound<'_, PyType>,
+    ) -> Option<()> {
+        if self.is_sliced() {
+            return None;
+        }
+        let empty = Annotations::default();
+        let annotations = self.annotations.as_deref().unwrap_or(&empty);
+        let mut order = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Ok(key) = key.cast_exact::<PyTuple>() else {
+                let key = string(&key)?;
+                if key == "?" {
+                    order.push(Order::unnamed(Source::Random));
+                } else {
+                    order.extend(schema.orders(vec![key.to_owned()], Some(annotations))?);
+                }
+                continue;
+            };
+            let tree = key.get_item(0).ok()?;
+            let tree = tree.cast_exact::<PyTuple>().ok()?;
+            let mut item = if string(&tree.get_item(0).ok()?)? == "F" {
+                let name = tree.get_item(1).ok()?;
+                let name = string(&name)?;
+                let field = schema.find(name).or_else(|| annotations.find(name))?;
+                Order {
+                    source: Source::Reference,
+                    ..Order::new(Some(name.into()), field, false)
+                }
+            } else {
+                let expr = annotations.expression(schema, Some(q_cls), tree, false)?;
+                // Django adds a cast to a constant.
+                if expr.literal_only() || expr.contains_aggregate() {
+                    return None;
+                }
+                Order::unnamed(Source::Expression(expr))
+            };
+            item.descending = key.get_item(1).ok()?.cast_exact::<PyBool>().ok()?.is_true();
+            let nulls = key.get_item(2).ok()?;
+            item.nulls = match nulls.is_none() {
+                true => None,
+                false if string(&nulls)? == "first" => Some(Nulls::First),
+                false => Some(Nulls::Last),
+            };
+            order.push(item);
+        }
+        if order.iter().any(|key| key.expression().is_some()) {
+            // Only the compiler of annotations binds the values of an expression.
+            self.annotations.get_or_insert_with(Arc::default);
+        }
+        self.ordering = Some(order.into());
+        Some(())
+    }
+
+    /// The expressions of ORDER BY.
+    pub fn ordered_expressions(&self) -> impl Iterator<Item = &Arc<Expression>> {
+        self.ordering
+            .iter()
+            .flat_map(|order| order.iter().filter_map(Order::expression))
+    }
+
+    /// Tell if each key of order_by() is a string.
+    pub fn orders_by_name(&self) -> bool {
+        self.ordering
+            .as_ref()
+            .is_none_or(|order| order.iter().all(Order::is_name))
     }
 
     pub fn set_ordering(&mut self, order: Vec<Order>) {
@@ -574,6 +724,14 @@ impl Select {
                 &schema.ordering
             }
         });
+        // Django selects these keys of a DISTINCT query, and it groups by them.
+        let grouped = self
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.groups.is_some());
+        if (grouped || self.distinct.is_some()) && !order.iter().all(Order::has_field) {
+            return None;
+        }
         match terminal {
             Terminal::Exists => Some(&[]),
             // For model rows Django clears ordering when group_by is True.
@@ -585,12 +743,15 @@ impl Select {
                         // Django compares the expression with the reference and keeps it.
                         a.groups.as_ref().is_some_and(|groups| {
                             order.iter().any(|key| {
-                                !groups.contains(&key.field) || a.group_reference(key.field)
+                                !key.is_name()
+                                    || !groups.contains(&key.field)
+                                    || a.group_reference(key.field)
                             })
                         })
                     }) =>
             {
-                Some(order)
+                // Django compares each OrderBy with the group keys.
+                order.iter().all(Order::is_name).then_some(order)
             }
             Terminal::Count | Terminal::Get | Terminal::Summary(_)
                 if !self.is_sliced() && !self.distinct_on() =>

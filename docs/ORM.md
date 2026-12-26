@@ -82,7 +82,12 @@ cloning or executing the parent cannot change its representation.
 
 For a filtered, projected, ordered or sliced QuerySet, `_orm_terminal.lower()` reads the
 live query. It recognizes comparisons, text patterns, ranges, null tests and
-membership tests, joined by AND, OR and NOT. The right side can be an `F()` column of the same table.
+membership tests, joined by AND, OR, XOR and NOT. A comparison can have a date, a time, a decimal or a UUID,
+and it can read a part of a date or time. The right side can be an `F()` column or arithmetic.
+Django adds `IS NOT NULL` tests for nullable columns below NOT. Bolt removes them, because the plan adds them again.
+Below an optional join, it compares the number of tests with the plan.
+`_orm_relations.Links` finds the many-to-many field of an automatic table. The subquery of an `exclude()`
+becomes a native `EXISTS`. Its aliases start after the tables that Django removed from the path.
 `_orm_projection` checks each selected column, alias and iterator. The plan
 preserves ordering, limits and repeated predicates. The caller can share and
 mutate a lookup between calls. Use a plan again only after `_orm_reuse.read()` compares the complete state.
@@ -105,8 +110,8 @@ It checks each column, literal, operator and cached output converter.
 `_orm_calls.py` lists the standard functions and checks their classes, their output fields and the type names of `Cast`.
 Rust renders two texts for a condition. Django adds parentheses when it resolves an annotation again,
 for example in a filter. A condition of an annotation can also change the join of an earlier filter.
-Bolt leaves these shapes to the resolved compiler: XOR, other database functions,
-arithmetic on the right side of a lookup, and an annotation after an aggregate.
+Bolt leaves these shapes to the resolved compiler: other database functions, a function on the right side
+of a lookup, two `filter()` calls on one multi-valued relation, and an annotation after an aggregate.
 It also leaves a `Case` if no `When` remains, and a wrapper of a literal.
 The parameter of a date function contains the active time zone. Read the zone at each compilation, not when you build the plan.
 Django groups by the operand of an `ExpressionWrapper`, unless `values()` names the wrapper.
@@ -136,9 +141,16 @@ a query with no possible rows and a path through a multi-valued relation.
 Rust renders the inner statement with the alias prefix and the parameter order of Django.
 When you call a new Django method on a subquery, add its name to `_METHODS`.
 
-`only()` and `defer()` add one `load` step that selects a subset of the columns of one table.
-Joins, annotations, `distinct()`, `values()`, subqueries and a second `only()` or `defer()` reject that step.
-Django combines and validates the names there. `count()` and `exists()` ignore the names.
+`_orm_ordering` describes an ordering key that is not a name: an expression, its direction and the position of the nulls.
+The plan keeps the key of the application and compares the description again for each read.
+Bolt leaves an expression that is also a selected column to Django. It also leaves expressions
+in the ordering of distinct rows, of an operand and, in most cases, of a group.
+
+`only()` and `defer()` add one `load` step that selects a subset of the columns of the model.
+With `select_related()`, `load_related()` also selects a subset of the columns of each related model.
+Groups, `distinct()`, `values()`, subqueries and a second `only()` or `defer()` reject that step.
+Django combines and validates the names there. It also handles the names of a relation that the query does not select.
+`count()` and `exists()` select no column, but Django still validates the names.
 
 `none()` gives no rows with no statement, if its hooks are those of Django.
 `_orm_scalar` builds the final query of `count()` and `exists()` for the other shapes.

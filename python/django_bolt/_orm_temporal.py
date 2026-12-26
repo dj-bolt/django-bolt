@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from django.conf import settings
 from django.db import models
 from django.db.backends.utils import split_tzname_delta
-from django.db.models import expressions
+from django.db.models import expressions, lookups
 from django.db.models.functions import datetime as dt
 from django.db.models.sql.query import Query
 from django.utils import regex_helper, timezone
@@ -22,13 +22,23 @@ from . import _core
 from ._orm_contrib import literal_context
 from ._orm_hooks import class_hooks, constants, django_hooks, original
 
+YEARS = {"year": dt.ExtractYear, "iso_year": dt.ExtractIsoYear}
 DATE = {
+    **YEARS,
     "month": dt.ExtractMonth,
     "day": dt.ExtractDay,
     "quarter": dt.ExtractQuarter,
     "week": dt.ExtractWeek,
     "week_day": dt.ExtractWeekDay,
     "iso_week_day": dt.ExtractIsoWeekDay,
+}
+# Django registers these comparisons on the function, not on its output field.
+YEAR_LOOKUPS = {
+    "exact": lookups.YearExact,
+    "gt": lookups.YearGt,
+    "gte": lookups.YearGte,
+    "lt": lookups.YearLt,
+    "lte": lookups.YearLte,
 }
 TIME = {"hour": dt.ExtractHour, "minute": dt.ExtractMinute, "second": dt.ExtractSecond}
 CASTS = {"date": dt.TruncDate, "time": dt.TruncTime}
@@ -59,32 +69,31 @@ _METHODS = (
 )
 
 
-def _guard(name, cls):
+def _checks(name, cls):
     base = dt.TruncBase if name in CASTS else dt.Extract
     extra = {"kind": name} if name in CASTS else {}
     checks = class_hooks(cls, _METHODS, lookup_name=name, bilateral=False, arity=1, **extra)
     if checks is None:
         return None
     owner = cls if name in CASTS else base
-    return _core._OrmGuard(
-        (
-            *checks,
-            *django_hooks((Query,), ("try_transform",)).values(),
-            *django_hooks((expressions.Col,), ("get_transform",)).values(),
-            constants(cls, ("lhs", "__new__") if cls is owner else ("lhs", "__new__", "output_field")),
-            constants(base, ("lhs", "__new__")),
-            constants(owner, output_field=OUTPUTS[name][0]),
-            constants(dt.TimezoneMixin, ("lhs", "__new__")),
-            constants(models.Transform, ("__new__",), lhs=original(models.Transform, "lhs", property)),
-        )
+    return (
+        *checks,
+        *django_hooks((Query,), ("try_transform",)).values(),
+        *django_hooks((expressions.Col,), ("get_transform",)).values(),
+        constants(cls, ("lhs", "__new__") if cls is owner else ("lhs", "__new__", "output_field")),
+        constants(base, ("lhs", "__new__")),
+        constants(owner, output_field=OUTPUTS[name][0]),
+        constants(dt.TimezoneMixin, ("lhs", "__new__")),
+        constants(models.Transform, ("__new__",), lhs=original(models.Transform, "lhs", property)),
     )
 
 
-GUARDS = {cls: _guard(name, cls) for name, cls in TRANSFORMS.items()}
+CHECKS = {cls: _checks(name, cls) for name, cls in TRANSFORMS.items()}
+GUARDS = {cls: None if checks is None else _core._OrmGuard(checks) for cls, checks in CHECKS.items()}
 
 
-def delegates(name, lookup):
-    """A lookup registered on the transform takes precedence over its output field."""
+def own_lookup(name, lookup):
+    """Return the lookup that a transform has itself. It takes precedence over the output field."""
     cls = TRANSFORMS[name]
     guard = GUARDS[cls]
     if guard is None or not guard.unchanged():
@@ -94,7 +103,7 @@ def delegates(name, lookup):
         if "class_lookups" in attrs and type(attrs["class_lookups"]) is not dict:
             return False
     merged = cls.get_class_lookups()
-    return type(merged) is dict and lookup not in merged
+    return merged.get(lookup) if type(merged) is dict else False
 
 
 def timezone_name(explicit=None):
@@ -190,6 +199,15 @@ _RESOLVED = _core._OrmGuard(
 )
 
 
+def standard_moments():
+    """Check the functions that put the ends of a year in the active time zone."""
+    for name in ("make_aware", "is_aware"):
+        fn = vars(timezone).get(name)
+        if type(fn) is not FunctionType or fn.__globals__ is not vars(timezone) or fn.__name__ != name:
+            return False
+    return True
+
+
 def year_source(node):
     """Year lookups compare the original column against local year bounds."""
     if type(node) not in (dt.ExtractYear, dt.ExtractIsoYear) or not _RESOLVED.unchanged():
@@ -199,15 +217,14 @@ def year_source(node):
     if type(expressions) is not list or len(expressions) != 1 or "lhs" in data:
         return None
     source = expressions[0]
-    if type(source.output_field) is models.DateTimeField and settings.USE_TZ:
-        # Unlike an extraction, Django uses the active timezone for the
-        # bounds even when the expression carries an explicit tzinfo.
-        if timezone_name() is None:
-            return None
-        for name in ("make_aware", "is_aware"):
-            fn = vars(timezone).get(name)
-            if type(fn) is not FunctionType or fn.__globals__ is not vars(timezone) or fn.__name__ != name:
-                return None
+    # Unlike an extraction, Django uses the active timezone for the
+    # bounds even when the expression carries an explicit tzinfo.
+    if (
+        type(source.output_field) is models.DateTimeField
+        and settings.USE_TZ
+        and (timezone_name() is None or not standard_moments())
+    ):
+        return None
     return source
 
 

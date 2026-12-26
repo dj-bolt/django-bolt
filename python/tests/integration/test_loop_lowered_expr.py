@@ -338,7 +338,7 @@ def refused():
         "operand": authors().annotate(x=Coalesce(MD5("name"), "name")),
         "hash": authors().annotate(x=MD5("name")),
         "trigonometric function": authors().annotate(x=Sin("id")),
-        "xor": posts().annotate(x=Case(When(Q(id=1) ^ Q(published=True), then=1), default=0)),
+        "condition with a function": posts().annotate(x=Case(When(title=Upper("title"), then=1), default=0)),
         "no condition left": posts().annotate(x=Case(When(id__in=[], then=1), default=0)),
     }
 

@@ -5,7 +5,7 @@ use super::expressions::{Context, Expression, Top};
 use super::plan::{Function, Kind, Projection, Schema, Select};
 use super::predicate::Filter;
 use super::query::Subquery;
-use super::sql::{Clause, Statement, condition};
+use super::sql::{self, Clause, Statement};
 use super::value::{Scalar, string};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyString, PyTuple, PyType};
@@ -53,6 +53,8 @@ pub(super) struct Annotation {
     pub kind: Kind,
     /// Set for a subquery. The value tells if a filter can compare its result.
     nested: Option<bool>,
+    /// Set for a Q. Django groups by the columns of its lookups.
+    condition: bool,
 }
 
 impl Annotation {
@@ -92,6 +94,7 @@ impl Annotation {
         let raw = input.get_item(2).ok()?;
         let mut lookup = None;
         let mut nested = None;
+        let mut condition = false;
         let (source, snapshot, kind) = if raw.is_none() {
             if function != Some(Function::Count) || distinct || filter.is_some() {
                 return None;
@@ -105,21 +108,17 @@ impl Annotation {
                 }
                 nested = Some(operand.get().is_comparable());
                 Expression::subquery(operand, schema)?
-            } else if let Some((name, op)) = comparison_operator(string(&tree.get_item(0).ok()?)?) {
-                if function.is_some() || tree.len() != 3 {
+            } else if let Some((name, expr)) = existing.lookup(schema, q_cls, &tree) {
+                if function.is_some() {
                     return None;
                 }
                 lookup = Some(name);
-                let operand = |i| {
-                    existing.expression(
-                        schema,
-                        None,
-                        tree.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?,
-                        false,
-                    )
-                };
-                Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
+                expr
             } else {
+                condition = string(&tree.get_item(0).ok()?)? == "Q";
+                if condition && function.is_some() {
+                    return None;
+                }
                 existing.expression(schema, Some(q_cls), &tree, false)?
             };
             let input_kind = expr.kind?;
@@ -132,7 +131,7 @@ impl Annotation {
             (Some(expr), Some(tree.unbind()), output)
         };
         let filter = if let Some(filter) = filter {
-            let (statement, Clause::Terms(_), single) = condition(schema, &filter.predicate)?
+            let (statement, Clause::Terms(_), single) = sql::condition(schema, &filter.predicate)?
             else {
                 return None;
             };
@@ -154,6 +153,7 @@ impl Annotation {
             filter,
             kind,
             nested,
+            condition,
         })
     }
 
@@ -393,6 +393,7 @@ impl Annotations {
             snapshot: None,
             filter: None,
             nested: None,
+            condition: false,
         }));
         Some(())
     }
@@ -428,12 +429,8 @@ impl Annotations {
         self.group_references = 0;
     }
 
-    pub fn output<'a>(
-        &'a self,
-        schema: &'a Schema,
-        projection: Option<&'a Projection>,
-    ) -> Vec<Output<'a>> {
-        if let Some(p) = projection
+    pub fn output<'a>(&'a self, schema: &'a Schema, select: &'a Select) -> Vec<Output<'a>> {
+        if let Some(p) = &select.projection
             && !p.fields.is_empty()
         {
             return p
@@ -447,14 +444,15 @@ impl Annotations {
                 })
                 .collect();
         }
-        let base = schema.fields[..schema.width()]
-            .iter()
-            .enumerate()
-            .map(|(field, f)| Output {
+        let loaded = select.loaded.as_deref();
+        let base = (0..loaded.map_or_else(|| schema.width(), <[usize]>::len)).map(|index| {
+            let field = loaded.map_or(index, |fields| fields[index]);
+            Output {
                 field,
-                name: &f.attname,
+                name: &schema.fields[field].attname,
                 aliased: false,
-            });
+            }
+        });
         let selected = self.items.iter().enumerate().filter_map(|(index, a)| {
             (self.selected & (1 << index) != 0).then_some(Output {
                 field: ALIAS + index,
@@ -468,10 +466,10 @@ impl Annotations {
     pub fn shape<'py>(
         &self,
         schema: &Schema,
-        projection: Option<&Projection>,
+        select: &Select,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyTuple>, Bound<'py, PyTuple>)> {
-        let columns = self.output(schema, projection);
+        let columns = self.output(schema, select);
         let names = PyTuple::new(py, columns.iter().map(|c| c.name))?;
         let mut casts = Vec::new();
         for (index, column) in columns.iter().enumerate() {
@@ -563,7 +561,7 @@ impl Annotations {
             && self
                 .items
                 .iter()
-                .any(|item| item.lookup.is_some() || item.nested.is_some())
+                .any(|item| item.lookup.is_some() || item.nested.is_some() || item.condition)
         {
             return Ok(None);
         }
@@ -593,7 +591,7 @@ impl Annotations {
         Ok(bindings)
     }
 
-    fn expression(
+    pub fn expression(
         &self,
         schema: &Schema,
         q_cls: Option<&Bound<'_, PyType>>,
@@ -618,7 +616,7 @@ impl Annotations {
                     reference.filter.as_ref(),
                 ));
             }
-            if reference.function.is_some() || reference.lookup.is_some() {
+            if reference.function.is_some() || reference.lookup.is_some() || reference.condition {
                 return None;
             }
             reference.source.clone()
@@ -632,6 +630,25 @@ impl Annotations {
                 resolve: &resolve,
             },
         )
+    }
+
+    /// Read a comparison that Django uses as an expression of its own.
+    pub fn lookup(
+        &self,
+        schema: &Schema,
+        q_cls: &Bound<'_, PyType>,
+        tree: &Bound<'_, PyTuple>,
+    ) -> Option<(&'static str, Arc<Expression>)> {
+        let (name, operator) = comparison_operator(string(&tree.get_item(0).ok()?)?)?;
+        if tree.len() != 3 {
+            return None;
+        }
+        let operand = |i| {
+            let item = tree.get_item(i).ok()?;
+            self.expression(schema, Some(q_cls), item.cast_exact().ok()?, false)
+        };
+        let expr = Expression::comparison(operand(1)?.as_ref(), operator, operand(2)?.as_ref())?;
+        Some((name, expr))
     }
 
     pub fn scalar_comparison(
