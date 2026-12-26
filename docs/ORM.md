@@ -93,7 +93,8 @@ Each later read compares the live objects with it. It also checks the guards tha
 and the live schema. Any difference causes a full inspection.
 A snapshot needs a rule for the class of each value. Without a rule, each read makes the full inspection.
 Before you add a class to `_RULES`, find all other state that its inspection reads.
-A guard, `_live()` or `_adapters()` must cover that state.
+A guard, `_live()` or `_adapters()` must cover that state. The docstring of `_orm_reuse.py` has the list of checks.
+A plan does not contain the active time zone. Each read finds it.
 The table holds up to 1024 plans. It keeps scalars and classes, but no query, lookup or expression.
 Its entry belongs to the last filter and the last annotation of the query, which all clones share.
 Rust removes it when one of them is deleted. A query that one request builds leaves no entry.
