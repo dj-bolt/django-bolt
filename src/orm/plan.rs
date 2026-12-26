@@ -234,6 +234,18 @@ impl Function {
         }
     }
 
+    /// The type of the result. None rejects the type of the operand.
+    pub fn output(self, input: Kind) -> Option<Kind> {
+        if !input.supports(self) {
+            return None;
+        }
+        Some(match self {
+            Self::Count => Kind::Int4,
+            Self::Average if input.is_integer() => Kind::Float,
+            _ => input,
+        })
+    }
+
     /// These functions accept each type that has an order.
     fn compares(self) -> bool {
         matches!(self, Self::Count | Self::Minimum | Self::Maximum)

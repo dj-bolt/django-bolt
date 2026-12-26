@@ -18,6 +18,8 @@ use std::fmt::Write;
 #[derive(Clone, Copy)]
 enum GroupKey<'a> {
     Column(usize),
+    /// The column of a filter. Django gives it another output field than F().
+    Filtered(usize),
     Expression(&'a Expression),
     Exists(&'a Filter, &'a Exclusion),
 }
@@ -25,7 +27,9 @@ enum GroupKey<'a> {
 impl PartialEq for GroupKey<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Column(lhs), Self::Column(rhs)) => lhs == rhs,
+            (Self::Column(lhs), Self::Column(rhs)) | (Self::Filtered(lhs), Self::Filtered(rhs)) => {
+                lhs == rhs
+            }
             (Self::Expression(lhs), Self::Expression(rhs)) => lhs == rhs,
             (Self::Exists(_, lhs), Self::Exists(_, rhs)) => std::ptr::eq(*lhs, *rhs),
             _ => false,
@@ -34,8 +38,35 @@ impl PartialEq for GroupKey<'_> {
 }
 
 impl<'a> GroupKey<'a> {
-    fn expression(expr: &'a Expression) -> Self {
-        expr.field.map_or(Self::Expression(expr), Self::Column)
+    fn expression(schema: &Schema, expr: &'a Expression) -> Self {
+        let Some(field) = expr.field else {
+            return Self::Expression(expr);
+        };
+        Self::column(schema, field)
+    }
+
+    /// Django reads the primary key of a forward relation from the local column.
+    fn column(schema: &Schema, field: usize) -> Self {
+        let first = (field >= schema.width()).then(|| {
+            schema
+                .columns
+                .iter()
+                .position(|column| *column == schema.columns[field])
+        });
+        Self::Column(first.flatten().unwrap_or(field))
+    }
+
+    fn filtered(schema: &Schema, field: usize) -> Self {
+        let source = &schema.fields[field];
+        let aliased = match &schema.joins {
+            Some(joins) if field >= schema.width() => joins.is_aliased(field),
+            _ => !schema.columns[field].starts_with(schema.table.as_str()),
+        };
+        if aliased || source.name != source.attname {
+            Self::Filtered(field)
+        } else {
+            Self::column(schema, field)
+        }
     }
 }
 
@@ -211,11 +242,30 @@ impl<'a, 'py> Compiler<'a, 'py> {
         Ok(Some(Clause::Terms(terms)))
     }
 
+    /// The key of a column or of an annotation that has no aggregate.
     fn group_key(&self, field: usize) -> Option<GroupKey<'a>> {
         match self.annotations.get(field) {
-            None => Some(GroupKey::Column(field)),
-            Some(a) if a.group_key() => Some(GroupKey::expression(a.source.as_ref()?)),
+            None => Some(GroupKey::column(self.schema, field)),
+            Some(a) if a.group_key() && !a.has_aggregate() => {
+                Some(GroupKey::expression(self.schema, a.source.as_ref()?))
+            }
             _ => None,
+        }
+    }
+
+    fn group_keys(&self, field: usize) -> impl Iterator<Item = GroupKey<'a>> + use<'a, 'py> {
+        let columns = self.annotations.get(field).into_iter();
+        let columns = columns.flat_map(Annotation::group_columns);
+        self.group_key(field)
+            .into_iter()
+            .chain(columns.map(|field| GroupKey::column(self.schema, field)))
+    }
+
+    fn tested_keys(&self, field: usize) -> Vec<GroupKey<'a>> {
+        if field < ALIAS {
+            vec![GroupKey::filtered(self.schema, field)]
+        } else {
+            self.group_keys(field).collect()
         }
     }
 
@@ -228,11 +278,15 @@ impl<'a, 'py> Compiler<'a, 'py> {
         'a: 'b,
     {
         match predicate {
-            Predicate::Test { field, .. } => keys.extend(self.group_key(*field)),
+            Predicate::Test { field, .. } => keys.extend(self.tested_keys(*field)),
             Predicate::Comparison(test) => {
-                keys.extend(self.group_key(test.field));
+                keys.extend(self.tested_keys(test.field));
                 if let Rhs::Expression(expr) = &test.rhs {
-                    keys.extend(expr.group_keys().iter().map(|e| GroupKey::expression(e)));
+                    keys.extend(
+                        expr.group_keys()
+                            .iter()
+                            .map(|e| GroupKey::expression(self.schema, e)),
+                    );
                 }
             }
             Predicate::Exists(exclusion) => {
@@ -276,9 +330,13 @@ impl<'a, 'py> Compiler<'a, 'py> {
                 self.filter_keys(filter, filter.clause(true), &mut keys);
             }
             if let Some(test) = comparison {
-                keys.extend(self.group_key(test.field));
+                keys.extend(self.group_keys(test.field));
                 if let Right::Expression(expr, _) = &test.value {
-                    keys.extend(expr.group_keys().iter().map(|e| GroupKey::expression(e)));
+                    keys.extend(
+                        expr.group_keys()
+                            .iter()
+                            .map(|e| GroupKey::expression(self.schema, e)),
+                    );
                 }
             }
             cursor = end;
@@ -316,6 +374,9 @@ impl<'a, 'py> Compiler<'a, 'py> {
         } else {
             minimal.as_slice()
         };
+        if having.contains(&GroupKey::Filtered(self.schema.pk_order.field)) {
+            return Ok(false);
+        }
         let mut groups = Vec::new();
         let pk = GroupKey::Column(self.schema.pk_order.field);
         let model_group = minimal.contains(&self.schema.pk_order.field);
@@ -333,7 +394,7 @@ impl<'a, 'py> Compiler<'a, 'py> {
             .copied()
             .chain(self.columns.iter().map(|c| c.field))
             .chain(order.iter().map(|key| key.field))
-            .filter_map(|field| self.group_key(field))
+            .flat_map(|field| self.group_keys(field))
             .chain(having.iter().copied())
         {
             if (!model_group || retained(&key)) && !groups.contains(&key) {
@@ -343,22 +404,50 @@ impl<'a, 'py> Compiler<'a, 'py> {
         if !model_group && groups.contains(&pk) {
             groups.retain(retained);
         }
+        // A primary key also determines the other columns of a joined table.
+        if let Some(joins) = self.schema.joins.as_ref().filter(|_| groups.len() > 1) {
+            let sql = |key: &GroupKey<'_>| match key {
+                GroupKey::Column(field) | GroupKey::Filtered(field) => {
+                    self.schema.columns[*field].as_str()
+                }
+                _ => "",
+            };
+            for (pk, prefix) in joins.primary_keys() {
+                if groups.iter().any(|key| sql(key) == pk) {
+                    groups.retain(|key| {
+                        let sql = sql(key);
+                        sql == pk || !sql.starts_with(&prefix) || having.contains(key)
+                    });
+                }
+            }
+        }
         // Django compares the constructor arguments of two expressions, not
         // their SQL. Lower("name") and Lower(F("name")) are different keys.
         if groups.iter().any(|key| self.ambiguous(key)) {
             return Ok(false);
         }
+        let mut written = Vec::new();
         for (i, key) in groups.into_iter().enumerate() {
-            self.sql.push_str(if i == 0 { " GROUP BY " } else { ", " });
             let position = self
                 .columns
                 .iter()
                 .rposition(|c| (c.aliased || self.named) && self.group_key(c.field) == Some(key));
+            // Django writes equal SQL only one time.
+            if let (None, GroupKey::Column(field) | GroupKey::Filtered(field)) = (position, key) {
+                let column = &self.schema.columns[field];
+                if written.contains(&column) {
+                    continue;
+                }
+                written.push(column);
+            }
+            self.sql.push_str(if i == 0 { " GROUP BY " } else { ", " });
             if let Some(position) = position {
                 write!(self.sql, "{}", position + 1).unwrap();
             } else {
                 match key {
-                    GroupKey::Column(field) => self.sql.push_str(&self.schema.columns[field]),
+                    GroupKey::Column(field) | GroupKey::Filtered(field) => {
+                        self.sql.push_str(&self.schema.columns[field])
+                    }
                     // A key from ORDER BY has the resolved text. Django does not
                     // see that it is equal to the same key from values().
                     GroupKey::Expression(expr)

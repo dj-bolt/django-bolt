@@ -1,7 +1,8 @@
 //! Resolve annotations as they are added. The model schema stays immutable.
 //! Annotation IDs stay stable when later operations add joined model columns.
 
-use super::expressions::{Context, Expression};
+use super::expressions::{Aggregate, AggregateReader, Context, Expression, Parameter};
+use super::joins::Joins;
 use super::plan::{Function, Kind, Projection, Schema, Select};
 use super::predicate::Filter;
 use super::query::Subquery;
@@ -25,6 +26,34 @@ fn comparison_operator(name: &str) -> Option<(&'static str, &'static str)> {
         "lte" => Some(("lte", " <= ")),
         _ => None,
     }
+}
+
+/// The tag, the function, the operand, DISTINCT, the FILTER and the default.
+pub(super) type AggregateInput<'py> = (
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyBool>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+);
+
+/// Read a default that Django binds with the output field of the aggregate.
+pub(super) fn read_default(
+    function: Function,
+    output: Kind,
+    default: &Bound<'_, PyAny>,
+) -> Option<(Scalar, Kind)> {
+    if function == Function::Count {
+        return None;
+    }
+    let read = match output {
+        Kind::Float if default.is_exact_instance_of::<PyInt>() => Kind::Int8,
+        Kind::Float | Kind::Decimal => output,
+        kind if kind.is_text() || kind.is_integer() => output,
+        _ => return None,
+    };
+    Some((Scalar::read(read, default)?, output))
 }
 
 /// The FILTER of an aggregate.
@@ -74,58 +103,85 @@ impl Annotation {
             .ok()?
             .is_true();
         let function = input.get_item(1).ok()?;
-        let function = if function.is_none() {
-            if distinct || filter.is_some() {
-                return None;
-            }
-            None
-        } else {
-            Some(Function::parse(string(&function)?, distinct)?)
-        };
         let raw = input.get_item(2).ok()?;
+        // Django found an aggregate in a resolved expression.
+        let marked = function.is(PyBool::new(function.py(), true));
+        if !marked && !function.is_none() {
+            let function = Function::parse(string(&function)?, distinct)?;
+            return Self::aggregate(
+                schema, existing, q_cls, alias, function, distinct, raw, filter,
+            );
+        }
+        if distinct || filter.is_some() {
+            return None;
+        }
         let mut lookup = None;
         let mut nested = None;
+        let tree = raw.cast_into_exact::<PyTuple>().ok()?;
+        let source = if let Ok(operand) = tree.get_item(1).ok()?.cast_exact::<Subquery>() {
+            if tree.len() != 2 {
+                return None;
+            }
+            nested = Some(operand.get().is_comparable());
+            Expression::subquery(operand, schema)?
+        } else if let Some((name, op)) = comparison_operator(string(&tree.get_item(0).ok()?)?) {
+            if tree.len() != 3 {
+                return None;
+            }
+            lookup = Some(name);
+            let operand = |i| {
+                let tree = tree.get_item(i).ok()?;
+                existing.expression(schema, None, tree.cast_exact::<PyTuple>().ok()?, false)
+            };
+            Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
+        } else {
+            existing.expression(schema, Some(q_cls), &tree, true)?
+        };
+        // Django can group by an operand of an aggregate expression. Such a key
+        // has no alias, and Django compares it with the other keys by its arguments.
+        if marked && !source.contains_aggregate()
+            || source.contains_aggregate()
+                && source.group_keys().iter().any(|key| key.field.is_none())
+        {
+            return None;
+        }
+        Some(Self {
+            lookup,
+            alias,
+            function: None,
+            kind: source.kind?,
+            source: Some(source),
+            distinct,
+            snapshot: Some(tree.unbind()),
+            filter: None,
+            nested,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)] // The arguments of one aggregate.
+    fn aggregate(
+        schema: &Schema,
+        existing: &Annotations,
+        q_cls: &Bound<'_, PyType>,
+        alias: String,
+        function: Function,
+        distinct: bool,
+        raw: Bound<'_, PyAny>,
+        filter: Option<Filter>,
+    ) -> Option<Self> {
         let (source, snapshot, kind) = if raw.is_none() {
-            if function != Some(Function::Count) || distinct || filter.is_some() {
+            if function != Function::Count || distinct || filter.is_some() {
                 return None;
             }
             (None, None, Kind::Int4)
         } else {
             let tree = raw.cast_into_exact::<PyTuple>().ok()?;
-            let expr = if let Ok(operand) = tree.get_item(1).ok()?.cast_exact::<Subquery>() {
-                if function.is_some() || tree.len() != 2 {
-                    return None;
-                }
-                nested = Some(operand.get().is_comparable());
-                Expression::subquery(operand, schema)?
-            } else if let Some((name, op)) = comparison_operator(string(&tree.get_item(0).ok()?)?) {
-                if function.is_some() || tree.len() != 3 {
-                    return None;
-                }
-                lookup = Some(name);
-                let operand = |i| {
-                    existing.expression(
-                        schema,
-                        None,
-                        tree.get_item(i).ok()?.cast_exact::<PyTuple>().ok()?,
-                        false,
-                    )
-                };
-                Expression::comparison(operand(1)?.as_ref(), op, operand(2)?.as_ref())?
-            } else {
-                existing.expression(schema, Some(q_cls), &tree, false)?
-            };
-            let input_kind = expr.kind?;
-            let output = match function {
-                Some(f) if !input_kind.supports(f) => return None,
-                Some(Function::Count) => Kind::Int4,
-                Some(Function::Average) if input_kind.is_integer() => Kind::Float,
-                _ => input_kind,
-            };
-            (Some(expr), Some(tree.unbind()), output)
+            let source = existing.expression(schema, Some(q_cls), &tree, false)?;
+            let kind = function.output(source.kind?)?;
+            (Some(source), Some(tree.unbind()), kind)
         };
         let filter = if let Some(filter) = filter {
-            let (statement, Clause::Terms(_), single) = condition(schema, &filter.predicate)?
+            let (statement, Clause::Terms(_), single) = condition(schema, &filter.predicate, &[])?
             else {
                 return None;
             };
@@ -138,15 +194,15 @@ impl Annotation {
             None
         };
         Some(Self {
-            lookup,
+            lookup: None,
             alias,
-            function,
+            function: Some(function),
             source,
             distinct,
             snapshot,
             filter,
             kind,
-            nested,
+            nested: None,
         })
     }
 
@@ -164,8 +220,89 @@ impl Annotation {
         self.nested.is_some()
     }
 
+    /// Tell if Django puts a filter on this annotation in HAVING.
+    pub fn has_aggregate(&self) -> bool {
+        self.function.is_some() || self.source.as_ref().is_some_and(|s| s.contains_aggregate())
+    }
+
+    /// Tell if Django groups by this annotation, or by an operand of it.
     pub fn group_key(&self) -> bool {
-        self.function.is_none() && self.source.as_ref().is_some_and(|s| !s.literal_only())
+        self.function.is_none()
+            && self
+                .source
+                .as_ref()
+                .is_some_and(|s| !s.group_keys().is_empty())
+    }
+
+    /// Add the keys that Query.set_group_by() takes from this selected annotation.
+    fn add_groups(&self, field: usize, groups: &mut Vec<usize>) {
+        if self.has_aggregate() {
+            for column in self.group_columns() {
+                if !groups.contains(&column) {
+                    groups.push(column);
+                }
+            }
+        } else if self.group_key() {
+            groups.push(field);
+        }
+    }
+
+    /// The columns that an expression with an aggregate groups by.
+    pub fn group_columns(&self) -> impl Iterator<Item = usize> {
+        let source = self.source.as_ref();
+        source
+            .filter(|s| self.function.is_none() && s.contains_aggregate())
+            .into_iter()
+            .flat_map(|source| source.group_keys().iter().filter_map(|key| key.field))
+    }
+
+    /// The model field that supplies the output field of Django.
+    fn output(&self) -> Option<usize> {
+        let source = self.source.as_ref()?;
+        (self.function != Some(Function::Count) && source.kind == Some(self.kind))
+            .then_some(source.output)
+            .flatten()
+    }
+
+    /// Describe an aggregate as an operand. `nested` tells if only the operand joins its columns.
+    fn operand(&self, joins: Option<&Joins>, nested: bool) -> Arc<Expression> {
+        let (mut sql, mut resolved) = (String::new(), String::new());
+        self.render_sql(&mut sql, true);
+        self.render_sql(&mut resolved, false);
+        let mut params = Vec::new();
+        let (mut paths, mut filters) = (0, Vec::new());
+        if let Some(source) = &self.source {
+            params.extend_from_slice(source.params());
+            if nested {
+                paths = source.paths;
+                filters.extend_from_slice(&source.filters);
+            }
+        }
+        if let Some(Condition {
+            filter, statement, ..
+        }) = &self.filter
+        {
+            let binds = statement.binds.iter();
+            params.extend(binds.map(|&(_, index)| Parameter::Filter(filter.clone(), index)));
+            if nested {
+                filters.push(filter.clone());
+                if let Some(joins) = joins {
+                    let fields = filter.lookups().iter();
+                    paths = fields.fold(paths, |paths, &(field, _)| paths | joins.path(field));
+                }
+            }
+        }
+        Expression::aggregate(Aggregate {
+            resolved: (resolved != sql).then_some(resolved),
+            sql,
+            params,
+            kind: self.kind,
+            output: self.output(),
+            paths,
+            filters,
+            function: self.source.as_ref().is_some_and(|source| source.function),
+            nodes: self.source.as_ref().map_or(1, |source| source.nodes),
+        })
     }
 
     /// Reuse the source field's lookup registry unless Django created an
@@ -174,11 +311,7 @@ impl Annotation {
         if let Some(comparable) = self.nested {
             return comparable.then_some((self.kind, None));
         }
-        let target = self.source.as_ref().and_then(|source| {
-            (self.function != Some(Function::Count) && source.kind == Some(self.kind))
-                .then_some(source.output)
-                .flatten()
-        });
+        let target = self.output();
         if let Some(index) = target {
             let field = &schema.fields[index];
             if field.name != field.attname || self.kind == Kind::Other {
@@ -374,14 +507,30 @@ impl Annotations {
         }
     }
 
+    /// Set the group keys that Query.set_group_by() found.
+    pub fn group(&mut self, schema: &Schema, keys: &[String]) -> Option<()> {
+        let fields = keys
+            .iter()
+            .map(|name| self.find(name).or_else(|| schema.find(name)))
+            .collect::<Option<Vec<_>>>()?;
+        self.group_references = fields
+            .iter()
+            .filter_map(|field| field.checked_sub(ALIAS))
+            .fold(0, |mask, index| mask | 1 << index);
+        self.groups = Some(fields);
+        Some(())
+    }
+
     fn model_groups(&mut self, schema: &Schema) {
         // Query.group_by=True isn't frozen until set_values() or exists().
         // Keep field order until compilation: HAVING can retain a non-PK
         // column even after exists() or values() removes it from SELECT.
         let mut groups: Vec<usize> = (0..schema.width()).collect();
-        groups.extend(self.items.iter().enumerate().filter_map(|(i, a)| {
-            (self.selected & (1 << i) != 0 && a.group_key()).then_some(ALIAS + i)
-        }));
+        for (i, item) in self.items.iter().enumerate() {
+            if self.selected & (1 << i) != 0 {
+                item.add_groups(ALIAS + i, &mut groups);
+            }
+        }
         self.groups = Some(groups);
         self.group_references = 0;
     }
@@ -488,19 +637,19 @@ impl Annotations {
             }
             self.items.push(Arc::new(item));
         }
-        if self.items[start..].iter().any(|a| a.function.is_some()) {
+        if self.items[start..].iter().any(|a| a.has_aggregate()) {
             let mut groups = Vec::new();
             if let Some(p) = projection
                 && !p.fields.is_empty()
             {
-                groups.extend(
-                    p.fields
-                        .iter()
-                        .copied()
-                        .filter(|&field| self.get(field).is_none_or(Annotation::group_key)),
-                );
                 // Query.set_group_by() lists the columns before the annotations.
-                groups.sort_by_key(|&field| if field < ALIAS { 0 } else { field });
+                groups.extend(p.fields.iter().copied().filter(|&field| field < ALIAS));
+                let mut selected = p.fields.to_vec();
+                selected.retain(|&field| field >= ALIAS);
+                selected.sort_unstable();
+                for field in selected {
+                    self.items[field - ALIAS].add_groups(field, &mut groups);
+                }
                 self.group_references = groups
                     .iter()
                     .filter_map(|field| field.checked_sub(ALIAS))
@@ -548,36 +697,65 @@ impl Annotations {
         Ok(bindings)
     }
 
+    /// Describe an annotation for an expression that names it.
+    pub fn reference(&self, field: usize) -> Option<Arc<Expression>> {
+        let item = self.get(field)?;
+        if item.nested.is_some() || item.lookup.is_some() {
+            return None;
+        }
+        if item.function.is_some() {
+            return Some(item.operand(None, false));
+        }
+        item.source.clone()
+    }
+
+    /// Read an aggregate that is an operand of another expression.
+    fn aggregate(
+        &self,
+        schema: &Schema,
+        q_cls: &Bound<'_, PyType>,
+        input: &Bound<'_, PyTuple>,
+    ) -> Option<Arc<Expression>> {
+        let (_, function, tree, distinct, condition, default) =
+            input.extract::<AggregateInput<'_>>().ok()?;
+        let distinct = distinct.is_true();
+        let function = Function::parse(string(&function)?, distinct)?;
+        let filter = if condition.is_none() {
+            None
+        } else if condition.is_exact_instance(q_cls) {
+            Some(Filter::parse_condition(schema, None, q_cls, &condition).ok()??)
+        } else {
+            return None;
+        };
+        let alias = String::new();
+        let item =
+            Annotation::aggregate(schema, self, q_cls, alias, function, distinct, tree, filter)?;
+        let operand = item.operand(schema.joins.as_deref(), true);
+        if default.is_none() {
+            return Some(operand);
+        }
+        Some(operand.with_default(read_default(function, item.kind, &default)?))
+    }
+
+    /// Resolve a tree. `aggregates` tells if it can name or contain an aggregate.
     fn expression(
         &self,
         schema: &Schema,
         q_cls: Option<&Bound<'_, PyType>>,
         tree: &Bound<'_, PyTuple>,
-        allow_aggregates: bool,
+        aggregates: bool,
     ) -> Option<Arc<Expression>> {
         let resolve = |name: &str| {
             if let Some(field) = schema.find(name) {
                 return Expression::column(schema, field);
             }
-            let reference = self.get(self.find(name)?)?;
-            if reference.nested.is_some() {
+            let field = self.find(name)?;
+            if !aggregates && self.get(field)?.has_aggregate() {
                 return None;
             }
-            if allow_aggregates && reference.function.is_some() {
-                let mut sql = String::new();
-                reference.render_sql(&mut sql, true);
-                return Some(Expression::aggregate(
-                    sql,
-                    reference.kind,
-                    reference.source.as_deref(),
-                    reference.filter.as_ref(),
-                ));
-            }
-            if reference.function.is_some() || reference.lookup.is_some() {
-                return None;
-            }
-            reference.source.clone()
+            self.reference(field)
         };
+        let aggregate = |input: &Bound<'_, PyTuple>| self.aggregate(schema, q_cls?, input);
         Expression::parse(
             tree,
             &Context {
@@ -585,6 +763,8 @@ impl Annotations {
                 q_cls,
                 functions: q_cls.is_some(),
                 resolve: &resolve,
+                annotations: aggregates.then_some(self),
+                aggregate: aggregates.then_some(&aggregate as &AggregateReader<'_, '_>),
             },
         )
     }
@@ -619,7 +799,7 @@ impl Annotations {
         let (lookup, operator) = comparison_operator(lookup)?;
         let (kind, target, mut having) = if let Some(item) = self.get(field) {
             let (kind, target) = item.lookup_target(schema)?;
-            (kind, target, item.function.is_some())
+            (kind, target, item.has_aggregate())
         } else {
             // Scalar predicates on ordinary fields go through Filter::parse.
             if !matches!(input, Input::Expression(_)) {

@@ -556,9 +556,11 @@ impl Select {
 pub(super) fn condition(
     schema: &Schema,
     predicate: &Predicate,
+    aliases: &[AliasColumn],
 ) -> Option<(Statement, Clause, bool)> {
     let mut statement = Statement::default();
-    let clause = conjunction(schema, &[predicate], &mut statement, false)?;
+    let filters = std::iter::once(predicate);
+    let clause = annotated_conjunction(schema, filters, &mut statement, false, aliases)?;
     let Predicate::Group { children, .. } = predicate else {
         return None;
     };
@@ -579,7 +581,7 @@ pub(super) fn condition(
                 Conditions {
                     schema,
                     statement: &mut Statement::default(),
-                    aliases: &[],
+                    aliases,
                 }
                 .group(
                     Conditions::indexed(0, children),

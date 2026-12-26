@@ -26,6 +26,7 @@ from django.db.models import (
     Value,
     When,
 )
+from django.db.models import aggregates as django_aggregates
 from django.db.models import expressions as django_expressions
 from django.db.models.aggregates import Aggregate
 from django.db.models.expressions import (
@@ -38,7 +39,7 @@ from django.db.models.expressions import (
     Star,
     Subquery,
 )
-from django.db.models.functions import Length
+from django.db.models.functions import Coalesce, Length
 from django.db.models.lookups import Lookup
 from django.db.models.options import Options
 from django.db.models.query import ModelIterable, NamedValuesListIterable, ValuesIterable, ValuesListIterable
@@ -76,6 +77,7 @@ _RESOLVED = {
     **dict.fromkeys(_orm_calls.NAMES, _STATE | {"convert_value", "is_summary", "source_expressions", "extra"}),
 }
 _RESOLVED_WHEN = _STATE | {"is_summary", "condition", "result"}
+_CACHED_FLAGS = frozenset((*_QUERY_FLAGS, "is_summary", "resolved"))
 _INFERRED = {int: IntegerField, float: FloatField, str: CharField, bool: BooleanField}
 _RESOLVED_AGGREGATE = _STATE | _AGGREGATE_ATTRS | {"convert_value", "is_summary"}
 _SUBQUERIES = (Exists, NegatedExpression, Subquery, Query)
@@ -120,7 +122,9 @@ _EXPRESSION_METHODS = (
 _SCALAR_CHECKS = (
     *_expression_checks(),
     *django_hooks((F, Value, CombinedExpression), _EXPRESSION_METHODS).values(),
-    constants(Value, _ATTRIBUTES),
+    constants(Value, _ATTRIBUTES | {"is_summary"}, for_save=False),
+    *(constants(owner, ("is_summary",)) for owner in Value.__mro__[1:-1] if owner is not BaseExpression),
+    constants(BaseExpression, is_summary=False),
     constants(CombinedExpression, _ATTRIBUTES),
     constants(vars(F), ("name",)),
 )
@@ -231,9 +235,24 @@ def _operand(expr, depth):
         if not _orm_calls.standard():
             return None
         return _orm_calls.call(expr, depth, _operand, _copy_condition)
-    if (tree := _scalar(expr, depth, _operand)) is None and cls is Value and _orm_calls.standard():
+    if (tree := _scalar(expr, depth, _operand)) is not None:
+        return tree
+    if cls is Value and _orm_calls.standard():
         return _orm_calls.value(expr)
-    return tree
+    if type(cls) is type and cls in _FUNCTIONS and _standard_aggregates():
+        if (aggregate := _aggregate(expr, depth)) is None:
+            return None
+        return _aggregate_tree(*aggregate)
+    return None
+
+
+def _aggregate_tree(function, tree, distinct, condition, default):
+    """Describe an aggregate that is an operand, or that has a default. Django then adds Coalesce."""
+    if condition is not None and (condition := _copy_condition(condition)) is None:
+        return None
+    if default is not None and not standard_default(default):
+        return None
+    return "AGG", function, tree, distinct, condition, default
 
 
 def _copy_condition(condition):
@@ -336,6 +355,21 @@ def _annotation_guard():
 _ANNOTATION_HOOKS = _annotation_guard()
 # _ANNOTATION_HOOKS already checks the shared expression methods.
 _AGGREGATE_HOOKS = _core._OrmGuard(_AGGREGATE_CHECKS)
+# Aggregate.resolve_expression() puts an aggregate that has a default in Coalesce.
+_DEFAULT_HOOKS = _core._OrmGuard(
+    (
+        *django_hooks((Coalesce, Value), (*_EXPRESSION_METHODS, "__init__")).values(),
+        constants(vars(django_aggregates), Coalesce=Coalesce, Value=Value),
+        constants(
+            Coalesce,
+            ("__new__", "arg_joiner", "arity", "template", *_ATTRIBUTES),
+            function="COALESCE",
+            empty_result_set_value=original(Coalesce, "empty_result_set_value", property),
+        ),
+        constants(Value, empty_result_set_value=original(Value, "empty_result_set_value", property)),
+    )
+)
+_DEFAULTS = frozenset((int, float, str, Decimal))
 _AGGREGATES = {name: cls for cls, name in _FUNCTIONS.items()}
 # Only the class lookup registry is consulted for the output fields that Django creates.
 _OUTPUT_LOOKUPS = {
@@ -391,7 +425,7 @@ def _condition(actual, expected):
     )
 
 
-def _aggregate(expr):
+def _aggregate(expr, depth=0):
     """Accept a single scalar source and an optional immutable Q snapshot in Rust."""
     data = _attributes(expr)
     if data is None or data.keys() != _AGGREGATE_ATTRS:
@@ -434,7 +468,7 @@ def _aggregate(expr):
             return None
         tree = None
     else:
-        tree = _operand(source, 0)
+        tree = _operand(source, depth)
         if tree is None:
             return None
         if type(original_arg) is str:
@@ -443,6 +477,14 @@ def _aggregate(expr):
         elif source is not original_arg:
             return None
     return _FUNCTIONS[expr_type], tree, distinct, condition, data["default"]
+
+
+def standard_default(default):
+    return type(cls := type(default)) is type and cls in _DEFAULTS and _DEFAULT_HOOKS.unchanged()
+
+
+def unchanged_aggregates():
+    return _ANNOTATION_HOOKS.unchanged() and _standard_aggregates()
 
 
 def _standard_aggregates():
@@ -507,12 +549,14 @@ def bindings(state, args, kwargs, select):
             if (aggregate := _aggregate(expr)) is None:
                 return None
             function, tree, distinct, condition, default = aggregate
-            if default is not None:
-                return None
             if alias is None:
                 if condition is not None or tree is None or tree[0] != "F":
                     return None
                 alias = f"{tree[1]}__{function.lower()}"
+            if default is not None:
+                if (tree := _aggregate_tree(*aggregate)) is None:
+                    return None
+                function, distinct, condition = None, False, None
         elif cls is _core._OrmSubquery and alias is not None:
             function, tree, distinct, condition = None, ("S", expr), False, None
         else:
@@ -535,6 +579,11 @@ def _tree_fields(tree):
         yield tree[1]
     elif tree[0] == "CASE" or tree[0] in _orm_calls.CLASSES:
         yield from _orm_calls.fields(tree, _tree_fields)
+    elif tree[0] == "AGG":
+        if tree[2] is not None:
+            yield from _tree_fields(tree[2])
+        if tree[4] is not None:
+            yield from _orm_calls.condition_fields(tree[4], _tree_fields)
     elif tree[0] != "V" and tree[0] != "S":
         yield from _tree_fields(tree[1])
         yield from _tree_fields(tree[2])
@@ -625,7 +674,7 @@ def column_name(data, sources, expr):
 
 def _resolved_value(data):
     value = data.get("value")
-    if not _orm_calls.is_literal(value) or data.get("for_save") is not False:
+    if not _orm_calls.is_literal(value) or data.get("for_save", False) is not False:
         return None
     inferred = _INFERRED.get(type(value))
     if inferred in (IntegerField, FloatField) and stock_output(data, inferred):
@@ -642,16 +691,66 @@ def _resolved_value(data):
     return ("V", value) if type(field) is inferred else ("V", value, kind, None)
 
 
-def _resolved_call(expr, data, sources, base, joins, depth):
+def _is_copy(item, source):
+    """Tell if Django copied an expression that has no application state. Ignore only its own caches."""
+    if item is source:
+        return True
+    if (cls := type(item)) is not type(source) or type(cls) is not type:
+        return False
+    if cls in _orm_calls.PLAIN:
+        return item == source
+    if cls is list or cls is tuple:
+        return len(item) == len(source) and all(map(_is_copy, item, source))
+    if not isinstance(source, (BaseExpression, Lookup, WhereNode)):
+        # Only an aggregate with no options has equal dictionaries.
+        return cls is dict and not item and not source
+    copied, original = _attributes(item), _attributes(source)
+    # A copy keeps the constructor arguments of an expression. A lookup or a group of lookups gets new ones.
+    if (
+        copied is None
+        or original is None
+        or (
+            isinstance(source, BaseExpression)
+            and copied.get("_constructor_args", _QUERY_FLAGS) is not original.get("_constructor_args")
+        )
+    ):
+        return False
+    for name in copied.keys() | original.keys():
+        # A condition does not convert its operand.
+        if name == "_constructor_args" or name == "identity" or name == "convert_value":
+            continue
+        values = [attrs[name] for attrs in (copied, original) if name in attrs]
+        if len(values) == 2 and _is_copy(*values):
+            continue
+        if name == "output_field":
+            kinds = set(map(_orm_calls.output_kind, values))
+            if len(kinds) != 1 or None in kinds:
+                return False
+        elif len(values) == 2 or name not in _CACHED_FLAGS or type(values[0]) is not bool:
+            return False
+    return True
+
+
+def _resolved_call(expr, data, sources, base, joins, annotations, depth, aggregates):
     if not _orm_calls.standard():
         return None
 
     def condition(node):
         if type(node) is not WhereNode:
             return None
-        return base._checks.aggregate_filter(Q, node, _orm_schema.TERMINAL_COMPARISONS, base._targets, joins)
+        return base._checks.aggregate_filter(Q, node, _orm_schema.TERMINAL_COMPARISONS, base._targets, joins, alias_of)
 
-    found = _orm_calls.resolved(expr, data, lambda item: _resolved(item, sources, base, joins, depth + 1), condition)
+    def alias_of(item):
+        """Django resolves the tested annotation again when it compiles. Then the condition has a copy."""
+        for alias, annotation in annotations.items():
+            if annotation is item or _is_copy(item, annotation):
+                return alias
+        return None
+
+    def read(item):
+        return _resolved(item, sources, base, joins, annotations, depth + 1, aggregates)
+
+    found = _orm_calls.resolved(expr, data, read, condition)
     if found is None:
         return None
     tree, field, probe = found
@@ -664,16 +763,23 @@ def _resolved_call(expr, data, sources, base, joins, depth):
     return tree if valid else None
 
 
-def _resolved(expr, sources, base, joins, depth=0):
-    """Read a resolved operand from its live attributes. Accept only what Django itself resolves."""
+def _resolved(expr, sources, base, joins, annotations=None, depth=0, aggregates=False):
+    """Read a resolved operand from its live attributes. Accept only what Django itself resolves.
+
+    Django caches if an expression contains an aggregate. ``aggregates`` is that value of the parent.
+    """
     cls = type(expr)
+    if aggregates and type(cls) is type and cls in _FUNCTIONS:
+        if depth > 12 or (item := _resolved_aggregate(expr, sources, base, joins)) is None:
+            return None
+        return "AGG", *item, None
     # A When can only be an operand of Case.
     allowed = _RESOLVED_WHEN if cls is When and depth else _RESOLVED.get(cls)
     if depth > 12 or allowed is None or (data := _attributes(expr)) is None or not data.keys() <= allowed:
         return None
     # OuterRef() sets possibly_multivalued on the shared column of a field.
     if (
-        data.get("contains_aggregate", False) is not False
+        type(aggregates := data.get("contains_aggregate", aggregates)) is not bool
         or data.get("contains_over_clause", False) is not False
         or data.get("contains_subquery", False) is not False
         or (cls is not Col and data.get("possibly_multivalued", False) is not False)
@@ -683,25 +789,26 @@ def _resolved(expr, sources, base, joins, depth=0):
         if (found := column_name(data, sources, expr)) is None:
             return None
         return "F", found[0] + found[1][1]
-    if data.get("is_summary") is not False:
+    # Aggregate.resolve_expression() does not resolve the Value() of a default.
+    if data.get("is_summary", None if cls is not Value else False) is not False:
         return None
     if cls is Value:
         return _resolved_value(data)
     if cls is not CombinedExpression:
-        return _resolved_call(expr, data, sources, base, joins, depth)
+        return _resolved_call(expr, data, sources, base, joins, annotations, depth, aggregates)
     connector = data.get("connector")
     if (
         type(connector) is not str
         or connector not in _OPERATORS
-        or (lhs := _resolved(data.get("lhs"), sources, base, joins, depth + 1)) is None
-        or (rhs := _resolved(data.get("rhs"), sources, base, joins, depth + 1)) is None
+        or (lhs := _resolved(data.get("lhs"), sources, base, joins, annotations, depth + 1, aggregates)) is None
+        or (rhs := _resolved(data.get("rhs"), sources, base, joins, annotations, depth + 1, aggregates)) is None
     ):
         return None
     # The operands are valid, so Django can infer their stock output type again.
     return (connector, lhs, rhs) if _cached_output(data, expr) else None
 
 
-def _resolved_filter(node, base):
+def _resolved_filter(node, base, joins):
     """Read the condition of an aggregate. Django 6.0 puts it in an AggregateFilter."""
     if node is None:
         return None
@@ -719,7 +826,7 @@ def _resolved_filter(node, base):
         node = sources[0]
     if type(node) is not WhereNode:
         return False
-    return base._checks.aggregate_filter(Q, node, _orm_schema.TERMINAL_COMPARISONS, base._targets) or False
+    return base._checks.aggregate_filter(Q, node, _orm_schema.TERMINAL_COMPARISONS, base._targets, joins) or False
 
 
 def _resolved_aggregate(expr, sources, base, joins):
@@ -740,7 +847,7 @@ def _resolved_aggregate(expr, sources, base, joins):
         or data.get("order_by") is not None
         or type(items := data.get("source_expressions")) is not list
         or len(items) != 1
-        or (condition := _resolved_filter(data.get("filter"), base)) is False
+        or (condition := _resolved_filter(data.get("filter"), base, joins)) is False
     ):
         return None
     source = items[0]
@@ -773,7 +880,7 @@ def _plain_argument(arg):
             and all(map(_plain_argument, children))
         )
     return (
-        (cls in (F, Value, CombinedExpression, When) or _orm_calls.supported(cls))
+        (cls in (F, Value, CombinedExpression, When) or cls in _FUNCTIONS or _orm_calls.supported(cls))
         and (data := _attributes(arg)) is not None
         and _plain_identity(arg, data)
     )
@@ -828,10 +935,15 @@ def resolved(annotations, sources, base, hashed, joins=None):
         elif type(expr) is _core._OrmSubquery:
             inputs.append((alias, None, ("S", expr), False, None))
             continue
-        elif (tree := _resolved(expr, sources, base, joins)) is None:
+        elif (tree := _resolved(expr, sources, base, joins, annotations)) is None:
             return None
         else:
             function, distinct, condition = None, False, None
+            if vars(expr).get("contains_aggregate"):
+                if not (checked or (checked := _standard_aggregates())):
+                    return None
+                # Rust checks this against the operands.
+                function = True
         if hashed and type(expr) is Col:
             _, _, field, output = column_name(vars(expr), sources, expr)
             if not _orm_projection.ordered_column(expr, vars(expr)["alias"], field, output):
@@ -868,9 +980,8 @@ def group_names(group, annotations, sources):
             ):
                 return None
             name = found[0] + found[1][1]
-        if name in names:
-            return None
-        names.append(name)
+        if name not in names:
+            names.append(name)
     return tuple(names)
 
 
@@ -1008,6 +1119,12 @@ def restore(tree, restore_lookups=None):
         return Value(tree[1])
     if tree[0] == "S":
         return tree[1].source
+    if tree[0] == "AGG":
+        _, function, source, distinct, condition, default = tree
+        if condition is not None:
+            condition = _restore_condition(restore_lookups, condition)
+        source = restore(source, restore_lookups)
+        return _AGGREGATES[function](source, distinct=distinct, filter=condition, default=default)
     if tree[0] in _orm_schema._PLAIN:
         return _orm_schema._PLAIN[tree[0]](restore(tree[1]), restore(tree[2]))
     return CombinedExpression(restore(tree[1], restore_lookups), tree[0], restore(tree[2], restore_lookups))
@@ -1035,6 +1152,7 @@ def replay(query, bindings, select, projected, restore_lookups):
             expression = _AGGREGATES[function](expression, distinct=distinct, filter=condition)
             grouped = True
         query.add_annotation(expression, alias, select=select)
+        grouped = grouped or query.annotations[alias].contains_aggregate
     if grouped:
         if projected:
             query.set_group_by()

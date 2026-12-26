@@ -346,7 +346,6 @@ impl Query {
             targets,
             joins,
             annotations,
-            self.has_aggregates(),
             nested,
             scoped,
         )?
@@ -555,6 +554,12 @@ impl Query {
         );
         // Explicit Lookups bypass field lookup registries.
         if let Some(annotations) = &self.select.annotations {
+            let conditions = (0..annotations.items.len()).flat_map(|i| annotations.conditions(i));
+            lookups.extend(
+                conditions
+                    .flat_map(|filter| filter.expression_lookups())
+                    .map(|&(kind, lookup)| (Some(kind.lookup_name()), lookup)),
+            );
             lookups.extend(
                 annotations
                     .items
@@ -619,6 +624,15 @@ impl Query {
         select.project(&self.schema, names(columns)?)?;
         let projection = select.projection.clone()?;
         self.push(select, Step::Project(columns.clone().unbind(), projection))
+    }
+
+    /// Select columns, and group by the keys that a live query resolved.
+    fn group(&self, columns: &Bound<'_, PyTuple>, keys: &Bound<'_, PyTuple>) -> Option<Self> {
+        let mut query = self.project(columns)?;
+        let keys = names(keys)?;
+        let annotations = Arc::make_mut(query.select.annotations.as_mut()?);
+        annotations.group(&self.schema, &keys)?;
+        Some(query)
     }
 
     #[pyo3(signature = (start, stop))]

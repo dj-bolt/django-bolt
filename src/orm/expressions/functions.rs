@@ -1,13 +1,15 @@
 //! Render CASE and the standard database functions from trusted names.
 //! Infer the output type with Django's rule for mixed sources.
 
+use super::super::annotations::ALIAS;
+use super::super::operand::Rhs;
 use super::super::plan::{Connector, Kind, Predicate};
 use super::super::predicate::Filter;
-use super::super::sql::{Clause, condition};
+use super::super::sql::{AliasColumn, Clause, condition};
 use super::super::value::string;
-use super::{Context, Expression, Parameter};
+use super::{Context, Expression, Parameter, groups};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyTuple;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -86,6 +88,7 @@ struct Parts {
     filters: Vec<Arc<Filter>>,
     paths: u64,
     nodes: usize,
+    groups: Option<Box<[Arc<Expression>]>>,
 }
 
 impl Parts {
@@ -97,6 +100,7 @@ impl Parts {
             filters: Vec::new(),
             paths: 0,
             nodes: 1,
+            groups: None,
         }
     }
 
@@ -135,7 +139,7 @@ impl Parts {
                 sql: self.sql,
                 resolved: self.resolved,
                 params: self.params,
-                groups: None,
+                groups: self.groups,
                 kind: Some(kind),
                 field: None,
                 output,
@@ -190,10 +194,10 @@ fn result(
 }
 
 impl Expression {
-    pub(super) fn call(
+    pub(super) fn call<'py>(
         name: &str,
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
     ) -> Option<Arc<Self>> {
         let args = item
@@ -212,6 +216,7 @@ impl Expression {
             None
         };
         let mut parts = Parts::new(if cast.is_some() { "" } else { name });
+        parts.groups = groups(args.iter());
         parts.text("(");
         for (i, arg) in args.iter().enumerate() {
             if i != 0 {
@@ -228,12 +233,12 @@ impl Expression {
         parts.finish(kind, output)
     }
 
-    pub(super) fn case(
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+    pub(super) fn case<'py>(
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
     ) -> Option<Arc<Self>> {
-        let tree = |value: Bound<'_, PyAny>| {
+        let tree = |value: Bound<'py, PyAny>| {
             Self::node(value.cast_exact::<PyTuple>().ok()?, context, depth + 1)
         };
         let mut parts = Parts::new("CASE");
@@ -241,6 +246,7 @@ impl Expression {
         // The result of a condition that is always true replaces the default.
         let mut fallback = None;
         let mut rendered = false;
+        let mut filters = Vec::new();
         for case in item.get_item(1).ok()?.cast_exact::<PyTuple>().ok()? {
             let case = case.cast_exact::<PyTuple>().ok()?;
             let result = tree(case.get_item(1).ok()?)?;
@@ -248,7 +254,9 @@ impl Expression {
             if contains_xor(&filter.predicate) {
                 return None;
             }
-            let (statement, clause, single) = condition(context.schema, &filter.predicate)?;
+            let aliases = context.aliases(&filter)?;
+            let (statement, clause, single) =
+                condition(context.schema, &filter.predicate, &aliases.columns)?;
             if let Some(joins) = &context.schema.joins {
                 parts.paths |= joins.condition_paths(&filter.predicate)?;
             }
@@ -265,12 +273,15 @@ impl Expression {
                     } else {
                         parts.text(&statement.sql);
                     }
-                    parts.params.extend(
-                        statement
-                            .binds
-                            .iter()
-                            .map(|&(_, index)| Parameter::Filter(filter.clone(), index)),
-                    );
+                    parts
+                        .params
+                        .extend(statement.binds.iter().map(|&(source, index)| {
+                            if source == ALIAS {
+                                aliases.params[index].clone()
+                            } else {
+                                Parameter::Filter(filter.clone(), index)
+                            }
+                        }));
                     parts.text(" THEN ");
                     parts.source(&result);
                 }
@@ -278,6 +289,7 @@ impl Expression {
                 Clause::Constant(true) => fallback = Some(result.clone()),
                 Clause::Omitted => return None,
             }
+            filters.push(filter);
             results.push(result);
         }
         // Django renders only the default here, with a cast in some versions.
@@ -286,6 +298,7 @@ impl Expression {
         }
         let default = tree(item.get_item(2).ok()?)?;
         parts.track(&default)?;
+        parts.groups = context.case_groups(&filters, &results, &default)?;
         let (kind, field) = match output_kind(&item.get_item(3).ok()?)? {
             Some(kind) => (kind, None),
             None => output(&results.iter().chain([&default]).collect::<Vec<_>>())?,
@@ -297,16 +310,93 @@ impl Expression {
     }
 }
 
+/// The annotations of one condition, with the parameters that they repeat.
+struct Aliases {
+    columns: Vec<AliasColumn>,
+    params: Vec<Parameter>,
+}
+
 impl Context<'_, '_> {
+    /// Describe the annotations that a condition repeats.
+    fn aliases(&self, filter: &Filter) -> Option<Aliases> {
+        let mut aliases = Aliases {
+            columns: Vec::new(),
+            params: Vec::new(),
+        };
+        let mut fields = filter.alias_fields();
+        while fields != 0 {
+            let field = ALIAS + fields.trailing_zeros() as usize;
+            fields &= fields - 1;
+            let expression = self.annotations?.reference(field)?;
+            let start = aliases.params.len();
+            aliases.params.extend_from_slice(expression.params());
+            aliases.columns.push(AliasColumn {
+                field,
+                sql: expression.resolved_sql().to_owned(),
+                params: start..aliases.params.len(),
+            });
+        }
+        Some(aliases)
+    }
+
+    /// Group a CASE that contains an aggregate by the operands of its conditions and results.
+    fn case_groups(
+        &self,
+        filters: &[Arc<Filter>],
+        results: &[Arc<Expression>],
+        default: &Arc<Expression>,
+    ) -> Option<Option<Box<[Arc<Expression>]>>> {
+        if !default.contains_aggregate()
+            && !filters.iter().any(|filter| filter.has_having())
+            && !results.iter().any(|result| result.contains_aggregate())
+        {
+            return Some(None);
+        }
+        let mut sources = Vec::new();
+        for (filter, result) in filters.iter().zip(results) {
+            self.operands(&filter.predicate, &mut sources)?;
+            sources.push(result.clone());
+        }
+        sources.push(default.clone());
+        Some(groups(sources.iter()))
+    }
+
+    fn operands(&self, predicate: &Predicate, sources: &mut Vec<Arc<Expression>>) -> Option<()> {
+        let source = |field: usize| {
+            if field < ALIAS {
+                // Django does not see that a filter on a relation is equal to F().
+                let source = self.schema.fields.get(field)?;
+                (source.name == source.attname).then(|| Expression::column(self.schema, field))?
+            } else {
+                self.annotations?.reference(field)
+            }
+        };
+        match predicate {
+            Predicate::Test { field, .. } => sources.push(source(*field)?),
+            Predicate::Comparison(test) => {
+                sources.push(source(test.field)?);
+                let Rhs::Expression(expr) = &test.rhs else {
+                    return None;
+                };
+                sources.push(expr.clone());
+            }
+            Predicate::Group { children, .. } => {
+                for child in children {
+                    self.operands(child, sources)?;
+                }
+            }
+            Predicate::Exists(_) | Predicate::Subquery(_) => return None,
+        }
+        Some(())
+    }
+
     /// Copy the values of one Q. An application can change the Q later.
     fn condition(&self, q: &Bound<'_, PyAny>) -> Option<Filter> {
         let q_cls = self.q_cls?;
         if !q.is_exact_instance(q_cls) {
             return None;
         }
-        let py = q.py();
-        let args = PyTuple::new(py, [q]).ok()?;
         // Django raises the error again if the caller changed the Q to an invalid state.
-        Filter::parse(self.schema, q_cls, &args, &PyDict::new(py), false).ok()?
+        Filter::parse_condition(self.schema, self.annotations, q_cls, q).ok()?
     }
 }

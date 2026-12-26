@@ -1,37 +1,41 @@
 //! Terminal aggregates. A group, a slice or distinct rows need the subquery
 //! of Query.get_aggregation(). Its inner SELECT supplies the operands by name.
 
-use super::annotations::{ALIAS, Annotations};
-use super::expressions::{Context, Expression};
+use super::annotations::{ALIAS, AggregateInput, Annotations, read_default};
+use super::expressions::{Aggregate, Context, Expression, Parameter};
 use super::plan::{Connector, Function, Kind, Predicate, Schema, Select};
 use super::predicate::Filter;
 use super::sql::{AliasColumn, Clause, Statement, annotated_conjunction};
-use super::value::{Scalar, decimal_type, string};
+use super::value::{decimal_type, string};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyTuple, PyType};
+use pyo3::types::{PyDict, PyFloat, PyInt, PyTuple, PyType};
 use std::cell::{Cell, RefCell};
-use std::fmt::{self, Write};
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
+/// The FILTER of an aggregate.
 struct Condition {
-    filter: Filter,
-    statement: Statement,
-    /// The values of the annotations that the condition repeats.
-    params: Vec<(Arc<Expression>, usize)>,
+    filter: Arc<Filter>,
+    sql: String,
+    params: Vec<Parameter>,
+}
+
+/// The value that Django returns if it sends no statement.
+enum Empty {
+    Null,
+    Zero,
+    Default(Py<PyAny>),
+    /// Django sends a statement that matches no rows.
+    Unknown,
 }
 
 struct Item {
     alias: String,
-    function: Function,
-    /// None for COUNT(*).
-    source: Option<Arc<Expression>>,
-    distinct: bool,
-    condition: Option<Condition>,
-    /// The value to bind, and the caller's object for an empty result.
-    default: Option<(Scalar, Py<PyAny>)>,
+    expression: Arc<Expression>,
     /// The kind of the result. Other leaves the value of the driver unchanged.
     output: Kind,
+    empty: Empty,
 }
 
 #[pyclass(frozen, name = "_OrmSummary", module = "django_bolt._core")]
@@ -112,11 +116,11 @@ impl Operands<'_> {
             .set(self.references.get() | 1 << (field - ALIAS));
         if self.nested {
             let name = format!(r#""{}""#, item.alias);
-            return Some(Expression::aggregate(name, item.kind, None, None));
+            return Some(Expression::outer(name, item.kind));
         }
         // The outer SELECT repeats the expression of the annotation. Django puts
         // the query of a subquery annotation in its own subquery.
-        if item.function.is_some() || item.lookup.is_some() || item.is_subquery() {
+        if item.has_aggregate() || item.lookup.is_some() || item.is_subquery() {
             return None;
         }
         item.source.clone()
@@ -130,7 +134,7 @@ impl Operands<'_> {
         let sql = self.column(field);
         let column = Expression::column(self.schema, field).filter(|_| !self.nested);
         let kind = self.schema.fields[field].kind;
-        Some(column.unwrap_or_else(|| Expression::aggregate(sql, kind, None, None)))
+        Some(column.unwrap_or_else(|| Expression::outer(sql, kind)))
     }
 
     /// Select the columns of a condition. Return the annotations that it names.
@@ -174,7 +178,7 @@ impl Operands<'_> {
         for field in fields {
             let source = self.annotation(field)?;
             let start = params.len();
-            params.extend((0..source.parameters()).map(|i| (source.clone(), i)));
+            params.extend_from_slice(source.params());
             aliases.push(AliasColumn {
                 field,
                 sql: source.resolved_sql().to_owned(),
@@ -197,11 +201,117 @@ impl Operands<'_> {
             }
             annotated_conjunction(&schema, predicates, &mut statement, false, &aliases)
         };
-        matches!(clause, Some(Clause::Terms(_))).then_some(Condition {
+        if !matches!(clause, Some(Clause::Terms(_))) {
+            return None;
+        }
+        let filter = Arc::new(filter);
+        let binds = statement.binds.iter().map(|&(source, index)| {
+            if source == ALIAS {
+                params[index].clone()
+            } else {
+                Parameter::Filter(filter.clone(), index)
+            }
+        });
+        Some(Condition {
+            params: binds.collect(),
+            sql: statement.sql,
             filter,
-            statement,
-            params,
         })
+    }
+
+    /// Read one aggregate with its default. Also return its value for no rows.
+    fn aggregate(
+        &self,
+        q_cls: &Bound<'_, PyType>,
+        input: &AggregateInput<'_>,
+        previous: &[Item],
+    ) -> Option<(Arc<Expression>, Empty)> {
+        let (_, function, tree, distinct, condition, default) = input;
+        // Django rejects an aggregate of an earlier one.
+        let earlier = |name: &str| previous.iter().any(|item| item.alias == name);
+        let mentions = |filter: &Filter| previous.iter().any(|item| filter.mentions(&item.alias));
+        let distinct = distinct.is_true();
+        let function = Function::parse(string(function)?, distinct)?;
+        let source = if tree.is_none() {
+            if function != Function::Count || distinct {
+                return None;
+            }
+            None
+        } else {
+            // The conditions of a CASE name the columns of the table.
+            let conditions = !self.nested && self.schema.joins.is_none();
+            let context = Context {
+                schema: self.schema,
+                q_cls: conditions.then_some(q_cls),
+                functions: true,
+                resolve: &|name| {
+                    if earlier(name) {
+                        return None;
+                    }
+                    self.resolve(name)
+                },
+                annotations: None,
+                aggregate: None,
+            };
+            Some(Expression::parse(tree.cast_exact().ok()?, &context)?)
+        };
+        let kind = match &source {
+            Some(source) => function.output(source.kind?)?,
+            None => Kind::Int4,
+        };
+        if let Some(source) = &source
+            && source.filters.iter().any(|filter| mentions(filter))
+        {
+            return None;
+        }
+        let condition = if condition.is_none() {
+            None
+        } else {
+            if !condition.is_exact_instance(q_cls) {
+                return None;
+            }
+            let filter = Filter::parse_condition(self.schema, self.annotations, q_cls, condition);
+            let filter = filter.ok()??;
+            if mentions(&filter) {
+                return None;
+            }
+            Some(self.condition(filter)?)
+        };
+        let mut sql = String::from(function.sql());
+        sql.push_str(if distinct { "(DISTINCT " } else { "(" });
+        sql.push_str(source.as_ref().map_or("*", |source| &source.sql));
+        sql.push(')');
+        let (mut params, mut filters) = (Vec::new(), Vec::new());
+        if let Some(source) = &source {
+            params.extend_from_slice(source.params());
+            filters.extend_from_slice(&source.filters);
+        }
+        if let Some(condition) = condition {
+            write!(sql, " FILTER (WHERE {})", condition.sql).unwrap();
+            params.extend(condition.params);
+            filters.push(condition.filter);
+        }
+        let expression = Expression::aggregate(Aggregate {
+            sql,
+            resolved: None,
+            params,
+            kind,
+            output: None,
+            paths: 0,
+            filters,
+            function: source.as_ref().is_some_and(|source| source.function),
+            nodes: source.as_ref().map_or(1, |source| source.nodes),
+        });
+        if default.is_none() {
+            let empty = match function {
+                Function::Count => Empty::Zero,
+                _ => Empty::Null,
+            };
+            return Some((expression, empty));
+        }
+        let value = read_default(function, kind, default)?;
+        let empty = Empty::Default(default.clone().unbind());
+        Some((expression.with_default(value), empty))
     }
 
     fn item(
@@ -209,119 +319,46 @@ impl Operands<'_> {
         q_cls: &Bound<'_, PyType>,
         input: &Bound<'_, PyTuple>,
         previous: &[Item],
-    ) -> PyResult<Option<Item>> {
-        let Ok((alias, function, tree, distinct, condition, default)) = input.extract::<(
-            Bound<'_, PyAny>,
-            Bound<'_, PyAny>,
-            Bound<'_, PyAny>,
-            Bound<'_, PyBool>,
-            Bound<'_, PyAny>,
-            Bound<'_, PyAny>,
-        )>() else {
-            return Ok(None);
-        };
-        let (Some(alias), Some(function)) = (string(&alias), string(&function)) else {
-            return Ok(None);
-        };
-        // An aggregate can refer to an earlier one. Leave such names to Django.
-        let earlier = |name: &str| previous.iter().any(|item| item.alias == name);
-        let mentions = |filter: &Filter| previous.iter().any(|item| filter.mentions(&item.alias));
-        let distinct = distinct.is_true();
-        let Some(function) = Function::parse(function, distinct) else {
-            return Ok(None);
-        };
+    ) -> Option<Item> {
+        let input = input.extract::<AggregateInput<'_>>().ok()?;
+        let alias = string(&input.0)?;
         if alias.is_empty()
             || !alias.chars().all(|c| c == '_' || c.is_alphanumeric())
-            || earlier(alias)
+            || previous.iter().any(|item| item.alias == alias)
             || self.annotations.is_some_and(|a| a.find(alias).is_some())
         {
-            return Ok(None);
+            return None;
         }
-        let mut output = Kind::Int4;
-        let source = if tree.is_none() {
-            if function != Function::Count || distinct {
-                return Ok(None);
+        let (expression, empty) = if input.1.is_none() {
+            let context = Context {
+                schema: self.schema,
+                q_cls: None,
+                functions: true,
+                // Django replaces the alias of an earlier aggregate with its expression.
+                resolve: &|name| {
+                    let earlier = previous.iter().find(|item| item.alias == name)?;
+                    Some(earlier.expression.clone())
+                },
+                annotations: None,
+                aggregate: Some(&|input| {
+                    let input = input.extract::<AggregateInput<'_>>().ok()?;
+                    Some(self.aggregate(q_cls, &input, previous)?.0)
+                }),
+            };
+            let expression = Expression::parse(input.2.cast_exact().ok()?, &context)?;
+            if !expression.contains_aggregate() {
+                return None;
             }
-            None
+            (expression, Empty::Unknown)
         } else {
-            let Some(source) = tree.cast_exact::<PyTuple>().ok().and_then(|tree| {
-                let resolve = |name: &str| {
-                    if earlier(name) {
-                        return None;
-                    }
-                    self.resolve(name)
-                };
-                // The conditions of a CASE name the columns of the table.
-                let functions = !self.nested && self.schema.joins.is_none();
-                let context = Context {
-                    schema: self.schema,
-                    q_cls: functions.then_some(q_cls),
-                    functions,
-                    resolve: &resolve,
-                };
-                Expression::parse(tree, &context)
-            }) else {
-                return Ok(None);
-            };
-            let Some(kind) = source.kind.filter(|kind| kind.supports(function)) else {
-                return Ok(None);
-            };
-            if source.filters.iter().any(|filter| mentions(filter)) {
-                return Ok(None);
-            }
-            output = match function {
-                Function::Count => Kind::Int4,
-                Function::Average if kind.is_integer() => Kind::Float,
-                _ => kind,
-            };
-            Some(source)
+            self.aggregate(q_cls, &input, previous)?
         };
-        let condition = if condition.is_none() {
-            None
-        } else {
-            if !condition.is_exact_instance(q_cls) {
-                return Ok(None);
-            }
-            let Some(filter) =
-                Filter::parse_condition(self.schema, self.annotations, q_cls, &condition)?
-            else {
-                return Ok(None);
-            };
-            if mentions(&filter) {
-                return Ok(None);
-            }
-            let Some(condition) = self.condition(filter) else {
-                return Ok(None);
-            };
-            Some(condition)
-        };
-        let default = if default.is_none() {
-            None
-        } else {
-            if function == Function::Count {
-                return Ok(None);
-            }
-            let read = match output {
-                Kind::Float if default.is_exact_instance_of::<PyInt>() => Kind::Int8,
-                Kind::Float | Kind::Decimal => output,
-                text if text.is_text() => output,
-                integer if integer.is_integer() => output,
-                _ => return Ok(None),
-            };
-            let Some(value) = Scalar::read(read, &default) else {
-                return Ok(None);
-            };
-            Some((value, default.unbind()))
-        };
-        Ok(Some(Item {
+        Some(Item {
             alias: alias.to_owned(),
-            function,
-            source,
-            distinct,
-            condition,
-            default,
-            output,
-        }))
+            output: expression.kind?,
+            expression,
+            empty,
+        })
     }
 }
 
@@ -353,7 +390,7 @@ impl Summary {
             let Ok(input) = input.cast_into_exact::<PyTuple>() else {
                 return Ok(None);
             };
-            let Some(item) = operands.item(q_cls, &input, &items)? else {
+            let Some(item) = operands.item(q_cls, &input, &items) else {
                 return Ok(None);
             };
             // Django then loses the column of the same name from the subquery.
@@ -373,11 +410,8 @@ impl Summary {
     }
 
     fn filters(&self) -> impl Iterator<Item = &Filter> {
-        self.items.iter().flat_map(|item| {
-            let sources = item.source.iter().flat_map(|source| &source.filters);
-            let condition = item.condition.iter().map(|condition| &condition.filter);
-            sources.map(|filter| &**filter).chain(condition)
-        })
+        let filters = self.items.iter().flat_map(|item| &item.expression.filters);
+        filters.map(|filter| &**filter)
     }
 
     pub(super) fn refers_to(&self, field: usize) -> bool {
@@ -395,33 +429,8 @@ impl Summary {
             if i != 0 {
                 sql.push_str(", ");
             }
-            if item.default.is_some() {
-                sql.push_str("COALESCE(");
-            }
-            sql.push_str(item.function.sql());
-            sql.push_str(if item.distinct { "(DISTINCT " } else { "(" });
-            if let Some(source) = &item.source {
-                sql.push_str(&source.sql);
-                source.bind(integers, params)?;
-            } else {
-                sql.push('*');
-            }
-            sql.push(')');
-            if let Some(condition) = &item.condition {
-                write!(sql, " FILTER (WHERE {})", condition.statement.sql).unwrap();
-                for &(filter, value) in &condition.statement.binds {
-                    params.push(if filter == ALIAS {
-                        let (source, index) = &condition.params[value];
-                        source.parameter(*index, integers)?
-                    } else {
-                        condition.filter.bind(value, integers)?
-                    });
-                }
-            }
-            if let Some((value, _)) = &item.default {
-                sql.push_str(", %s)");
-                params.push(value.bind(item.output, integers)?);
-            }
+            sql.push_str(&item.expression.sql);
+            item.expression.bind(integers, params)?;
             if !self.nested {
                 write!(sql, r#" AS "{}""#, item.alias).unwrap();
             }
@@ -441,8 +450,19 @@ impl Summary {
 
     #[getter]
     fn has_functions(&self) -> bool {
-        let mut sources = self.items.iter().filter_map(|item| item.source.as_ref());
-        sources.any(|source| source.function)
+        self.items.iter().any(|item| item.expression.function)
+    }
+
+    #[getter]
+    fn has_filters(&self) -> bool {
+        self.filters().next().is_some()
+    }
+
+    /// Tell if the result for no rows needs no statement.
+    #[getter]
+    fn known_empty(&self) -> bool {
+        let mut items = self.items.iter();
+        !items.any(|item| matches!(item.empty, Empty::Unknown))
     }
 
     #[getter]
@@ -471,10 +491,13 @@ impl Summary {
         for (i, item) in self.items.iter().enumerate() {
             let Some(row) = row else {
                 // Django skips a query that cannot match a row. It converts no value.
-                let value = match &item.default {
-                    Some((_, default)) => default.bind(py).clone(),
-                    None if item.function == Function::Count => PyInt::new(py, 0).into_any(),
-                    None => py.None().into_bound(py),
+                let value = match &item.empty {
+                    Empty::Default(default) => default.bind(py).clone(),
+                    Empty::Zero => PyInt::new(py, 0).into_any(),
+                    Empty::Null => py.None().into_bound(py),
+                    Empty::Unknown => {
+                        return Err(PyValueError::new_err("The result needs a statement"));
+                    }
                 };
                 result.set_item(&item.alias, value)?;
                 continue;

@@ -38,6 +38,8 @@ impl Snapshot {
             q_cls: None,
             functions: false,
             resolve: &|name| Expression::column(schema, schema.find(name)?),
+            annotations: None,
+            aggregate: None,
         };
         let expr = Expression::parse(self.tree.bind(py), &context)?;
         // A local column could need its own join or null test.

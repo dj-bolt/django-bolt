@@ -1,7 +1,7 @@
 //! Resolve Django scalar expressions to trusted columns, operators and values.
 //! Keep aliases expanded so the same expression can be used outside SELECT.
 
-use super::annotations::Condition;
+use super::annotations::Annotations;
 use super::plan::{Kind, Schema};
 use super::predicate::Filter;
 use super::query::Subquery;
@@ -16,7 +16,7 @@ mod functions;
 // Filtered aggregates may be embedded anywhere in an arithmetic expression.
 // Keep bind order without converting PostgreSQL parameters until execution.
 #[derive(Clone)]
-enum Parameter {
+pub(super) enum Parameter {
     Literal(Arc<Scalar>, Kind),
     Filter(Arc<Filter>, usize),
     Subquery(Arc<Py<Subquery>>, usize),
@@ -50,7 +50,7 @@ pub(super) struct Expression {
     pub output: Option<usize>,
     pub paths: u64,
     // Cap both depth and expansion. F("x") + F("x") can double at each step.
-    nodes: usize,
+    pub nodes: usize,
     /// The conditions of each nested CASE. Their lookups need the same checks as a filter.
     pub filters: Vec<Arc<Filter>>,
     pub function: bool,
@@ -72,6 +72,37 @@ pub(super) struct Context<'a, 'py> {
     /// Allow functions. An UPDATE supports only arithmetic.
     pub functions: bool,
     pub resolve: &'a dyn Fn(&str) -> Option<Arc<Expression>>,
+    /// The annotations that a condition of CASE can name.
+    pub annotations: Option<&'a Annotations>,
+    /// Read an aggregate. None rejects it.
+    pub aggregate: Option<&'a AggregateReader<'a, 'py>>,
+}
+
+pub(super) type AggregateReader<'a, 'py> =
+    dyn Fn(&Bound<'py, PyTuple>) -> Option<Arc<Expression>> + 'a;
+
+/// The parts of a rendered aggregate.
+pub(super) struct Aggregate {
+    pub sql: String,
+    pub resolved: Option<String>,
+    pub params: Vec<Parameter>,
+    pub kind: Kind,
+    pub output: Option<usize>,
+    pub paths: u64,
+    pub filters: Vec<Arc<Filter>>,
+    pub function: bool,
+    /// The size of the source.
+    pub nodes: usize,
+}
+
+/// An expression that contains an aggregate groups by the keys of its operands.
+fn groups<'a>(
+    sources: impl Iterator<Item = &'a Arc<Expression>> + Clone,
+) -> Option<Box<[Arc<Expression>]>> {
+    sources
+        .clone()
+        .any(|source| source.contains_aggregate())
+        .then(|| sources.flat_map(Expression::group_keys).cloned().collect())
 }
 
 fn numeric(kind: Kind) -> Option<Kind> {
@@ -122,6 +153,11 @@ impl Expression {
     }
 
     fn literal(value: &Bound<'_, PyAny>, explicit: Option<Kind>) -> Option<Arc<Self>> {
+        let read = |kind| {
+            // FloatField converts the integer. The parameter is a float.
+            let whole = explicit == Some(Kind::Float) && value.is_exact_instance_of::<PyInt>();
+            Scalar::read(if whole { Kind::Int8 } else { kind }, value)
+        };
         let (kind, sql, params) = if value.is_none() {
             (explicit, "NULL", vec![])
         } else {
@@ -141,10 +177,7 @@ impl Expression {
             (
                 Some(kind),
                 "%s",
-                vec![Parameter::Literal(
-                    Arc::new(Scalar::read(kind, value)?),
-                    kind,
-                )],
+                vec![Parameter::Literal(Arc::new(read(kind)?), kind)],
             )
         };
         Some(Arc::new(Self {
@@ -193,40 +226,41 @@ impl Expression {
         }))
     }
 
-    pub fn aggregate(
-        sql: String,
-        kind: Kind,
-        source: Option<&Self>,
-        filter: Option<&Condition>,
-    ) -> Arc<Self> {
-        let mut params = source.map_or_else(Vec::new, |s| s.params.clone());
-        if let Some(Condition {
-            filter, statement, ..
-        }) = filter
-        {
-            params.extend(
-                statement
-                    .binds
-                    .iter()
-                    .map(|&(_, index)| Parameter::Filter(filter.clone(), index)),
-            );
-        }
+    pub fn aggregate(parts: Aggregate) -> Arc<Self> {
         Arc::new(Self {
-            sql,
-            resolved: None,
-            params,
-            kind: Some(kind),
+            sql: parts.sql,
+            resolved: parts.resolved,
+            params: parts.params,
+            kind: Some(parts.kind),
             field: None,
-            output: None,
-            paths: 0,
-            nodes: 1,
-            filters: vec![],
-            function: false,
+            output: parts.output,
+            paths: parts.paths,
+            nodes: parts.nodes + 1,
+            filters: parts.filters,
+            function: parts.function,
             groups: Some(Box::default()),
         })
     }
 
-    /// The column of an outer query. It is not a column of this schema.
+    /// Django puts an aggregate that has a default in Coalesce.
+    pub fn with_default(self: Arc<Self>, (value, kind): (Scalar, Kind)) -> Arc<Self> {
+        let wrap = |sql: &str| format!("COALESCE({sql}, %s)");
+        let mut params = self.params.clone();
+        params.push(Parameter::Literal(Arc::new(value), kind));
+        Self::aggregate(Aggregate {
+            sql: wrap(&self.sql),
+            resolved: self.resolved.as_deref().map(wrap),
+            params,
+            kind,
+            output: self.output,
+            paths: self.paths,
+            filters: self.filters.clone(),
+            function: true,
+            nodes: self.nodes,
+        })
+    }
+
+    /// A column of an outer query or of a subquery. It is not a column of this schema.
     pub fn outer(sql: String, kind: Kind) -> Arc<Self> {
         Arc::new(Self {
             sql,
@@ -265,8 +299,12 @@ impl Expression {
         }))
     }
 
+    pub fn params(&self) -> &[Parameter] {
+        &self.params
+    }
+
     pub fn literal_only(&self) -> bool {
-        self.nodes == 1 && self.field.is_none() && self.groups.is_none()
+        self.nodes == 1 && self.field.is_none()
     }
 
     pub fn contains_aggregate(&self) -> bool {
@@ -296,13 +334,13 @@ impl Expression {
         self.resolved.is_some()
     }
 
-    pub fn parse(item: &Bound<'_, PyTuple>, context: &Context<'_, '_>) -> Option<Arc<Self>> {
+    pub fn parse<'py>(item: &Bound<'py, PyTuple>, context: &Context<'_, 'py>) -> Option<Arc<Self>> {
         Self::node(item, context, 0)
     }
 
-    fn node(
-        item: &Bound<'_, PyTuple>,
-        context: &Context<'_, '_>,
+    fn node<'py>(
+        item: &Bound<'py, PyTuple>,
+        context: &Context<'_, 'py>,
         depth: usize,
     ) -> Option<Arc<Self>> {
         if depth > 12 || !item.is_exact_instance_of::<PyTuple>() {
@@ -317,6 +355,7 @@ impl Expression {
                 Self::literal(&item.get_item(1).ok()?, Some(kind))
             }
             ("O", 4) => scope::reference(item),
+            ("AGG", 6) => (context.aggregate?)(item),
             ("CASE", 5) if context.functions => Self::case(item, context, depth),
             (name, 4) if context.functions => Self::call(name, item, context, depth),
             (op @ ("+" | "-" | "*" | "/" | "%%" | "^"), 3) => {
@@ -338,13 +377,7 @@ impl Expression {
                     sql: format!("({} {op} {})", lhs.sql, rhs.sql),
                     resolved: (lhs.resolved.is_some() || rhs.resolved.is_some())
                         .then(|| format!("({} {op} {})", lhs.resolved_sql(), rhs.resolved_sql())),
-                    groups: (lhs.contains_aggregate() || rhs.contains_aggregate()).then(|| {
-                        lhs.group_keys()
-                            .iter()
-                            .chain(rhs.group_keys())
-                            .cloned()
-                            .collect()
-                    }),
+                    groups: groups([&lhs, &rhs].into_iter()),
                     params: lhs.params.iter().chain(&rhs.params).cloned().collect(),
                     kind: Some(kind),
                     field: None,
@@ -403,6 +436,8 @@ pub(super) fn scalar<'py>(
         q_cls: None,
         functions: false,
         resolve: &|name| Expression::column(schema, schema.find(name)?),
+        annotations: None,
+        aggregate: None,
     };
     let Some(expr) = Expression::parse(expression, &context) else {
         return Ok(None);

@@ -11,6 +11,8 @@ from itertools import chain
 from uuid import UUID
 
 from django.db.models import (
+    AutoField,
+    BigAutoField,
     BigIntegerField,
     BooleanField,
     Case,
@@ -23,6 +25,7 @@ from django.db.models import (
     PositiveIntegerField,
     PositiveSmallIntegerField,
     Q,
+    SmallAutoField,
     SmallIntegerField,
     TextField,
     Transform,
@@ -57,6 +60,10 @@ NAMES = {
 CLASSES = {name: cls for cls, name in NAMES.items()}
 # An output_field argument can only be an instance of these classes.
 OUTPUTS = {
+    # Django gives the field of an aggregate to the Value() of its default.
+    SmallAutoField: "smallauto",
+    AutoField: "auto",
+    BigAutoField: "bigauto",
     SmallIntegerField: "int2",
     IntegerField: "int4",
     BigIntegerField: "int8",
@@ -69,6 +76,7 @@ OUTPUTS = {
     CharField: "text",
     TextField: "longtext",
 }
+_FIELD_TYPES = (type, type(AutoField))
 # The PostgreSQL types that Rust renders for Cast. A backend can replace each name.
 _CASTS = {
     "SmallIntegerField": "smallint",
@@ -208,7 +216,7 @@ def supported(cls):
 
 def output_kind(field):
     """Name a standard output field. An instance can replace its converter or its lookups."""
-    if type(cls := type(field)) is not type or (kind := OUTPUTS.get(cls)) is None:
+    if type(cls := type(field)) not in _FIELD_TYPES or (kind := OUTPUTS.get(cls)) is None:
         return None
     attrs = _attributes(field)
     if attrs is None or not _FIELD_HOOKS.isdisjoint(attrs) or attrs.get("instance_lookups"):
@@ -331,12 +339,16 @@ def fields(tree, operand):
         yield from chain.from_iterable(map(operand, tree[1]))
         return
     for condition, result, _ in tree[1]:
-        for key, value in _leaves(condition):
-            if type(value) is _core._OrmOperand:
-                yield from operand(value.tree)
-            yield from _orm_relations.filter_keys(((key, value),), {})
+        yield from condition_fields(condition, operand)
         yield from operand(result)
     yield from operand(tree[2])
+
+
+def condition_fields(condition, operand):
+    for key, value in _leaves(condition):
+        if type(value) is _core._OrmOperand:
+            yield from operand(value.tree)
+        yield from _orm_relations.filter_keys(((key, value),), {})
 
 
 def _leaves(condition):

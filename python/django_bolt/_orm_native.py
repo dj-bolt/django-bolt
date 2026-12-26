@@ -1501,7 +1501,10 @@ def _compile_summary(plan, summary, columns, wrapper, adapters):
     if not _orm_summary.supported(plan, summary, columns, wrapper):
         return None
     statement = plan.compile_summary(summary, adapters)
-    return (*statement, summary) if statement is not None else None
+    # Django sends a statement if an expression has no value for an empty result.
+    if statement is None or not (statement[0] or summary.known_empty):
+        return None
+    return *statement, summary
 
 
 def compile_select(qs, wrapper, terminal, args=(), kwargs=None, *, private=False):
