@@ -674,7 +674,7 @@ if NATIVE:
             "datetime_callable_default_all": 1,
             "datetime_callable_default_filter": 1,
             "string_as_default": 1,
-            "specialized_queryset": 2,  # A projection and a join. Django handles dates().
+            "specialized_queryset": 3,  # A projection, dates() and a join.
             "filter_reverse_fk": 1,
         },
         "test_utils.tests.AssertQuerySetEqualTests": {"empty": 1, "ordered": 1, "flat_values_list": 1},
@@ -920,6 +920,8 @@ if NATIVE:
             "async.test_async_queryset.AsyncQuerySetTest.test_aget_or_create": 1 if WRITES else 0,
             "many_to_many.tests.ManyToManyTests.test_selects": 10,
             "many_to_one.tests.ManyToOneTests.test_reverse_selects": 17,
+            # The rows of dates() contain an annotation, which counts twice.
+            "queryset_pickle.tests.PickleabilityTestCase.test_specialized_queryset": 4,
         }
     )
     NATIVE_WRITE_ONLY = {
