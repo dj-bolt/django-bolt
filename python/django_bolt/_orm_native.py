@@ -1376,7 +1376,11 @@ def _stable_rows(qs, schema):
     # select_related(). Ordering by a foreign key's attname can add another
     # alias, with a final reference count of zero.
     data = vars(qs._query)
+    paths = ()
     if type(schema) is _orm_relations.RelatedSchema:
+        # _retain() adds these joins to a query that selects model rows.
+        # Django adds the sort columns of a set operation to its first operand.
+        paths = schema.paths if qs._fields is None and not data.get("combinator") else ()
         schema = schema.base
     # With a local plan, lower() has already proved that all non-base
     # aliases are trimmed. No local column below can reactivate them.
@@ -1402,6 +1406,8 @@ def _stable_rows(qs, schema):
             return False
         if name == "pk":
             name = schema._pk.attname
+        if name.rpartition("__")[0] in paths:
+            continue
         if name not in schema.names or schema.names.index(name) in schema._targets:
             return False
     return True

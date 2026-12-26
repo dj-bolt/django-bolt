@@ -484,10 +484,16 @@ def lower(qs, terminal, repeated=False):
     # Resolve the ordering against the same graph as a fresh query.
     # A concrete query with existing joins may reuse a different alias.
     if (order or not default) and (plan := _ordered(plan, order, ordering)) is None:
-        if annotations or terminal == "write" or len(data["alias_map"]) > 1:
+        if annotations or terminal == "write" or kinds is not None:
             return None
-        keys = order if ordering is None else tuple(_orm_ordering.fields(ordering))
-        graph = _orm_relations.for_fields(schema, keys, order=True)
+        if len(data["alias_map"]) > 1:
+            # Django uses the join that a filter on the foreign key left, and keeps its type.
+            if (joined := _joined(base, data["alias_map"], fields)) is None:
+                return None
+            graph, bindings, sources, kinds = joined
+        else:
+            keys = order if ordering is None else tuple(_orm_ordering.fields(ordering))
+            graph = _orm_relations.for_fields(schema, keys, order=True)
         if (
             type(graph) is not _orm_relations.RelatedSchema
             or graph is schema

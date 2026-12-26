@@ -58,12 +58,12 @@ from django.db.models.lookups import GreaterThan, LessThan
 from django.test.utils import override_settings
 from django.utils import timezone as active
 
-from django_bolt import BoltAPI
+from django_bolt import BoltAPI, _orm_native
 
 from . import test_async_orm_on_loop_postgres as pg
 from .test_loop_lowered_funcs import TOKYO, is_plan, plain, shifts  # noqa: F401 - a fixture
 from .test_loop_native import check
-from .test_loop_private_lowering import compile_rows, django_sql
+from .test_loop_private_lowering import check_sql, compile_rows, django_sql
 
 if django.VERSION >= (6, 0):
     from django.db.models import StringAgg
@@ -314,3 +314,48 @@ def test_a_group_keeps_the_time_of_each_read(shifts):  # noqa: F811 - the import
         return {"ok": True}
 
     check(api)
+
+
+def test_an_ordering_reuses_the_join_of_a_filter(shifts):  # noqa: F811 - the imported fixture
+    rows = shifts()
+    ordered = [
+        rows.filter(site=1).order_by("site__name", "id"),
+        rows.filter(site_id=1).order_by("-site__name", "id").reverse(),
+        rows.exclude(site=1).order_by("site__name", "id"),
+        rows.filter(Q(site=1) | Q(count=66)).order_by("site__name", "id"),
+        rows.filter(~Q(site=1) & Q(site__isnull=False)).order_by("site__name", "id"),
+        rows.filter(site=1).order_by(Upper("site__name").desc(nulls_last=True), "id"),
+        rows.filter(site=1).order_by(Upper("site__name"), "id").values("id"),
+    ]
+    check_sql(ordered, ("all", "first", "last", "count", "exists"))
+
+
+def test_a_public_read_leaves_the_joins_of_an_ordering(shifts):  # noqa: F811 - the imported fixture
+    connection = connections[pg.ALIAS]
+    rows = shifts()
+    cases = []
+    for order in (("site__name",), ("-site__name", "id"), (Upper("site__name"), "id")):
+        for query in (rows.all(), rows.filter(site=1), rows.exclude(site=1), rows.filter(site__name="x")):
+            read, compiled = query.order_by(*order), query.order_by(*order)
+            assert read.query is not None
+            cases.append((read, compiled, compiled.query.get_compiler(connection=connection).as_sql()))
+    limited = rows.order_by("site__name")[:2]
+    union = limited.union(rows.filter(count=1).order_by("-site__name")[:2])
+    cases.append((union, None, union.all().query.get_compiler(connection=connection).as_sql()))
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read_all():
+        for read, _, expected in cases:
+            found = _orm_native.compile_select(read, connections[pg.ALIAS], "all")
+            assert found is not None, expected
+            assert found[:2] == expected
+        return {"ok": True}
+
+    check(api)
+    for read, compiled, _ in cases[:-1]:
+        for name in ("alias_map", "table_map", "alias_refcount"):
+            assert list(getattr(read.query, name)) == list(getattr(compiled.query, name))
+        assert read.query.alias_refcount == compiled.query.alias_refcount
+        later = [django_sql(query.filter(site__name="y"), "all") for query in (read, compiled)]
+        assert later[0] == later[1]
