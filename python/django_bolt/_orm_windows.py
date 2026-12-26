@@ -8,8 +8,8 @@ from django.db.models import FloatField, IntegerField, OrderBy, RowRange, Value,
 from django.db.models import functions as f
 from django.db.models.expressions import ExpressionList, OrderByList
 
-from . import _core, _orm_lists
-from ._orm_aggregates import _FIELD_HOOKS, _attributes
+from . import _core, _orm_calls, _orm_lists
+from ._orm_aggregates import _attributes
 from ._orm_hooks import check_cached, class_hooks, constants
 
 # These functions have an output field of their own.
@@ -21,6 +21,7 @@ _RANKS = {
     f.Rank: ("RANK", IntegerField),
     f.RowNumber: ("ROW_NUMBER", IntegerField),
 }
+_RANK_STATE = [vars(field) for cls in _RANKS if type(field := vars(cls).get("output_field")) is _RANKS[cls][1]]
 _FUNCTIONS = {
     **{cls: name for cls, (name, _) in _RANKS.items()},
     f.FirstValue: "FIRST_VALUE",
@@ -59,13 +60,17 @@ def checks(methods):
         field = vars(cls).get("output_field")
         if type(field) is output:
             yield constants(cls, output_field=field)
-            yield constants(vars(field), _FIELD_HOOKS | {"instance_lookups"})
         else:
             yield constants({}, output_field=output)
     for cls in _FUNCTIONS:
         yield constants(cls, _FLAGS)
     yield constants(Window, contains_aggregate=False, contains_over_clause=True)
     yield from _orm_lists.node_checks((*_FUNCTIONS, *_FRAMES, Window, OrderByList, OrderBy), (*methods, *_METHODS))
+
+
+def standard():
+    """Check the output fields of the ranks."""
+    return all(map(_orm_calls.plain_state, _RANK_STATE))
 
 
 @lru_cache(maxsize=1)
@@ -115,6 +120,8 @@ def _call(expr, read, allowed, cached):
     if (found := _sources(expr, read, allowed)) is None:
         return None
     data, trees = found
+    if not trees and type(expr) not in _RANKS:
+        return None
     # A rank keeps its output field on the class.
     if data.keys() & ("output_field", "convert_value") and (type(expr) in _RANKS or not cached(data, expr)):
         return None

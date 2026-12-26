@@ -224,26 +224,29 @@ OUTPUT_FIELDS = {
 _SHARED = tuple(_CLASS_OUTPUTS.values())
 _SHARED_TYPES = [type(field) for field in _SHARED]
 _SHARED_STATE = [vars(field) for field in _SHARED]
-_SHARED_SIZES = [len(state) for state in _SHARED_STATE]
+# A registry never belongs to the standard state, because an application can fill an empty one.
+_SHARED_SIZES = [len(state.keys() - {"instance_lookups"}) for state in _SHARED_STATE]
 _NO_REGISTRY = _core._OrmGuard(tuple(constants(cls, ("class_lookups",)) for cls in _REGISTRIES))
 
 
 def _no_lookups():
-    """Django leaves an empty registry on a class that loses its last lookup."""
-    return _NO_REGISTRY.unchanged() or all(
+    """Django leaves an empty registry on a class that loses its last lookup, and can fill it again."""
+    return _NO_REGISTRY.holds() or all(
         (lookups := vars(cls).get("class_lookups")) is None or (type(lookups) is dict and not lookups)
         for cls in _REGISTRIES
     )
 
 
-def _plain_state(state):
-    return _FIELD_HOOKS.isdisjoint(state) and "instance_lookups" not in state
+def plain_state(state):
+    """Accept the empty registry that Django leaves on a field that loses its last lookup."""
+    lookups = state.get("instance_lookups", {})
+    return _FIELD_HOOKS.isdisjoint(state) and type(lookups) is dict and not lookups
 
 
 def _standard_outputs():
     """An application can add a converter or a lookup to a field that Django shares."""
     return list(map(type, _SHARED)) == _SHARED_TYPES and (
-        list(map(len, _SHARED_STATE)) == _SHARED_SIZES or all(map(_plain_state, _SHARED_STATE))
+        list(map(len, _SHARED_STATE)) == _SHARED_SIZES or all(map(plain_state, _SHARED_STATE))
     )
 
 
@@ -252,7 +255,7 @@ def _guard():
         function = _FUNCTION_NAMES.get(cls, name)
         if vars(cls).get("function", function) != function or not _orm_functions.standard_template(cls):
             return None
-    if not all(type(field) in OUTPUTS and _plain_state(vars(field)) for field in _SHARED):
+    if not all(type(field) in OUTPUTS and plain_state(vars(field)) for field in _SHARED):
         return None
     checks = list(django_hooks(_EXPRESSIONS, _METHODS).values())
     for cls, (template, name, value) in _SQL.items():

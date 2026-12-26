@@ -81,6 +81,12 @@ impl Guard {
         reuse::trace(&self.0, unchanged);
         Ok(unchanged)
     }
+
+    /// Check without a record for the reuse of a plan. The caller accepts some
+    /// other states too, and checks them again at each read.
+    fn holds(&self, py: Python<'_>) -> PyResult<bool> {
+        self.0.unchanged(py)
+    }
 }
 
 impl Checks {
