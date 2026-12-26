@@ -154,6 +154,10 @@ pub(in crate::orm) struct Guards {
     pub tests: Vec<usize>,
     /// The plan must find the same number from the types of its joins.
     pub optional: bool,
+    /// A nested group has the type of a relation's target on a local column.
+    target: bool,
+    /// A nested group can have an aggregate.
+    alias: bool,
 }
 
 /// The live lookup rules and targets of one read.
@@ -356,7 +360,13 @@ impl SchemaGuard {
             copies: false,
         };
         let args = self.group(children, &context, false, 0)?;
-        Ok(args.map(|args| (args, context.guards.into_inner())))
+        let guards = context.guards.into_inner();
+        // Django compares the key of the group with the type of the column too.
+        // The plan has only the column, and cannot find the keys of this HAVING.
+        if guards.target && guards.alias {
+            return Ok(None);
+        }
+        Ok(args.map(|args| (args, guards)))
     }
 
     /// Build the Q of an aggregate's own filter or of a WHEN. Without `joins`
@@ -602,11 +612,11 @@ impl SchemaGuard {
         };
         if inline {
             // This lookup has no null test, and it can compare a column with an expression.
-            return if aggregate {
-                Ok(None)
-            } else {
-                context.read(child, "", negated)
-            };
+            if aggregate {
+                return Ok(None);
+            }
+            context.guards.borrow_mut().alias |= depth > 0;
+            return context.read(child, "", negated);
         }
         let mut direct = left.is_exact_instance(col_type);
         let alias = if direct {
@@ -633,6 +643,7 @@ impl SchemaGuard {
             let Some(rhs) = literal(op, rhs) else {
                 return Ok(None);
             };
+            context.guards.borrow_mut().alias |= depth > 0;
             let alias = alias.cast_exact::<PyString>()?.to_str()?;
             let pair = (format!("{alias}__{op}"), rhs);
             return Ok(Some(pair.into_pyobject(py)?.into_any()));
@@ -658,6 +669,7 @@ impl SchemaGuard {
             }
         }
         if !direct && !aggregate {
+            context.guards.borrow_mut().alias |= depth > 0;
             // The left side of EXISTS is the expression itself.
             return context.read(child, "", negated);
         }
@@ -731,6 +743,7 @@ impl SchemaGuard {
                 return Ok(None);
             }
         }
+        context.guards.borrow_mut().target |= related && annotations.is_some() && depth > 0;
         let allowed = row.get_borrowed_item(3)?.cast_exact::<PyDict>()?;
         // The rules contain only the stock lookups of a target field.
         let compatible = related
@@ -798,7 +811,10 @@ impl SchemaGuard {
             Some(value)
         } else if let Some(value) = literal(op, rhs.clone()) {
             Some(value)
+        } else if related && annotations.is_some() {
+            None
         } else {
+            context.guards.borrow_mut().alias |= depth > 0;
             context.read(&rhs, op, negated)?
         };
         let Some(value) = value else {

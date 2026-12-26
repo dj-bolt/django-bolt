@@ -224,6 +224,21 @@ def inner(rows):
     }
 
 
+def targets(rows):
+    """The lookup ``site__id`` reads the column of the key, but Django does not group by it a second time."""
+    counted = _by_site(rows).annotate(n=Count("id"))
+    return {
+        "one of two": counted.filter(Q(n=2) | Q(site__id=1)),
+        "not both": counted.exclude(n=2, site__id=1),
+        "an alias on the right": counted.filter(site__id=F("n")),
+        "a comparison": counted.filter(Q(GreaterThan(F("n"), 1)) | Q(site__id=1)),
+        "a nested alias": counted.filter(Q(site_id__lt=F("n")) | Q(site__id=1)),
+        "rows": rows.annotate(n=Count("id")).filter(Q(n=2) | Q(site__id=1)),
+        "all of them": counted.filter(n=2, site__id=1),
+        "no aggregate": rows.annotate(x=NEXT).filter(Q(count=66) | Q(site__id=1)),
+    }
+
+
 def declined(rows):
     """Django renders these shapes. The rows must stay the same."""
     sites = _by_site(rows)
@@ -252,9 +267,9 @@ def zone(request):
     connections[pg.ALIAS].close()
 
 
-@pytest.mark.parametrize("shapes", [groups, windows, rows_of, inner, declined])
+@pytest.mark.parametrize("shapes", [groups, windows, rows_of, inner, targets, declined])
 def test_mixed_shapes_keep_django_sql(shifts, zone, shapes):  # noqa: F811 - the imported fixture
-    terminals = ("all", "count") if shapes in (groups, declined) else ("all", "first", "last", "count", "exists")
+    terminals = ("all", "count") if shapes in (groups, targets, declined) else ("all", "first", "last", "count", "exists")
     expected, results = {}, {}
     with zone():
         for name in shapes(shifts()):
@@ -268,13 +283,13 @@ def test_mixed_shapes_keep_django_sql(shifts, zone, shapes):  # noqa: F811 - the
         with zone():
             fresh = shapes(shifts())
             for name, statements in expected.items():
-                assert is_plan(fresh[name]) or shapes is declined, name
+                assert is_plan(fresh[name]) or shapes in (targets, declined), name
                 for query in (fresh[name], prepared[name], prepared[name].all(), prepared[name].all()):
                     for terminal, (sql, params) in statements.items():
                         native = compile_rows(query, terminal)
                         if native is None:
                             # A prebuilt query can use the resolved compiler.
-                            assert query is not fresh[name] or shapes is declined, (name, terminal)
+                            assert query is not fresh[name] or shapes in (targets, declined), (name, terminal)
                             continue
                         assert shapes is not declined, name
                         assert native[:2] == (sql, params), (name, terminal)
