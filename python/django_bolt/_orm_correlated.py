@@ -214,6 +214,12 @@ def _is_ordered(data, base):
     return data.get("order_by") or (data.get("default_ordering", True) and base._ordering)
 
 
+def _orders_columns(data, base):
+    """Tell if ORDER BY contains a column. Django writes the position of a selected value."""
+    selected = data.get("selected") or ()
+    return any(type(key) is not str or key.lstrip("-") not in selected for key in _is_ordered(data, base) or ())
+
+
 def _result(data, sources, output, converters):
     """Return the field and the lookups of the one column of a query."""
     if data["select"]:
@@ -509,7 +515,7 @@ class Scope:
             return None
         operand = plan.as_subquery(Q, snapshot, form, _PREFIXES.index(prefix))
         if operand is not None:
-            if not scalar and _is_ordered(data, base):
+            if not scalar and _orders_columns(data, base):
                 # Django caches this name for ORDER BY. All clones share the operand.
                 _ = query.base_table
             output = None
