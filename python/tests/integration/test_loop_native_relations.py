@@ -12,7 +12,8 @@ from django.contrib.auth.models import Group, Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import FieldError
 from django.db import connections, models
-from django.db.models import Count, Q
+from django.db.models import Count, F, Q
+from django.db.models.functions import Lower
 from django.db.models.lookups import Exact
 from django.test.utils import isolate_apps, register_lookup
 
@@ -314,6 +315,61 @@ def test_permission_ordering_and_many_to_many(on_loop):
             permissions = Permission.objects.using(pg.ALIAS).filter(group__name="editors")
             assert [p.codename async for p in permissions] == ["change", "read"]
         assert not calls, calls
+        return {"ok": True}
+
+    check(api)
+
+
+def test_ordering_follows_the_newest_many_to_many_join(on_loop):
+    with connections[pg.ALIAS].schema_editor() as editor:
+        for model in (ContentType, Permission, Group):
+            editor.create_model(model)
+    kind = ContentType.objects.using(pg.ALIAS).create(app_label="posts", model="post")
+    groups = Group.objects.using(pg.ALIAS)
+    # The first pair of groups sorts "read" first. The second pair sorts "change" first.
+    for code, first, second in (("read", "a", "z"), ("change", "b", "y")):
+        permission = Permission.objects.using(pg.ALIAS).create(content_type=kind, codename=code)
+        for name in (first, second):
+            groups.create(name=name).permissions.add(permission)
+
+    second = Q(group__name__in=["y", "z"])
+    third = Q(group__name__in=["w", "x", "y", "z"])
+    reads = [
+        lambda rows: rows.order_by("group__name").filter(second),
+        lambda rows: rows.order_by("-group__name").filter(second),
+        lambda rows: rows.order_by(F("group__name")).filter(second),
+        lambda rows: rows.order_by(Lower("group__name")).filter(second),
+        lambda rows: rows.order_by("group__name").distinct("group__name").filter(second),
+        lambda rows: rows.order_by("group__name").filter(second).values_list("codename"),
+        lambda rows: rows.order_by("group__name").filter(group__name=F("group__name")).filter(second),
+        # A selected column keeps its join.
+        lambda rows: rows.values_list("codename", "group__name").order_by("-group__name").filter(second),
+        lambda rows: rows.order_by("group__name").values_list("codename", "group__name").filter(second),
+        lambda rows: rows.values_list("group__name").order_by("group__name").filter(second).values_list("codename"),
+        # A sort by the name of a selected column does not split a group.
+        lambda rows: (
+            rows.values_list("content_type_id", "group__name")
+            .annotate(n=Count("id"))
+            .filter(third)
+            .order_by("-group__name")
+        ),
+    ]
+
+    def rows():
+        return Permission.objects.using(pg.ALIAS).filter(group__name__in=["a", "b"])
+
+    for code, name in (("read", "w"), ("change", "x")):
+        groups.create(name=name).permissions.add(Permission.objects.using(pg.ALIAS).get(codename=code))
+    expected = [[getattr(row, "codename", row) for row in read(rows())] for read in reads]
+    assert [n for *_, n in expected[-1]] == [2, 2]
+    assert expected[:2] == [["change", "read"], ["read", "change"]]
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read_all():
+        native = [type(read(rows())._query) is _orm_native._Pending for read in reads]
+        assert [i for i, found in enumerate(native) if not found] == [3]
+        assert [[getattr(row, "codename", row) async for row in read(rows())] for read in reads] == expected
         return {"ok": True}
 
     check(api)

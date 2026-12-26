@@ -112,6 +112,21 @@ impl Joins {
         Some(earlier & many)
     }
 
+    /// Tell if a filter joined a table again.
+    pub fn repeats(&self) -> bool {
+        self.aliases.is_some()
+    }
+
+    /// Return the same column on the newest alias of its table.
+    pub fn newest(&self, field: usize, expanded: &Self) -> Option<usize> {
+        let logical = match &self.aliases {
+            Some(aliases) => *aliases.fields.get(field)?,
+            None => field,
+        };
+        let fields = &expanded.aliases.as_ref()?.fields;
+        fields.iter().rposition(|&source| source == logical)
+    }
+
     pub fn duplicate(&self, schema: &Arc<Schema>, mut repeated: u64) -> Option<Arc<Schema>> {
         let (logical, mut tables) = match self.aliases.as_deref() {
             None => (schema, (0..=self.tables.len()).collect()),

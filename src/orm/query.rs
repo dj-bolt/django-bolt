@@ -450,6 +450,11 @@ impl Query {
             }
         }
         let mut select = self.select.clone();
+        if let (Some(joins), Some(expanded)) = (&self.schema.joins, &replacement)
+            && select.follow_joins(joins, expanded).is_none()
+        {
+            return Ok(None);
+        }
         if filter.has_operands() {
             select.annotations.get_or_insert_with(Arc::default);
         }
@@ -496,6 +501,7 @@ impl Query {
             if repeated != 0 {
                 let mut scoped = self.clone();
                 scoped.schema = joins.duplicate(&self.schema, repeated)?;
+                scoped.select.follow_joins(joins, &scoped.schema)?;
                 return scoped.compare(key, tree);
             }
             let annotations = Arc::make_mut(annotations);

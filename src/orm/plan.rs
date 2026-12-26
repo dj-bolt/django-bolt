@@ -587,6 +587,7 @@ impl Select {
             self.retained_joins |= joins.projection(self);
         }
         self.projection = Some(Arc::new(Projection { names, fields }));
+        self.order_by_selected(schema);
         Some(())
     }
 
@@ -607,6 +608,7 @@ impl Select {
             return None;
         }
         self.ordering = Some(schema.orders(keys, self.annotations.as_deref())?.into());
+        self.order_by_selected(schema);
         Some(())
     }
 
@@ -666,6 +668,7 @@ impl Select {
             self.annotations.get_or_insert_with(Arc::default);
         }
         self.ordering = Some(order.into());
+        self.order_by_selected(schema);
         Some(())
     }
 
@@ -685,6 +688,54 @@ impl Select {
 
     pub fn set_ordering(&mut self, order: Vec<Order>) {
         self.ordering = Some(order.into());
+    }
+
+    /// Django sorts by a selected column if its name is a key of ORDER BY.
+    /// A filter can join the table of that column again.
+    fn order_by_selected(&mut self, schema: &Schema) {
+        let Some(joins) = schema.joins.as_ref().filter(|joins| joins.repeats()) else {
+            return;
+        };
+        let Some(order) = &mut self.ordering else {
+            return;
+        };
+        for key in Arc::make_mut(order) {
+            let Some(name) = key.name.as_ref().filter(|_| joins.path(key.field) != 0) else {
+                continue;
+            };
+            let selected = self.projection.as_ref().and_then(|p| {
+                let index = p.names.iter().position(|selected| selected == name)?;
+                Some(p.fields[index])
+            });
+            if let Some(field) = selected.or_else(|| schema.find(name)) {
+                key.field = field;
+            }
+        }
+    }
+
+    /// Django resolves the names of ORDER BY and DISTINCT ON at compilation.
+    /// They then use the newest alias of a join that a filter repeats.
+    pub fn follow_joins(&mut self, joins: &Joins, expanded: &Schema) -> Option<()> {
+        let target = expanded.joins.as_ref()?;
+        if let Some(order) = &mut self.ordering {
+            for key in Arc::make_mut(order) {
+                if key.expression().is_some_and(|expr| target.is_many(expr.paths)) {
+                    return None;
+                }
+                if joins.path(key.field) != 0 {
+                    key.field = joins.newest(key.field, target)?;
+                }
+            }
+            self.order_by_selected(expanded);
+        }
+        if let Some(fields) = &mut self.distinct {
+            for field in Arc::make_mut(fields) {
+                if joins.path(*field) != 0 {
+                    *field = joins.newest(*field, target)?;
+                }
+            }
+        }
+        Some(())
     }
 
     pub fn distinct(&mut self, schema: &Schema, names: Vec<String>) -> Option<()> {
