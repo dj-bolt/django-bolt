@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **One request could stop the server: actix-http 3.23.3** - Bolt 0.14.0 used actix-http 3.22.1. An HTTP/1.1 request with a header name of 64 KiB made it panic, and the process stopped (GHSA-89wv-w357-6wpv). actix-http 3.23.3 also has the fixes of GHSA-qxvj-xvqw-q56p, GHSA-h336-38jf-xhjx, GHSA-whjw-r68g-gpmf and GHSA-5278-v7c3-446q. The new HTTP/1 parser is stricter. It refuses these requests with a `400` that has no body, before the error formatter and the access log: a `Host` that is empty or has `@`, `/`, `?` or `#`, a request target with a user name or a `#`, and a request with two `Content-Type` headers. A request with `Upgrade: websocket` and no `Connection: upgrade` now keeps its connection open.
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

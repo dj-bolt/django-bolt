@@ -1202,9 +1202,9 @@ fn connection_timeouts(
 
 /// Return true when the request has `Upgrade: websocket`, with any method.
 ///
-/// actix-http reads the body of such a request up to EOF, unless the body is
-/// chunked. `handle_request` would wait for that EOF. The test is the same
-/// test as in actix-http.
+/// With `Connection: upgrade` and no body length, actix-http reads the body of
+/// such a request up to EOF. `handle_request` would wait for that EOF. The test
+/// of the header is the same test as in actix-http.
 #[inline]
 fn has_websocket_upgrade_header(headers: &actix_web::http::header::HeaderMap) -> bool {
     headers
@@ -1306,9 +1306,9 @@ pub async fn websocket_upgrade_handler(
 
 /// Make the body of an HTTP request that has `Upgrade: websocket`.
 ///
-/// actix-http gives a chunked body as it is. For each other body, it ignores
-/// `Content-Length` and reads up to EOF. The body then ends after
-/// `Content-Length` bytes (RFC 9112 section 6.3), or at once with no length.
+/// actix-http gives a chunked body and a body with a `Content-Length` as they
+/// are. With `Connection: upgrade` and no length, it reads up to EOF. The body
+/// then has no bytes (RFC 9112 section 6.3), so it ends at once.
 fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
     use actix_web::FromRequest;
     use actix_web::error::PayloadError;
@@ -1364,8 +1364,8 @@ fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
 /// route of a path with a trailing slash, or a mounted ASGI app, or it answers
 /// 404. Each other request is an HTTP request, and the server ignores the
 /// Upgrade header (RFC 9110 section 7.8). Examples are an HTTP/1.0 request, a
-/// POST, and a request with no `Connection: upgrade`. actix-http closes the
-/// connection after the response, because it cannot find the next request.
+/// POST, and a request with no `Connection: upgrade`. With `Connection: upgrade`,
+/// actix-http closes the connection after the response.
 async fn upgrade_request_handler<const ACCESS_LOG: bool>(
     req: HttpRequest,
     stream: web::Payload,

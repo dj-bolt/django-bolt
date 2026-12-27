@@ -77,7 +77,7 @@ def test_access_log_has_a_line_for_a_request_that_the_entry_checks_refuse(make_s
         settings_extra=access_log_settings() + "\nBOLT_MAX_HEADER_SIZE = 100\n",
     )
     with project.start(startup_path="/health") as server:
-        assert server.request("GET", "/open", headers={"host": "user@evil.example"}).status_code == 400
+        assert server.request("GET", "/open", headers={"host": "a.example, b.example"}).status_code == 400
         assert server.request("GET", "/no-route", headers={"x-big": "a" * 101}).status_code == 431
     lines = [line.rsplit(" ", 1)[0] for line in project.path("access.log").read_text().splitlines()]
 
