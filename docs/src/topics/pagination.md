@@ -385,7 +385,7 @@ curl localhost:8000/articles
 {"items": [{"id": 1, "title": "Hello Bolt"}, {"id": 2, "title": "Async ORM"}], "total": 3, "has_next": true, "has_previous": false, "page": 1, "page_size": 2, "total_pages": 2, "next_page": 2}
 ```
 
-The item type comes from `get_serializer_class()`. An override can read `self.request` to choose the serializer of each request. The OpenAPI schema then does not show the item type. If the override raises an error or returns `None`, the response is a `500`.
+The item type comes from `get_serializer_class()`. An override can read `self.request` to choose the serializer of each request. The OpenAPI schema shows only the serializer that the override gives at startup, where `self.request` is not available. If the override raises an error or returns `None`, the response is a `500`.
 
 A `list` method with its own `@paginate` keeps that decorator. A custom `@action` gets pagination only from its own `@paginate`. See [Class-based views](class-based-views.md).
 

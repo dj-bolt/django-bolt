@@ -174,10 +174,7 @@ Return the serializer of an action. `action` defaults to `self.action`. The defa
 
 Bolt also calls it at registration, with `self.action` set to `"list"` or `"retrieve"`. `self.request` is not available then.
 
-For a paginated `list` action with no return type and no `response_model`, Bolt calls it in the request in two cases:
-
-- The call at registration raised an error, for example because the override reads `self.request`.
-- The `list` method has its own `@paginate`.
+For a paginated `list` action with no return type and no `response_model`, Bolt also calls it in each request. That serializer gives the fields of the page. The OpenAPI schema shows the serializer of the call at registration. If that call raises an error, the schema does not show the item type.
 
 **Errors:** `ValueError` when the picked attribute and `serializer_class` are `None`.
 
