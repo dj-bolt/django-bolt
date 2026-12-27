@@ -317,6 +317,7 @@ class APIView:
             view_handler.__pagination_class__ = method_handler.__pagination_class__
             view_handler.__pagination_items__ = method_handler.__pagination_items__
         view_handler.__original_handler__ = method_handler
+        view_handler.__view_instance__ = view_instance
 
         return view_handler
 

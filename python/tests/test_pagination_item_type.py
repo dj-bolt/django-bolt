@@ -87,6 +87,15 @@ class GenericSerializer(Serializer, Generic[T]):  # noqa: UP046 — PEP 695 para
     title: T
 
 
+class WriteOnlyContent(Serializer, Generic[T]):  # noqa: UP046 — PEP 695 params are unresolvable under PEP 563
+    class Config:
+        write_only = {"content"}
+
+    id: int
+    title: T
+    content: str
+
+
 type ArticleAlias = ArticleSerializer
 ArticleNewType = NewType("ArticleNewType", ArticleSerializer)
 
@@ -569,3 +578,127 @@ def test_viewsets_that_inherit_a_paginated_list_keep_their_own_serializer(articl
         assert client.get("/staff").json()["items"] == _wide(article)
         # No serializer and no return type: the documented page with all the columns.
         assert client.get("/untyped").json()["items"][0]["author"] == "ana"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("validate_response", [True, False])
+@pytest.mark.parametrize("is_route", [True, False], ids=["route", "helper"])
+@pytest.mark.parametrize("status_map", [True, False], ids=["status-map", "list"])
+def test_a_page_of_a_generic_serializer_sends_no_write_only_field(article, validate_response, is_route, status_map):
+    """msgspec encodes a Serializer with all of its fields, so the page must dump it. No other step knows its type."""
+    api = BoltAPI(validate_response=validate_response)
+    response_model = list[WriteOnlyContent[str]]
+    if status_map:
+        response_model = {200: response_model}
+
+    @paginate(PageNumberPagination)
+    async def list_articles(request):
+        return Article.objects.order_by("id")
+
+    if is_route:
+        api.get("/articles", response_model=response_model)(list_articles)
+    else:
+        list_articles.response_model = response_model
+
+        @api.get("/articles")
+        async def articles(request):
+            return await list_articles(request)
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json()["items"] == _narrow(article)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "response_model",
+    [
+        {200: list[ArticleSerializer]},
+        {404: ArticleStruct, 201: list[ArticleSerializer]},
+        {404: ArticleStruct, ...: list[ArticleSerializer]},
+    ],
+    ids=["200", "201", "rest"],
+)
+def test_a_paginated_function_that_is_not_the_route_reads_its_status_map(article, response_model):
+    api = BoltAPI()
+
+    @paginate(PageNumberPagination)
+    async def list_articles(request):
+        return Article.objects.order_by("id")
+
+    list_articles.response_model = response_model
+
+    @api.get("/articles")
+    async def articles(request):
+        return await list_articles(request)
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json()["items"] == _narrow(article)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("own_paginate", [True, False])
+def test_the_serializer_of_the_request_wins_over_the_serializer_of_the_startup(article, own_paginate):
+    """The override gives a serializer at startup too. That one is only for the schema."""
+    api = BoltAPI()
+
+    async def list_articles(self, request):
+        return Article.objects.order_by("id")
+
+    @api.viewset("/articles")
+    class ArticleViewSet(ViewSet):
+        pagination_class = PageNumberPagination
+        list = paginate(PageNumberPagination)(list_articles) if own_paginate else list_articles
+
+        def get_serializer_class(self, action=None):
+            try:
+                is_staff = self.request.headers.get("x-staff") == "1"
+            except LookupError:
+                is_staff = True
+            return StaffArticle if is_staff else ArticleSerializer
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json()["items"] == _narrow(article)
+        assert client.get("/articles", headers={"x-staff": "1"}).json()["items"] == _wide(article)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("own_paginate", [True, False])
+def test_a_view_with_no_serializer_for_its_list_is_a_500(article, own_paginate):
+    api = BoltAPI(validate_response=False)
+
+    async def list_articles(self, request):
+        return Article.objects.order_by("id")
+
+    @api.viewset("/articles")
+    class ArticleViewSet(ViewSet):
+        pagination_class = PageNumberPagination
+        list = paginate(PageNumberPagination)(list_articles) if own_paginate else list_articles
+
+        def get_serializer_class(self, action=None):
+            return None
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.get("/articles")
+
+    assert response.status_code == 500
+    assert "secret" not in response.text
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_view_that_runs_the_list_gives_the_serializer(article):
+    """The view has a value that __init__ does not set."""
+    api = BoltAPI()
+
+    @api.viewset("/articles")
+    class ArticleViewSet(ViewSet):
+        pagination_class = PageNumberPagination
+
+        async def list(self, request):
+            self.item_type = ArticleSerializer
+            return Article.objects.order_by("id")
+
+        def get_serializer_class(self, action=None):
+            return self.item_type
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json()["items"] == _narrow(article)

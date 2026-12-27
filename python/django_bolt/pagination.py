@@ -38,6 +38,7 @@ from django.db.models.fields.tuple_lookups import Tuple, TupleGreaterThan, Tuple
 
 from . import _json, async_orm
 from ._kwargs import StructRelationLoader, compile_response_coercer, compile_struct_relation_loader
+from ._response_dump import compile_serializer_dumper
 from .analysis import annotation_globals
 from .concurrency import run_in_orm_executor
 from .exceptions import ResponseValidationError, UnloadedRelationError
@@ -955,12 +956,16 @@ def _page_converter(item_type: Any) -> Callable[[list[Any]], list[Any]] | None:
     ):
         return None
     coerce, _ = compile_response_coercer(list[item_type])
+    # The response type of the route can hide the item type: a status map, or a
+    # handler that calls this one. Thus the page dumps each Serializer itself.
+    dump = compile_serializer_dumper(list[item_type])
 
     def convert_page(items: list[Any]) -> list[Any]:
         try:
-            return coerce(items)
+            page = coerce(items)
         except msgspec.ValidationError as exc:
             raise ResponseValidationError([exc]) from exc
+        return page if dump is None else dump(page)
 
     return convert_page
 
@@ -1013,6 +1018,10 @@ class PageItems:
             # Only the return type: a name of another annotation can be missing at run time.
             returns = SimpleNamespace(__annotations__={"return": inspect.get_annotations(handler).get("return")})
             response_type = get_type_hints(returns, globalns=annotation_globals(handler), include_extras=True)["return"]
+        if isinstance(response_type, dict):
+            # A status map: the page has the type of the first 2xx code, else of the ... entry.
+            code = min((c for c in response_type if isinstance(c, int) and 200 <= c < 300), default=...)
+            response_type = response_type.get(code)
         self.item_type = declared_item_type(response_type, response_class)
         self.is_registered = True
 

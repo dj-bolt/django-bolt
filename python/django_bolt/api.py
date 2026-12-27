@@ -1732,6 +1732,13 @@ class BoltAPI:
                         viewset_cls,
                         action_name if action_name == "list" else "retrieve",
                     )
+                    if (
+                        inferred_serializer is None
+                        and action_name == "list"
+                        and (viewset_cls.pagination_class or getattr(handler, "__paginated__", False))
+                    ):
+                        # The request gives the item type of a page, or a 500.
+                        inferred_serializer = _RESPONSE_MODEL_UNSET
                     if inferred_serializer is not _RESPONSE_MODEL_UNSET:
                         if action_name == "list":
                             method_response_model = list[inferred_serializer]
@@ -1765,11 +1772,10 @@ class BoltAPI:
                             handler.__pagination_items__.resolve = _view_item_type
                     elif viewset_cls.pagination_class:
                         # Apply pagination decorator when the handler is not paginated
+                        view = handler.__view_instance__
                         handler = paginate(viewset_cls.pagination_class)(handler)
-                        if method_response_model is _RESPONSE_MODEL_UNSET:
-                            handler.__pagination_items__.resolve = functools.partial(
-                                _registered_view_item_type, viewset_cls(**view_kwargs)
-                            )
+                        if not has_declared_type:
+                            handler.__pagination_items__.resolve = functools.partial(_registered_view_item_type, view)
 
                 # Derive route name from the viewset base + verbatim action suffix
                 # (e.g. "user-list", "user-retrieve", "user-partial_update").

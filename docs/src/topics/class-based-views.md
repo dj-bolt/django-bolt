@@ -348,7 +348,7 @@ Override these `async` methods to change how the actions save:
         await obj.asave(force_insert=True)
 ```
 
-Override `get_serializer_class(action=None)` to choose a serializer at run time. Bolt also calls it at startup, with `self.action` set to `"list"` or `"retrieve"`, to find the response types. `self.request` is not available at startup. Bolt also calls it in each request of a paginated `list` action when the override reads `self.request`.
+Override `get_serializer_class(action=None)` to choose a serializer at run time. Bolt also calls it at startup, with `self.action` set to `"list"` or `"retrieve"`, to find the response types. `self.request` is not available at startup. Bolt also calls it in each request of a paginated `list` action with no declared response type. The serializer of the request then gives the fields of the page.
 
 ## Name the routes
 
