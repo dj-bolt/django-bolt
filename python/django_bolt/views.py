@@ -315,8 +315,9 @@ class APIView:
             view_handler.__paginated__ = method_handler.__paginated__
         if hasattr(method_handler, "__pagination_class__"):
             view_handler.__pagination_class__ = method_handler.__pagination_class__
-        # Store reference to the paginate wrapper so serializer_class can be propagated
+            view_handler.__pagination_items__ = method_handler.__pagination_items__
         view_handler.__original_handler__ = method_handler
+        view_handler.__view_instance__ = view_instance
 
         return view_handler
 
@@ -658,6 +659,44 @@ class ViewSet[T: Model](APIView):
             return
 
         await self.perform_destroy(obj)
+
+
+@cache
+def _serializer_class_args(viewset_cls: type[ViewSet]) -> tuple[str, ...] | None:
+    """Return the arguments of ``get_serializer_class()`` for the list action, or None if the ViewSet has no serializer.
+
+    An override can have no ``action`` parameter, as in Django REST framework.
+    """
+    if (
+        viewset_cls.get_serializer_class is ViewSet.get_serializer_class
+        and getattr(viewset_cls._get_default_serializer_class, "__func__", None)
+        is ViewSet._get_default_serializer_class.__func__
+        and viewset_cls.serializer_class is None
+        and viewset_cls.list_serializer_class is None
+    ):
+        return None
+    try:
+        # From an object, so a classmethod and a staticmethod have no first argument to give.
+        inspect.signature(object.__new__(viewset_cls).get_serializer_class).bind("list")
+    except TypeError:
+        return ()
+    return ("list",)
+
+
+def request_item_type(view: ViewSet) -> Any:
+    """Return the item type of a paginated list, from ``get_serializer_class()`` in the request.
+
+    None means that the ViewSet has no serializer. The page then has all the
+    columns, as for a function with no return type. A ViewSet that has one
+    must give it: an error here is a 500, and not a page with all the columns.
+    """
+    args = _serializer_class_args(type(view))
+    if args is None:
+        return None
+    serializer_class = view.get_serializer_class(*args)
+    if serializer_class is None:
+        raise TypeError(f"{type(view).__name__}.get_serializer_class() returned None for the list action.")
+    return serializer_class
 
 
 # Mixins for common CRUD operations

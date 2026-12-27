@@ -88,7 +88,7 @@ def test_async_formatter_that_suspends_formats_a_request_that_the_entry_checks_r
         settings_extra=access_log_settings() + "\nBOLT_MAX_HEADER_SIZE = 100\n",
     )
     with project.start(startup_path="/health") as server:
-        invalid_host = server.request("GET", "/private", headers={"host": "user@evil.example"})
+        invalid_host = server.request("GET", "/private", headers={"host": "a.example, b.example"})
         too_large = server.request("GET", "/nowhere", headers={"x-big": "a" * 101})
         ok = server.request("GET", "/health")
     lines = [line.rsplit(" ", 1)[0] for line in project.path("access.log").read_text().splitlines()]

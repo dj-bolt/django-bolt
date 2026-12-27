@@ -100,7 +100,7 @@ from .openapi import (
     SwaggerRenderPlugin,
 )
 from .openapi.routes import OpenAPIRouteRegistrar
-from .pagination import extract_pagination_item_type, paginate
+from .pagination import declared_item_type, paginate
 from .responses import JSON as _JSONResponse
 from .router import CLASS_VIEW, CLASS_VIEWSET, Router, _leading_slash
 from .serialization import (
@@ -123,7 +123,7 @@ from .serialization import (
 )
 from .status_codes import HTTP_201_CREATED, HTTP_204_NO_CONTENT
 from .typing import HandlerMetadata, HandlerPattern
-from .views import APIView, ViewSet, _copy_route_middleware, _layer, _plan_request_argument
+from .views import APIView, ViewSet, _copy_route_middleware, _layer, _plan_request_argument, request_item_type
 from .websocket import mark_websocket_handler
 
 logger = logging.getLogger(__name__)
@@ -355,6 +355,16 @@ def _route_handler(fn: Any) -> Callable:
     if callable(fn):
         return fn.__call__
     raise TypeError(f"A route handler must be callable, not {type(fn).__name__} {fn!r}")
+
+
+def _view_item_type(args: tuple[Any, ...]) -> Any:
+    """Return the item type of a ``list`` method with ``@paginate``. The first argument is the view."""
+    return request_item_type(args[0])
+
+
+def _registered_view_item_type(view: ViewSet, args: tuple[Any, ...]) -> Any:
+    """Return the item type of a list that ``pagination_class`` paginates. Its handler does not get the view."""
+    return request_item_type(view)
 
 
 def _defer_async_websocket_injector(handler: Callable, injector: Callable) -> tuple[Callable, Callable]:
@@ -1716,11 +1726,19 @@ class BoltAPI:
 
                 # Fallback to the viewset's serializer class when possible, but
                 # don't let dynamic runtime selection crash registration.
-                if method_response_model is _RESPONSE_MODEL_UNSET:
+                has_declared_type = method_response_model is not _RESPONSE_MODEL_UNSET
+                if not has_declared_type:
                     inferred_serializer = self._infer_viewset_serializer_class(
                         viewset_cls,
                         action_name if action_name == "list" else "retrieve",
                     )
+                    if (
+                        inferred_serializer is None
+                        and action_name == "list"
+                        and (viewset_cls.pagination_class or getattr(handler, "__paginated__", False))
+                    ):
+                        # The request gives the item type of a page, or a 500.
+                        inferred_serializer = _RESPONSE_MODEL_UNSET
                     if inferred_serializer is not _RESPONSE_MODEL_UNSET:
                         if action_name == "list":
                             method_response_model = list[inferred_serializer]
@@ -1737,13 +1755,27 @@ class BoltAPI:
                 if merged_validate_response is None and hasattr(handler, "__bolt_validate_response__"):
                     merged_validate_response = handler.__bolt_validate_response__
 
-                # Apply pagination decorator for list actions when  handler is not paginated and pagination class is configured
-                if (
-                    action_name == "list"
-                    and not getattr(handler, "__paginated__", False)
-                    and viewset_cls.pagination_class
-                ):
-                    handler = paginate(viewset_cls.pagination_class)(handler)
+                if action_name == "list":
+                    # An override can call super().list(). The view then gives the item type there too.
+                    for base in viewset_cls.__mro__:
+                        method = base.__dict__.get("list")
+                        if (
+                            hasattr(method, "__pagination_items__")
+                            and not hasattr(method, "response_model")
+                            and "return" not in inspect.get_annotations(method)
+                        ):
+                            method.__pagination_items__.resolve = _view_item_type
+                    if getattr(handler, "__paginated__", False):
+                        # The ViewSets that inherit the method share its function, so the
+                        # view of the request gives the item type.
+                        if not has_declared_type:
+                            handler.__pagination_items__.resolve = _view_item_type
+                    elif viewset_cls.pagination_class:
+                        # Apply pagination decorator when the handler is not paginated
+                        view = handler.__view_instance__
+                        handler = paginate(viewset_cls.pagination_class)(handler)
+                        if not has_declared_type:
+                            handler.__pagination_items__.resolve = functools.partial(_registered_view_item_type, view)
 
                 # Derive route name from the viewset base + verbatim action suffix
                 # (e.g. "user-list", "user-retrieve", "user-partial_update").
@@ -1957,7 +1989,7 @@ class BoltAPI:
                     if getattr(unbound_fn, "__paginated__", False):
                         custom_action_handler.__paginated__ = True
                         custom_action_handler.__pagination_class__ = unbound_fn.__pagination_class__
-                        custom_action_handler.__original_handler__ = unbound_fn
+                        custom_action_handler.__pagination_items__ = unbound_fn.__pagination_items__
 
                     # Merge class-level auth/guards with action-specific auth/guards
                     # Action-specific takes precedence if explicitly set
@@ -2254,19 +2286,22 @@ class BoltAPI:
             # Pre-compute stream annotation analysis (registration time only)
             meta["_stream_info"] = _extract_stream_item_type(meta["response_type"])
 
-            # If handler is paginated, extract and store the item serializer
-            # This enables @paginate to use Serializer.dump_many() for efficient serialization
-            if getattr(fn, "__paginated__", False) and final_response_type is not None:
-                item_type = extract_pagination_item_type(final_response_type)
+            # If handler is paginated, extract and store the item type.
+            # @paginate converts each item of the page to it.
+            if getattr(fn, "__paginated__", False):
+                envelope = fn.__pagination_class__.response_class
+                page_type = final_response_type
+                if page_type is None and meta["is_multi_response"]:
+                    # The ... entry serves each status that the dict does not list.
+                    page_type = response_model.get(...)
+                item_type = declared_item_type(page_type, envelope)
+                fn.__pagination_items__.is_registered = True
                 if item_type is not None:
-                    fn.__serializer_class__ = item_type
-                    # For ViewSet methods wrapped by as_view(), also set on the original handler
-                    original = getattr(fn, "__original_handler__", None)
-                    if original is not None:
-                        original.__serializer_class__ = item_type
+                    if fn.__pagination_items__.resolve is None:
+                        fn.__pagination_items__.declare(item_type)
                     # The wire shape is the pagination envelope, not the item
                     # list: validate and document ``response_class[item]``.
-                    meta["response_type"] = fn.__pagination_class__.response_class[item_type]
+                    meta["response_type"] = envelope[item_type]
 
             # Guarantee all keys exist at registration time for direct access
             if meta["is_multi_response"]:

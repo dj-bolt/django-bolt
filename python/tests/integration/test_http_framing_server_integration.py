@@ -66,3 +66,14 @@ def test_http11_request_needs_one_host_header(make_server_project, host_lines):
         http11 = _send(server, b"GET /health HTTP/1.1\r\n%sConnection: close\r\n\r\n" % host_lines)
     assert _status_line(http10).endswith(b" 200 OK"), http10[:200]
     assert _status_line(http11) == b"HTTP/1.1 400 Bad Request", http11[:200]
+
+
+def test_a_header_name_of_64_kib_does_not_stop_the_server(make_server_project):
+    """actix-http 3.22 made a panic of this request, and the process stopped (GHSA-89wv-w357-6wpv)."""
+    project = make_server_project(api_module=app_module("payload_sink"))
+    with project.start() as server:
+        host = server.host.encode()
+        huge = _send(server, b"GET /health HTTP/1.1\r\nHost: %s\r\n%s: 1\r\n\r\n" % (host, b"a" * 65536))
+        health = _send(server, b"GET /health HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % host)
+    assert _status_line(huge) == b"HTTP/1.1 400 Bad Request", huge[:200]
+    assert _status_line(health) == b"HTTP/1.1 200 OK", health[:200]

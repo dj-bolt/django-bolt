@@ -70,6 +70,22 @@ def test_http11_upgrade_on_a_websocket_route_still_switches(make_server_project)
     assert reply.startswith(b"HTTP/1.1 101 Switching Protocols"), reply[:200]
 
 
+@pytest.mark.parametrize("path", [b"/ws/echo", b"/ws/echo/", b"/mounted/x"])
+@pytest.mark.parametrize(
+    ("framing", "body"),
+    [(b"Content-Length: 1\r\n", b"x"), (b"Transfer-Encoding: chunked\r\n", b"1\r\nx\r\n0\r\n\r\n")],
+    ids=["content-length", "chunked"],
+)
+def test_a_handshake_with_a_body_gets_a_400_and_a_close(make_server_project, path, framing, body):
+    """actix-http gives such a body to the handler, and not the frames after it. A 101 would give a dead WebSocket."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _send(
+            server, b"GET %s HTTP/1.1\r\nHost: %s\r\n%s%s\r\n%s" % (path, server.host.encode(), _UPGRADE, framing, body)
+        )
+    assert _split(reply)[0] == b"HTTP/1.1 400 Bad Request", reply[:200]
+
+
 @pytest.mark.parametrize(
     ("path", "status"),
     [
@@ -106,10 +122,14 @@ def test_http11_upgrade_with_a_trailing_slash_finds_the_websocket_route(make_ser
     [
         # Not a handshake: a POST.
         (b"POST /items HTTP/1.1", _UPGRADE + b"Content-Length: 3\r\n", b"abc", b'{"body":3}'),
-        # Not a handshake: no `Connection: upgrade`.
-        (b"GET /items HTTP/1.1", b"Upgrade: websocket\r\n", b"", b'{"body":0}'),
-        (b"POST /items HTTP/1.1", b"Upgrade: websocket\r\nContent-Length: 3\r\n", b"abc", b'{"body":3}'),
-        # actix-http reads a chunked body itself, so this connection could stay open.
+        # Not a handshake: no `Connection: upgrade`. actix-http finds the end of the body, so the connection could stay open.
+        (b"GET /items HTTP/1.1", b"Upgrade: websocket\r\nConnection: close\r\n", b"", b'{"body":0}'),
+        (
+            b"POST /items HTTP/1.1",
+            b"Upgrade: websocket\r\nContent-Length: 3\r\nConnection: close\r\n",
+            b"abc",
+            b'{"body":3}',
+        ),
         (
             b"POST /items HTTP/1.1",
             b"Upgrade: websocket\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n",
@@ -126,7 +146,7 @@ def test_a_request_with_upgrade_that_is_no_handshake_is_an_http_request(
 ):
     """RFC 9110 section 7.8: the server ignores Upgrade. The body has its declared length.
 
-    actix-http reads such a body up to EOF. The server closes the connection after the response, so no read waits.
+    With `Connection: upgrade`, the server closes the connection after the response, so no read waits.
     """
     project = make_server_project(api_module=app_module("http_semantics"))
     with project.start() as server:
@@ -136,6 +156,20 @@ def test_a_request_with_upgrade_that_is_no_handshake_is_an_http_request(
     assert reply_body == expected
 
 
+def test_a_request_after_a_body_with_upgrade_uses_the_same_connection(make_server_project):
+    """The body ends after Content-Length bytes. The next bytes are the next request, not a part of the body."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        host = server.host.encode()
+        reply = _send(
+            server,
+            b"POST /items HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nContent-Length: 3\r\n\r\nabc"
+            b"POST /items HTTP/1.1\r\nHost: %s\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello" % (host, host),
+        )
+    assert reply.count(b"HTTP/1.1 200 OK") == 2, reply
+    assert reply.index(b'{"body":3}') < reply.index(b'{"body":5}')
+
+
 def test_a_multipart_request_with_upgrade_is_an_http_request(make_server_project):
     """The multipart reader reads the body again after its end. The worker must not stop."""
     project = make_server_project(api_module=app_module("http_semantics"))
@@ -143,7 +177,10 @@ def test_a_multipart_request_with_upgrade_is_an_http_request(make_server_project
         b'--XX\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n'
         b"Content-Type: text/plain\r\n\r\nhello\r\n--XX--\r\n"
     )
-    head = b"Upgrade: websocket\r\nContent-Type: multipart/form-data; boundary=XX\r\nContent-Length: %d\r\n" % len(body)
+    head = (
+        b"Upgrade: websocket\r\nConnection: close\r\n"
+        b"Content-Type: multipart/form-data; boundary=XX\r\nContent-Length: %d\r\n" % len(body)
+    )
     with project.start() as server:
         reply = _send(server, b"POST /upload HTTP/1.1\r\nHost: %s\r\n%s\r\n%s" % (server.host.encode(), head, body))
         after = _http11(server, b"GET", b"/plain")
@@ -291,8 +328,8 @@ def test_an_absolute_form_target_must_name_the_host_of_the_host_header(make_serv
             host_line = b"" if host is None else b"Host: %s\r\n" % host
             reply = _send(server, line + b"\r\n" + host_line + b"Connection: close\r\n\r\n")
             assert _split(reply)[0].split(b" ")[1] == status, (line, host, reply[:300])
-            # actix-http refuses no Host in HTTP/1.1 and a bad escape with no body. Bolt refuses the others.
-            if status == b"400" and host is not None and b"%zz" not in line:
+            # actix-http refuses no Host in HTTP/1.1, a bad escape and a user name with no body. Bolt refuses the others.
+            if status == b"400" and host is not None and b"%zz" not in line and b"user@" not in line:
                 assert _split(reply)[2] == b'{"detail":"Invalid request target"}', (line, host, reply[:300])
         # The 400 of the check goes through a WebSocket route too.
         reply = _send(server, b"GET http://other.example/ws HTTP/1.1\r\nHost: localhost\r\n" + _UPGRADE + b"\r\n")

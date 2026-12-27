@@ -1202,9 +1202,9 @@ fn connection_timeouts(
 
 /// Return true when the request has `Upgrade: websocket`, with any method.
 ///
-/// actix-http reads the body of such a request up to EOF, unless the body is
-/// chunked. `handle_request` would wait for that EOF. The test is the same
-/// test as in actix-http.
+/// With `Connection: upgrade` and no body length, actix-http reads the body of
+/// such a request up to EOF. `handle_request` would wait for that EOF. The test
+/// of the header is the same test as in actix-http.
 #[inline]
 fn has_websocket_upgrade_header(headers: &actix_web::http::header::HeaderMap) -> bool {
     headers
@@ -1244,6 +1244,13 @@ pub async fn websocket_upgrade_handler(
     // Check if this is a WebSocket upgrade request
     if !is_websocket_upgrade(&req) {
         return Ok(HttpResponse::BadRequest().body("Not a WebSocket upgrade request"));
+    }
+    // actix-http gives the handler the declared body, and not the frames after
+    // it. A 101 would give a WebSocket that reads no message.
+    if declares_body(&req) {
+        return Ok(HttpResponse::BadRequest()
+            .force_close()
+            .body("A WebSocket handshake cannot have a body"));
     }
 
     let path = req.path();
@@ -1304,16 +1311,10 @@ pub async fn websocket_upgrade_handler(
         .body("WebSocket endpoint not found"))
 }
 
-/// Make the body of an HTTP request that has `Upgrade: websocket`.
-///
-/// actix-http gives a chunked body as it is. For each other body, it ignores
-/// `Content-Length` and reads up to EOF. The body then ends after
-/// `Content-Length` bytes (RFC 9112 section 6.3), or at once with no length.
-fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
-    use actix_web::FromRequest;
-    use actix_web::error::PayloadError;
+/// Return true when the request declares a body: a chunked body, or a
+/// `Content-Length` above 0. actix-http then gives the handler that body only.
+fn declares_body(req: &HttpRequest) -> bool {
     use actix_web::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
-    use futures_util::StreamExt;
 
     let is_chunked = req.version() == actix_web::http::Version::HTTP_11
         && req
@@ -1321,39 +1322,28 @@ fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
             .get(TRANSFER_ENCODING)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("chunked"));
-    if is_chunked {
+    // actix-http refused the request when its Content-Length is not valid.
+    is_chunked
+        || req
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length > 0)
+}
+
+/// Make the body of an HTTP request that has `Upgrade: websocket`.
+///
+/// actix-http gives a declared body as it is. With `Connection: upgrade` and
+/// no length, it reads up to EOF. The body then has no bytes (RFC 9112
+/// section 6.3), so it ends at once.
+fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
+    use actix_web::FromRequest;
+
+    if declares_body(req) {
         return stream;
     }
-    // actix-http refused the request when its Content-Length is not valid.
-    let length = req
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let body =
-        futures_util::stream::unfold((stream, length), |(mut stream, remaining)| async move {
-            if remaining == 0 {
-                return None;
-            }
-            match stream.next().await {
-                Some(Ok(mut chunk)) => {
-                    // The bytes after the body are not part of this request.
-                    chunk.truncate(usize::try_from(remaining).unwrap_or(usize::MAX));
-                    let remaining = remaining - chunk.len() as u64;
-                    Some((Ok(chunk), (stream, remaining)))
-                }
-                Some(Err(err)) => Some((Err(err), (stream, 0))),
-                None => Some((Err(PayloadError::Incomplete(None)), (stream, 0))),
-            }
-        })
-        // A reader can poll the body again after its end, as the multipart
-        // reader does. `unfold` panics on that poll, and `fuse` gives the end again.
-        .fuse();
-    let mut payload: actix_web::dev::Payload = actix_web::dev::Payload::Stream {
-        payload: Box::pin(body),
-    };
-    web::Payload::from_request(req, &mut payload)
+    web::Payload::from_request(req, &mut actix_web::dev::Payload::None)
         .into_inner()
         .expect("the Payload extractor cannot fail")
 }
@@ -1364,8 +1354,8 @@ fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
 /// route of a path with a trailing slash, or a mounted ASGI app, or it answers
 /// 404. Each other request is an HTTP request, and the server ignores the
 /// Upgrade header (RFC 9110 section 7.8). Examples are an HTTP/1.0 request, a
-/// POST, and a request with no `Connection: upgrade`. actix-http closes the
-/// connection after the response, because it cannot find the next request.
+/// POST, and a request with no `Connection: upgrade`. With `Connection: upgrade`,
+/// actix-http closes the connection after the response.
 async fn upgrade_request_handler<const ACCESS_LOG: bool>(
     req: HttpRequest,
     stream: web::Payload,
@@ -1381,7 +1371,60 @@ async fn upgrade_request_handler<const ACCESS_LOG: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::test::TestRequest;
+    use proptest::prelude::*;
     use std::net::IpAddr;
+
+    /// Give each letter of `text` the case that `upper` has for it.
+    fn with_case(text: &str, upper: &[bool]) -> String {
+        text.chars()
+            .zip(upper)
+            .map(|(letter, upper)| {
+                if *upper {
+                    letter.to_ascii_uppercase()
+                } else {
+                    letter
+                }
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn a_content_length_declares_a_body_when_it_is_above_0(length: u64, zeros in 0usize..3) {
+            let value = format!("{}{length}", "0".repeat(zeros));
+            let req = TestRequest::get()
+                .insert_header(("content-length", value))
+                .to_http_request();
+            prop_assert_eq!(declares_body(&req), length > 0);
+        }
+
+        #[test]
+        fn chunked_declares_a_body_in_each_case_and_only_in_http_11(
+            upper in proptest::collection::vec(any::<bool>(), 7),
+            is_http_11: bool,
+        ) {
+            let version = if is_http_11 {
+                actix_web::http::Version::HTTP_11
+            } else {
+                actix_web::http::Version::HTTP_10
+            };
+            let req = TestRequest::get()
+                .version(version)
+                .insert_header(("transfer-encoding", with_case("chunked", &upper)))
+                .to_http_request();
+            prop_assert_eq!(declares_body(&req), is_http_11);
+        }
+    }
+
+    #[test]
+    fn a_request_with_no_length_or_a_length_of_0_declares_no_body() {
+        assert!(!declares_body(&TestRequest::get().to_http_request()));
+        let req = TestRequest::get()
+            .insert_header(("content-length", "0"))
+            .to_http_request();
+        assert!(!declares_body(&req));
+    }
 
     #[test]
     fn connection_timeouts_default_to_75_and_5_seconds() {
