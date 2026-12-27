@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- **Security - an exception of a mounted ASGI app does not reach the client** - When the app raised before `http.response.start`, Bolt sent the exception type and text in the 500 response, also with `DEBUG=False`. The text can contain a database host, a file path or a secret. An example is a mounted Django app whose `handler500` also raises. Now the client gets `{"detail": "Internal Server Error"}`, as for a Bolt route. The log still has the exception. **Behavior change:** the body is now JSON, not plain text. With `DEBUG=True`, it has the exception and the traceback.
+- **Security - an exception of a mounted ASGI app does not reach the client** - When the app raised before `http.response.start`, Bolt sent the exception type and text in the 500 response, also with `DEBUG=False`. The text can contain a database host, a file path or a secret. An example is a mounted Django app whose `handler500` also raises. Now the client gets `{"detail": "Internal Server Error"}`, as for a Bolt route. The log has the exception. Bolt now also logs an exception that the app raises before it returns a coroutine, and an exception text that is not valid UTF-8. **Behavior change:** the body is now JSON, not plain text. With `DEBUG=True`, it has the exception and the traceback.
 
 ## [0.14.0]
 

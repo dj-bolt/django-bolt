@@ -138,15 +138,14 @@ fn default_exception_response(
             }
         };
     // Generic exception handling
-    let exc_str = exc.to_string();
-    let exc_type = exc
-        .get_type()
-        .name()
-        .ok()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "Exception".to_string());
-
     let (detail, extra_info) = if debug {
+        let exc_str = exc.to_string();
+        let exc_type = exc
+            .get_type()
+            .name()
+            .ok()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "Exception".to_string());
         // Include traceback in debug mode - already in GIL context via py parameter
         let traceback = (|| -> PyResult<String> {
             let traceback_module = py.import("traceback")?;

@@ -260,21 +260,9 @@ impl AsgiDoneCallback {
                 log::debug!("ASGI mount: coroutine was cancelled");
             }
             Ok(exc) if !exc.is_none() => {
-                let exc_type = exc
-                    .get_type()
-                    .name()
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "Exception".to_string());
-                let exc_str = exc
-                    .call_method0("__str__")
-                    .ok()
-                    .and_then(|s| s.extract::<String>().ok())
-                    .unwrap_or_default();
                 log::error!(
-                    "ASGI mount: coroutine raised an exception: {}: {}",
-                    exc_type,
-                    exc_str
+                    "ASGI mount: coroutine raised an exception: {}",
+                    describe_exception(&exc)
                 );
                 if let Ok(mut guard) = self.state.response_start_tx.lock()
                     && let Some(tx) = guard.take()
@@ -295,6 +283,21 @@ impl AsgiDoneCallback {
 
         self.state.close();
     }
+}
+
+/// The type and the text of an exception, for the log. A lone surrogate in the
+/// text, for example from `os.fsdecode`, does not remove the rest of the text.
+fn describe_exception(exc: &Bound<'_, PyAny>) -> String {
+    let exc_type = exc
+        .get_type()
+        .name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|_| "Exception".to_string());
+    let text = exc
+        .str()
+        .map(|text| text.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "<unprintable exception>".to_string());
+    format!("{exc_type}: {text}")
 }
 
 fn parse_asgi_headers(message: &Bound<'_, PyDict>) -> PyResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -611,6 +614,10 @@ pub async fn handle_asgi_mount_request(
         Ok(f) => f,
         Err(err) => {
             return Python::attach(|py| {
+                log::error!(
+                    "ASGI mount: the call of the app raised an exception: {}",
+                    describe_exception(err.value(py))
+                );
                 handle_python_error(py, err, req.path(), req.method().as_str(), debug)
             });
         }
