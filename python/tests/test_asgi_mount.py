@@ -708,6 +708,7 @@ def test_mount_asgi_exception_surfaces_in_response_with_debug(settings, exc_clas
     assert response.status_code == 500
     for fragment in expected_fragments:
         assert fragment in response.text
+    assert "Traceback (most recent call last)" in response.json()["extra"]["traceback"]
 
 
 def test_mount_asgi_exception_is_not_in_the_response_without_debug(settings, capfd):
@@ -774,7 +775,7 @@ def test_mount_asgi_logs_an_exception_of_the_call(settings, capfd):
     with TestClient(api) as client:
         assert client.get("/raising").status_code == 500
 
-    assert "_CustomConfigError: database down" in capfd.readouterr().err
+    assert "ASGI mount: could not start the app: _CustomConfigError: database down" in capfd.readouterr().err
 
 
 def test_mount_asgi_logs_an_exception_text_with_a_lone_surrogate(capfd):

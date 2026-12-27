@@ -615,7 +615,7 @@ pub async fn handle_asgi_mount_request(
         Err(err) => {
             return Python::attach(|py| {
                 log::error!(
-                    "ASGI mount: the call of the app raised an exception: {}",
+                    "ASGI mount: could not start the app: {}",
                     describe_exception(err.value(py))
                 );
                 handle_python_error(py, err, req.path(), req.method().as_str(), debug)
