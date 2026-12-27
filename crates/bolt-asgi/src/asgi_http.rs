@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 
-use bolt_core::error::handle_python_error;
+use bolt_core::error::{handle_python_error, handle_python_exception};
 use bolt_core::middleware::client_ip::{self, TrustedProxies};
 use bolt_core::request::client_path;
 use bolt_core::state::{AppState, AsgiMount, TASK_LOCALS};
@@ -21,14 +21,18 @@ struct AsgiResponseStart {
     headers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+/// What the handler waits for: the response start, or the exception that the
+/// app raised before it.
+type AsgiStartResult = Result<AsgiResponseStart, Py<PyAny>>;
+
 /// Shared state between `AsgiSend`, `AsgiDoneCallback`, and the Rust handler.
 struct AsgiSendState {
-    /// Fires once on `http.response.start`; dropped by `AsgiDoneCallback` if
-    /// the coroutine finishes before sending, causing `start_rx` to error.
-    response_start_tx: Mutex<Option<oneshot::Sender<AsgiResponseStart>>>,
+    /// Fires once on `http.response.start`. If the coroutine finishes before
+    /// that, `AsgiDoneCallback` sends its exception, or drops the sender when
+    /// there is none, causing `start_rx` to error. Do not keep the exception
+    /// in this state: its traceback refers to `send`, which owns the state.
+    response_start_tx: Mutex<Option<oneshot::Sender<AsgiStartResult>>>,
     body_tx: Mutex<Option<mpsc::Sender<Bytes>>>,
-    /// Exception message from the ASGI coroutine, set by `AsgiDoneCallback`.
-    exception_msg: Mutex<Option<String>>,
     /// Set when the response is over for Bolt: the coroutine finished, the
     /// header timeout fired, or the client went away. After this, `send` is a
     /// no-op (a task that outlives the request must not raise) and `receive`
@@ -166,7 +170,7 @@ impl AsgiSend {
 
                 match start_guard.take() {
                     Some(tx) => {
-                        let _ = tx.send(AsgiResponseStart { status, headers });
+                        let _ = tx.send(Ok(AsgiResponseStart { status, headers }));
                     }
                     None => {
                         return Err(PyRuntimeError::new_err(
@@ -256,21 +260,14 @@ impl AsgiDoneCallback {
                 log::debug!("ASGI mount: coroutine was cancelled");
             }
             Ok(exc) if !exc.is_none() => {
-                let exc_type = exc
-                    .get_type()
-                    .name()
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "Exception".to_string());
-                let exc_str = exc
-                    .call_method0("__str__")
-                    .ok()
-                    .and_then(|s| s.extract::<String>().ok())
-                    .unwrap_or_default();
-                let msg = format!("{}: {}", exc_type, exc_str);
-                log::error!("ASGI mount: coroutine raised an exception: {}", msg);
-                if let Ok(mut guard) = self.state.exception_msg.lock() {
-                    *guard = Some(msg);
+                log::error!(
+                    "ASGI mount: coroutine raised an exception: {}",
+                    describe_exception(&exc)
+                );
+                if let Ok(mut guard) = self.state.response_start_tx.lock()
+                    && let Some(tx) = guard.take()
+                {
+                    let _ = tx.send(Err(exc.unbind()));
                 }
             }
             Ok(_) => {}
@@ -286,6 +283,21 @@ impl AsgiDoneCallback {
 
         self.state.close();
     }
+}
+
+/// The type and the text of an exception, for the log. A lone surrogate in the
+/// text, for example from `os.fsdecode`, does not remove the rest of the text.
+fn describe_exception(exc: &Bound<'_, PyAny>) -> String {
+    let exc_type = exc
+        .get_type()
+        .name()
+        .map(|name| name.to_string())
+        .unwrap_or_else(|_| "Exception".to_string());
+    let text = exc
+        .str()
+        .map(|text| text.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "<unprintable exception>".to_string());
+    format!("{exc_type}: {text}")
 }
 
 fn parse_asgi_headers(message: &Bound<'_, PyDict>) -> PyResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -551,12 +563,11 @@ pub async fn handle_asgi_mount_request(
     // calls, so we do everything in one inline GIL acquisition instead of
     // dispatching through spawn_blocking.
     let (body_tx, body_rx) = mpsc::channel::<Bytes>(ASGI_MOUNT_BODY_CHANNEL_CAPACITY);
-    let (start_tx, start_rx) = oneshot::channel::<AsgiResponseStart>();
+    let (start_tx, start_rx) = oneshot::channel::<AsgiStartResult>();
 
     let send_state = Arc::new(AsgiSendState {
         response_start_tx: Mutex::new(Some(start_tx)),
         body_tx: Mutex::new(Some(body_tx)),
-        exception_msg: Mutex::new(None),
         closed: AtomicBool::new(false),
         response_done: Notify::new(),
     });
@@ -603,6 +614,10 @@ pub async fn handle_asgi_mount_request(
         Ok(f) => f,
         Err(err) => {
             return Python::attach(|py| {
+                log::error!(
+                    "ASGI mount: could not start the app: {}",
+                    describe_exception(err.value(py))
+                );
                 handle_python_error(py, err, req.path(), req.method().as_str(), debug)
             });
         }
@@ -612,20 +627,23 @@ pub async fn handle_asgi_mount_request(
     let response_start = tokio::select! {
         result = start_rx => {
             match result {
-                Ok(start) => start,
+                Ok(Ok(start)) => start,
+                // The client gets the exception text only with DEBUG=True.
+                Ok(Err(exc)) => {
+                    return Python::attach(|py| {
+                        handle_python_exception(
+                            py,
+                            exc.bind(py),
+                            req.path(),
+                            req.method().as_str(),
+                            debug,
+                        )
+                    });
+                }
                 Err(_) => {
-                    let detail = match send_state.exception_msg.lock() {
-                        Ok(guard) if guard.is_some() => {
-                            format!(
-                                "ASGI app raised an exception: {}",
-                                guard.as_ref().unwrap()
-                            )
-                        }
-                        _ => "ASGI app did not send http.response.start".to_string(),
-                    };
                     return HttpResponse::InternalServerError()
                         .content_type("text/plain; charset=utf-8")
-                        .body(detail);
+                        .body("ASGI app did not send http.response.start");
                 }
             }
         }

@@ -692,8 +692,9 @@ class _CustomConfigError(Exception):
     ],
     ids=["builtin-exception", "custom-exception-type"],
 )
-def test_mount_asgi_exception_surfaces_in_response(exc_class, exc_msg, expected_fragments):
-    """ASGI app exceptions must appear (type + message) in the HTTP 500 response."""
+def test_mount_asgi_exception_surfaces_in_response_with_debug(settings, exc_class, exc_msg, expected_fragments):
+    """With DEBUG=True, the type and message of an ASGI app exception are in the HTTP 500 response."""
+    settings.DEBUG = True
     api = BoltAPI()
 
     async def broken_asgi(scope, receive, send):
@@ -707,6 +708,27 @@ def test_mount_asgi_exception_surfaces_in_response(exc_class, exc_msg, expected_
     assert response.status_code == 500
     for fragment in expected_fragments:
         assert fragment in response.text
+    assert "Traceback (most recent call last)" in response.json()["extra"]["traceback"]
+
+
+def test_mount_asgi_exception_is_not_in_the_response_without_debug(settings, capfd):
+    """The exception text can hold a host, a path or a secret. It goes to the log only."""
+    settings.DEBUG = False
+    api = BoltAPI()
+
+    async def broken_asgi(scope, receive, send):
+        await receive()
+        raise _CustomConfigError('connection to server at "10.0.0.5", port 6432 failed')
+
+    api.mount_asgi("/broken", broken_asgi)
+
+    with TestClient(api) as client:
+        response = client.get("/broken")
+
+    assert response.status_code == 500
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {"detail": "Internal Server Error"}
+    assert '_CustomConfigError: connection to server at "10.0.0.5", port 6432 failed' in capfd.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -738,6 +760,40 @@ def test_mount_asgi_http_and_validation_errors_are_a_500(settings, exc):
     assert response.status_code == 500
     assert response.json() == {"detail": "Internal Server Error"}
     assert "x-mount" not in response.headers
+
+
+def test_mount_asgi_logs_an_exception_of_the_call(settings, capfd):
+    """The app raises before it returns a coroutine. The body has no text, so the log must have it."""
+    settings.DEBUG = False
+    api = BoltAPI()
+
+    def raising_asgi(scope, receive, send):
+        raise _CustomConfigError("database down")
+
+    api.mount_asgi("/raising", raising_asgi)
+
+    with TestClient(api) as client:
+        assert client.get("/raising").status_code == 500
+
+    assert "ASGI mount: could not start the app: _CustomConfigError: database down" in capfd.readouterr().err
+
+
+def test_mount_asgi_keeps_an_exception_text_with_a_lone_surrogate(settings, capfd):
+    """``os.fsdecode`` gives a lone surrogate for a byte that is not UTF-8. The rest of the text stays."""
+    api = BoltAPI()
+
+    async def broken_asgi(scope, receive, send):
+        raise _CustomConfigError("no such file: bad-\udcff.txt")
+
+    api.mount_asgi("/broken", broken_asgi)
+
+    settings.DEBUG = True
+    with TestClient(api) as client:
+        response = client.get("/broken")
+
+    assert response.status_code == 500
+    assert "in broken_asgi" in response.json()["extra"]["traceback"]
+    assert "_CustomConfigError: no such file: bad-" in capfd.readouterr().err
 
 
 def test_mount_asgi_send_after_timeout_is_a_noop(settings):
@@ -800,7 +856,8 @@ def test_mount_asgi_duplicate_response_start_still_raises():
 
 
 @pytest.mark.parametrize("status", [0, 99, 1000, 65536])
-def test_mount_asgi_status_that_is_not_an_http_status_is_a_500(status):
+def test_mount_asgi_status_that_is_not_an_http_status_is_a_500(settings, status):
+    settings.DEBUG = True
     api = BoltAPI()
 
     async def bad_status(scope, receive, send):
