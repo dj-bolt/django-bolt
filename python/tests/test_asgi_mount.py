@@ -692,8 +692,9 @@ class _CustomConfigError(Exception):
     ],
     ids=["builtin-exception", "custom-exception-type"],
 )
-def test_mount_asgi_exception_surfaces_in_response(exc_class, exc_msg, expected_fragments):
-    """ASGI app exceptions must appear (type + message) in the HTTP 500 response."""
+def test_mount_asgi_exception_surfaces_in_response_with_debug(settings, exc_class, exc_msg, expected_fragments):
+    """With DEBUG=True, the type and message of an ASGI app exception are in the HTTP 500 response."""
+    settings.DEBUG = True
     api = BoltAPI()
 
     async def broken_asgi(scope, receive, send):
@@ -707,6 +708,26 @@ def test_mount_asgi_exception_surfaces_in_response(exc_class, exc_msg, expected_
     assert response.status_code == 500
     for fragment in expected_fragments:
         assert fragment in response.text
+
+
+def test_mount_asgi_exception_is_not_in_the_response_without_debug(settings, capfd):
+    """The exception text can hold a host, a path or a secret. It goes to the log only."""
+    settings.DEBUG = False
+    api = BoltAPI()
+
+    async def broken_asgi(scope, receive, send):
+        await receive()
+        raise _CustomConfigError('connection to server at "10.0.0.5", port 6432 failed')
+
+    api.mount_asgi("/broken", broken_asgi)
+
+    with TestClient(api) as client:
+        response = client.get("/broken")
+
+    assert response.status_code == 500
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {"detail": "Internal Server Error"}
+    assert '_CustomConfigError: connection to server at "10.0.0.5", port 6432 failed' in capfd.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -800,7 +821,8 @@ def test_mount_asgi_duplicate_response_start_still_raises():
 
 
 @pytest.mark.parametrize("status", [0, 99, 1000, 65536])
-def test_mount_asgi_status_that_is_not_an_http_status_is_a_500(status):
+def test_mount_asgi_status_that_is_not_an_http_status_is_a_500(settings, status):
+    settings.DEBUG = True
     api = BoltAPI()
 
     async def bad_status(scope, receive, send):

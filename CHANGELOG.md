@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Security - an exception of a mounted ASGI app does not reach the client** - When the app raised before `http.response.start`, Bolt sent the exception type and text in the 500 response, also with `DEBUG=False`. The text can contain a database host, a file path or a secret. An example is a mounted Django app whose `handler500` also raises. Now the client gets `{"detail": "Internal Server Error"}`, as for a Bolt route. The log still has the exception. **Behavior change:** the body is now JSON, not plain text. With `DEBUG=True`, it has the exception and the traceback.
+
 ## [0.14.0]
 
 For MCP, install `django-bolt[mcp]>=0.14.0`. This release requires `bolt-mcp>=0.3.0` for both MCP extras. The add-on requires `django-bolt>=0.14.0`. Both packages require `msgspec>=0.23.0`.

@@ -179,6 +179,10 @@ For an HTTP request, the scope has these values:
 `mount_django()` puts the prefix back in `path` before Django reads the scope.
 With `FORCE_SCRIPT_NAME`, `root_path` starts with the script name, and `reverse()` in the app gives the URLs of the project under the script name.
 
+When the app raises before it sends `http.response.start`, Bolt writes the exception to the log.
+The client gets a `500` with `{"detail": "Internal Server Error"}`.
+With `DEBUG = True`, the response also has the exception and the traceback.
+
 Bolt does not send lifespan events to a mounted app.
 Thus the startup and shutdown handlers of a Starlette or FastAPI app do not run.
 Use the [lifespan](lifespan.md) of the `BoltAPI` for that work.
