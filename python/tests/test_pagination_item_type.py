@@ -1,0 +1,571 @@
+"""A paginated route sends only the fields of the item type that it declares.
+
+A page that ignores the declared type falls back to all the columns of the model.
+With the User model, the page then has the password hashes.
+"""
+
+from __future__ import annotations
+
+import builtins
+import functools
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, Generic, NamedTuple, NewType, TypedDict, TypeVar
+
+import attrs
+import msgspec
+import pytest
+
+from django_bolt import (
+    JSON,
+    BoltAPI,
+    CursorPagination,
+    LimitOffsetPagination,
+    ModelViewSet,
+    PageNumberPagination,
+    PaginatedResponse,
+    action,
+    paginate,
+)
+from django_bolt.serializers import Serializer
+from django_bolt.testing import TestClient
+from django_bolt.views import ViewSet
+
+from .test_models import Article
+
+if TYPE_CHECKING:
+    from .test_models import User
+
+T = TypeVar("T")
+
+
+@dataclass
+class ArticleDataclass:
+    id: int
+    title: str
+
+
+@attrs.define
+class ArticleAttrs:
+    id: int
+    title: str
+
+
+class ArticleStruct(msgspec.Struct):
+    id: int
+    title: str
+
+
+class ArticleSerializer(Serializer):
+    id: int
+    title: str
+
+
+class StaffArticle(Serializer):
+    id: int
+    title: str
+    content: str
+
+
+class ArticleTypedDict(TypedDict):
+    id: int
+    title: str
+
+
+class ArticleNamedTuple(NamedTuple):
+    id: int
+    title: str
+
+
+class GenericStruct(msgspec.Struct, Generic[T]):  # noqa: UP046 — PEP 695 params are unresolvable under PEP 563
+    id: int
+    title: T
+
+
+class GenericSerializer(Serializer, Generic[T]):  # noqa: UP046 — PEP 695 params are unresolvable under PEP 563
+    id: int
+    title: T
+
+
+type ArticleAlias = ArticleSerializer
+ArticleNewType = NewType("ArticleNewType", ArticleSerializer)
+
+
+class Page(msgspec.Struct, Generic[T]):  # noqa: UP046 — PEP 695 params are unresolvable under PEP 563
+    results: list[T]
+
+
+class CustomEnvelopePagination(PageNumberPagination):
+    response_class = Page
+
+    def build_response(self, items, **info):
+        return Page(results=items)
+
+
+class IdCursorPagination(CursorPagination):
+    ordering = "id"
+
+
+@pytest.fixture
+def article(db):
+    return Article.objects.create(title="hello", content="secret", author="ana")
+
+
+def _narrow(article):
+    return [{"id": article.id, "title": "hello"}]
+
+
+def _wide(article):
+    return [{"id": article.id, "title": "hello", "content": "secret"}]
+
+
+def _keep_metadata(handler):
+    """A decorator of an application, between the route and @paginate."""
+
+    @functools.wraps(handler)
+    async def inner(*args, **kwargs):
+        return await handler(*args, **kwargs)
+
+    return inner
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("scheme", [PageNumberPagination, LimitOffsetPagination, IdCursorPagination])
+@pytest.mark.parametrize(
+    "response_model",
+    [
+        list[ArticleDataclass],
+        list[ArticleAttrs],
+        list[ArticleStruct],
+        list[ArticleSerializer],
+        list[GenericStruct[str]],
+        list[GenericSerializer[str]],
+        list[ArticleAlias],
+        list[ArticleNewType],
+        list[Annotated[ArticleSerializer, "row"]],
+        list[Annotated[ArticleDataclass, "row"]],
+        list[ArticleSerializer | None],
+        list[ArticleDataclass | None],
+        list[ArticleDataclass] | None,
+        list[ArticleDataclass] | JSON,
+        PaginatedResponse[ArticleDataclass],
+        {200: list[ArticleDataclass]},
+        {404: ArticleStruct, ...: list[ArticleDataclass]},
+    ],
+    ids=str,
+)
+def test_a_page_has_only_the_fields_of_the_declared_item_type(article, scheme, response_model):
+    api = BoltAPI()
+
+    @api.get("/articles", response_model=response_model)
+    @paginate(scheme)
+    async def list_articles(request):
+        return Article.objects.order_by("id")
+
+    with TestClient(api) as client:
+        response = client.get("/articles")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["items"] == _narrow(article)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("scheme", [PageNumberPagination, LimitOffsetPagination, IdCursorPagination])
+@pytest.mark.parametrize(
+    "item_type",
+    [
+        ArticleDataclass,
+        ArticleAttrs,
+        ArticleStruct,
+        ArticleSerializer,
+        GenericStruct[str],
+        GenericSerializer[str],
+        ArticleAlias,
+        ArticleNewType,
+        ArticleTypedDict,
+        ArticleNamedTuple,
+        Annotated[ArticleSerializer, "row"],
+        ArticleDataclass | None,
+        ArticleDataclass | dict,
+        ArticleSerializer | ArticleStruct,
+        list[ArticleDataclass],
+        int,
+    ],
+    ids=str,
+)
+def test_a_page_answers_as_the_same_route_with_no_paginate(article, scheme, item_type):
+    """The items are the same, or both routes refuse the rows. Thus a type with no special case cannot leak."""
+    api = BoltAPI()
+
+    async def list_articles(request):
+        return Article.objects.order_by("id")
+
+    api.get("/plain", response_model=list[item_type])(list_articles)
+    api.get("/paged", response_model=list[item_type])(paginate(scheme)(list_articles))
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        plain = client.get("/plain")
+        paged = client.get("/paged")
+
+    assert "secret" not in paged.text
+    assert paged.status_code == plain.status_code, paged.text
+    if plain.status_code == 200:
+        assert paged.json()["items"] == plain.json()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("validate_response", [True, False])
+def test_a_paginated_function_that_is_not_the_route_uses_its_own_annotation(article, validate_response):
+    """Another handler or an overriding method calls it. No route gives it an item type."""
+    api = BoltAPI(validate_response=validate_response)
+
+    @paginate(PageNumberPagination)
+    async def list_articles(request, author: User | None = None) -> list[ArticleSerializer]:
+        return Article.objects.order_by("id")
+
+    @api.get("/articles")
+    async def articles(request):
+        return await list_articles(request)
+
+    class PaginatedList(ViewSet):
+        @paginate(PageNumberPagination)
+        async def list(self, request) -> builtins.list[ArticleSerializer]:
+            return Article.objects.order_by("id")
+
+    @api.viewset("/set")
+    class ArticleViewSet(PaginatedList):
+        async def list(self, request):
+            return await super().list(request)
+
+    with TestClient(api) as client:
+        for path in ("/articles", "/set"):
+            assert client.get(path).json()["items"] == _narrow(article), path
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_paginated_function_that_is_not_the_route_can_name_the_custom_envelope(article):
+    api = BoltAPI()
+
+    @paginate(CustomEnvelopePagination)
+    async def list_articles(request) -> Page[ArticleDataclass]:
+        return Article.objects.order_by("id")
+
+    @api.get("/articles")
+    async def articles(request):
+        return await list_articles(request)
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json() == {"results": _narrow(article)}
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("validate_response", [True, False])
+def test_an_override_that_calls_an_untyped_paginated_list_uses_the_serializer_of_the_view(article, validate_response):
+    api = BoltAPI(validate_response=validate_response)
+
+    class PaginatedList(ViewSet):
+        @paginate(PageNumberPagination)
+        async def list(self, request):
+            return Article.objects.order_by("id")
+
+    @api.viewset("/set")
+    class ArticleViewSet(PaginatedList):
+        serializer_class = ArticleSerializer
+
+        async def list(self, request):
+            return await super().list(request)
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.get("/set")
+
+    # With validation, the override declares list[ArticleSerializer] and returns a page. That is a 500.
+    assert "secret" not in response.text
+    if not validate_response:
+        assert response.json()["items"] == _narrow(article)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("validate_response", [True, False])
+def test_an_override_that_calls_a_paginated_list_uses_its_response_model(article, validate_response):
+    api = BoltAPI(validate_response=validate_response)
+
+    class PaginatedList(ViewSet):
+        @paginate(PageNumberPagination)
+        async def list(self, request):
+            return Article.objects.order_by("id")
+
+    # In the class body, list is the method.
+    PaginatedList.list.response_model = list[ArticleSerializer]
+
+    @api.viewset("/set")
+    class ArticleViewSet(PaginatedList):
+        async def list(self, request):
+            return await super().list(request)
+
+    with TestClient(api) as client:
+        assert client.get("/set").json()["items"] == _narrow(article)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_response_model_none_removes_the_annotation(article):
+    """As for a route with no @paginate, response_model takes precedence over the annotation."""
+    api = BoltAPI()
+
+    @api.get("/articles", response_model=None)
+    @paginate(PageNumberPagination)
+    async def list_articles(request) -> list[ArticleSerializer]:
+        return Article.objects.order_by("id")
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json()["items"][0]["author"] == "ana"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_return_annotation_can_be_the_custom_envelope(article):
+    api = BoltAPI()
+
+    @api.get("/articles")
+    @paginate(CustomEnvelopePagination)
+    async def list_articles(request) -> Page[ArticleDataclass]:
+        return Article.objects.order_by("id")
+
+    with TestClient(api) as client:
+        response = client.get("/articles")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"results": _narrow(article)}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_typed_dict_item_reads_a_values_row_and_refuses_a_model_instance(article):
+    """The page answers as the same route with no @paginate."""
+    api = BoltAPI()
+
+    @api.get("/rows")
+    @paginate(PageNumberPagination)
+    async def rows(request) -> list[ArticleTypedDict]:
+        return Article.objects.order_by("id").values()
+
+    @api.get("/instances")
+    @paginate(PageNumberPagination)
+    async def instances(request) -> list[ArticleTypedDict]:
+        return Article.objects.order_by("id")
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        rows_response = client.get("/rows")
+        instances_response = client.get("/instances")
+
+    assert rows_response.json()["items"] == _narrow(article)
+    assert instances_response.status_code == 500
+    assert "secret" not in instances_response.text
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "response_model",
+    [None, Any, list, list[Any], list[dict], list[dict[str, Any]], list[Article]],
+    ids=str,
+)
+def test_a_type_that_names_no_fields_gives_all_the_columns(article, response_model):
+    """This is the documented page of a route with no item type. The model itself also names all its columns."""
+    api = BoltAPI(validate_response=False)
+
+    @api.get("/articles", response_model=response_model)
+    @paginate(PageNumberPagination)
+    async def list_articles(request):
+        return Article.objects.order_by("id")
+
+    with TestClient(api) as client:
+        item = client.get("/articles").json()["items"][0]
+
+    assert item["content"] == "secret"
+    assert item["author"] == "ana"
+
+
+@pytest.mark.parametrize(
+    "response_model",
+    [
+        Sequence[ArticleDataclass],
+        tuple[ArticleDataclass, ...],
+        ArticleDataclass,
+        ArticleStruct,
+        ArticleAttrs,
+        ArticleTypedDict,
+        ArticleNamedTuple,
+        Page[ArticleStruct],
+    ],
+    ids=str,
+)
+def test_a_declared_type_with_no_item_type_is_an_error_at_registration(response_model):
+    """With validate_response=False, such a route sent all the columns."""
+    api = BoltAPI(validate_response=False)
+
+    @paginate(PageNumberPagination)
+    async def list_articles(request):
+        return Article.objects.order_by("id")
+
+    with pytest.raises(TypeError, match=r"@paginate cannot read the item type .* Declare list\[Item\]"):
+        api.get("/articles", response_model=response_model)(list_articles)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_decorator_above_paginate_keeps_the_item_type(article):
+    api = BoltAPI()
+
+    @api.get("/articles")
+    @_keep_metadata
+    @paginate(PageNumberPagination)
+    async def list_articles(request) -> list[ArticleSerializer]:
+        return Article.objects.order_by("id")
+
+    @api.viewset("/set")
+    class ArticleViewSet(ViewSet):
+        @_keep_metadata
+        @paginate(PageNumberPagination)
+        async def list(self, request) -> builtins.list[ArticleSerializer]:
+            return Article.objects.order_by("id")
+
+        @action(methods=["GET"], detail=False)
+        @_keep_metadata
+        @paginate(PageNumberPagination)
+        async def recent(self, request) -> builtins.list[ArticleSerializer]:
+            return Article.objects.order_by("id")
+
+    with TestClient(api) as client:
+        for path in ("/articles", "/set", "/set/recent"):
+            assert client.get(path).json()["items"] == _narrow(article), path
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_pagination_class_can_set_the_serializer(article):
+    class ArticlePages(PageNumberPagination):
+        serializer_class = ArticleSerializer
+
+    api = BoltAPI()
+
+    @api.get("/articles")
+    @paginate(ArticlePages)
+    async def list_articles(request):
+        return Article.objects.order_by("id")
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json()["items"] == _narrow(article)
+
+
+def test_one_paginated_function_with_two_item_types_is_an_error():
+    """The function holds one item type. The route with the narrow type would send the fields of the other."""
+    api = BoltAPI()
+
+    @paginate(PageNumberPagination)
+    async def list_articles(request):
+        return Article.objects.order_by("id")
+
+    api.get("/public", response_model=list[ArticleSerializer])(list_articles)
+    api.get("/public-too", response_model=list[ArticleSerializer])(list_articles)
+    with pytest.raises(TypeError, match="ArticleSerializer.*StaffArticle"):
+        api.get("/staff", response_model=list[StaffArticle])(list_articles)
+
+
+# ============================================================================
+# ViewSets
+# ============================================================================
+
+
+class RequestSerializerMixin:
+    def get_serializer_class(self, action=None):
+        return StaffArticle if self.request.headers.get("x-staff") else ArticleSerializer
+
+
+@pytest.mark.django_db(transaction=True)
+def test_get_serializer_class_can_choose_the_item_type_from_the_request(article):
+    api = BoltAPI()
+
+    @api.viewset("/class")
+    class PaginationClass(RequestSerializerMixin, ModelViewSet):
+        queryset = Article.objects.order_by("id")
+        pagination_class = PageNumberPagination
+
+    @api.viewset("/decorator")
+    class PaginateDecorator(RequestSerializerMixin, ViewSet):
+        serializer_class = ArticleSerializer
+
+        @paginate(PageNumberPagination)
+        async def list(self, request):
+            return Article.objects.order_by("id")
+
+    with TestClient(api) as client:
+        for path in ("/class", "/decorator"):
+            # In turn, so that a page does not keep the serializer of the request before.
+            for _ in range(2):
+                assert client.get(path).json()["items"] == _narrow(article), path
+                assert client.get(path, headers={"x-staff": "1"}).json()["items"] == _wide(article), path
+
+
+@pytest.mark.django_db(transaction=True)
+def test_get_serializer_class_with_no_action_parameter(article):
+    """Django REST framework calls the method with no argument."""
+    api = BoltAPI()
+
+    @api.viewset("/articles")
+    class ArticleViewSet(ModelViewSet):
+        queryset = Article.objects.order_by("id")
+        pagination_class = PageNumberPagination
+
+        def get_serializer_class(self):
+            return ArticleSerializer if self.action == "list" else StaffArticle
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json()["items"] == _narrow(article)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("error", [ValueError, AttributeError, None])
+def test_a_page_with_no_serializer_from_the_override_is_an_error(article, error):
+    api = BoltAPI()
+
+    @api.viewset("/articles")
+    class ArticleViewSet(ModelViewSet):
+        queryset = Article.objects.order_by("id")
+        serializer_class = ArticleSerializer
+        pagination_class = PageNumberPagination
+
+        def get_serializer_class(self, action=None):
+            if self.request.path and error is not None:
+                raise error("no serializer")
+            return None
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.get("/articles")
+
+    assert response.status_code == 500
+    assert "secret" not in response.text
+
+
+@pytest.mark.django_db(transaction=True)
+def test_viewsets_that_inherit_a_paginated_list_keep_their_own_serializer(article):
+    """The classes share the function of the list method, but not its item type."""
+
+    class PaginatedList(ViewSet):
+        @paginate(PageNumberPagination)
+        async def list(self, request):
+            return Article.objects.order_by("id")
+
+    class PublicArticles(PaginatedList):
+        serializer_class = ArticleSerializer
+
+    class StaffArticles(PaginatedList):
+        serializer_class = StaffArticle
+
+    class UntypedArticles(PaginatedList):
+        pass
+
+    api = BoltAPI()
+    api.viewset("/public")(PublicArticles)
+    api.viewset("/staff")(StaffArticles)
+    api.viewset("/untyped")(UntypedArticles)
+
+    with TestClient(api) as client:
+        assert client.get("/public").json()["items"] == _narrow(article)
+        assert client.get("/staff").json()["items"] == _wide(article)
+        # No serializer and no return type: the documented page with all the columns.
+        assert client.get("/untyped").json()["items"][0]["author"] == "ana"

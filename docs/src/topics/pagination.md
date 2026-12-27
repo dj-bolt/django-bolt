@@ -57,7 +57,14 @@ The response type of the route is the envelope, `PaginatedResponse[ArticleItem]`
 
 The envelope leaves out each field that is `None`. Thus the last page has no `next_page`, and the first page has no `previous_page`.
 
-Bolt converts each item to the item type, as for a route with no `@paginate`. Declare the item type. With no return type, each item is a dict of all the columns of the model. A nested Struct of a foreign key or a one-to-one relation loads in the query of the page, with `select_related()`.
+Bolt converts each item to the item type, as for a route with no `@paginate`. Declare the item type. The item type can be a `Serializer`, a `msgspec.Struct`, a dataclass or another type that `list[Item]` accepts with no `@paginate`.
+
+!!! warning
+    With no return type, each item is a dict of all the columns of the model. For the `User` model, the columns include the password hash. An item type that names no field, such as `dict` or `Any`, and the model class itself also give all the columns.
+
+Write the return type as `list[Item]`, or as the envelope of the pagination class, for example `PaginatedResponse[Item]`. Another type that names fields, such as `Sequence[Item]`, raises `TypeError` at registration. One paginated function has one item type. To serve a second item type, write a second function.
+
+A nested Struct of a foreign key or a one-to-one relation loads in the query of the page, with `select_related()`.
 
 ## Choose a pagination class
 
@@ -377,6 +384,8 @@ curl localhost:8000/articles
 ```json
 {"items": [{"id": 1, "title": "Hello Bolt"}, {"id": 2, "title": "Async ORM"}], "total": 3, "has_next": true, "has_previous": false, "page": 1, "page_size": 2, "total_pages": 2, "next_page": 2}
 ```
+
+The item type comes from `get_serializer_class()`. An override can read `self.request` to choose the serializer of each request. The OpenAPI schema then does not show the item type. If the override raises an error or returns `None`, the response is a `500`.
 
 A `list` method with its own `@paginate` keeps that decorator. A custom `@action` gets pagination only from its own `@paginate`. See [Class-based views](class-based-views.md).
 
