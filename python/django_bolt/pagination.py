@@ -26,7 +26,7 @@ import base64
 import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from functools import cache, wraps
+from functools import lru_cache, wraps
 from types import SimpleNamespace
 from typing import Any, Generic, TypeVar, get_args, get_origin, get_type_hints, is_typeddict
 
@@ -61,6 +61,8 @@ T = TypeVar("T")
 _URL_SAFE_TO_STANDARD = str.maketrans("-_", "+/")
 # The types that name no field. An item of such a type has all the columns of the model.
 _UNTYPED = (Any, object, dict, Mapping, MutableMapping)
+# get_serializer_class() can make a class in each request, so a cache by item type has a limit.
+_ITEM_TYPE_CACHE_SIZE = 256
 
 
 def _cursor_field(model: Any, name: str) -> Any:
@@ -930,7 +932,7 @@ async def _dump_serializer_page(serializer_class: Any, items: list[Any]) -> list
         raise ResponseValidationError([{"loc": ["response"], "msg": str(exc), "type": "validation_error"}]) from exc
 
 
-@cache
+@lru_cache(maxsize=_ITEM_TYPE_CACHE_SIZE)
 def _bolt_serializer(item_type: Any) -> Any:
     """Return the Bolt Serializer that the item type names, else None. ``Annotated`` and an alias do not change it."""
     item_type = unwrap_response_type(item_type)
@@ -938,7 +940,7 @@ def _bolt_serializer(item_type: Any) -> Any:
     return item_type if is_serializer else None
 
 
-@cache
+@lru_cache(maxsize=_ITEM_TYPE_CACHE_SIZE)
 def _page_converter(item_type: Any) -> Callable[[list[Any]], list[Any]] | None:
     """The conversion of one page to the item type, or None if the type names no field. Built one time per type.
 
@@ -970,7 +972,7 @@ def _page_converter(item_type: Any) -> Callable[[list[Any]], list[Any]] | None:
     return convert_page
 
 
-@cache
+@lru_cache(maxsize=_ITEM_TYPE_CACHE_SIZE)
 def _struct_relation_loader(item_type: Any) -> StructRelationLoader | None:
     """The relation loader for a plain msgspec.Struct item type with a nested Struct, else None. Built one time per type."""
     item_type = unwrap_response_type(item_type)
@@ -1074,8 +1076,14 @@ def paginate(pagination_class: type[PaginationBase] = PageNumberPagination):
         original_handler = handler
         signature, request_getter, added_request_index = _compile_request_getter(original_handler)
         page_items = PageItems()
-        # One paginator for each item type. Only a ViewSet can have more than one.
-        paginators: dict[Any, PaginationBase] = {}
+
+        @lru_cache(maxsize=_ITEM_TYPE_CACHE_SIZE)
+        def paginator_for(item_type: Any) -> PaginationBase:
+            """Return the paginator of an item type. Only a ViewSet can have more than one."""
+            paginator = pagination_class()
+            if item_type is not None:
+                paginator.serializer_class = item_type
+            return paginator
 
         @wraps(handler)
         async def wrapper(*args, **kwargs):
@@ -1099,12 +1107,7 @@ def paginate(pagination_class: type[PaginationBase] = PageNumberPagination):
                 page_items.use_declared_type(wrapper, pagination_class.response_class)
             # After the call: a view sets its request and its action in the call.
             item_type = page_items.item_type if page_items.resolve is None else page_items.resolve(args)
-            paginator = paginators.get(item_type)
-            if paginator is None:
-                paginator = pagination_class()
-                if item_type is not None:
-                    paginator.serializer_class = item_type
-                paginators[item_type] = paginator
+            paginator = paginator_for(item_type)
 
             # Apply pagination using dict version
             paginated = await paginator.paginate_queryset(queryset, request)

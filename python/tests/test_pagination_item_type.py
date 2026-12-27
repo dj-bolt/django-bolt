@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import builtins
 import functools
+import gc
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Generic, NamedTuple, NewType, TypedDict, TypeVar
@@ -702,3 +704,56 @@ def test_the_view_that_runs_the_list_gives_the_serializer(article):
 
     with TestClient(api) as client:
         assert client.get("/articles").json()["items"] == _narrow(article)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("kind", [classmethod, staticmethod])
+@pytest.mark.parametrize("own_paginate", [True, False])
+def test_an_override_that_is_not_an_instance_method_gets_the_list_action(article, kind, own_paginate):
+    api = BoltAPI()
+
+    async def list_articles(self, request):
+        return Article.objects.order_by("id")
+
+    def by_action(action):
+        return ArticleSerializer if action == "list" else StaffArticle
+
+    def of_class(cls, action=None):
+        return by_action(action)
+
+    def of_no_object(action=None):
+        return by_action(action)
+
+    @api.viewset("/articles")
+    class ArticleViewSet(ViewSet):
+        pagination_class = PageNumberPagination
+        list = paginate(PageNumberPagination)(list_articles) if own_paginate else list_articles
+        get_serializer_class = kind(of_class if kind is classmethod else of_no_object)
+
+    with TestClient(api) as client:
+        assert client.get("/articles").json()["items"] == _narrow(article)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("base", [Serializer, msgspec.Struct])
+def test_a_serializer_class_of_one_request_does_not_stay_in_memory(article, base):
+    api = BoltAPI()
+    made = weakref.WeakSet()
+
+    @api.viewset("/articles")
+    class ArticleViewSet(ViewSet):
+        @paginate(PageNumberPagination)
+        async def list(self, request):
+            return Article.objects.order_by("id")
+
+        def get_serializer_class(self, action=None):
+            item_type = type("Item", (base,), {"__annotations__": {"id": int, "title": str}, "__module__": __name__})
+            made.add(item_type)
+            return item_type
+
+    with TestClient(api) as client:
+        for _ in range(400):
+            assert client.get("/articles").json()["items"] == _narrow(article)
+    gc.collect()
+
+    assert len(made) < 300

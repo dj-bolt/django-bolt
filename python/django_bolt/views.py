@@ -676,7 +676,8 @@ def _serializer_class_args(viewset_cls: type[ViewSet]) -> tuple[str, ...] | None
     ):
         return None
     try:
-        inspect.signature(viewset_cls.get_serializer_class).bind(None, "list")
+        # From an object, so a classmethod and a staticmethod have no first argument to give.
+        inspect.signature(object.__new__(viewset_cls).get_serializer_class).bind("list")
     except TypeError:
         return ()
     return ("list",)

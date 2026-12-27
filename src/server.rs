@@ -1371,7 +1371,60 @@ async fn upgrade_request_handler<const ACCESS_LOG: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::test::TestRequest;
+    use proptest::prelude::*;
     use std::net::IpAddr;
+
+    /// Give each letter of `text` the case that `upper` has for it.
+    fn with_case(text: &str, upper: &[bool]) -> String {
+        text.chars()
+            .zip(upper)
+            .map(|(letter, upper)| {
+                if *upper {
+                    letter.to_ascii_uppercase()
+                } else {
+                    letter
+                }
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn a_content_length_declares_a_body_when_it_is_above_0(length: u64, zeros in 0usize..3) {
+            let value = format!("{}{length}", "0".repeat(zeros));
+            let req = TestRequest::get()
+                .insert_header(("content-length", value))
+                .to_http_request();
+            prop_assert_eq!(declares_body(&req), length > 0);
+        }
+
+        #[test]
+        fn chunked_declares_a_body_in_each_case_and_only_in_http_11(
+            upper in proptest::collection::vec(any::<bool>(), 7),
+            is_http_11: bool,
+        ) {
+            let version = if is_http_11 {
+                actix_web::http::Version::HTTP_11
+            } else {
+                actix_web::http::Version::HTTP_10
+            };
+            let req = TestRequest::get()
+                .version(version)
+                .insert_header(("transfer-encoding", with_case("chunked", &upper)))
+                .to_http_request();
+            prop_assert_eq!(declares_body(&req), is_http_11);
+        }
+    }
+
+    #[test]
+    fn a_request_with_no_length_or_a_length_of_0_declares_no_body() {
+        assert!(!declares_body(&TestRequest::get().to_http_request()));
+        let req = TestRequest::get()
+            .insert_header(("content-length", "0"))
+            .to_http_request();
+        assert!(!declares_body(&req));
+    }
 
     #[test]
     fn connection_timeouts_default_to_75_and_5_seconds() {
