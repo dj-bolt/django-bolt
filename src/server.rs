@@ -1245,6 +1245,13 @@ pub async fn websocket_upgrade_handler(
     if !is_websocket_upgrade(&req) {
         return Ok(HttpResponse::BadRequest().body("Not a WebSocket upgrade request"));
     }
+    // actix-http gives the handler the declared body, and not the frames after
+    // it. A 101 would give a WebSocket that reads no message.
+    if declares_body(&req) {
+        return Ok(HttpResponse::BadRequest()
+            .force_close()
+            .body("A WebSocket handshake cannot have a body"));
+    }
 
     let path = req.path();
 
@@ -1304,16 +1311,10 @@ pub async fn websocket_upgrade_handler(
         .body("WebSocket endpoint not found"))
 }
 
-/// Make the body of an HTTP request that has `Upgrade: websocket`.
-///
-/// actix-http gives a chunked body and a body with a `Content-Length` as they
-/// are. With `Connection: upgrade` and no length, it reads up to EOF. The body
-/// then has no bytes (RFC 9112 section 6.3), so it ends at once.
-fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
-    use actix_web::FromRequest;
-    use actix_web::error::PayloadError;
+/// Return true when the request declares a body: a chunked body, or a
+/// `Content-Length` above 0. actix-http then gives the handler that body only.
+fn declares_body(req: &HttpRequest) -> bool {
     use actix_web::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
-    use futures_util::StreamExt;
 
     let is_chunked = req.version() == actix_web::http::Version::HTTP_11
         && req
@@ -1321,39 +1322,28 @@ fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
             .get(TRANSFER_ENCODING)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("chunked"));
-    if is_chunked {
+    // actix-http refused the request when its Content-Length is not valid.
+    is_chunked
+        || req
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length > 0)
+}
+
+/// Make the body of an HTTP request that has `Upgrade: websocket`.
+///
+/// actix-http gives a declared body as it is. With `Connection: upgrade` and
+/// no length, it reads up to EOF. The body then has no bytes (RFC 9112
+/// section 6.3), so it ends at once.
+fn framed_payload(req: &HttpRequest, stream: web::Payload) -> web::Payload {
+    use actix_web::FromRequest;
+
+    if declares_body(req) {
         return stream;
     }
-    // actix-http refused the request when its Content-Length is not valid.
-    let length = req
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    let body =
-        futures_util::stream::unfold((stream, length), |(mut stream, remaining)| async move {
-            if remaining == 0 {
-                return None;
-            }
-            match stream.next().await {
-                Some(Ok(mut chunk)) => {
-                    // The bytes after the body are not part of this request.
-                    chunk.truncate(usize::try_from(remaining).unwrap_or(usize::MAX));
-                    let remaining = remaining - chunk.len() as u64;
-                    Some((Ok(chunk), (stream, remaining)))
-                }
-                Some(Err(err)) => Some((Err(err), (stream, 0))),
-                None => Some((Err(PayloadError::Incomplete(None)), (stream, 0))),
-            }
-        })
-        // A reader can poll the body again after its end, as the multipart
-        // reader does. `unfold` panics on that poll, and `fuse` gives the end again.
-        .fuse();
-    let mut payload: actix_web::dev::Payload = actix_web::dev::Payload::Stream {
-        payload: Box::pin(body),
-    };
-    web::Payload::from_request(req, &mut payload)
+    web::Payload::from_request(req, &mut actix_web::dev::Payload::None)
         .into_inner()
         .expect("the Payload extractor cannot fail")
 }

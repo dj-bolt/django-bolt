@@ -70,6 +70,22 @@ def test_http11_upgrade_on_a_websocket_route_still_switches(make_server_project)
     assert reply.startswith(b"HTTP/1.1 101 Switching Protocols"), reply[:200]
 
 
+@pytest.mark.parametrize("path", [b"/ws/echo", b"/ws/echo/", b"/mounted/x"])
+@pytest.mark.parametrize(
+    ("framing", "body"),
+    [(b"Content-Length: 1\r\n", b"x"), (b"Transfer-Encoding: chunked\r\n", b"1\r\nx\r\n0\r\n\r\n")],
+    ids=["content-length", "chunked"],
+)
+def test_a_handshake_with_a_body_gets_a_400_and_a_close(make_server_project, path, framing, body):
+    """actix-http gives such a body to the handler, and not the frames after it. A 101 would give a dead WebSocket."""
+    project = make_server_project(api_module=app_module("http_semantics"))
+    with project.start() as server:
+        reply = _send(
+            server, b"GET %s HTTP/1.1\r\nHost: %s\r\n%s%s\r\n%s" % (path, server.host.encode(), _UPGRADE, framing, body)
+        )
+    assert _split(reply)[0] == b"HTTP/1.1 400 Bad Request", reply[:200]
+
+
 @pytest.mark.parametrize(
     ("path", "status"),
     [
