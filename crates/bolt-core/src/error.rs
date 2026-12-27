@@ -1,5 +1,6 @@
 use actix_web::HttpResponse;
 use pyo3::prelude::*;
+use pyo3::types::PyString;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -153,8 +154,9 @@ fn default_exception_response(
             let exc_type = exc.get_type();
             let tb_attr = exc.getattr("__traceback__")?;
             let tb = format_exception.call1((exc_type, exc, tb_attr))?;
-            let tb_list: Vec<String> = tb.extract()?;
-            Ok(tb_list.join(""))
+            // The text can have a lone surrogate, which is not valid in a Rust string.
+            let text = PyString::new(py, "").call_method1("join", (tb,))?;
+            Ok(text.cast::<PyString>()?.to_string_lossy().into_owned())
         })()
         .unwrap_or_else(|_| "Traceback unavailable".to_string());
 

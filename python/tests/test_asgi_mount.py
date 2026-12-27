@@ -778,7 +778,7 @@ def test_mount_asgi_logs_an_exception_of_the_call(settings, capfd):
     assert "ASGI mount: could not start the app: _CustomConfigError: database down" in capfd.readouterr().err
 
 
-def test_mount_asgi_logs_an_exception_text_with_a_lone_surrogate(capfd):
+def test_mount_asgi_keeps_an_exception_text_with_a_lone_surrogate(settings, capfd):
     """``os.fsdecode`` gives a lone surrogate for a byte that is not UTF-8. The rest of the text stays."""
     api = BoltAPI()
 
@@ -787,9 +787,12 @@ def test_mount_asgi_logs_an_exception_text_with_a_lone_surrogate(capfd):
 
     api.mount_asgi("/broken", broken_asgi)
 
+    settings.DEBUG = True
     with TestClient(api) as client:
-        assert client.get("/broken").status_code == 500
+        response = client.get("/broken")
 
+    assert response.status_code == 500
+    assert "in broken_asgi" in response.json()["extra"]["traceback"]
     assert "_CustomConfigError: no such file: bad-" in capfd.readouterr().err
 
 
