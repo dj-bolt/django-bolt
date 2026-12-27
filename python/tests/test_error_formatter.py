@@ -159,7 +159,7 @@ def test_route_miss_404_reaches_the_formatter(recorded):
 
 
 def test_invalid_host_400_reaches_the_formatter(recorded):
-    response = recorded.get("/conflict", headers={"Host": "user@example.com", "X-Probe": "p2"})
+    response = recorded.get("/conflict", headers={"Host": "a.example, b.example", "X-Probe": "p2"})
     assert response.status_code == 400
     data = response.json()
     assert (data["kind"], data["detail"], data["probe"]) == ("invalid_host", "Invalid Host header", "p2")
@@ -1230,7 +1230,7 @@ def test_async_formatter_formats_the_errors_of_the_rust_core(async_recorded):
 
 @pytest.mark.parametrize(
     ("headers", "status", "kind"),
-    [({"Host": "user@example.com"}, 400, "invalid_host"), ({"X-Big": "x" * 33}, 431, "header_too_large")],
+    [({"Host": "a.example, b.example"}, 400, "invalid_host"), ({"X-Big": "x" * 33}, 431, "header_too_large")],
     ids=["invalid-host", "header-too-large"],
 )
 @pytest.mark.parametrize("form", ["function", "suspends"])
@@ -1251,7 +1251,7 @@ def test_async_formatter_that_fails_on_a_refused_request_sends_the_default_error
     api = _routes(BoltAPI(error_formatter=_async_raises_late))
 
     with TestClient(api) as client, caplog.at_level(logging.ERROR, logger="django_bolt"):
-        response = client.get("/conflict", headers={"Host": "user@example.com"})
+        response = client.get("/conflict", headers={"Host": "a.example, b.example"})
 
     assert response.status_code == 400
     assert response.json() == {"detail": "Invalid Host header"}
