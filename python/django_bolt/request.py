@@ -6,6 +6,7 @@ PyRequest from Rust (src/request.rs). This Protocol provides type hints
 and IDE autocomplete.
 """
 
+from collections.abc import AsyncIterator
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -50,6 +51,10 @@ class Request(Protocol):
     @property
     def body(self) -> bytes:
         """Request body as bytes"""
+        ...
+
+    def stream(self) -> AsyncIterator[bytes]:
+        """The request body as an async iterator of chunks, as they arrive."""
         ...
 
     @property

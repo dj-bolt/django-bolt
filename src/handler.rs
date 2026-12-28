@@ -22,6 +22,7 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 
 use bolt_asgi::asgi_http;
+use bolt_core::body_stream::{self, BodyStream};
 use bolt_core::error::{self, handle_python_error};
 use bolt_core::form_parsing::{
     DEFAULT_MAX_FIELDS, DEFAULT_MAX_PARTS, DEFAULT_MEMORY_LIMIT, ERROR_TYPE_PAYLOAD_TOO_LARGE,
@@ -1610,7 +1611,8 @@ async fn route_request(
     // Bolt does not read the body of a request that Rust answers: a flood of
     // rejected requests reads no body, and a 413 cannot replace the answer.
     let reads_body = (needs_body || needs_form_parsing) && !answered;
-    let content_length = if reads_body {
+    let streams_body = plan.is_some_and(|p| p.streams_body()) && !answered;
+    let content_length = if reads_body || streams_body {
         parse_content_length(&req)
     } else {
         None
@@ -1621,7 +1623,11 @@ async fn route_request(
 
     // Read body from payload only when needed.
     // For multipart, we need the payload stream directly.
+    let mut stream_payload = None;
     let (body, form_result): (Vec<u8>, Option<FormParseResult>) = if !reads_body {
+        if streams_body {
+            stream_payload = Some(payload);
+        }
         (Vec::new(), None)
     } else if needs_form_parsing && is_multipart {
         // Multipart form parsing - uses the payload stream directly
@@ -1701,6 +1707,8 @@ async fn route_request(
             (body_vec, None)
         }
     };
+
+    let mut body_tx = None;
 
     // Check if this is a HEAD request (needed for body stripping after Python handler)
     let is_head_request = method == "HEAD";
@@ -1829,12 +1837,21 @@ async fn route_request(
             (None, None)
         };
 
+        let body_stream = if streams_body {
+            let (tx, stream) = BodyStream::channel();
+            body_tx = Some(tx);
+            Some(Py::new(py, stream)?)
+        } else {
+            None
+        };
+
         // OPTIMIZATION: Move owned strings into PyRequest — no .clone() needed.
         // Error paths reconstruct from req.method()/req.path() (cold path, HttpRequest still alive).
         let request = PyRequest {
             method: method_static,
             path: request::client_path(state.script_name.as_deref(), path_owned),
             body,
+            body_stream,
             path_params: path_params_py,
             query_params: query_params_py,
             query_string: query_string.map(str::to_owned).unwrap_or_default(),
@@ -1966,7 +1983,13 @@ async fn route_request(
             )
             .await
         }
-        Ok(DispatchOutcome::Pending(fut)) => match fut.await {
+        Ok(DispatchOutcome::Pending(fut)) => match match stream_payload.zip(body_tx) {
+            // Boxed: the future of this function does not grow for other routes.
+            Some((payload, tx)) => {
+                Box::pin(body_stream::drive(fut, payload, tx, state.max_payload_size)).await
+            }
+            None => fut.await,
+        } {
             Ok(result_obj) => {
                 match response_from_wire_result(
                     result_obj,

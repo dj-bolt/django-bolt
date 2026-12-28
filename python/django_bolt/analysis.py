@@ -284,6 +284,9 @@ class HandlerAnalysis:
     request_needs_body: bool = False
     """Whether the handler reads request.body"""
 
+    request_streams_body: bool = False
+    """Whether the handler reads request.stream()"""
+
     request_needs_query: bool = False
     """Whether the handler reads request.query or query-derived helpers"""
 
@@ -346,6 +349,8 @@ class OrmVisitor(ast.NodeVisitor):
     def _mark_request_component_attr(self, attr_name: str) -> None:
         if attr_name == "body":
             self.analysis.request_needs_body = True
+        elif attr_name == "stream":
+            self.analysis.request_streams_body = True
         elif attr_name == "query":
             self.analysis.request_needs_query = True
         elif attr_name == "headers":
@@ -674,7 +679,8 @@ def _walk_dep_tree(
             if dep_analysis.analysis_failed:
                 acc.set_all()
                 return
-            acc.needs_body |= dep_analysis.request_needs_body
+            # A dependency that streams gets the body from memory, as one chunk.
+            acc.needs_body |= dep_analysis.request_needs_body or dep_analysis.request_streams_body
             acc.needs_query |= dep_analysis.request_needs_query
             acc.needs_headers |= dep_analysis.request_needs_headers
             acc.needs_cookies |= dep_analysis.request_needs_cookies

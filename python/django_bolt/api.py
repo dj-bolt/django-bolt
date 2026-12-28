@@ -2468,6 +2468,20 @@ class BoltAPI:
             # get_running_loop() valid even when the coroutine never awaits.
             middleware_meta["is_async"] = meta["is_async"]
 
+            # SPIKE: request.stream() gets the chunks as they arrive only when the
+            # handler runs on the worker loop and nothing else reads the body. Each
+            # other route reads the body into memory, and stream() gives one chunk.
+            if handler_analysis.request_streams_body:
+                streams_body = (
+                    meta["is_async"]
+                    and not can_sync_dispatch
+                    and meta["_middleware_api"] is None
+                    and not meta["needs_body"]
+                    and not meta["needs_form_parsing"]
+                )
+                middleware_meta["streams_body"] = streams_body
+                middleware_meta["needs_body"] = not streams_body
+
             # Python middleware requires every request part regardless of handler params.
             # Django middleware needs cookies/headers (CSRF, session, auth, etc.),
             # the query (request.GET, QUERY_STRING and get_full_path() for redirects),

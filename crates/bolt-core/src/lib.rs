@@ -6,6 +6,7 @@
 
 pub mod access_log;
 pub mod bind_addr;
+pub mod body_stream;
 pub mod cookies;
 pub mod cors;
 pub mod error;

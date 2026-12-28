@@ -2,6 +2,7 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
+use crate::body_stream::BodyStream;
 use ahash::AHashMap;
 use std::borrow::Cow;
 use std::net::IpAddr;
@@ -72,6 +73,8 @@ pub struct PyRequest {
     /// is the path info.
     pub path: String,
     pub body: Vec<u8>,
+    /// The body of a route that reads `request.stream()`. `body` is then empty.
+    pub body_stream: Option<Py<BodyStream>>,
     /// Path parameters - None when no path params (saves 1 PyDict alloc per request)
     pub path_params: Option<Py<PyDict>>,
     /// Query parameters - None when no query params (saves 1 PyDict alloc per request)
@@ -196,8 +199,22 @@ impl PyRequest {
 
     #[getter]
     #[inline]
-    fn body<'py>(&self, py: Python<'py>) -> Py<PyAny> {
-        PyBytes::new(py, &self.body).into_any().unbind()
+    fn body<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        if self.body_stream.is_some() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "request.body is not available on a route that reads request.stream().",
+            ));
+        }
+        Ok(PyBytes::new(py, &self.body).into_any().unbind())
+    }
+
+    /// The body as an async iterator of chunks. On a route that has the body
+    /// in memory, it gives the body as one chunk.
+    fn stream(&self, py: Python<'_>) -> PyResult<Py<BodyStream>> {
+        match &self.body_stream {
+            Some(stream) => Ok(stream.clone_ref(py)),
+            None => Py::new(py, BodyStream::buffered(&self.body)),
+        }
     }
 
     #[getter]
