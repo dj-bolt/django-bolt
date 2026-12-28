@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`request.stream()`: read a large body in chunks** - `async for chunk in request.stream()` gives the body as it arrives. In a sync handler, use `for`, and Bolt runs the handler on a thread. It works in each kind of handler, in dependencies, in class-based views, behind Django middleware, and in the generator of a `StreamingResponse`. A slow handler slows the client, so the memory stays small. Measured with an upload of 200 MiB: 5 to 18 MiB more memory, and 668 MiB more with `request.body`. `BOLT_MAX_UPLOAD_SIZE` applies. The new setting `BOLT_BODY_STREAM_TIMEOUT` (60 seconds) ends a request whose client stops, with a `408`. A route that uses `request.stream()` and also needs the whole body raises `TypeError` at registration. See [Stream a large body](docs/src/topics/requests.md#stream-a-large-body).
+
 ### Security
 
 - **One request could stop the server: actix-http 3.23.3** - Bolt 0.14.0 used actix-http 3.22.1. An HTTP/1.1 request with a header name of 64 KiB made it panic, and the process stopped (GHSA-89wv-w357-6wpv). actix-http 3.23.3 also has the fixes of GHSA-qxvj-xvqw-q56p, GHSA-h336-38jf-xhjx, GHSA-whjw-r68g-gpmf and GHSA-5278-v7c3-446q. The new HTTP/1 parser is stricter. It refuses these requests with a `400` that has no body, before the error formatter and the access log: a `Host` that is empty or has `@`, `/`, `?` or `#`, a request target with a user name or a `#`, and a request with two `Content-Type` headers. A request with `Upgrade: websocket` and no `Connection: upgrade` now keeps its connection open. A WebSocket handshake that declares a body now gets a `400`. With the new parser, such a WebSocket could not read a message.

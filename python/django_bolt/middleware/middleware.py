@@ -985,7 +985,8 @@ class LoggingMiddleware(BaseMiddleware):
             log_data["query"] = dict(request.query)
         if self.log_headers:
             log_data["headers"] = dict(request.headers)
-        if self.log_body and request.body:
+        # A streamed body has no size yet, and a read would put it in memory.
+        if self.log_body and not request._streams_body and request.body:
             log_data["body_size"] = len(request.body)
 
         self.logger.log(self.log_level, f"Request: {log_data}")

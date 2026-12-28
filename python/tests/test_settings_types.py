@@ -55,6 +55,8 @@ def _post_two_mb(client: TestClient):
         ("BOLT_ASGI_MOUNT_TIMEOUT", True, "a number more than 0"),
         ("BOLT_ASGI_MOUNT_TIMEOUT", 0, "a number more than 0"),
         ("BOLT_ASGI_MOUNT_TIMEOUT", float("nan"), "a number more than 0"),
+        ("BOLT_BODY_STREAM_TIMEOUT", "30", "a number more than 0"),
+        ("BOLT_BODY_STREAM_TIMEOUT", 0, "a number more than 0"),
         ("CORS_ALLOWED_ORIGINS", "https://a.example", "a list of str"),
         ("CORS_ALLOWED_ORIGINS", ["https://a.example", 1], "a list of str"),
         ("CORS_ALLOWED_ORIGIN_REGEXES", r"^https://.*\.example$", "a list of str"),

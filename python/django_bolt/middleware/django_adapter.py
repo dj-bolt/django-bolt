@@ -59,7 +59,7 @@ try:
     from django.template.response import SimpleTemplateResponse
     from django.utils.deprecation import MiddlewareMixin
     from django.utils.encoding import repercent_broken_unicode
-    from django.utils.functional import LazyObject, empty
+    from django.utils.functional import LazyObject, cached_property, empty
     from django.utils.module_loading import import_string
 
     class _BoltHttpRequest(HttpRequest):
@@ -136,12 +136,33 @@ try:
         POST = property(_get_post, _set_post)
         FILES = property(_get_files, _set_files)
 
+    class _StreamedBodyHttpRequest(_BoltHttpRequest):
+        """The Django request of a route that reads ``request.stream()``.
+
+        The first read of the body here loads it into memory. The handler then
+        gets it as one chunk.
+        """
+
+        def __init__(self, request: Request):
+            super().__init__(request.state)
+            self._bolt_request = request
+
+        @cached_property
+        def _body(self) -> bytes:
+            return self._bolt_request.body
+
+        @cached_property
+        def _stream(self) -> io.BytesIO:
+            return io.BytesIO(self._body)
+
     DJANGO_AVAILABLE = True
 except ImportError:
     DJANGO_AVAILABLE = False
     django_settings = None
     connections = None
     _BoltHttpRequest = None
+    _StreamedBodyHttpRequest = None
+    cached_property = None
     async_to_sync = None
     ThreadSensitiveContext = None
     SyncToAsync = None
@@ -599,6 +620,8 @@ class DjangoMiddleware:
             token = None
         else:
             # First Django middleware in chain - create new Django request
+            if request._streams_body:
+                await _load_streamed_form(request)
             django_request = _convert_request(request)
 
             # Set up per-request context for the get_response bridge
@@ -1381,6 +1404,8 @@ class DjangoMiddlewareStack:
         3. Convert the Django response to a Bolt response one time.
         """
         # 1. Single Bolt→Django conversion
+        if request._streams_body:
+            await _load_streamed_form(request)
         django_request = _convert_request(request)
 
         # An inner Django middleware and the render of a TemplateResponse call
@@ -1482,6 +1507,19 @@ class DjangoMiddlewareStack:
 # ============================================================================
 
 
+_FORM_CONTENT_TYPES = ("multipart/form-data", "application/x-www-form-urlencoded")
+
+
+async def _load_streamed_form(request: Request) -> None:
+    """Load a streamed form body before Django middleware runs on the event loop.
+
+    ``CsrfViewMiddleware`` reads ``request.POST`` there, and a read on the event
+    loop cannot wait for the client. On a request lane, the read itself waits.
+    """
+    if not in_lane_mode() and request.headers.get("content-type", "").lower().startswith(_FORM_CONTENT_TYPES):
+        await request._load_body()
+
+
 def _to_django_request(request: Request) -> HttpRequest:
     """Convert Bolt Request to Django HttpRequest.
 
@@ -1489,7 +1527,8 @@ def _to_django_request(request: Request) -> HttpRequest:
     - Reuse empty dicts/QueryDicts where possible
     - Use direct attribute assignment (faster than setattr)
     """
-    django_request = _BoltHttpRequest(request.state)
+    streams_body = request._streams_body
+    django_request = _StreamedBodyHttpRequest(request) if streams_body else _BoltHttpRequest(request.state)
 
     # Copy basic attributes (direct assignment is faster)
     django_request.method = request.method
@@ -1522,10 +1561,11 @@ def _to_django_request(request: Request) -> HttpRequest:
         django_request.GET = _get_empty_querydict()  # Reuse singleton (no allocation)
 
     # Store body for raw access
-    body = request.body or b""
-    django_request._body = body
-    # An empty body needs a stream too, so request.read() gives b"" as in Django.
-    django_request._stream = io.BytesIO(body)
+    if not streams_body:
+        body = request.body or b""
+        django_request._body = body
+        # An empty body needs a stream too, so request.read() gives b"" as in Django.
+        django_request._stream = io.BytesIO(body)
 
     # Django parses POST and FILES on first read, from the content type.
     # This gives a multipart form to CsrfViewMiddleware, as with Django.

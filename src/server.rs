@@ -239,6 +239,7 @@ pub(crate) struct ServerConfig {
     pub max_param_length: usize,
     pub asgi_mount_timeout: Duration,
     pub native_route_timeout: Duration,
+    pub body_stream_timeout: Duration,
     pub stream_config: StreamConfig,
     pub ws_config: Arc<WsConfig>,
     pub global_cors_config: Option<CorsConfig>,
@@ -271,6 +272,8 @@ impl ServerConfig {
         let max_payload_size = settings.non_negative_int("BOLT_MAX_UPLOAD_SIZE", 1024 * 1024)?; // Default 1MB
         let asgi_mount_timeout =
             settings.positive_seconds("BOLT_ASGI_MOUNT_TIMEOUT", Duration::from_secs(30))?; // Default 30s
+        let body_stream_timeout =
+            settings.positive_seconds("BOLT_BODY_STREAM_TIMEOUT", Duration::from_secs(60))?; // Default 60s
         let native_route_timeout =
             settings.positive_seconds("BOLT_NATIVE_ROUTE_TIMEOUT", Duration::from_secs(30))?;
         let stream_config = StreamConfig::read(&settings)?;
@@ -304,6 +307,7 @@ impl ServerConfig {
             max_param_length,
             asgi_mount_timeout,
             native_route_timeout,
+            body_stream_timeout,
             stream_config,
             ws_config,
             global_cors_config,
@@ -925,6 +929,7 @@ pub fn start_server(
         max_param_length: config.max_param_length,
         asgi_mount_timeout: config.asgi_mount_timeout,
         native_route_timeout: config.native_route_timeout,
+        body_stream_timeout: config.body_stream_timeout,
         stream_config: config.stream_config,
         global_cors_config: config.global_cors_config,
         global_compression_config: global_compression_config.clone(),

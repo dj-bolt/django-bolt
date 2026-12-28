@@ -99,10 +99,10 @@ class DependencyNeeds:
     needs_query: bool = False
     needs_headers: bool = False
     needs_cookies: bool = False
-
-    @property
-    def saturated(self) -> bool:
-        return self.needs_body and self.needs_query and self.needs_headers and self.needs_cookies
+    streams_body: bool = False
+    """Whether a dependency reads request.stream()"""
+    reads_body: bool = False
+    """Whether the source of a dependency has a read of request.body"""
 
     def set_all(self) -> None:
         self.needs_body = True
@@ -287,6 +287,10 @@ class HandlerAnalysis:
     request_streams_body: bool = False
     """Whether the handler reads request.stream()"""
 
+    request_reads_body: bool = False
+    """Whether the source has a read of request.body. A request that the
+    handler hands on sets only request_needs_body."""
+
     request_needs_query: bool = False
     """Whether the handler reads request.query or query-derived helpers"""
 
@@ -349,8 +353,6 @@ class OrmVisitor(ast.NodeVisitor):
     def _mark_request_component_attr(self, attr_name: str) -> None:
         if attr_name == "body":
             self.analysis.request_needs_body = True
-        elif attr_name == "stream":
-            self.analysis.request_streams_body = True
         elif attr_name == "query":
             self.analysis.request_needs_query = True
         elif attr_name == "headers":
@@ -366,7 +368,7 @@ class OrmVisitor(ast.NodeVisitor):
             # These read META, as the "META" branch above.
             self.analysis.request_needs_headers = True
             self.analysis.request_needs_query = True
-        elif attr_name not in {"method", "path", "params", "context", "state", "user", "auser"}:
+        elif attr_name not in {"stream", "method", "path", "params", "context", "state", "user", "auser"}:
             # Unknown methods and descriptors can read any request component.
             self._mark_all_request_components()
 
@@ -379,6 +381,8 @@ class OrmVisitor(ast.NodeVisitor):
         # these. Another key, such as "META", gives the default or a KeyError.
         if key in ("body", "query", "headers", "cookies"):
             self._mark_request_component_attr(key)
+        if key == "body":
+            self.analysis.request_reads_body = True
 
     def _check_for_objects_chain(self, node: ast.AST) -> bool:
         """Return whether ``node`` reaches a manager through attributes and calls.
@@ -411,6 +415,12 @@ class OrmVisitor(ast.NodeVisitor):
         reads_request = self._is_request_name(node.value)
         if reads_request:
             self._mark_request_component_attr(attr_name)
+        # A class-based view reads the request from self.request too.
+        if reads_request or _dotted_name(node.value) == "self.request":
+            if attr_name == "stream":
+                self.analysis.request_streams_body = True
+            elif attr_name == "body":
+                self.analysis.request_reads_body = True
 
         # Check for .objects manager access
         if attr_name in ORM_MANAGER_ATTRS:
@@ -649,8 +659,6 @@ def _walk_dep_tree(
     visited: set[int],
 ) -> None:
     for dep_field in meta["fields"]:
-        if acc.saturated:
-            return
         if dep_field.source != "dependency":
             continue
         # A bare Depends() has no callable. compile_dep_fn raises for it below.
@@ -665,7 +673,7 @@ def _walk_dep_tree(
         except Exception:
             # Unknown introspection failure — assume the dep needs every component.
             acc.set_all()
-            return
+            continue
 
         # A request_only dependency has no needs_* flags.
         acc.needs_body |= bool(dep_meta.get("needs_body"))
@@ -678,9 +686,9 @@ def _walk_dep_tree(
             dep_analysis = analyze_handler(dep_fn, request_param_names=dep_request_names)
             if dep_analysis.analysis_failed:
                 acc.set_all()
-                return
-            # A dependency that streams gets the body from memory, as one chunk.
-            acc.needs_body |= dep_analysis.request_needs_body or dep_analysis.request_streams_body
+            acc.streams_body |= dep_analysis.request_streams_body
+            acc.reads_body |= dep_analysis.request_reads_body
+            acc.needs_body |= dep_analysis.request_needs_body
             acc.needs_query |= dep_analysis.request_needs_query
             acc.needs_headers |= dep_analysis.request_needs_headers
             acc.needs_cookies |= dep_analysis.request_needs_cookies

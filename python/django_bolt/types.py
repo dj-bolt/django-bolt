@@ -12,6 +12,7 @@ Includes:
 
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -161,6 +162,18 @@ class AuthContext(Protocol):
     """Full claims dict (optional, e.g., JWT claims for JWT authentication)"""
 
 
+class BodyStream(Protocol):
+    """The object that ``request.stream()`` returns: ``async for``, or ``for`` in sync code."""
+
+    def __aiter__(self) -> BodyStream: ...
+
+    def __anext__(self) -> Awaitable[bytes]: ...
+
+    def __iter__(self) -> BodyStream: ...
+
+    def __next__(self) -> bytes: ...
+
+
 class Request(Protocol):
     """
     Django-Bolt request object (Rust-backed PyRequest).
@@ -280,6 +293,20 @@ class Request(Protocol):
         Request path without the script name (``FORCE_SCRIPT_NAME``).
 
         The router matches this path. Without the setting, it is ``path``.
+        """
+        ...
+
+    def stream(self) -> BodyStream:
+        """
+        The body in chunks, as they arrive, for a body that is too large for memory.
+
+        Example:
+            ```python
+            @api.post("/upload")
+            async def upload(request: Request):
+                async for chunk in request.stream():
+                    digest.update(chunk)
+            ```
         """
         ...
 

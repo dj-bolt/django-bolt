@@ -1,84 +1,179 @@
-"""SPIKE: ``request.stream()`` in process and on a real socket."""
+"""``request.stream()`` in process: each kind of handler, and the refused registrations."""
 
 from __future__ import annotations
 
 import hashlib
-import json
-import socket
-import time
+from typing import Annotated
 
+import msgspec
 import pytest
 
+from django_bolt import BoltAPI, Depends, Request
+from django_bolt.middleware import LoggingMiddleware
+from django_bolt.param_functions import Form
 from django_bolt.testing import TestClient
 
-from .integration.apps import app_module
-from .integration.apps.body_stream import api
-from .integration.conftest import make_server_project  # noqa: F401
+from .integration.apps.body_stream import api, hash_async
 
 BODY = bytes(range(256)) * 1024
+FORM = {"content-type": "application/x-www-form-urlencoded"}
+STREAM_ROUTES = [
+    "/stream",
+    "/sync",
+    "/sync-args/3?factor=2",
+    "/thread",
+    "/common/async",
+    "/common/sync",
+    "/reader/async",
+    "/reader/sync",
+    "/dependency",
+    "/view",
+    "/view-sync",
+]
 
 
-def _plan(path: str) -> dict:
-    handler_id = next(hid for method, route, hid, _ in api._routes if route == path and method == "POST")
-    return api._handler_middleware[handler_id]
+class Item(msgspec.Struct):
+    name: str
 
 
-@pytest.mark.parametrize(
-    ("path", "streams"),
-    [("/stream", True), ("/early", True), ("/typed", False), ("/body-and-stream", False), ("/sync", False)],
-)
-def test_only_an_async_handler_with_no_other_body_reader_streams(path, streams):
-    assert _plan(path)["streams_body"] is streams
-    assert _plan(path)["needs_body"] is not streams
+@pytest.fixture(scope="module")
+def client():
+    with TestClient(api, raise_server_exceptions=False) as client:
+        yield client
 
 
-def test_a_route_that_does_not_call_stream_has_no_plan_entry():
-    assert "streams_body" not in _plan("/json")
+@pytest.mark.parametrize("path", STREAM_ROUTES)
+@pytest.mark.parametrize("body", [BODY, b""], ids=["body", "empty"])
+def test_each_kind_of_handler_gets_the_body(client, path, body):
+    response = client.post(path, content=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["size"], result["sha256"]) == (len(body), hashlib.sha256(body).hexdigest())
 
 
-def test_the_test_client_streams_the_body():
+@pytest.mark.parametrize("path", ["/echo", "/echo-sync"])
+def test_a_streaming_response_reads_the_request(client, path):
+    assert client.post(path, content=b"abc").content == b"ABC"
+
+
+def test_a_django_middleware_that_reads_the_body_leaves_it_for_the_handler(client):
+    for path in ("/reader/async", "/reader/sync"):
+        assert client.post(path, content=BODY).headers["x-body-size"] == str(len(BODY))
+        assert client.post(f"{path}?deny=1", content=BODY).status_code == 403
+
+
+@pytest.mark.parametrize("path", ["/csrf/async", "/csrf/sync"])
+def test_the_csrf_check_reads_the_token_of_a_streamed_form(client, path):
+    token = "a" * 32
+    body = f"csrfmiddlewaretoken={token}&x=1".encode()
+    good = client.post(path, content=body, headers={**FORM, "cookie": f"csrftoken={token}"})
+    assert good.status_code == 200, good.text
+    assert good.json()["sha256"] == hashlib.sha256(body).hexdigest()
+    assert client.post(path, content=b"x=1", headers={**FORM, "cookie": f"csrftoken={token}"}).status_code == 403
+
+
+def test_a_second_read_gives_no_bytes(client):
+    first, second = client.post("/twice", content=b"abc").json()
+    assert (first["size"], second["size"]) == (3, 0)
+
+
+def test_a_sync_loop_on_the_event_loop_is_an_error():
+    with TestClient(api) as client, pytest.raises(RuntimeError, match="async for chunk in request.stream"):
+        client.post("/for-on-loop", content=b"")
+
+
+def test_the_body_is_not_available_after_the_stream():
+    api = BoltAPI()
+
+    def late_body(request: Request) -> bytes:
+        return request.body
+
+    @api.post("/late")
+    def late(request: Request):
+        for _chunk in request.stream():
+            pass
+        return len(late_body(request))
+
+    with TestClient(api) as client, pytest.raises(RuntimeError, match="after a read of request.stream"):
+        client.post("/late", content=b"abc")
+
+
+def test_a_helper_can_read_the_body_of_a_streaming_route():
+    """Each read of the body gives the same bytes, and the stream then has them too."""
+    api = BoltAPI()
+
+    def reads(request: Request) -> list[int]:
+        return [len(request.body), len(request["body"]), len(request.get("body"))]
+
+    @api.post("/helper")
+    def helper(request: Request):
+        return reads(request) + [len(chunk) for chunk in request.stream()]
+
     with TestClient(api) as client:
-        result = client.post("/stream", content=BODY).json()
-        empty = client.post("/stream").json()
-    assert (result["size"], result["sha256"]) == (len(BODY), hashlib.sha256(BODY).hexdigest())
-    assert (empty["size"], empty["chunks"]) == (0, 0)
+        assert client.post("/helper", content=b"abc").json() == [3, 3, 3, 3]
 
 
-def test_a_route_with_the_body_in_memory_gives_one_chunk():
-    item = json.dumps({"name": "x"}).encode()
+def test_a_route_that_does_not_stream_gives_the_body_as_one_chunk():
+    """Bolt cannot see the call in the helper, so it reads the body into memory."""
+    api = BoltAPI()
+
+    @api.post("/hidden")
+    async def hidden(request: Request):
+        return await digest_of(request)
+
     with TestClient(api) as client:
-        assert client.post("/typed", content=item).json() == {"name": "x", "chunks": 1, "size": len(item)}
-        assert client.post("/body-and-stream", content=b"abc").json() == {"body": 3, "chunks": 1}
-        assert client.post("/sync", content=b"abc").json() == {"sizes": [3]}
+        assert client.post("/hidden", content=BODY).json()["chunks"] == 1
 
 
-@pytest.mark.server_integration
-def test_real_socket(make_server_project):  # noqa: F811
-    project = make_server_project(
-        api_module=app_module("body_stream"), settings_extra="BOLT_MAX_UPLOAD_SIZE = 1_000_000"
-    )
-    with project.start() as server:
+async def digest_of(request: Request) -> dict:
+    return await hash_async(request.stream())
 
-        def chunks(total: int):
-            for _ in range(total // 10_000):
-                yield b"x" * 10_000
 
-        result = server.request("POST", "/stream", content=chunks(500_000)).json()
-        assert (result["size"], result["sha256"]) == (500_000, hashlib.sha256(b"x" * 500_000).hexdigest())
+def test_the_logging_middleware_does_not_read_a_streamed_body():
+    class LogBody(LoggingMiddleware):
+        def __init__(self, get_response):
+            super().__init__(get_response, log_body=True)
 
-        # Declared length: refused before the handler. Chunked: in the stream.
-        assert server.request("POST", "/stream", content=b"x" * 1_000_001).status_code == 413
-        assert len(server.request("GET", "/log").json()["log"]) == 1
-        assert server.request("POST", "/stream", content=chunks(2_000_000)).status_code == 413
-        assert server.request("GET", "/log").json()["log"][-1]["outcome"].startswith("RequestBodyTooLarge")
+    api = BoltAPI(middleware=[LogBody])
 
-        # The client goes away: the handler gets an exception, not a short body.
-        with socket.create_connection((server.host, server.port)) as sock:
-            sock.sendall(b"POST /stream HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nabc")
-            time.sleep(0.3)
-        deadline = time.monotonic() + 5
-        while (last := server.request("GET", "/log").json()["log"][-1])["outcome"] == "running":
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
-        assert last["outcome"].startswith("ClientDisconnect")
-        assert last["size"] == 3
+    @api.post("/logged")
+    async def logged(request: Request):
+        return await hash_async(request.stream())
+
+    with TestClient(api) as client:
+        assert client.post("/logged", content=BODY).json()["size"] == len(BODY)
+
+
+def typed_body(item: Item) -> str:
+    return item.name
+
+
+async def reads_body(request: Request) -> bytes:
+    return request.body
+
+
+def test_a_route_cannot_stream_and_read_the_whole_body():
+    async def body_argument(request: Request, item: Item):
+        return [chunk async for chunk in request.stream()]
+
+    async def form_argument(request: Request, name: Annotated[str, Form()]):
+        return [chunk async for chunk in request.stream()]
+
+    async def both(request: Request):
+        return [request.body, [chunk async for chunk in request.stream()]]
+
+    async def dependency_argument(request: Request, name: Annotated[str, Depends(typed_body)]):
+        return [chunk async for chunk in request.stream()]
+
+    async def dependency_body(request: Request, body: Annotated[bytes, Depends(reads_body)]):
+        return [chunk async for chunk in request.stream()]
+
+    for handler, name in [
+        (body_argument, "the body argument 'item'"),
+        (form_argument, "the form argument 'name'"),
+        (both, "request.body"),
+        (dependency_argument, "the body argument 'item'"),
+        (dependency_body, "request.body"),
+    ]:
+        with pytest.raises(TypeError, match="reads request.stream.*" + name):
+            BoltAPI().post("/x")(handler)

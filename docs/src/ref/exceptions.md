@@ -80,8 +80,12 @@ The first argument is the `detail`: `NotFound("Article not found")`.
 | `Gone` | 410 | `"Gone"` |
 | `UnprocessableEntity` | 422 | `"Unprocessable Content"`. On Python 3.12 it is `"Unprocessable Entity"` |
 | `TooManyRequests` | 429 | `"Too Many Requests"` |
+| `RequestBodyTimeout` | 408 | `"Request Timeout"`. `request.stream()` raises it |
+| `RequestBodyTooLarge` | 413 | `"Content Too Large"`. On Python 3.12 it is `"Request Entity Too Large"`. `request.stream()` raises it |
 
 `ClientException` is the base class of the other classes in this table.
+
+`request.stream()` raises `ClientDisconnect` when the request ends before the body. It is not an `HTTPException`, because no client gets the answer.
 
 ## Server errors
 

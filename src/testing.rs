@@ -681,6 +681,7 @@ pub fn test_request(
                         max_param_length: config.max_param_length,
                         asgi_mount_timeout: config.asgi_mount_timeout,
                         native_route_timeout: config.native_route_timeout,
+                        body_stream_timeout: config.body_stream_timeout,
                         stream_config: config.stream_config,
                         global_cors_config: config.global_cors_config,
                         global_compression_config: compression,
@@ -1269,6 +1270,7 @@ mod tests {
                 max_param_length: 1024,
                 asgi_mount_timeout: Duration::from_secs(30),
                 native_route_timeout: Duration::from_secs(30),
+                body_stream_timeout: Duration::from_secs(60),
                 stream_config: StreamConfig {
                     sync_batch_size: 5,
                     channel_capacity: 32,

@@ -22,7 +22,7 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 
 use bolt_asgi::asgi_http;
-use bolt_core::body_stream::{self, BodyStream};
+use bolt_core::body_stream::BodyPump;
 use bolt_core::error::{self, handle_python_error};
 use bolt_core::form_parsing::{
     DEFAULT_MAX_FIELDS, DEFAULT_MAX_PARTS, DEFAULT_MEMORY_LIMIT, ERROR_TYPE_PAYLOAD_TOO_LARGE,
@@ -1708,7 +1708,7 @@ async fn route_request(
         }
     };
 
-    let mut body_tx = None;
+    let mut body_pump = None;
 
     // Check if this is a HEAD request (needed for body stripping after Python handler)
     let is_head_request = method == "HEAD";
@@ -1837,12 +1837,14 @@ async fn route_request(
             (None, None)
         };
 
-        let body_stream = if streams_body {
-            let (tx, stream) = BodyStream::channel();
-            body_tx = Some(tx);
-            Some(Py::new(py, stream)?)
-        } else {
-            None
+        let body_stream = match stream_payload {
+            Some(payload) => {
+                let (pump, stream) =
+                    BodyPump::new(payload, state.max_payload_size, state.body_stream_timeout);
+                body_pump = Some(pump);
+                Some(Py::new(py, stream)?)
+            }
+            None => None,
         };
 
         // OPTIMIZATION: Move owned strings into PyRequest — no .clone() needed.
@@ -1983,11 +1985,9 @@ async fn route_request(
             )
             .await
         }
-        Ok(DispatchOutcome::Pending(fut)) => match match stream_payload.zip(body_tx) {
+        Ok(DispatchOutcome::Pending(fut)) => match match &mut body_pump {
             // Boxed: the future of this function does not grow for other routes.
-            Some((payload, tx)) => {
-                Box::pin(body_stream::drive(fut, payload, tx, state.max_payload_size)).await
-            }
+            Some(pump) => Box::pin(pump.drive(fut)).await,
             None => fut.await,
         } {
             Ok(result_obj) => {
@@ -2025,6 +2025,10 @@ async fn route_request(
             handle_python_error(py, e, req.path(), req.method().as_str(), state.debug)
         }),
     };
+
+    if let Some(pump) = body_pump {
+        response = pump.attach(response);
+    }
 
     // RFC 9110, section 9.3.2: a HEAD answer has the header fields of the GET
     // answer and no body. The compression middleware reads the size of the

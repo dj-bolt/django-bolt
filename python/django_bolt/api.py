@@ -41,7 +41,7 @@ from ._kwargs import (
 from ._urlconf import ApiURLConf, join_mount_path
 from ._view_context import _current_action, _current_request
 from .admin.routes import AdminRouteRegistrar
-from .analysis import _never_suspends, analyze_dependency_tree, analyze_handler, annotation_globals
+from .analysis import DependencyNeeds, _never_suspends, analyze_dependency_tree, analyze_handler, annotation_globals
 from .auth.backends import revocation_takes_claims
 from .auth.session import auth_without_session, build_session_guard_check, session_middleware, uses_session
 from .auth.user_loader import (
@@ -338,6 +338,21 @@ def _check_wrapper_takes_handler_arguments(fn: Callable) -> None:
             f"For a Django view decorator such as @csrf_exempt, the handler must take `request` "
             f"as its first parameter."
         ) from exc
+
+
+def _refuse_second_body_reader(meta: HandlerMetadata, reads_body: bool, route: str) -> None:
+    """Raise TypeError when a route that reads request.stream() also needs the whole body."""
+    names = [
+        f"the {field.source} argument {field.name!r}"
+        for field in (*meta["fields"], *meta["dependency_fields"])
+        if field.source in ("body", "form", "file")
+    ]
+    if reads_body:
+        names.append("request.body")
+    if names:
+        raise TypeError(
+            f"{route} reads request.stream(), so it cannot also read {' and '.join(names)}. Read the body in one way."
+        )
 
 
 def _route_handler(fn: Any) -> Callable:
@@ -2150,7 +2165,16 @@ class BoltAPI:
                 meta["needs_path_params"] = True
                 meta["needs_form_parsing"] = False
 
-            self._apply_dependency_tree(meta, method, full_path)
+            dep_needs = self._apply_dependency_tree(meta, method, full_path)
+
+            # A route that reads request.stream() gets the body in chunks. Rust
+            # then does not read the body before the handler.
+            streams_body = handler_analysis.request_streams_body or dep_needs.streams_body
+            if streams_body:
+                _refuse_second_body_reader(
+                    meta, handler_analysis.request_reads_body or dep_needs.reads_body, f"{method} {full_path}"
+                )
+                meta["needs_body"] = False
 
             # Normalize route-level middleware declared via @middleware / @cors / @rate_limit.
             # Validation happens at registration time to fail fast and deterministically.
@@ -2193,7 +2217,11 @@ class BoltAPI:
                 isinstance(spec, (DjangoMiddleware, DjangoMiddlewareStack))
                 for spec in (*router_middleware, *route_middleware)
             )
-            meta["is_blocking"] = handler_analysis.is_blocking or (not meta["is_async"] and has_django_middleware)
+            # A sync handler that reads request.stream() waits for the client. It
+            # cannot wait on the server thread, because that thread reads the body.
+            meta["is_blocking"] = handler_analysis.is_blocking or (
+                not meta["is_async"] and (has_django_middleware or streams_body)
+            )
 
             # Determine final response type with proper priority:
             # 1. response_model parameter (explicit, takes precedence)
@@ -2437,8 +2465,10 @@ class BoltAPI:
                 and not self._emit_signals
                 and not revocation_handlers
                 and meta["_session_guard_check"] is None
+                and not streams_body
             )
             middleware_meta["can_sync_dispatch"] = can_sync_dispatch
+            middleware_meta["streams_body"] = streams_body
             # Lane dispatch (crates/bolt-core/src/lane.rs) requires a request
             # flow with no real await.
             python_specs = [spec for spec in self._middleware if self._is_python_middleware_spec(spec)]
@@ -2468,20 +2498,6 @@ class BoltAPI:
             # get_running_loop() valid even when the coroutine never awaits.
             middleware_meta["is_async"] = meta["is_async"]
 
-            # SPIKE: request.stream() gets the chunks as they arrive only when the
-            # handler runs on the worker loop and nothing else reads the body. Each
-            # other route reads the body into memory, and stream() gives one chunk.
-            if handler_analysis.request_streams_body:
-                streams_body = (
-                    meta["is_async"]
-                    and not can_sync_dispatch
-                    and meta["_middleware_api"] is None
-                    and not meta["needs_body"]
-                    and not meta["needs_form_parsing"]
-                )
-                middleware_meta["streams_body"] = streams_body
-                middleware_meta["needs_body"] = not streams_body
-
             # Python middleware requires every request part regardless of handler params.
             # Django middleware needs cookies/headers (CSRF, session, auth, etc.),
             # the query (request.GET, QUERY_STRING and get_full_path() for redirects),
@@ -2495,7 +2511,8 @@ class BoltAPI:
                 middleware_meta["needs_cookies"] = True
                 middleware_meta["needs_headers"] = True
                 middleware_meta["needs_query"] = True
-                middleware_meta["needs_body"] = True
+                # A streamed body goes to memory only when a middleware reads it.
+                middleware_meta["needs_body"] = not streams_body
             elif self._emit_signals:
                 # The scope of request_started has the query string and the headers.
                 middleware_meta["needs_headers"] = True
@@ -2526,7 +2543,7 @@ class BoltAPI:
         """Delegate to compile_binder in api_compilation module."""
         return compile_binder(fn, http_method, path)
 
-    def _apply_dependency_tree(self, meta: HandlerMetadata, method: str, full_path: str) -> None:
+    def _apply_dependency_tree(self, meta: HandlerMetadata, method: str, full_path: str) -> DependencyNeeds:
         """Set the request data flags of a route from its whole dependency tree.
 
         A dependency that reads the query, a header or the body makes the route
@@ -2557,6 +2574,7 @@ class BoltAPI:
         for needs_key in ("needs_body", "needs_query", "needs_headers", "needs_cookies"):
             if getattr(dep_needs, needs_key):
                 meta[needs_key] = True
+        return dep_needs
 
     def _compile_websocket_binder(self, fn: Callable, path: str) -> HandlerMetadata:
         """Delegate to compile_websocket_binder in api_compilation module."""

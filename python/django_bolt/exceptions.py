@@ -297,10 +297,19 @@ class RequestBodyTooLarge(ClientException):
     status_code = HTTPStatus.REQUEST_ENTITY_TOO_LARGE
 
 
-class ClientDisconnect(BoltException):
-    """The client went away before ``request.stream()`` read the whole body."""
+class RequestBodyTimeout(ClientException):
+    """``request.stream()`` got no bytes from the client for ``BOLT_BODY_STREAM_TIMEOUT`` seconds."""
 
-    detail = "The client disconnected before the end of the request body."
+    status_code = HTTPStatus.REQUEST_TIMEOUT
+
+
+class ClientDisconnect(BoltException):
+    """The request ended before ``request.stream()`` read the whole body.
+
+    The client disconnected, or the handler sent its response and a task still read the body.
+    """
+
+    detail = "The request ended before the whole body was read."
 
 
 class ServerException(HTTPException):
