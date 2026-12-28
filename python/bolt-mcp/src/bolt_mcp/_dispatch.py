@@ -39,6 +39,10 @@ _KIND_METHOD = {"elicitation": "elicitation/create", "sampling": "sampling/creat
 logger = logging.getLogger(__name__)
 
 
+class _InvalidResourceUri(msgspec.ValidationError):
+    """A ``{var}`` of a resource URI does not convert. A plain ``ValidationError`` comes from the resource function."""
+
+
 def _set_user(request: Any, loaders: tuple[Any, ...]) -> None:
     """Give ``request.user`` the user of the principal, as the dispatch of a route does.
 
@@ -112,14 +116,13 @@ async def _run_tool(tool: ToolDef, mcp: MCP, user_loaders: tuple[Any, ...], payl
                 meta=_request_meta(payload),
                 principal=payload["auth"] or {},
             )
-            try:
-                result = await _call_through_middleware(mcp._tool_middleware, call, call_tool)
-            except Exception as exc:
-                result = tool_failed(tool, exc, mask_error_details=mcp.mask_error_details)
+            result = await _call_through_middleware(mcp._tool_middleware, call, call_tool)
             # A middleware can build its own result. 2026-07-28 clients need resultType.
             result.setdefault("resultType", RESULT_TYPE_COMPLETE)
         else:
             result = await call_tool()
+        # The encoder can run code of the result, such as a generator.
+        return json_encode(result)
     except _InputRequired as pending:
         return json_encode(
             {
@@ -132,7 +135,8 @@ async def _run_tool(tool: ToolDef, mcp: MCP, user_loaders: tuple[Any, ...], payl
                 ]
             }
         )
-    return json_encode(result)
+    except Exception as exc:
+        return json_encode(tool_failed(tool, exc, mask_error_details=mcp.mask_error_details))
 
 
 async def _revoked_token_refusal(tool: ToolDef, mcp: MCP, auth: dict[str, Any]) -> bytes | None:
@@ -174,7 +178,7 @@ async def _invoke(fn: Any, is_async: bool, /, **kwargs: Any) -> Any:
 async def _resolve_resource(mcp: MCP, uri: str) -> tuple[str, str, dict[str, Any] | None]:
     """Resolve a URI to ``(text, mime_type, meta)``: static resources, then templates.
 
-    Raises ``LookupError`` for no match and ``msgspec.ValidationError`` when a
+    Raises ``LookupError`` for no match and ``_InvalidResourceUri`` when a
     template matches but its ``{vars}`` don't coerce to the handler's types.
     Shared by ``resources/read`` and ``Context.read_resource``.
     """
@@ -187,7 +191,11 @@ async def _resolve_resource(mcp: MCP, uri: str) -> tuple[str, str, dict[str, Any
         if match is None:
             continue
         raw = {k: unquote(v) for k, v in match.groupdict().items()}
-        kwargs = msgspec.structs.asdict(msgspec.convert(raw, tmpl.args_struct, strict=False))
+        try:
+            args = msgspec.convert(raw, tmpl.args_struct, strict=False)
+        except msgspec.ValidationError as exc:
+            raise _InvalidResourceUri(str(exc)) from None
+        kwargs = msgspec.structs.asdict(args)
         return await _invoke(tmpl.fn, tmpl.is_async, **kwargs), tmpl.mime_type, tmpl.meta
     raise LookupError(uri)
 
@@ -217,12 +225,13 @@ async def _dispatch(
             result = await _call_through_middleware(middleware, call, handler)
         else:
             result = await handler()
+        # The encoder can run code of the result, such as a generator.
+        return json_encode(result)
     except JsonRpcError as exc:
         # An intentional error for the client: never masked.
         return _error(exc.kind, exc.message)
     except Exception as exc:
         return _handler_failed(mcp, component, name, exc)
-    return json_encode(result)
 
 
 async def _read_resource_result(mcp: MCP, uri: str) -> dict[str, Any]:
@@ -230,7 +239,7 @@ async def _read_resource_result(mcp: MCP, uri: str) -> dict[str, Any]:
         text, mime_type, meta = await _resolve_resource(mcp, uri)
     except LookupError:
         raise JsonRpcError(f"Unknown resource: {uri!r}", kind="resource_not_found") from None
-    except msgspec.ValidationError as exc:
+    except _InvalidResourceUri as exc:
         raise JsonRpcError(f"Invalid resource URI {uri!r}: {exc}") from None
     content: dict[str, Any] = {"uri": uri, "mimeType": mime_type, "text": text}
     if meta is not None:
