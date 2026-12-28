@@ -30,7 +30,7 @@ use bolt_core::request::client_path;
 use bolt_core::router::{QuerySentLens, Router, normalize_request_path};
 use bolt_core::state::{
     AppState, AsgiMount, ScopeConfig, ServeDir, ServeMode, TASK_LOCALS,
-    find_websocket_mount_in_slice,
+    find_websocket_mount_in_slice, run_startup_loop,
 };
 use bolt_core::static_files::load_finder_roots;
 use bolt_websocket::WebSocketRouter;
@@ -90,7 +90,7 @@ fn ensure_task_locals_initialized() {
                     let ev = loop_obj.bind(py);
                     let _ = asyncio.call_method1("set_event_loop", (ev.as_any(),));
                     let _ = tx.send(());
-                    let _ = ev.call_method0("run_forever");
+                    run_startup_loop(ev);
                 });
             });
 

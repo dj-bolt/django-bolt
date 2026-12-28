@@ -26,7 +26,7 @@ use bolt_core::settings::{
 };
 use bolt_core::state::{
     AppState, GLOBAL_ASGI_MOUNTS, GLOBAL_ROUTER, ROUTE_METADATA_TEMP, ScopeConfig, ServeDir,
-    ServeMode, TASK_LOCALS, find_websocket_mount,
+    ServeMode, TASK_LOCALS, find_websocket_mount, run_startup_loop,
 };
 use bolt_core::static_files::{handle_file, load_finder_roots};
 use bolt_core::streaming::StreamConfig;
@@ -872,7 +872,7 @@ pub fn start_server(
             let asyncio = py.import("asyncio").expect("import asyncio");
             let ev = loop_obj.bind(py);
             let _ = asyncio.call_method1("set_event_loop", (ev.as_any(),));
-            let _ = ev.call_method0("run_forever");
+            run_startup_loop(ev);
         });
     });
 

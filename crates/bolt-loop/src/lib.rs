@@ -10,6 +10,7 @@
 //! independently of request futures, so detached tasks keep running after
 //! their originating response has completed.
 
+use pyo3::exceptions::{PyKeyboardInterrupt, PySystemExit};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -26,6 +27,30 @@ use once_cell::sync::OnceCell;
 /// instead (see `worker_task_locals`); this loop backs the WorkerLoop's
 /// delegated selector work and mounted ASGI apps.
 pub static TASK_LOCALS: OnceCell<pyo3_async_runtimes::TaskLocals> = OnceCell::new();
+
+/// Run the startup loop on the current thread until something stops it.
+///
+/// asyncio ends `run_forever` when a task raises `SystemExit` or
+/// `KeyboardInterrupt`. All mounted apps share this loop, so an app that calls
+/// `sys.exit()` must not end it. The loop is still valid: run it again.
+pub fn run_startup_loop(event_loop: &Bound<'_, PyAny>) {
+    let py = event_loop.py();
+    loop {
+        match event_loop.call_method0("run_forever") {
+            Ok(_) => return,
+            Err(err)
+                if err.is_instance_of::<PySystemExit>(py)
+                    || err.is_instance_of::<PyKeyboardInterrupt>(py) =>
+            {
+                log::error!("The event loop of the mounted apps continues after {err}");
+            }
+            Err(err) => {
+                log::error!("The event loop of the mounted apps ended: {err}");
+                return;
+            }
+        }
+    }
+}
 
 static WORKER_LOOP_FACTORY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static WORKER_DISPATCH_START: PyOnceLock<Py<PyAny>> = PyOnceLock::new();

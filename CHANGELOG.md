@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- **A mounted ASGI app that raises `SystemExit` does not stop the other mounts** - All mounted apps share one event loop. An app that raised `SystemExit` or `KeyboardInterrupt`, for example with `sys.exit()`, stopped the loop. Each later request to a mounted app then timed out with a 504 until the process started again. Bolt routes did not stop. Now the request gets a 500, and the loop continues.
 - **A paginated list sends only the fields of its declared item type** - Some routes with `@paginate` or `pagination_class` ignored the declared item type. Each item then had all the columns of the model. With the `User` model, the columns include the password hash. Now Bolt converts each item to the declared type, as for a route with no `@paginate`. These routes had the problem:
   - A route with an item type that is not a plain `Serializer` or `msgspec.Struct`: a dataclass, an attrs class, a `TypedDict`, a generic Struct or Serializer, `Annotated[...]`, a `type` alias, a `NewType` or `Item | None`.
   - A route with a decorator that uses `functools.wraps` between the route decorator and `@paginate`. This includes a route with a plain `Serializer`.

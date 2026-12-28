@@ -920,3 +920,32 @@ def test_mount_asgi_body_before_start_raises_in_the_app():
 
     assert (response.status_code, response.text) == (200, "ok")
     assert errors == ["http.response.body sent before http.response.start"]
+
+
+@pytest.mark.parametrize("exc_class", [SystemExit, KeyboardInterrupt])
+def test_mount_asgi_serves_requests_after_an_app_raises_an_exit_exception(settings, exc_class):
+    """All mounts share one event loop. An app that calls sys.exit() must not stop it for the other requests."""
+    settings.DEBUG = False
+    settings.BOLT_ASGI_MOUNT_TIMEOUT = 2
+    api = BoltAPI()
+
+    async def exits(scope, receive, send):
+        raise exc_class("secret-value")
+
+    async def works(scope, receive, send):
+        await asyncio.sleep(0)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    api.mount_asgi("/exits", exits)
+    api.mount_asgi("/works", works)
+
+    with TestClient(api) as client:
+        exit_responses = [client.get("/exits") for _ in range(2)]
+        response = client.get("/works")
+
+    for exit_response in exit_responses:
+        assert exit_response.status_code == 500
+        assert exit_response.json() == {"detail": "Internal Server Error"}
+    assert response.status_code == 200
+    assert response.text == "ok"
