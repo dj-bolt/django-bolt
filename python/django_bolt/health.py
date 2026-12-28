@@ -4,13 +4,26 @@ Provides standard health check endpoints for monitoring and load balancers.
 """
 
 import asyncio
+import logging
 from collections.abc import Callable
 from typing import Any
 
 from asgiref.sync import sync_to_async
+from django.conf import settings
 from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections
 
 from .responses import JSON
+
+logger = logging.getLogger(__name__)
+
+
+def _failure_message(check_name: str, message: str, exc: Exception) -> str:
+    """Log the exception of a check. Give its text to the client only with DEBUG=True.
+
+    A readiness route is often public, and the text can contain a database host or a user name.
+    """
+    logger.warning("Health check %r failed", check_name, exc_info=exc)
+    return f"{message}: {exc!s}" if settings.DEBUG else message
 
 
 class HealthCheck:
@@ -49,7 +62,7 @@ class HealthCheck:
             if isinstance(result, Exception):
                 results[check.__name__] = {
                     "healthy": False,
-                    "message": f"Check failed: {result!s}",
+                    "message": _failure_message(check.__name__, "Check failed", result),
                 }
                 all_healthy = False
             else:
@@ -92,7 +105,7 @@ async def check_database() -> tuple[bool, str]:
 
         return True, "Database connection OK"
     except Exception as e:
-        return False, f"Database error: {e!s}"
+        return False, _failure_message("check_database", "Database error", e)
 
 
 # Global health check instance. The database check is in the list from the
