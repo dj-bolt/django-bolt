@@ -91,11 +91,35 @@ async def search() -> dict:
 With `key="user"`, each user has a bucket. The third quick request of `ada` gets 429, and the first request of `bob` gets 200.
 
 A request with no identity counts per client address, for `"user"` and for `"api_key"`.
+An identity is a verified JWT with a `sub` claim, or a valid API key.
+With `key="api_key"`, only a valid API key is an identity; a verified JWT keeps the base limit.
 A Django session has no identity that Rust can read, so a session request counts per address.
+A JWT without `sub` also has no identity.
 `"user"` and `"api_key"` need an auth backend on the route or in `BOLT_AUTHENTICATION_CLASSES`. Without one, startup fails with `ValueError`.
 
 With a header key, the requests that do not send the header share one bucket.
 A client chooses the value of a header, so it can get a new bucket for each value. Use a header key only for a header that your proxy sets or checks.
+
+## Set a limit for a caller with an identity
+
+`authenticated` gives a caller with an identity a limit of its own. A public route often needs a low limit for anonymous callers and a higher one for signed-in callers:
+
+```python
+from django_bolt.auth import JWTAuthentication
+
+
+@api.get("/tokens", auth=[JWTAuthentication()])
+@rate_limit(rps=2, burst=4, key="user", authenticated={"rps": 20, "burst": 40})
+async def tokens() -> dict:
+    return {"tokens": []}
+```
+
+A caller with an identity uses the `authenticated` limit, in buckets of its own. A caller with no identity keeps the base limit, per client address.
+A missing `rps` is the base `rps`, and a missing `burst` is twice the `rps` of the limit.
+`authenticated` needs `key="user"` or `key="api_key"`. A 429 gives the limit that applied in `x-ratelimit-limit` and `x-ratelimit-burst`.
+The limit does not have to be higher than the base limit. A caller can leave out the credential and use the base limit.
+Startup fails with `ValueError` when no auth backend of the route can give the identity of the key. A session backend alone with `key="user"` is an error, and `key="api_key"` needs an API key backend.
+A revoked token also gets the `authenticated` limit before it gets 401. Rust counts the request after it verifies the token, and Python checks revocation after that.
 
 ## Set the client address behind a proxy
 

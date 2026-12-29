@@ -273,9 +273,20 @@ impl CorsConfig {
 /// Rate limiting configuration parsed at startup
 #[derive(Debug, Clone)]
 pub struct RateLimitConfig {
+    /// The base limit. A caller with no identity keeps it, and every caller
+    /// uses it when `authenticated` is `None`.
+    pub limit: RateLimit,
+    pub key: RateLimitKey,
+    /// The limit for a caller with an identity, when the route gives one.
+    /// Only a `User` or `ApiKey` key can select it.
+    pub authenticated: Option<RateLimit>,
+}
+
+/// One requests-per-second limit with its burst capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
     pub rps: u32,
     pub burst: u32,
-    pub key: RateLimitKey,
 }
 
 /// What a rate limit buckets on. Decided once at registration.
@@ -298,14 +309,32 @@ impl RateLimitKey {
     pub const fn needs_identity(&self) -> bool {
         matches!(self, RateLimitKey::User | RateLimitKey::ApiKey)
     }
+
+    /// Whether a backend of this kind can give the identity that this key
+    /// counts per. A session backend builds `AuthContext` with no user ID.
+    fn accepts_backend(&self, backend: &AuthBackend) -> bool {
+        match self {
+            RateLimitKey::User => {
+                matches!(
+                    backend,
+                    AuthBackend::JWT { .. } | AuthBackend::APIKey { .. }
+                )
+            }
+            RateLimitKey::ApiKey => matches!(backend, AuthBackend::APIKey { .. }),
+            RateLimitKey::Ip | RateLimitKey::Header(_) => false,
+        }
+    }
 }
 
 impl Default for RateLimitConfig {
     fn default() -> Self {
         RateLimitConfig {
-            rps: 100,
-            burst: 200,
+            limit: RateLimit {
+                rps: 100,
+                burst: 200,
+            },
             key: RateLimitKey::Ip,
+            authenticated: None,
         }
     }
 }
@@ -893,6 +922,24 @@ impl RouteMetadata {
                      without one there is no identity to count per. Use key=\"ip\" or a header name."
             )));
         }
+        // An `authenticated` limit needs a backend that gives the identity of
+        // the key. A session backend gives no user ID, and `api_key` needs an
+        // API key backend. Without one the limit would never apply.
+        if let Some(config) = &rate_limit_config
+            && config.authenticated.is_some()
+            && !auth_backends
+                .iter()
+                .any(|backend| config.key.accepts_backend(backend))
+        {
+            let (key, needed) = match config.key {
+                RateLimitKey::ApiKey => ("api_key", "an API key auth backend"),
+                _ => ("user", "a JWT or API key auth backend"),
+            };
+            return Err(PyValueError::new_err(format!(
+                "@rate_limit(key=\"{key}\", authenticated=...) needs {needed} on the route or the API; \
+                     no current backend gives the identity of the key. Remove authenticated or add one."
+            )));
+        }
         let can_sync_dispatch = py_meta
             .get_item("can_sync_dispatch")
             .ok()
@@ -1165,20 +1212,20 @@ fn parse_rate_limit_config(
     let mut config = RateLimitConfig::default();
 
     // A value that is present must be valid. A bad value must stop startup,
-    // not give the route the default limit.
-    if let Some(rps) = rate_limit_count(dict, "rps", py)? {
-        config.rps = rps;
-    }
-    config.burst = match rate_limit_count(dict, "burst", py)? {
+    // not give the route the default limit. A None value is a missing value,
+    // as in the Python check.
+    let rps = rate_limit_count(dict, "rps", py)?.unwrap_or(config.limit.rps);
+    let burst = match rate_limit_count(dict, "burst", py)? {
         Some(burst) => burst,
         // If burst not specified, default to 2x rps
-        None => config.rps.saturating_mul(2),
+        None => rps.saturating_mul(2),
     };
+    config.limit = RateLimit { rps, burst };
 
     // Parse key_type (optional, defaults to "ip").
     // Custom header keys are lowercased ONCE here so the per-request rate-limit
     // check can look them up directly (headers are stored lowercase).
-    if let Some(key_py) = dict.get("key") {
+    if let Some(key_py) = dict.get("key").filter(|value| !value.bind(py).is_none()) {
         let key_py = key_py.bind(py);
         let key_type = match key_py.extract::<String>() {
             Ok(key_type) if !key_type.is_empty() => key_type,
@@ -1197,6 +1244,50 @@ fn parse_rate_limit_config(
         };
     }
 
+    // The limit for a caller with an identity. Only an identity key selects it.
+    // A None value is a missing value, as in the Python check.
+    if let Some(auth_py) = dict
+        .get("authenticated")
+        .filter(|value| !value.bind(py).is_none())
+    {
+        let auth_py = auth_py.bind(py);
+        let raw: HashMap<String, Py<PyAny>> = auth_py.extract().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "rate_limit authenticated must be a dict, got {}",
+                describe(auth_py)
+            ))
+        })?;
+        // An unknown key is an error before a None value is dropped, as in Python.
+        if let Some(name) = raw
+            .keys()
+            .find(|name| name.as_str() != "rps" && name.as_str() != "burst")
+        {
+            return Err(PyValueError::new_err(format!(
+                "rate_limit authenticated holds only \"rps\" and \"burst\", got {name:?}"
+            )));
+        }
+        let auth: HashMap<String, Py<PyAny>> = raw
+            .into_iter()
+            .filter(|(_, value)| !value.bind(py).is_none())
+            .collect();
+        if auth.is_empty() {
+            return Err(PyValueError::new_err(
+                "rate_limit authenticated must give \"rps\" or \"burst\"",
+            ));
+        }
+        if !config.key.needs_identity() {
+            return Err(PyValueError::new_err(
+                "rate_limit authenticated needs key=\"user\" or key=\"api_key\"",
+            ));
+        }
+        let rps = rate_limit_count(&auth, "rps", py)?.unwrap_or(config.limit.rps);
+        let burst = match rate_limit_count(&auth, "burst", py)? {
+            Some(burst) => burst,
+            None => rps.saturating_mul(2),
+        };
+        config.authenticated = Some(RateLimit { rps, burst });
+    }
+
     Ok(config)
 }
 
@@ -1212,6 +1303,9 @@ fn rate_limit_count(
         return Ok(None);
     };
     let value = value.bind(py);
+    if value.is_none() {
+        return Ok(None);
+    }
     if !value.is_instance_of::<PyBool>()
         && let Ok(count) = value.extract::<u32>()
         && count >= 1
@@ -1828,7 +1922,7 @@ mod tests {
     #[test]
     fn the_default_rate_limit_is_100_per_second_with_burst_200_by_address() {
         let config = RateLimitConfig::default();
-        assert_eq!((config.rps, config.burst), (100, 200));
+        assert_eq!((config.limit.rps, config.limit.burst), (100, 200));
         assert_eq!(config.key, RateLimitKey::Ip);
     }
 
@@ -2274,22 +2368,38 @@ mod tests {
     #[test]
     fn a_rate_limit_takes_the_rps_burst_and_key_of_the_dict() {
         let config = rate_limit("{'type': 'rate_limit', 'rps': 10, 'burst': 25, 'key': 'user'}");
-        assert_eq!((config.rps, config.burst), (10, 25));
+        assert_eq!((config.limit.rps, config.limit.burst), (10, 25));
         assert_eq!(config.key, RateLimitKey::User);
     }
 
     #[test]
     fn a_rate_limit_without_burst_gets_twice_the_rps() {
         let config = rate_limit("{'rps': 7}");
-        assert_eq!((config.rps, config.burst), (7, 14));
+        assert_eq!((config.limit.rps, config.limit.burst), (7, 14));
     }
 
     #[test]
     fn a_rate_limit_without_rps_keeps_the_default_rps() {
         let config = rate_limit("{'burst': 5}");
-        assert_eq!((config.rps, config.burst), (100, 5));
+        assert_eq!((config.limit.rps, config.limit.burst), (100, 5));
         let none = rate_limit("{}");
-        assert_eq!((none.rps, none.burst), (100, 200));
+        assert_eq!((none.limit.rps, none.limit.burst), (100, 200));
+    }
+
+    #[test]
+    fn a_none_top_level_rate_limit_value_is_an_omitted_option() {
+        let config = rate_limit("{'rps': None, 'burst': None, 'key': None}");
+        assert_eq!(
+            config.limit,
+            RateLimit {
+                rps: 100,
+                burst: 200
+            }
+        );
+        assert_eq!(config.key, RateLimitKey::Ip);
+        let config = rate_limit("{'rps': 7, 'burst': None, 'key': None}");
+        assert_eq!(config.limit, RateLimit { rps: 7, burst: 14 });
+        assert_eq!(config.key, RateLimitKey::Ip);
     }
 
     #[test]
@@ -2304,6 +2414,74 @@ mod tests {
             rate_limit("{'key': 'X-Tenant-ID'}").key,
             RateLimitKey::Header("x-tenant-id".to_string())
         );
+    }
+
+    #[test]
+    fn a_rate_limit_takes_the_limit_of_a_caller_with_an_identity() {
+        let config = rate_limit(
+            "{'rps': 2, 'burst': 4, 'key': 'user', 'authenticated': {'rps': 20, 'burst': 40}}",
+        );
+        assert_eq!((config.limit.rps, config.limit.burst), (2, 4));
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 20, burst: 40 }));
+    }
+
+    #[test]
+    fn an_authenticated_limit_fills_its_missing_entries() {
+        // A missing rps is the base rps, and a missing burst is twice the rps.
+        let config = rate_limit("{'rps': 7, 'key': 'api_key', 'authenticated': {'burst': 5}}");
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 7, burst: 5 }));
+        let config = rate_limit("{'key': 'user', 'authenticated': {'rps': 5}}");
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 5, burst: 10 }));
+    }
+
+    #[test]
+    fn a_none_authenticated_limit_is_an_omitted_option() {
+        // The dict middleware keeps a None value, as the Python check reads it.
+        let config = rate_limit("{'key': 'user', 'authenticated': None}");
+        assert_eq!(config.authenticated, None);
+        // A None in the nested dict is a missing value too.
+        let config =
+            rate_limit("{'rps': 7, 'key': 'user', 'authenticated': {'rps': None, 'burst': 5}}");
+        assert_eq!(config.authenticated, Some(RateLimit { rps: 7, burst: 5 }));
+        // A dict with only None values is empty.
+        let error = rate_limit_error("{'key': 'user', 'authenticated': {'burst': None}}");
+        assert!(error.contains("must give \"rps\" or \"burst\""), "{error}");
+        // An unknown key errors before the None value is dropped.
+        let error = rate_limit_error("{'key': 'user', 'authenticated': {'limit': None}}");
+        assert!(
+            error.contains("holds only \"rps\" and \"burst\""),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_bad_authenticated_limit_is_an_error() {
+        for (code, message) in [
+            (
+                "{'authenticated': {'rps': 5}}",
+                "needs key=\"user\" or key=\"api_key\"",
+            ),
+            (
+                "{'key': 'ip', 'authenticated': {'rps': 5}}",
+                "needs key=\"user\" or key=\"api_key\"",
+            ),
+            (
+                "{'key': 'user', 'authenticated': {}}",
+                "must give \"rps\" or \"burst\"",
+            ),
+            (
+                "{'key': 'user', 'authenticated': {'rps': 0}}",
+                "must be an int of 1 or more",
+            ),
+            (
+                "{'key': 'user', 'authenticated': {'limit': 5}}",
+                "holds only \"rps\" and \"burst\"",
+            ),
+            ("{'key': 'user', 'authenticated': 5}", "must be a dict"),
+        ] {
+            let error = rate_limit_error(code);
+            assert!(error.contains(message), "{code}: {error}");
+        }
     }
 
     fn rate_limit_error(code: &str) -> String {
@@ -2335,10 +2513,6 @@ mod tests {
             rate_limit_error("{'rps': 10, 'burst': 0}"),
             "TypeError: rate_limit burst must be an int of 1 or more, got int 0"
         );
-        assert_eq!(
-            rate_limit_error("{'rps': 10, 'burst': None}"),
-            "TypeError: rate_limit burst must be an int of 1 or more, got NoneType None"
-        );
     }
 
     #[test]
@@ -2356,7 +2530,7 @@ mod tests {
     #[test]
     fn a_rate_limit_of_the_largest_rps_keeps_a_burst_that_fits() {
         let config = rate_limit("{'rps': 4294967295}");
-        assert_eq!((config.rps, config.burst), (u32::MAX, u32::MAX));
+        assert_eq!((config.limit.rps, config.limit.burst), (u32::MAX, u32::MAX));
     }
 
     #[test]
@@ -2809,7 +2983,7 @@ mod tests {
              {'type': 'rate_limit', 'rps': 5, 'burst': 7}]",
         );
         let limit = meta.rate_limit_config.unwrap();
-        assert_eq!((limit.rps, limit.burst), (5, 7));
+        assert_eq!((limit.limit.rps, limit.limit.burst), (5, 7));
         // No value comes from the outer config.
         assert_eq!(limit.key, RateLimitKey::Ip);
     }
@@ -2930,7 +3104,7 @@ mod tests {
         let meta =
             route("'middleware': [{'type': 'rate_limit', 'rps': 5, 'burst': 9, 'key': 'x-key'}]");
         let limit = meta.rate_limit_config.unwrap();
-        assert_eq!((limit.rps, limit.burst), (5, 9));
+        assert_eq!((limit.limit.rps, limit.limit.burst), (5, 9));
         assert_eq!(limit.key, RateLimitKey::Header("x-key".to_string()));
         assert_eq!(readings(meta.plan), only(8));
     }
@@ -2970,6 +3144,52 @@ mod tests {
                 flags
             });
         }
+    }
+
+    #[test]
+    fn an_authenticated_limit_needs_a_backend_that_gives_its_identity() {
+        let middleware = |key: &str| {
+            format!(
+                "'middleware': [{{'type': 'rate_limit', 'rps': 5, 'key': '{key}', \
+                 'authenticated': {{'rps': 10}}}}]"
+            )
+        };
+        let jwt = format!("'auth_backends': [{JWT}]");
+        let api_key = "'auth_backends': [{'type': 'api_key', 'api_keys': ['k']}]";
+        let session = "'auth_backends': [{'type': 'session', 'cookie': 'sessionid'}]";
+        let user = middleware("user");
+        let api_key_key = middleware("api_key");
+
+        // A session user has no identity in Rust.
+        let err = error_of(parse_route(&format!("{user}, {session}")));
+        assert_eq!(
+            err,
+            "ValueError: @rate_limit(key=\"user\", authenticated=...) needs a JWT or API key auth backend on the route or the API; no current backend gives the identity of the key. Remove authenticated or add one."
+        );
+        // `api_key` needs an API key backend.
+        for auth in [&jwt, &session.to_string()] {
+            let err = error_of(parse_route(&format!("{api_key_key}, {auth}")));
+            assert_eq!(
+                err,
+                "ValueError: @rate_limit(key=\"api_key\", authenticated=...) needs an API key auth backend on the route or the API; no current backend gives the identity of the key. Remove authenticated or add one."
+            );
+        }
+
+        // Each key accepts the backends that can give its identity.
+        for (key, auth) in [
+            (&user, &jwt),
+            (&user, &api_key.to_string()),
+            (&api_key_key, &api_key.to_string()),
+        ] {
+            assert!(parse_route(&format!("{key}, {auth}")).is_ok());
+        }
+        // A session backend next to a capable backend gives no error.
+        let mixed =
+            format!("'auth_backends': [{{'type': 'session', 'cookie': 'sessionid'}}, {JWT}]");
+        assert!(parse_route(&format!("{user}, {mixed}")).is_ok());
+        // Without `authenticated`, an identity key keeps the old behavior.
+        let plain = "'middleware': [{'type': 'rate_limit', 'rps': 5, 'key': 'api_key'}]";
+        assert!(parse_route(&format!("{plain}, {jwt}")).is_ok());
     }
 
     #[test]

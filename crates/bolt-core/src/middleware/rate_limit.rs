@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::metadata::{RateLimitConfig, RateLimitKey};
+use crate::metadata::{RateLimit, RateLimitConfig, RateLimitKey};
 use crate::middleware::auth::AuthContext;
 use crate::response_builder;
 use crate::responses;
@@ -252,27 +252,36 @@ pub fn check_rate_limit(
     path: &str,
 ) -> Option<HttpResponse> {
     // Config is already parsed at startup - no GIL needed!
-    let rps = config.rps;
-    let burst = config.burst;
-
-    // Determine the rate limit key
+    // The identity of the caller selects the limit and the bucket: each limit
+    // has its own buckets. A caller with no identity keeps the base limit.
     let client = || client_ip.map(|ip| limiters.client(*ip));
-    let source = match &config.key {
-        RateLimitKey::Ip => client(),
+
+    // Determine the rate limit and its bucket key. Each key has one arm, so a
+    // new variant cannot fall back to another key's bucket.
+    let (source, limit) = match &config.key {
+        RateLimitKey::Ip => (client(), config.limit),
         // Custom header key — already lowercased once at startup when the
         // RateLimitConfig was parsed (headers map stores lowercase names).
         // The value is hashed rather than stored, so its length is not capped:
         // `key="authorization"` with a JWT works.
-        RateLimitKey::Header(name) => headers
-            .get(name)
-            .map(|value| KeySource::Header(value.as_str())),
+        RateLimitKey::Header(name) => (
+            headers
+                .get(name)
+                .map(|value| KeySource::Header(value.as_str())),
+            config.limit,
+        ),
         // Identity keys run after authentication. A caller with no identity
         // is limited per client address, so an unauthenticated flood cannot
         // pick a fresh bucket per request.
-        RateLimitKey::User => identity(auth_ctx, |_| true).or_else(client),
-        RateLimitKey::ApiKey => identity(auth_ctx, |ctx| ctx.backend == "api_key").or_else(client),
-    }
-    .unwrap_or(KeySource::Unknown);
+        RateLimitKey::User => with_identity(identity(auth_ctx, |_| true), client, config),
+        RateLimitKey::ApiKey => with_identity(
+            identity(auth_ctx, |ctx| ctx.backend == "api_key"),
+            client,
+            config,
+        ),
+    };
+    let source = source.unwrap_or(KeySource::Unknown);
+    let RateLimit { rps, burst } = limit;
 
     // A known key takes a shard read lock, so requests of one client on many
     // workers do not wait for each other. The shard lock ends before the log
@@ -345,6 +354,21 @@ fn identity(
         .filter(|ctx| accept(ctx))
         .and_then(|ctx| ctx.user_id.as_deref())
         .map(KeySource::Identity)
+}
+
+/// The bucket source and limit of an identity key. A caller with no identity
+/// falls back to the client address and the base limit.
+#[inline]
+fn with_identity<'a>(
+    source: Option<KeySource<'a>>,
+    client: impl FnOnce() -> Option<KeySource<'a>>,
+    config: &RateLimitConfig,
+) -> (Option<KeySource<'a>>, RateLimit) {
+    let limit = match (&source, &config.authenticated) {
+        (Some(_), Some(limit)) => *limit,
+        _ => config.limit,
+    };
+    (source.or_else(client), limit)
 }
 
 impl RateLimiters {
@@ -430,6 +454,7 @@ impl RateLimiters {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::RateLimit;
 
     fn ip(value: &str) -> IpAddr {
         value.parse().unwrap()
@@ -575,9 +600,12 @@ mod tests {
     fn a_full_map_drops_a_fifth_of_its_limiters() {
         let limiters = RateLimiters::default();
         let config = RateLimitConfig {
-            rps: 100,
-            burst: 100,
+            limit: RateLimit {
+                rps: 100,
+                burst: 100,
+            },
             key: RateLimitKey::Ip,
+            authenticated: None,
         };
         // Fill the map. The entries share one limiter, so the fill stays fast.
         let quota = Quota::per_second(std::num::NonZeroU32::new(100).unwrap());
@@ -624,9 +652,12 @@ mod tests {
         }
         limiters.count.store(MAX_LIMITERS, Ordering::Relaxed);
         let config = RateLimitConfig {
-            rps: 100,
-            burst: 100,
+            limit: RateLimit {
+                rps: 100,
+                burst: 100,
+            },
             key: RateLimitKey::Ip,
+            authenticated: None,
         };
         let address = ip("203.0.113.7");
         let response = check_before_auth(
@@ -715,9 +746,9 @@ mod tests {
         auth_ctx: Option<&AuthContext>,
     ) -> Option<HttpResponse> {
         let config = RateLimitConfig {
-            rps: 1,
-            burst: 1,
+            limit: RateLimit { rps: 1, burst: 1 },
             key: key.clone(),
+            authenticated: None,
         };
         let headers = AHashMap::new();
         let address = ip(address);
@@ -766,13 +797,65 @@ mod tests {
         assert!(request(&limiters, &key, "203.0.113.10", None).is_none());
     }
 
+    /// One request through both checks of `config`, from `address`, as the
+    /// handler runs them. Returns the rejection.
+    fn request_with(
+        limiters: &RateLimiters,
+        config: &RateLimitConfig,
+        address: &str,
+        auth_ctx: Option<&AuthContext>,
+    ) -> Option<HttpResponse> {
+        let headers = AHashMap::new();
+        let address = ip(address);
+        check_before_auth(limiters, 0, &headers, Some(&address), config, "GET", "/").or_else(|| {
+            check_after_auth(
+                limiters,
+                0,
+                &headers,
+                Some(&address),
+                auth_ctx,
+                config,
+                "GET",
+                "/",
+            )
+        })
+    }
+
+    #[test]
+    fn an_authenticated_limit_applies_to_an_identity_and_the_base_limit_to_others() {
+        let limiters = RateLimiters::default();
+        let config = RateLimitConfig {
+            limit: RateLimit { rps: 1, burst: 1 },
+            key: RateLimitKey::User,
+            authenticated: Some(RateLimit { rps: 3, burst: 5 }),
+        };
+        let alice = identity("jwt", "7");
+        // The identity gets the authenticated limit, in a bucket of its own.
+        for _ in 0..5 {
+            assert!(request_with(&limiters, &config, "203.0.113.7", Some(&alice)).is_none());
+        }
+        // The 429 gives the limit that applied, not the base limit.
+        let rejected = request_with(&limiters, &config, "203.0.113.7", Some(&alice))
+            .expect("the sixth request of the identity is limited");
+        assert_eq!(rejected.status(), 429);
+        assert_eq!(rejected.headers().get("x-ratelimit-limit").unwrap(), "3");
+        assert_eq!(rejected.headers().get("x-ratelimit-burst").unwrap(), "5");
+
+        // A caller with no identity keeps the base limit.
+        assert!(request_with(&limiters, &config, "203.0.113.9", None).is_none());
+        let rejected = request_with(&limiters, &config, "203.0.113.9", None)
+            .expect("the second anonymous request is limited");
+        assert_eq!(rejected.headers().get("x-ratelimit-limit").unwrap(), "1");
+        assert_eq!(rejected.headers().get("x-ratelimit-burst").unwrap(), "1");
+    }
+
     #[test]
     fn each_check_runs_only_its_own_keys() {
         let limiters = RateLimiters::default();
         let config = |key| RateLimitConfig {
-            rps: 1,
-            burst: 1,
+            limit: RateLimit { rps: 1, burst: 1 },
             key,
+            authenticated: None,
         };
         let headers = AHashMap::new();
         let address = ip("203.0.113.7");
