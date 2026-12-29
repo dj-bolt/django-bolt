@@ -16,6 +16,7 @@ Example:
 """
 
 import inspect
+import sys
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from functools import cache
@@ -33,6 +34,9 @@ from .pagination import PaginationBase
 from .request import Request
 from .serializers.base import _RELATION_ATTNAMES, Serializer, _relation_attnames
 from .typing import cacheable_response_type
+
+if sys.version_info >= (3, 14):
+    import annotationlib
 
 
 def _layer(value: bool | None, outer: bool | None) -> bool | None:
@@ -683,8 +687,13 @@ def _serializer_class_args(viewset_cls: type[ViewSet]) -> tuple[str, ...] | None
 def serializer_action_args(viewset_cls: type[ViewSet], action: str) -> tuple[str, ...]:
     """Some overrides read self.action and take no argument. Check the bound method before calling it."""
     method = object.__new__(viewset_cls).get_serializer_class
+    # Binding only needs parameter names and kinds. A deferred annotation can use a type-only import.
+    if sys.version_info >= (3, 14):
+        signature = inspect.signature(method, annotation_format=annotationlib.Format.STRING)
+    else:
+        signature = inspect.signature(method)
     try:
-        inspect.signature(method).bind(action)
+        signature.bind(action)
     except TypeError:
         return ()
     return (action,)
