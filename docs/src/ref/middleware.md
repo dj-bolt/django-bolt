@@ -210,7 +210,7 @@ A rejected request gets 429 with the headers `Retry-After`, `X-RateLimit-Limit` 
 `"ip"` uses the client address from [`BOLT_TRUSTED_PROXIES`](settings.md). An IPv6 client counts per network of `BOLT_RATE_LIMIT_IPV6_PREFIX` bits (64).
 `"user"` and `"api_key"` run after authentication. A request with no identity counts per client address. A header key counts all requests with no such header in one bucket.
 
-An identity is a verified JWT with a `sub` claim or a valid API key. A Django session has no identity in Rust. A JWT without `sub` also has no identity.
+An identity is a verified JWT with a `sub` claim or a valid API key. With `key="api_key"`, only a valid API key is an identity; a verified JWT keeps the base limit. A Django session has no identity in Rust. A JWT without `sub` also has no identity.
 With `authenticated`, a caller with an identity gets the `authenticated` limit in buckets of its own. A caller with no identity keeps the base limit.
 A missing `rps` is the base `rps`. A missing `burst` is twice the `rps` of the limit. The limit can be lower or higher than the base limit.
 A 429 gives the limit that applied in `x-ratelimit-limit` and `x-ratelimit-burst`.

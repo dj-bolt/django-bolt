@@ -92,6 +92,7 @@ With `key="user"`, each user has a bucket. The third quick request of `ada` gets
 
 A request with no identity counts per client address, for `"user"` and for `"api_key"`.
 An identity is a verified JWT with a `sub` claim, or a valid API key.
+With `key="api_key"`, only a valid API key is an identity; a verified JWT keeps the base limit.
 A Django session has no identity that Rust can read, so a session request counts per address.
 A JWT without `sub` also has no identity.
 `"user"` and `"api_key"` need an auth backend on the route or in `BOLT_AUTHENTICATION_CLASSES`. Without one, startup fails with `ValueError`.
