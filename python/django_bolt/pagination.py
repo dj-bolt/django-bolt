@@ -205,7 +205,8 @@ def declared_item_type(response_type: Any, response_class: type) -> Any:
         return None
     item_type = extract_pagination_item_type(response_type, response_class)
     if item_type is not None:
-        return item_type
+        # A hashable alias can hide unhashable metadata on the item.
+        return cacheable_response_type(item_type)
     body_type = unwrap_response_type(response_type)
     if (get_origin(body_type) or body_type) in _UNTYPED:
         return None

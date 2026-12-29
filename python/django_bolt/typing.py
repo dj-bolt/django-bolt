@@ -121,7 +121,7 @@ class HandlerMetadata(TypedDict, total=False):
     """Pre-computed field names for QuerySet.values() call"""
 
     # Multi-response (per-status-code) metadata
-    response_map: dict[int | type, Any]
+    response_map: dict[int | types.EllipsisType, Any]
     """Status code → response type mapping (when response_model is a dict).
     Keys are int status codes or ``...`` (Ellipsis) for catch-all."""
 
@@ -369,6 +369,8 @@ def cacheable_response_type(annotation: Any) -> Any:
     if origin is None:
         return annotation
     args = tuple(cacheable_response_type(arg) for arg in get_args(annotation))
+    if origin is Union or origin is types.UnionType:
+        return reduce(or_, args)
     if hasattr(annotation, "copy_with"):
         return annotation.copy_with(args)
     return origin[args]

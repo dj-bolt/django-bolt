@@ -32,6 +32,7 @@ from .exceptions import HTTPException
 from .pagination import PaginationBase
 from .request import Request
 from .serializers.base import _RELATION_ATTNAMES, Serializer, _relation_attnames
+from .typing import cacheable_response_type
 
 
 def _layer(value: bool | None, outer: bool | None) -> bool | None:
@@ -675,11 +676,13 @@ def _serializer_class_args(viewset_cls: type[ViewSet]) -> tuple[str, ...] | None
         and viewset_cls.list_serializer_class is None
     ):
         return None
-    return serializer_action_args(object.__new__(viewset_cls).get_serializer_class, "list")
+    return serializer_action_args(viewset_cls, "list")
 
 
-def serializer_action_args(method: Callable, action: str) -> tuple[str, ...]:
+@cache
+def serializer_action_args(viewset_cls: type[ViewSet], action: str) -> tuple[str, ...]:
     """Some overrides read self.action and take no argument. Check the bound method before calling it."""
+    method = object.__new__(viewset_cls).get_serializer_class
     try:
         inspect.signature(method).bind(action)
     except TypeError:
@@ -700,7 +703,7 @@ def request_item_type(view: ViewSet) -> Any:
     serializer_class = view.get_serializer_class(*args)
     if serializer_class is None:
         raise TypeError(f"{type(view).__name__}.get_serializer_class() returned None for the list action.")
-    return serializer_class
+    return serializer_class if isinstance(serializer_class, type) else cacheable_response_type(serializer_class)
 
 
 # Mixins for common CRUD operations
@@ -766,7 +769,7 @@ class CreateMixin(_ViewSet):
         Does not update an existing row. A primary key or a unique value that
         a row already has answers 409.
         """
-        serializer_class = self.get_serializer_class("create")
+        serializer_class = self.get_serializer_class(*serializer_action_args(type(self), "create"))
         validated_obj = _validate_json_body(serializer_class, request.body)
 
         # Get the model class
@@ -803,7 +806,7 @@ class UpdateMixin(_ViewSet):
         """
         obj = await self.get_object()
 
-        serializer_class = self.get_serializer_class("update")
+        serializer_class = self.get_serializer_class(*serializer_action_args(type(self), "update"))
         validated_obj = _validate_json_body(serializer_class, request.body)
 
         # Update object fields
@@ -835,7 +838,7 @@ class PartialUpdateMixin(_ViewSet):
         data = _decode_patch_body(request.body)
         obj = await self.get_object()
 
-        serializer_class = self.get_serializer_class("update")
+        serializer_class = self.get_serializer_class(*serializer_action_args(type(self), "update"))
         skip = self._unwritable_fields(serializer_class, obj)
         rename_map = getattr(serializer_class, "__rename_map__", {})
         input_key_to_field = {field_name: field_name for field_name in serializer_class.__struct_fields__}

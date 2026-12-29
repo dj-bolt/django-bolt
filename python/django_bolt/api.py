@@ -1739,6 +1739,7 @@ class BoltAPI:
                     inferred_serializer = self._infer_viewset_serializer_class(
                         viewset_cls,
                         action_name if action_name == "list" else "retrieve",
+                        view_kwargs,
                     )
                     if (
                         inferred_serializer is None
@@ -1830,20 +1831,22 @@ class BoltAPI:
 
         return decorator
 
-    def _infer_viewset_serializer_class(self, viewset_cls: type[ViewSet], action_name: str):
+    def _infer_viewset_serializer_class(
+        self, viewset_cls: type[ViewSet], action_name: str, view_kwargs: dict[str, Any]
+    ):
         """
         Best-effort serializer inference for unannotated viewset actions.
 
-        Called at registration time (no request context). We pass *action_name*
-        explicitly, and ``self.action`` has the same value during the call, so
-        an override can read either of them. ``self.request`` is not available.
+        Use the same lookup field as the registered view. Set ``self.action``
+        and pass the action if the override accepts it. There is no request.
         """
         token = _current_action.set(action_name)
         try:
-            view_instance = viewset_cls()
-            method = view_instance.get_serializer_class
-            return method(*serializer_action_args(method, action_name))
-        except (AttributeError, LookupError, TypeError, ValueError):
+            view = viewset_cls(**view_kwargs)
+            return view.get_serializer_class(*serializer_action_args(viewset_cls, action_name))
+        except Exception:
+            # A serializer can depend on the request. Only inference may omit it.
+            logger.debug("Cannot infer the serializer for %s.%s", viewset_cls.__name__, action_name, exc_info=True)
             return _RESPONSE_MODEL_UNSET
         finally:
             _current_action.reset(token)
@@ -2312,6 +2315,10 @@ class BoltAPI:
                     # The wire shape is the pagination envelope, not the item
                     # list: validate and document ``response_class[item]``.
                     meta["response_type"] = envelope[item_type]
+                    if meta["is_multi_response"]:
+                        # OpenAPI shows the page. Runtime conversion still uses the declared status types.
+                        page_code = default_code if default_type is not None else ...
+                        meta["response_map"] = {**response_map, page_code: meta["response_type"]}
 
             # Guarantee all keys exist at registration time for direct access
             if meta["is_multi_response"]:
@@ -2340,7 +2347,6 @@ class BoltAPI:
                 handler_default_status = meta["default_status_code"]
                 # Per-status bodies are encoded as-is, never validated.
                 # The dict documents the schema only.
-                response_map = meta["response_map"]
                 if ... not in response_map:
                     response_map = {**response_map, ...: Any}
                 for code, resp_type in response_map.items():
