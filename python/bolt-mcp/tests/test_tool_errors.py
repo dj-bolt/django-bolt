@@ -231,3 +231,30 @@ def test_tool_middleware_that_returns_none_is_masked():
         result = _tool(client, "ping", {})
     assert result["isError"] is True
     assert result["content"][0]["text"] == "Tool 'ping' failed."
+
+
+@pytest.mark.parametrize("options", [{}, {"mask_error_details": False}], ids=["default", "unmasked"])
+@pytest.mark.parametrize("method", ["prompts/get", "tools/call"])
+def test_invalid_dispatch_result_hides_rejected_values(method, options):
+    api = BoltAPI()
+    mcp = MCP("errors-test", **options)
+
+    @mcp.prompt
+    def invalid_prompt():
+        return [{"role": "example-value", "content": {"type": "text", "text": "sample"}}]
+
+    @mcp.tool
+    def ping() -> str:
+        return "pong"
+
+    @mcp.tool_middleware
+    async def invalid_content(call, call_next):
+        return {"content": "example-value"}
+
+    mount_mcp(api, mcp, path="/mcp")
+    params = {"name": "invalid_prompt"} if method == "prompts/get" else {"name": "ping", "arguments": {}}
+    with TestClient(api) as client:
+        response = _post(client, method, params)
+    assert response["error"]["code"] == -32603
+    assert response["error"]["message"] == "MCP dispatch returned invalid result JSON"
+    assert "example-value" not in str(response)
