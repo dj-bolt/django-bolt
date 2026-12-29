@@ -949,3 +949,34 @@ def test_mount_asgi_serves_requests_after_an_app_raises_an_exit_exception(settin
         assert exit_response.json() == {"detail": "Internal Server Error"}
     assert response.status_code == 200
     assert response.text == "ok"
+
+
+def test_eager_mount_exit_returns_500_and_keeps_loop_running(settings):
+    settings.DEBUG = False
+    settings.BOLT_ASGI_MOUNT_TIMEOUT = 1
+    api = BoltAPI()
+    previous_factory = None
+
+    async def app(scope, receive, send):
+        nonlocal previous_factory
+        loop = asyncio.get_running_loop()
+        if scope["path"].endswith("/enable"):
+            previous_factory = loop.get_task_factory()
+            loop.set_task_factory(asyncio.eager_task_factory)
+        elif scope["path"].endswith("/exit"):
+            raise SystemExit("simulated exit")
+        else:
+            loop.set_task_factory(previous_factory)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    api.mount_asgi("/test", app)
+    with TestClient(api) as client:
+        try:
+            assert client.get("/test/enable").status_code == 200
+            response = client.get("/test/exit")
+        finally:
+            restored = client.get("/test/restore")
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Internal Server Error"}
+    assert restored.status_code == 200

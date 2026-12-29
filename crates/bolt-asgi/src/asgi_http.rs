@@ -510,6 +510,15 @@ fn submit_to_event_loop(py: Python<'_>, coroutine: Py<PyAny>) -> PyResult<Py<PyA
         .ok_or_else(|| PyRuntimeError::new_err("Asyncio loop not initialized"))?;
     let event_loop = locals.event_loop(py);
     let asyncio = py.import("asyncio")?;
+    // A custom factory can run the app inside create_task. SystemExit there
+    // would leave the concurrent future pending until the mount times out.
+    let coroutine = if event_loop.call_method0("get_task_factory")?.is_none() {
+        coroutine
+    } else {
+        py.import("django_bolt._bridge")?
+            .call_method1("_defer_mount", (coroutine,))?
+            .unbind()
+    };
     let future =
         asyncio.call_method1("run_coroutine_threadsafe", (coroutine.bind(py), event_loop))?;
     Ok(future.unbind())
