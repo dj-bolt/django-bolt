@@ -69,6 +69,7 @@ BOLT_MAX_UPLOAD_SIZE = FileSize.MB_10
 Default: `1048576` (1 MiB). Type: `int`, 0 or more.
 
 An uploaded file up to this size stays in memory. A larger file goes to a temporary file on disk.
+When Bolt cannot write the temporary file, the client gets a `500`, and the log has the reason.
 Bolt reads it when it registers each route.
 
 ### BOLT_MAX_HEADER_SIZE

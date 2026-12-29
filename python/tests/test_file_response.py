@@ -150,31 +150,26 @@ def test_file_performance_small_vs_large(tmp_path):
     api = BoltAPI()
 
     # Create small file
-    small_file = str(tmp_path / "perf_small.txt")
-    with open(small_file, "w") as f:
-        f.write("x" * (100 * 1024))  # 100KB
+    small_file = tmp_path / "perf_small.txt"
+    small_file.write_bytes(b"x" * (100 * 1024))
 
     @api.get("/perf/small")
     async def perf_small():
-        return FileResponse(small_file)
+        return FileResponse(str(small_file))
 
-    client = TestClient(api)
+    with TestClient(api) as client:
+        expected = small_file.read_bytes()
+        assert client.get("/perf/small").content == expected
 
-    # Warm up
-    client.get("/perf/small")
+        # Measure CPU time across the worker threads. Other jobs can delay the process.
+        start = time.process_time()
+        for _ in range(100):
+            response = client.get("/perf/small")
+            assert response.status_code == 200
+            assert response.content == expected
+        elapsed = time.process_time() - start
 
-    # Time multiple requests
-    start = time.time()
-    for _ in range(100):
-        response = client.get("/perf/small")
-        assert response.status_code == 200
-    elapsed = time.time() - start
-
-    # Should handle 100 requests relatively quickly
-    # (This is more of a smoke test than a strict perf test)
-    assert elapsed < 5.0  # Should take less than 5 seconds for 100 requests
-
-    print(f"Small file (100KB) - 100 requests: {elapsed:.3f}s ({100 / elapsed:.1f} RPS)")
+    assert elapsed < 5.0
 
 
 @pytest.mark.parametrize("response_class", [File, FileResponse])

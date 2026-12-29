@@ -213,7 +213,7 @@ The error that the formatter gets. It is a frozen `msgspec.Struct`.
 | `header_too_large` | 431 | A header value over `BOLT_MAX_HEADER_SIZE`, or `HTTPException(431)` |
 | `rate_limited` | 429 | A rate limit |
 | `response_validation` | 500 | A return value that does not match the response type |
-| `internal_error` | 500 | An unhandled exception |
+| `internal_error` | 500 | An unhandled exception, or an upload that Bolt cannot write to a temporary file |
 | `not_implemented` | 501 | A method that Bolt cannot route, or `HTTPException(501)` |
 | `gateway_timeout` | 504 | A [native route](../topics/native-routes.md) that does not complete in time |
 
