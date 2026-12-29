@@ -5,6 +5,9 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ## [0.14.1]
+### Added
+
+- **A rate limit for callers with an identity** - `@rate_limit(...)` and the `rate_limit` dict take `authenticated={"rps": ..., "burst": ...}`. With `key="user"` or `key="api_key"`, a caller with an identity gets this limit in its own buckets. Other callers keep the base limit per client address. An identity is a verified JWT with a `sub` claim or a valid API key. A session user, a JWT without `sub`, a forged token and an expired token keep the base limit. A missing entry of `authenticated` takes the base `rps`, or twice that `rps` for `burst`. Startup raises `ValueError` when `authenticated` is set and no auth backend of the route can give the identity of the key. See [Rate limiting](docs/src/topics/rate-limiting.md#set-a-limit-for-a-caller-with-an-identity).
 
 ### Security
 

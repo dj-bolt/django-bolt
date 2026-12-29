@@ -552,11 +552,13 @@ _U32_MAX = 2**32 - 1
 
 
 def _rate_limit_count(name: str, value: Any) -> int:
-    """Return a count of @rate_limit. Raise for a value that is not an int of 1 or more."""
+    """Return a count of @rate_limit. Raise for a value that is not an int from 1 to 2**32 - 1."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"rate_limit {name} must be an int, got {type(value).__name__} {value!r}")
     if value < 1:
         raise ValueError(f"rate_limit {name} must be 1 or more, got {value}")
+    if value > _U32_MAX:
+        raise ValueError(f"rate_limit {name} must be at most {_U32_MAX}, got {value}")
     return value
 
 
@@ -640,10 +642,13 @@ def rate_limit(rps: int = 100, burst: int | None = None, key: str = "ip", authen
 
         @rate_limit(rps=2, burst=4, key="user", authenticated={"rps": 20, "burst": 40})
 
-    A caller with no identity keeps the base limit, per client address. Each
-    limit has its own buckets. It needs `key="user"` or `key="api_key"`.
-    A missing `rps` defaults to the base `rps`, and a missing `burst` to
-    twice the limit's `rps`.
+    An identity is a verified JWT with a `sub` claim or a valid API key. A
+    session user has no identity in Rust. A caller with no identity keeps the
+    base limit, per client address. Each limit has its own buckets. It needs
+    `key="user"` or `key="api_key"`. Startup also refuses `authenticated` when
+    no auth backend can give the identity of the key, such as a session
+    backend alone for `key="user"`. A missing `rps` defaults to the base
+    `rps`, and a missing `burst` to twice the limit's `rps`.
 
     Args:
         rps: Requests per second limit. An int of 1 or more.
@@ -655,10 +660,11 @@ def rate_limit(rps: int = 100, burst: int | None = None, key: str = "ip", authen
     Raises:
         TypeError: rps, burst or authenticated is not an int or a dict, or key
             is not a str.
-        ValueError: rps or burst is less than 1, key is empty or is not a
-            valid header name, authenticated is empty or holds another entry,
-            authenticated is given with a key that has no identity, or the
-            route already has a @rate_limit.
+        ValueError: rps or burst is outside 1 to 4294967295, key is empty or
+            is not a valid header name, authenticated is empty or holds another
+            entry, authenticated is given with a key that has no identity, or
+            the route already has a @rate_limit. Startup also raises ValueError
+            when no auth backend gives the identity of the key.
 
     Example:
         @api.get("/api/data")

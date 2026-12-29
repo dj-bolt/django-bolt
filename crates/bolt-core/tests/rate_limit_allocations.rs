@@ -5,7 +5,7 @@
 //! change is about. See `docs/PROFILING.md`, "Allocation counting".
 
 use ahash::AHashMap;
-use bolt_core::metadata::{RateLimitConfig, RateLimitKey};
+use bolt_core::metadata::{RateLimit, RateLimitConfig, RateLimitKey};
 use bolt_core::middleware::rate_limit::{RateLimiters, check_before_auth};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -49,8 +49,10 @@ fn headers(value: &str) -> AHashMap<String, String> {
 #[test]
 fn a_header_keyed_request_allocates_nothing() {
     let config = RateLimitConfig {
-        rps: 1_000_000,
-        burst: 1_000_000,
+        limit: RateLimit {
+            rps: 1_000_000,
+            burst: 1_000_000,
+        },
         key: RateLimitKey::Header("x-tenant".to_string()),
         authenticated: None,
     };
@@ -81,8 +83,10 @@ fn a_long_header_value_allocates_nothing_either() {
     // The old code copied the value into the map key, so cost grew with it.
     // It also refused anything over 256 bytes.
     let config = RateLimitConfig {
-        rps: 1_000_000,
-        burst: 1_000_000,
+        limit: RateLimit {
+            rps: 1_000_000,
+            burst: 1_000_000,
+        },
         key: RateLimitKey::Header("x-tenant".to_string()),
         authenticated: None,
     };

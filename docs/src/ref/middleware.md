@@ -184,16 +184,22 @@ With `"*"` and `credentials=True`, Bolt copies the `Origin` of each request into
 
 <!-- fragment -->
 ```python
-@rate_limit(rps: int = 100, burst: int | None = None, key: str = "ip")
+@rate_limit(
+    rps: int = 100,
+    burst: int | None = None,
+    key: str = "ip",
+    authenticated: dict[str, int] | None = None,
+)
 ```
 
 Limits one route with a token bucket in Rust.
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `rps` | `100` | Tokens added each second. An `int` of 1 or more. |
-| `burst` | `None` | The size of the bucket. `None` means `2 * rps`. An `int` of 1 or more. |
+| `rps` | `100` | Tokens added each second. An `int` from 1 to 4294967295. |
+| `burst` | `None` | The size of the bucket. `None` means `2 * rps`. An `int` from 1 to 4294967295. |
 | `key` | `"ip"` | `"ip"`, `"user"`, `"api_key"`, or the name of a request header. The names have no case. |
+| `authenticated` | `None` | The limit for a caller with an identity, as `{"rps": int, "burst": int}`. Each entry is optional. Needs `"user"` or `"api_key"` key. |
 
 A rejected request gets 429 with the headers `Retry-After`, `X-RateLimit-Limit` (`rps`) and `X-RateLimit-Burst` (`burst`), and this body:
 
@@ -204,8 +210,14 @@ A rejected request gets 429 with the headers `Retry-After`, `X-RateLimit-Limit` 
 `"ip"` uses the client address from [`BOLT_TRUSTED_PROXIES`](settings.md). An IPv6 client counts per network of `BOLT_RATE_LIMIT_IPV6_PREFIX` bits (64).
 `"user"` and `"api_key"` run after authentication. A request with no identity counts per client address. A header key counts all requests with no such header in one bucket.
 
-**Errors.** `TypeError` for an `rps` or `burst` that is not an `int`, or a `key` that is not a `str`. `ValueError` for a count less than 1, an empty `key`, a `key` that is not a header name, or a second `rate_limit` config on the function.
-Startup raises `ValueError` for `"user"` or `"api_key"` on a route with no auth backend.
+An identity is a verified JWT with a `sub` claim or a valid API key. A Django session has no identity in Rust. A JWT without `sub` also has no identity.
+With `authenticated`, a caller with an identity gets the `authenticated` limit in buckets of its own. A caller with no identity keeps the base limit.
+A missing `rps` is the base `rps`. A missing `burst` is twice the `rps` of the limit. The limit can be lower or higher than the base limit.
+A 429 gives the limit that applied in `x-ratelimit-limit` and `x-ratelimit-burst`.
+A revoked token gets the `authenticated` limit before it gets 401. Rust counts the call after it verifies the token, before Python checks revocation.
+
+**Errors.** `TypeError` for an `rps` or `burst` that is not an `int`, an `authenticated` that is not a `dict`, an `authenticated` key that is not a `str`, or a `key` that is not a `str`. `ValueError` for a count outside 1 to 4294967295, an empty `key`, a `key` that is not a header name, an `authenticated` with no `"rps"` or `"burst"`, an `authenticated` with another key, an `authenticated` with a `key` other than `"user"` and `"api_key"`, or a second `rate_limit` config on the function.
+Startup raises `ValueError` for `"user"` or `"api_key"` on a route with no auth backend. With `authenticated`, startup also raises `ValueError` when no auth backend can give the identity of the key: a session backend alone with `"user"`, or no API key backend with `"api_key"`.
 
 ## Dict configs
 
@@ -214,7 +226,7 @@ The API, a router and `@middleware(...)` take a `cors` or a `rate_limit` config 
 | `type` | Keys |
 | --- | --- |
 | `"cors"` | `origins`, `origin_regexes`, `methods`, `headers`, `expose_headers`, `credentials`, `max_age` |
-| `"rate_limit"` | `rps`, `burst`, `key` |
+| `"rate_limit"` | `rps`, `burst`, `key`, `authenticated` |
 
 `expose_headers` is a list of response headers that the page can read. Only the dict form has it.
 A dict of a route needs `origins` or `origin_regexes`. A dict of an API or a router with neither keeps the allow list of the outer config.

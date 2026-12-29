@@ -8,17 +8,26 @@ to one bucket per client address. Tokens are minted with the public
 
 from __future__ import annotations
 
+import time
+
+import jwt
 import pytest
 from django.contrib.auth import get_user_model
 
-from django_bolt import BoltAPI, WebSocket
-from django_bolt.auth import APIKeyAuthentication, IsAuthenticated, JWTAuthentication, create_jwt_for_user
+from django_bolt import BoltAPI, Router, WebSocket
+from django_bolt.auth import (
+    APIKeyAuthentication,
+    IsAuthenticated,
+    JWTAuthentication,
+    SessionAuthentication,
+    create_jwt_for_user,
+)
 from django_bolt.middleware import rate_limit
-from django_bolt.middleware.middleware import _checked_rate_limit_config
 from django_bolt.testing import TestClient, WebSocketTestClient
 
 SECRET = "rate-limit-identity-secret"
 BURST = 3
+AUTHENTICATED_BURST = 6
 
 # Each HTTP test client starts with empty buckets, so the tests do not share
 # them. One token a second keeps the refill out of a test: BURST + 1 requests
@@ -163,13 +172,114 @@ async def test_websocket_guard_rejects_before_counting_on_the_shared_bucket(user
 
 
 @pytest.mark.django_db
+@pytest.mark.asyncio
+async def test_websocket_uses_the_authenticated_limit(users):
+    api = BoltAPI()
+
+    @api.websocket("/ws/limited", auth=[JWTAuthentication(secret=SECRET)])
+    @rate_limit(rps=RPS, burst=BURST, key="user", authenticated={"rps": RPS, "burst": AUTHENTICATED_BURST})
+    async def limited(websocket: WebSocket):
+        await websocket.accept()
+        await websocket.send_text("connected")
+
+    async def connect(headers=None):
+        async with WebSocketTestClient(
+            api, "/ws/limited", headers=headers, cors_allowed_origins=["*"], read_django_settings=False
+        ) as websocket:
+            return await websocket.receive_text()
+
+    for _ in range(AUTHENTICATED_BURST):
+        assert await connect(bearer(users[0])) == "connected"
+    with pytest.raises(PermissionError) as excinfo:
+        await connect(bearer(users[0]))
+    assert "Rate limit exceeded" in str(excinfo.value)
+
+    for _ in range(BURST):
+        assert await connect() == "connected"
+    with pytest.raises(PermissionError) as excinfo:
+        await connect()
+    assert "Rate limit exceeded" in str(excinfo.value)
+
+
+@pytest.mark.django_db
 def test_authenticated_limit_applies_to_a_caller_with_an_identity(users):
-    """A signed-in caller gets the authenticated limit, and nobody else does."""
-    api = _make_api("user", [JWTAuthentication(secret=SECRET)], authenticated={"rps": 2, "burst": 3})
+    """A signed-in caller gets the higher authenticated limit, and nobody else does."""
+    api = _make_api(
+        "user",
+        [JWTAuthentication(secret=SECRET)],
+        authenticated={"rps": RPS, "burst": AUTHENTICATED_BURST},
+    )
     with TestClient(api) as client:
         # Each class has its own buckets, so the two runs do not refill each other.
-        assert _statuses(client, 4, headers=bearer(users[0])) == [200, 200, 200, 429]
+        assert _statuses(client, AUTHENTICATED_BURST + 1, headers=bearer(users[0])) == [200] * AUTHENTICATED_BURST + [
+            429
+        ]
         assert _statuses(client, BURST + 1) == [200] * BURST + [429]
+
+
+def test_authenticated_limit_applies_to_an_api_key():
+    auth = [APIKeyAuthentication(api_keys={"key-a"}, header="x-api-key")]
+    api = _make_api("api_key", auth, authenticated={"rps": RPS, "burst": AUTHENTICATED_BURST})
+    with TestClient(api) as client:
+        assert _statuses(client, AUTHENTICATED_BURST + 1, headers={"X-API-Key": "key-a"}) == [
+            200
+        ] * AUTHENTICATED_BURST + [429]
+        # An unknown key has no identity and counts per client address.
+        statuses = [client.get("/limited", headers={"X-API-Key": f"bogus-{i}"}).status_code for i in range(BURST + 1)]
+        assert statuses == [200] * BURST + [429]
+
+
+def test_the_dict_form_applies_the_authenticated_limit(users):
+    router = Router(
+        middleware=[
+            {
+                "type": "rate_limit",
+                "rps": RPS,
+                "burst": BURST,
+                "key": "user",
+                "authenticated": {"rps": RPS, "burst": AUTHENTICATED_BURST},
+            }
+        ]
+    )
+
+    @router.get("/limited", auth=[JWTAuthentication(secret=SECRET)])
+    async def limited():
+        return {"ok": True}
+
+    api = BoltAPI()
+    api.include_router(router)
+
+    with TestClient(api) as client:
+        assert _statuses(client, AUTHENTICATED_BURST + 1, headers=bearer(users[0])) == [200] * AUTHENTICATED_BURST + [
+            429
+        ]
+        assert _statuses(client, BURST + 1) == [200] * BURST + [429]
+
+
+def _token(payload: dict, secret: str = SECRET) -> dict[str, str]:
+    return {"Authorization": "Bearer " + jwt.encode(payload, secret, algorithm="HS256")}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param(
+            lambda: _token({"sub": "1", "exp": int(time.time()) + 600}, "wrong-secret"),
+            id="forged",
+        ),
+        pytest.param(lambda: _token({"sub": "1", "exp": int(time.time()) - 600}), id="expired"),
+        pytest.param(lambda: _token({"exp": int(time.time()) + 600}), id="no-sub"),
+    ],
+)
+def test_only_a_verified_token_with_sub_gets_the_authenticated_limit(users, headers):
+    api = _make_api(
+        "user",
+        [JWTAuthentication(secret=SECRET)],
+        authenticated={"rps": RPS, "burst": AUTHENTICATED_BURST},
+    )
+    with TestClient(api) as client:
+        assert _statuses(client, BURST + 1, headers=headers()) == [200] * BURST + [429]
 
 
 @pytest.mark.django_db
@@ -197,6 +307,16 @@ def test_a_429_gives_the_limit_that_applied(users):
         ({"key": "user", "authenticated": {}}, ValueError, '"rps" or "burst"'),
         ({"key": "user", "authenticated": {"limit": 2}}, ValueError, 'only "rps" and "burst"'),
         ({"key": "user", "authenticated": {"rps": 0}}, ValueError, "authenticated rps must be 1 or more"),
+        (
+            {"key": "user", "authenticated": {"rps": 2**32}},
+            ValueError,
+            "rate_limit authenticated rps must be at most 4294967295, got 4294967296",
+        ),
+        (
+            {"key": "user", "authenticated": {"burst": 2**32}},
+            ValueError,
+            "rate_limit authenticated burst must be at most 4294967295, got 4294967296",
+        ),
         ({"key": "user", "authenticated": 5}, TypeError, "must be a dict"),
         ({"key": "user", "authenticated": {1: 2}}, TypeError, "keys must be str"),
     ],
@@ -206,16 +326,81 @@ def test_a_bad_authenticated_limit_raises(kwargs, error, match):
         rate_limit(rps=1, **kwargs)
 
 
+@pytest.mark.parametrize(
+    ("key", "auth", "needed"),
+    [
+        ("user", [SessionAuthentication()], "a JWT or API key auth backend"),
+        ("api_key", [JWTAuthentication(secret=SECRET)], "an API key auth backend"),
+        ("api_key", [SessionAuthentication()], "an API key auth backend"),
+    ],
+)
+def test_authenticated_without_a_backend_that_gives_its_identity_fails_at_startup(key, auth, needed):
+    with pytest.raises(ValueError, match=needed):
+        TestClient(_make_api(key, auth, authenticated={"rps": 1, "burst": AUTHENTICATED_BURST}))
+
+
+@pytest.mark.django_db
+def test_authenticated_with_a_session_and_jwt_backend_starts_and_limits_the_jwt(users):
+    api = _make_api(
+        "user",
+        [SessionAuthentication(), JWTAuthentication(secret=SECRET)],
+        authenticated={"rps": RPS, "burst": AUTHENTICATED_BURST},
+    )
+    with TestClient(api) as client:
+        assert _statuses(client, AUTHENTICATED_BURST + 1, headers=bearer(users[0])) == [200] * AUTHENTICATED_BURST + [
+            429
+        ]
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (
+            {"type": "rate_limit", "rps": 1, "burst": None, "key": None},
+            [200, 200, 429],
+        ),
+        (
+            {"type": "rate_limit", "rps": None, "burst": 1, "key": None},
+            [200, 429],
+        ),
+    ],
+    ids=["burst-and-key", "rps-and-key"],
+)
+def test_a_none_top_level_dict_value_is_a_missing_value(config, expected):
+    """Python checks the dict with None dropped, and Rust reads it the same way."""
+    api = BoltAPI(middleware=[config])
+
+    @api.get("/limited")
+    async def limited():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        # A missing rps is 100, a missing burst is 2x rps, and a missing key is "ip".
+        assert _statuses(client, len(expected)) == expected
+
+
 def test_a_default_burst_stays_in_a_u32():
     """Rust keeps each count in a u32, so a doubled rps saturates."""
-    assert _checked_rate_limit_config(2**31, None, "ip")["burst"] == 2**32 - 1
-    config = _checked_rate_limit_config(1, None, "user", {"rps": 2**31})
+
+    async def base_route():
+        return {}
+
+    async def authenticated_route():
+        return {}
+
+    config = rate_limit(rps=2**31)(base_route).__bolt_middleware__[0]
+    assert config["burst"] == 2**32 - 1
+    config = rate_limit(rps=1, key="user", authenticated={"rps": 2**31})(authenticated_route).__bolt_middleware__[0]
     assert config["authenticated"] == {"rps": 2**31, "burst": 2**32 - 1}
 
 
 def test_a_none_authenticated_value_is_a_missing_value():
-    """Rust drops a None value of the nested dict, so Python does too."""
-    config = _checked_rate_limit_config(7, None, "user", {"rps": None, "burst": 5})
+    """A None value of the nested dict is a missing value, in Python and in Rust."""
+
+    async def route():
+        return {}
+
+    config = rate_limit(rps=7, key="user", authenticated={"rps": None, "burst": 5})(route).__bolt_middleware__[0]
     assert config["authenticated"] == {"rps": 7, "burst": 5}
     with pytest.raises(ValueError, match='"rps" or "burst"'):
         rate_limit(key="user", authenticated={"burst": None})
