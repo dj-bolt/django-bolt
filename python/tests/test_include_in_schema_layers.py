@@ -96,3 +96,25 @@ def test_view_class_attribute_and_decorator_kwarg():
             return []
 
     assert _paths(api) == {"/kw"}
+
+
+def test_view_method_and_action_override_schema_visibility():
+    api = BoltAPI()
+
+    @api.view("/method")
+    class MethodView(APIView):
+        async def get(self, request):
+            return {}
+
+        get.include_in_schema = False
+
+    @api.viewset("/vs")
+    class ActionViewSet(ViewSet):
+        async def list(self, request):
+            return []
+
+        @action(detail=False, methods=["GET"], include_in_schema=False)
+        async def hidden(self, request):
+            return {}
+
+    assert _paths(api) == {"/vs"}

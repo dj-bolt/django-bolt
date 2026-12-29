@@ -315,13 +315,35 @@ async def stats() -> dict:
     return {"articles": 2}
 ```
 
-You can set `include_in_schema` at three levels. The most specific level that is not `None` wins:
+The same layers apply to `include_in_schema` and `validate_response`. From highest to lowest priority, they are:
 
-1. A route decorator, or an `@action`.
-2. `@api.view()` or `@api.viewset()`, or the `include_in_schema` attribute of the view class.
-3. `BoltAPI(include_in_schema=...)`. A mounted API without a value takes the value of its parent. The root API uses `True`.
+1. The handler method or `@action` option.
+2. The route or view registration argument.
+3. The view class attribute.
+4. The child router.
+5. The parent router.
+6. The API.
 
-This hides each route of a mounted API, except one:
+`None` inherits the next value. Both `True` and `False` are explicit values.
+A mounted API without a schema setting inherits from its parent. The root API includes routes by default.
+
+For example, the method below stays hidden even when the registration includes it.
+
+```python
+from django_bolt import BoltAPI
+from django_bolt.views import APIView
+
+api = BoltAPI(include_in_schema=True)
+
+@api.view("/status", include_in_schema=True)
+class StatusView(APIView):
+    async def get(self, request):
+        return {"ok": True}
+
+    get.include_in_schema = False
+```
+
+The next example hides each route of a mounted API, except one.
 
 ```python
 ops_api = BoltAPI(include_in_schema=False)

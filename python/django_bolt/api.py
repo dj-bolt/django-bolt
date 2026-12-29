@@ -365,6 +365,14 @@ def _route_handler(fn: Any) -> Callable:
     raise TypeError(f"A route handler must be callable, not {type(fn).__name__} {fn!r}")
 
 
+def _view_setting(
+    key: str, handler: Any, registration: bool | None, view_cls: type, original: Callable | None = None
+) -> bool | None:
+    """Resolve a handler setting before registration and class defaults."""
+    value = _layer(getattr(original, key, None), getattr(handler, key, None))
+    return _layer(value, _layer(registration, getattr(view_cls, key, None)))
+
+
 def _view_item_type(args: tuple[Any, ...]) -> Any:
     """Return the item type of a ``list`` method with ``@paginate``. The first argument is the view."""
     return request_item_type(args[0])
@@ -1510,15 +1518,14 @@ class BoltAPI:
                     if method not in available_methods:
                         raise ValueError(f"View class {view_cls.__name__} does not implement method '{method}'")
 
-            # Class attribute is the middle layer: decorator kwarg > class > API.
-            merged_include_in_schema = _layer(include_in_schema, view_cls.include_in_schema)
-
             # Register each method
             for method in methods_to_register:
                 method_upper = method.upper()
 
                 # Create handler using as_view()
                 handler = view_cls.as_view(method)
+
+                merged_include_in_schema = _view_setting("include_in_schema", handler, include_in_schema, view_cls)
 
                 # Merge guards: route-level overrides class-level
                 merged_guards = guards
@@ -1535,11 +1542,7 @@ class BoltAPI:
                 if merged_status_code is None and hasattr(handler, "__bolt_status_code__"):
                     merged_status_code = handler.__bolt_status_code__
 
-                merged_validate_response = validate_response
-                if merged_validate_response is None:
-                    merged_validate_response = getattr(handler, "validate_response", None)
-                if merged_validate_response is None and hasattr(handler, "__bolt_validate_response__"):
-                    merged_validate_response = handler.__bolt_validate_response__
+                merged_validate_response = _view_setting("validate_response", handler, validate_response, view_cls)
 
                 # A view's methods all share one path, so the name applies to each.
                 # When unnamed, fall back to the verbatim class name and mark it
@@ -1572,7 +1575,7 @@ class BoltAPI:
                 base_path=None,
                 lookup_field=None,
                 base_name=None,
-                include_in_schema=merged_include_in_schema,
+                include_in_schema=include_in_schema,
                 router_defaults=_router_defaults,
             )
 
@@ -1672,9 +1675,6 @@ class BoltAPI:
             # the class-name fallback are used verbatim.
             vs_base = name if name is not None else viewset_cls.__name__
 
-            # Class attribute is the middle layer: decorator kwarg > class > API.
-            merged_include_in_schema = _layer(include_in_schema, viewset_cls.include_in_schema)
-
             # Define standard action mappings with HTTP-compliant status codes
             # Format: action_name: (method, path, default_status_code)
             action_routes = {
@@ -1754,15 +1754,12 @@ class BoltAPI:
                         elif action_name != "destroy":
                             method_response_model = inferred_serializer
 
-                merged_validate_response = validate_response
-                if merged_validate_response is None:
-                    merged_validate_response = getattr(action_method, "validate_response", None)
-                if merged_validate_response is None:
-                    original = getattr(handler, "__original_handler__", None)
-                    if original is not None:
-                        merged_validate_response = getattr(original, "validate_response", None)
-                if merged_validate_response is None and hasattr(handler, "__bolt_validate_response__"):
-                    merged_validate_response = handler.__bolt_validate_response__
+                merged_validate_response = _view_setting(
+                    "validate_response", action_method, validate_response, viewset_cls
+                )
+                merged_include_in_schema = _view_setting(
+                    "include_in_schema", action_method, include_in_schema, viewset_cls
+                )
 
                 if action_name == "list":
                     # An override can call super().list(). The view then gives the item type there too.
@@ -1814,7 +1811,7 @@ class BoltAPI:
                 viewset_cls,
                 base_path=path,
                 lookup_field=actual_lookup_field,
-                include_in_schema=merged_include_in_schema,
+                include_in_schema=include_in_schema,
                 deprecated=deprecated,
                 base_name=vs_base,
                 base_name_explicit=name is not None,
@@ -1894,9 +1891,6 @@ class BoltAPI:
         # Registration value first, then the class-level value (if any)
         class_auth = auth if auth is not None else getattr(view_cls, "auth", None)
         class_guards = guards if guards is not None else getattr(view_cls, "guards", None)
-        class_validate_response = (
-            validate_response if validate_response is not None else getattr(view_cls, "validate_response", None)
-        )
         class_status_code = status_code if status_code is not None else getattr(view_cls, "status_code", None)
 
         # Scan all attributes in the class
@@ -2007,8 +2001,11 @@ class BoltAPI:
                     # Action-specific takes precedence if explicitly set
                     final_auth = attr.auth if attr.auth is not None else class_auth
                     final_guards = attr.guards if attr.guards is not None else class_guards
-                    final_validate_response = (
-                        attr.validate_response if attr.validate_response is not None else class_validate_response
+                    final_validate_response = _view_setting(
+                        "validate_response", attr, validate_response, view_cls, unbound_fn
+                    )
+                    final_include_in_schema = _view_setting(
+                        "include_in_schema", attr, include_in_schema, view_cls, unbound_fn
                     )
 
                     # Derive the action's reverse name: base + suffix. Both an explicit
@@ -2033,7 +2030,7 @@ class BoltAPI:
                         tags=attr.tags if attr.tags is not None else tags,
                         summary=attr.summary,
                         description=attr.description,
-                        include_in_schema=include_in_schema,
+                        include_in_schema=final_include_in_schema,
                         deprecated=attr.deprecated or deprecated,
                     )
                     decorator(custom_action_handler)
@@ -2043,11 +2040,11 @@ class BoltAPI:
     ) -> Callable:
         """Make the route decorator for one route of a class view.
 
-        For a class on a router, the auth, guards and tags of the router apply
-        when the registration, the class and the `@action` do not set them.
+        For a class on a router, use router defaults when the registration,
+        class and handler do not set the corresponding options.
         """
         if router_defaults is not None:
-            for key in ("auth", "guards", "tags"):
+            for key in ("auth", "guards", "tags", "include_in_schema", "validate_response"):
                 if options[key] is None:
                     options[key] = router_defaults[key]
             options["_router_middleware"] = router_defaults["middleware"]
@@ -2215,8 +2212,9 @@ class BoltAPI:
             # assignment below when is_multi_response=True.
             effective_status: int | None = None
             default_code: int = 0
-            route_validate_response = (
-                self._validate_response_default if validate_response is None else validate_response
+            route_validate_response = _layer(
+                getattr(fn, "validate_response", None),
+                _layer(validate_response, self._validate_response_default),
             )
             if response_model is not _RESPONSE_MODEL_UNSET:
                 if response_model is None:
@@ -2295,7 +2293,7 @@ class BoltAPI:
                 meta["response_type"] = None
             meta["validate_response"] = route_validate_response
             meta["response_class"] = response_class
-            meta["include_in_schema"] = include_in_schema
+            meta["include_in_schema"] = _layer(getattr(fn, "include_in_schema", None), include_in_schema)
             # Pre-compute stream annotation analysis (registration time only)
             meta["_stream_info"] = _extract_stream_item_type(meta["response_type"])
 
@@ -4663,6 +4661,8 @@ class BoltAPI:
                         "guards": route_guards,
                         "tags": route_tags,
                         "middleware": route_router_middleware,
+                        "include_in_schema": route_meta.pop("include_in_schema", None),
+                        "validate_response": route_meta.pop("validate_response", None),
                     },
                 )(handler)
                 continue

@@ -253,6 +253,7 @@ def action(
     response_model: Any = <unset>,
     status_code: int | None = None,
     validate_response: bool | None = None,
+    include_in_schema: bool | None = None,
     tags: list[str] | None = None,
     summary: str | None = None,
     description: str | None = None,
@@ -277,6 +278,7 @@ Bolt makes a new instance of the class for each request to a custom action.
 | `response_model` | unset | The response type, in place of the return type. |
 | `status_code` | `None` | The success status code. Wins over the registration and the class. |
 | `validate_response` | `None` | Turn response validation on or off. |
+| `include_in_schema` | `None` | Show or hide the action in the OpenAPI schema. This option wins over the registration and class. |
 | `tags` | `None` | OpenAPI tags. Wins over the registration. |
 | `summary`, `description` | `None` | OpenAPI fields of the operation. |
 | `deprecated` | `False` | Mark the operation as deprecated. |
@@ -315,7 +317,7 @@ A class decorator that registers an `APIView` subclass at `path`.
 | `path` | required | The route path, with path parameters such as `{article_id}`. |
 | `name` | the class name | The route name of each method. |
 | `methods` | each method of the class | The HTTP methods to register. |
-| `guards`, `auth`, `status_code`, `validate_response`, `include_in_schema` | `None` | Win over the class attributes. |
+| `guards`, `auth`, `status_code`, `validate_response`, `include_in_schema` | `None` | Set registration defaults. Method settings win for schema visibility and response validation. |
 | `tags` | `None` | OpenAPI tags. |
 | `deprecated` | `False` | Mark each operation as deprecated. |
 
@@ -353,9 +355,9 @@ A class decorator that registers a `ViewSet` subclass. It makes a route for each
 | --- | --- | --- |
 | `path` | required | The collection path. A trailing slash on `path` goes to each detail and action path too. The `trailing_slash` mode of the API then applies. |
 | `name` | the class name | The base of the route names: `<name>-<action>`, for example `ArticleViewSet-list`. |
-| `guards`, `auth`, `status_code`, `validate_response`, `tags` | `None` | Apply to each route. An `@action` argument wins. `status_code` also wins over the default status of an action. |
+| `guards`, `auth`, `status_code`, `validate_response`, `tags` | `None` | Apply to each route. An `@action` argument wins for these options. `status_code` also wins over the default status of an action. |
 | `lookup_field` | `"pk"` | The path parameter of the detail routes. A value other than `"pk"` wins over the class attribute, for this registration only. |
-| `include_in_schema` | `None` | Wins over the class attribute. |
+| `include_in_schema` | `None` | Set the registration default. Method and action settings win. |
 | `deprecated` | `False` | Mark each operation, also each `@action`, as deprecated. |
 
 **Errors:** `TypeError` when the class is not a `ViewSet` subclass.

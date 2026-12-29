@@ -307,11 +307,10 @@ class APIView:
             view_handler.__bolt_auth__ = cls.auth
         if cls.status_code is not None:
             view_handler.__bolt_status_code__ = cls.status_code
-        if cls.validate_response is not None:
-            view_handler.__bolt_validate_response__ = cls.validate_response
-
         if getattr(method_handler, "validate_response", None) is not None:
             view_handler.validate_response = method_handler.validate_response
+        if getattr(method_handler, "include_in_schema", None) is not None:
+            view_handler.include_in_schema = method_handler.include_in_schema
 
         _copy_route_middleware(method_handler, view_handler)
 
