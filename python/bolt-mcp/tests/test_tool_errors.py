@@ -132,10 +132,10 @@ def _failing_messages():
     raise RuntimeError(SECRET)
 
 
-def _late_failure_server():
+def _late_failure_server(**options):
     """Components that fail after their function returns, or with an exception that Bolt could misread."""
     api = BoltAPI()
-    mcp = MCP("late-errors-test")
+    mcp = MCP("late-errors-test", **options)
 
     @mcp.tool
     def lazy_meta() -> ToolResult:
@@ -195,6 +195,23 @@ def test_exception_outside_the_tool_function_is_masked_and_logged(caplog, tool, 
     assert result["content"][0]["text"] == f"Tool '{tool}' failed."
     (record,) = [r for r in caplog.records if r.name == "bolt_mcp._execute"]
     assert SECRET in str(record.exc_info[1])
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("resources/read", {"uri": "config://lazy"}),
+        ("prompts/get", {"name": "lazy_prompt"}),
+        ("tools/call", {"name": "lazy_meta", "arguments": {}}),
+        ("tools/call", {"name": "broken_argument", "arguments": {"target": {"host": "db"}}}),
+    ],
+    ids=["resource-encoding", "prompt-encoding", "result-encoding", "argument-conversion"],
+)
+def test_late_exception_text_is_kept_when_unmasked(method, params):
+    with TestClient(_late_failure_server(mask_error_details=False)) as client:
+        body = _post(client, method, params)
+    message = body["result"]["content"][0]["text"] if method == "tools/call" else body["error"]["message"]
+    assert SECRET in message
 
 
 def test_tool_middleware_that_returns_none_is_masked():
