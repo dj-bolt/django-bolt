@@ -361,7 +361,7 @@ def test_authenticated_with_a_session_and_jwt_backend_starts_and_limits_the_jwt(
         ),
         (
             {"type": "rate_limit", "rps": None, "burst": 1, "key": None},
-            [200, 429],
+            [200],
         ),
     ],
     ids=["burst-and-key", "rps-and-key"],
@@ -375,7 +375,10 @@ def test_a_none_top_level_dict_value_is_a_missing_value(config, expected):
         return {"ok": True}
 
     with TestClient(api) as client:
-        # A missing rps is 100, a missing burst is 2x rps, and a missing key is "ip".
+        # A missing burst is 2x rps, and a missing key is "ip". The rps=None
+        # case gets the default 100 rps, so its bucket refills in 10 ms. It
+        # checks startup and the first response only; the Rust parser test
+        # checks the exact default counts.
         assert _statuses(client, len(expected)) == expected
 
 
