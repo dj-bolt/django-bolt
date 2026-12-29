@@ -675,12 +675,16 @@ def _serializer_class_args(viewset_cls: type[ViewSet]) -> tuple[str, ...] | None
         and viewset_cls.list_serializer_class is None
     ):
         return None
+    return serializer_action_args(object.__new__(viewset_cls).get_serializer_class, "list")
+
+
+def serializer_action_args(method: Callable, action: str) -> tuple[str, ...]:
+    """Some overrides read self.action and take no argument. Check the bound method before calling it."""
     try:
-        # From an object, so a classmethod and a staticmethod have no first argument to give.
-        inspect.signature(object.__new__(viewset_cls).get_serializer_class).bind("list")
+        inspect.signature(method).bind(action)
     except TypeError:
         return ()
-    return ("list",)
+    return (action,)
 
 
 def request_item_type(view: ViewSet) -> Any:

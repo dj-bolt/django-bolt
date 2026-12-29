@@ -29,6 +29,7 @@ from django_bolt import (
     action,
     paginate,
 )
+from django_bolt.openapi import OpenAPIConfig
 from django_bolt.serializers import Serializer
 from django_bolt.testing import TestClient
 from django_bolt.views import ViewSet
@@ -515,7 +516,7 @@ def test_get_serializer_class_can_choose_the_item_type_from_the_request(article)
 @pytest.mark.django_db(transaction=True)
 def test_get_serializer_class_with_no_action_parameter(article):
     """Django REST framework calls the method with no argument."""
-    api = BoltAPI()
+    api = BoltAPI(openapi_config=OpenAPIConfig(title="Articles", version="1"))
 
     @api.viewset("/articles")
     class ArticleViewSet(ModelViewSet):
@@ -525,8 +526,50 @@ def test_get_serializer_class_with_no_action_parameter(article):
         def get_serializer_class(self):
             return ArticleSerializer if self.action == "list" else StaffArticle
 
+    api._register_openapi_routes()
     with TestClient(api) as client:
         assert client.get("/articles").json()["items"] == _narrow(article)
+        schema = client.get("/docs/openapi.json").json()
+    response = schema["paths"]["/articles"]["get"]["responses"]["200"]
+    page = response["content"]["application/json"]["schema"]["$ref"].split("/")[-1]
+    items = schema["components"]["schemas"][page]["properties"]["items"]
+    assert items["items"]["$ref"] == "#/components/schemas/ArticleSerializer"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("paginated", [True, False])
+def test_dictionary_metadata_on_an_item(article, paginated):
+    api = BoltAPI(openapi_config=OpenAPIConfig(title="Articles", version="1"))
+
+    async def articles(request) -> list[Annotated[ArticleStruct, {"label": "article"}]]:
+        return Article.objects.order_by("id")
+
+    api.get("/articles")(paginate(PageNumberPagination)(articles) if paginated else articles)
+    api._register_openapi_routes()
+    with TestClient(api) as client:
+        response = client.get("/articles")
+        assert response.status_code == 200, response.text
+        assert (response.json()["items"] if paginated else response.json()) == _narrow(article)
+        assert client.get("/docs/openapi.json").status_code == 200
+
+
+@pytest.mark.parametrize("status_map", [True, False])
+def test_dictionary_metadata_keeps_response_constraints(status_map):
+    api = BoltAPI(validate_response=True, openapi_config=OpenAPIConfig(title="Counts", version="1"))
+    model = Annotated[int, {"label": "count"}, msgspec.Meta(ge=1)]
+
+    @api.get("/count", response_model={200: model} if status_map else model)
+    async def count(value: int):
+        return value
+
+    api._register_openapi_routes()
+    with TestClient(api, raise_server_exceptions=False) as client:
+        assert client.get("/count?value=2").json() == 2
+        # Status maps document the response. Only a single model validates the body.
+        assert client.get("/count?value=0").status_code == (200 if status_map else 500)
+        schema = client.get("/docs/openapi.json").json()
+    response = schema["paths"]["/count"]["get"]["responses"]["200"]
+    assert response["content"]["application/json"]["schema"]["minimum"] == 1
 
 
 @pytest.mark.django_db(transaction=True)

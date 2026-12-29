@@ -44,7 +44,7 @@ from .concurrency import run_in_orm_executor
 from .exceptions import ResponseValidationError, UnloadedRelationError
 from .middleware.middleware import note_config_decorator
 from .serialization import split_response_annotation
-from .typing import REQUEST_PARAM_NAMES, unwrap_response_type
+from .typing import REQUEST_PARAM_NAMES, cacheable_response_type, unwrap_response_type
 
 __all__ = [
     "PaginationBase",
@@ -1024,7 +1024,7 @@ class PageItems:
             # A status map: the page has the type of the first 2xx code, else of the ... entry.
             code = min((c for c in response_type if isinstance(c, int) and 200 <= c < 300), default=...)
             response_type = response_type.get(code)
-        self.item_type = declared_item_type(response_type, response_class)
+        self.item_type = declared_item_type(cacheable_response_type(response_type), response_class)
         self.is_registered = True
 
 

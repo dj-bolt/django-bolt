@@ -122,8 +122,16 @@ from .serialization import (
     serialize_response_sync,
 )
 from .status_codes import HTTP_201_CREATED, HTTP_204_NO_CONTENT
-from .typing import HandlerMetadata, HandlerPattern
-from .views import APIView, ViewSet, _copy_route_middleware, _layer, _plan_request_argument, request_item_type
+from .typing import HandlerMetadata, HandlerPattern, cacheable_response_type
+from .views import (
+    APIView,
+    ViewSet,
+    _copy_route_middleware,
+    _layer,
+    _plan_request_argument,
+    request_item_type,
+    serializer_action_args,
+)
 from .websocket import mark_websocket_handler
 
 logger = logging.getLogger(__name__)
@@ -1833,7 +1841,8 @@ class BoltAPI:
         token = _current_action.set(action_name)
         try:
             view_instance = viewset_cls()
-            return view_instance.get_serializer_class(action_name)
+            method = view_instance.get_serializer_class
+            return method(*serializer_action_args(method, action_name))
         except (AttributeError, LookupError, TypeError, ValueError):
             return _RESPONSE_MODEL_UNSET
         finally:
@@ -2233,12 +2242,13 @@ class BoltAPI:
                         )
 
                     meta["is_multi_response"] = True
-                    meta["response_map"] = response_model
+                    response_map = {code: cacheable_response_type(tp) for code, tp in response_model.items()}
+                    meta["response_map"] = response_map
 
                     # Pre-compute field names for each code's type, and for
                     # the ... entry, which serves each unlisted status.
                     field_names_map = {}
-                    for code, resp_type in response_model.items():
+                    for code, resp_type in response_map.items():
                         if resp_type is not None:
                             resp_meta = extract_response_metadata(resp_type)
                             if "response_field_names" in resp_meta:
@@ -2257,20 +2267,20 @@ class BoltAPI:
                     # A map with no 2xx code keeps the default status 200: a map of
                     # error types does not make an error status the default.
                     default_code = effective_status if effective_status is not None else 200
-                    default_type = response_model.get(default_code)
+                    default_type = response_map.get(default_code)
                     if default_type is not None:
                         final_response_type = default_type
                 else:
                     # Single type (existing behavior, unchanged)
                     meta["is_multi_response"] = False
-                    final_response_type = response_model
+                    final_response_type = cacheable_response_type(response_model)
             else:
                 # No response_model - check for return annotation
                 meta["is_multi_response"] = False
                 # Need to resolve string annotations (from __future__ import annotations)
                 globalns = annotation_globals(fn)
                 type_hints = get_type_hints(fn, globalns=globalns, include_extras=True)
-                final_response_type = type_hints.get("return", None)
+                final_response_type = cacheable_response_type(type_hints.get("return"))
 
             # Extract metadata from final type (after priority resolution)
             if final_response_type is not None:
@@ -2293,7 +2303,7 @@ class BoltAPI:
                 page_type = final_response_type
                 if page_type is None and meta["is_multi_response"]:
                     # The ... entry serves each status that the dict does not list.
-                    page_type = response_model.get(...)
+                    page_type = meta["response_map"].get(...)
                 item_type = declared_item_type(page_type, envelope)
                 fn.__pagination_items__.is_registered = True
                 if item_type is not None:
