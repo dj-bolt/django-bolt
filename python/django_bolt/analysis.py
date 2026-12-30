@@ -350,6 +350,25 @@ class OrmVisitor(ast.NodeVisitor):
     def _is_request_name(self, node: ast.AST) -> bool:
         return isinstance(node, ast.Name) and node.id in self.request_param_names
 
+    def _visit_nested_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
+        """Visit a function in the handler. Its own parameters hide the names of the handler."""
+        args = node.args
+        # The defaults and the decorators run in the outer scope.
+        for outer in (*args.defaults, *args.kw_defaults, *getattr(node, "decorator_list", ())):
+            if outer is not None:
+                self.visit(outer)
+        own = (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
+        request_param_names = self.request_param_names
+        self.request_param_names = request_param_names - {arg.arg for arg in own if arg is not None}
+        self.generic_visit(node)
+        self.request_param_names = request_param_names
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _visit_nested_function
+
+    def _is_request(self, node: ast.AST) -> bool:
+        """Whether ``node`` is the request. A class-based view has it in ``self.request`` too."""
+        return self._is_request_name(node) or _dotted_name(node) == "self.request"
+
     def _mark_request_component_attr(self, attr_name: str) -> None:
         if attr_name == "body":
             self.analysis.request_needs_body = True
@@ -381,7 +400,9 @@ class OrmVisitor(ast.NodeVisitor):
         # these. Another key, such as "META", gives the default or a KeyError.
         if key in ("body", "query", "headers", "cookies"):
             self._mark_request_component_attr(key)
-        if key == "body":
+
+    def _mark_body_key(self, key: ast.AST) -> None:
+        if isinstance(key, ast.Constant) and key.value == "body":
             self.analysis.request_reads_body = True
 
     def _check_for_objects_chain(self, node: ast.AST) -> bool:
@@ -415,8 +436,7 @@ class OrmVisitor(ast.NodeVisitor):
         reads_request = self._is_request_name(node.value)
         if reads_request:
             self._mark_request_component_attr(attr_name)
-        # A class-based view reads the request from self.request too.
-        if reads_request or _dotted_name(node.value) == "self.request":
+        if self._is_request(node.value):
             if attr_name == "stream":
                 self.analysis.request_streams_body = True
             elif attr_name == "body":
@@ -461,6 +481,13 @@ class OrmVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         """Detect function calls that might be blocking."""
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and node.args
+            and self._is_request(node.func.value)
+        ):
+            self._mark_body_key(node.args[0])
         if isinstance(node.func, ast.Attribute) and self._is_request_name(node.func.value) and node.func.attr == "get":
             if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                 self._mark_request_component_key(node.args[0].value)
@@ -490,6 +517,8 @@ class OrmVisitor(ast.NodeVisitor):
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
         """Detect request['headers'] style access."""
+        if self._is_request(node.value):
+            self._mark_body_key(node.slice)
         if self._is_request_name(node.value):
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
                 self._mark_request_component_key(node.slice.value)

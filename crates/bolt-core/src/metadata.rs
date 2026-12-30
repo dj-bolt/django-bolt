@@ -1824,7 +1824,7 @@ mod tests {
 
     #[test]
     fn each_plan_argument_sets_only_its_own_flag() {
-        for index in 0..13 {
+        for index in 0..readings(RouteExecutionPlan::default()).len() {
             assert_eq!(readings(plan_of(only(index))), only(index), "flag {index}");
         }
     }

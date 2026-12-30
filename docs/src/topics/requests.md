@@ -307,6 +307,8 @@ When the client disconnects, the loop raises `ClientDisconnect`. Delete an incom
 A larger `Content-Length` gets `413` before the handler runs. A larger chunked body raises `RequestBodyTooLarge` in the loop, and the client gets `413`.
 A client that sends nothing for `BOLT_BODY_STREAM_TIMEOUT` seconds gets `408`.
 
+A `StreamingResponse` can read the body while it sends the response. After the first bytes of a `StreamingResponse`, the status cannot change. The response then ends early, and Bolt logs the exception.
+
 A handler reads the body in one way. Bolt raises `TypeError` at registration when a handler or its dependencies use `request.stream()` and one of these:
 
 - `request.body`
@@ -314,10 +316,10 @@ A handler reads the body in one way. Bolt raises `TypeError` at registration whe
 
 In two cases the whole body goes to memory, and the loop gets one chunk:
 
-- A Django middleware reads the body. `CsrfViewMiddleware` does this for a form.
+- A Django middleware reads the body. `CsrfViewMiddleware` does this for a form that a client sends with `POST`.
 - Only a helper function calls `request.stream()`. Write the call in the handler, and give the stream to the helper: `save(request.stream())`.
 
-An async Bolt middleware cannot read `request.body` on such a route. The read raises `RuntimeError`.
+Middleware that runs on the event loop cannot read `request.body` on such a route. The read raises `RuntimeError`. This is true for async Bolt middleware and for async-only Django middleware.
 
 ## Read headers
 

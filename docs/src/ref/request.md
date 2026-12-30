@@ -79,7 +79,7 @@ request.stream() -> BodyStream
 
 Return an iterator of `bytes` chunks, as they arrive from the client. Use `async for` in an async handler and `for` in a sync handler. See [Stream a large body](../topics/requests.md#stream-a-large-body).
 
-A second loop gives no chunks. When the body is already in memory, the iterator gives it as one chunk.
+Each call gives the same iterator, so a second loop gives no chunks. When the body is already in memory, the iterator gives it as one chunk.
 
 **Errors**
 
@@ -87,6 +87,8 @@ A second loop gives no chunks. When the body is already in memory, the iterator 
 - `RequestBodyTimeout`: the client sent nothing for `BOLT_BODY_STREAM_TIMEOUT` seconds. The client gets `408`.
 - `ClientDisconnect`: the request ended before the end of the body.
 - `RuntimeError`: a `for` loop runs on the event loop and must wait. Use `async for`.
+
+After the first bytes of a `StreamingResponse`, the status cannot change. The response then ends early, and Bolt logs the exception.
 
 ### get_full_path()
 

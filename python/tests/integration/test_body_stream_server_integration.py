@@ -23,6 +23,9 @@ STREAM_ROUTES = [
     "/reader/async",
     "/reader/sync",
     "/dependency",
+    "/sync-dependency",
+    "/sync-dependency-nested",
+    "/sync-dependency-mixed",
     "/view-sync",
 ]
 
@@ -60,12 +63,17 @@ def receive(sock: socket.socket, until: bytes = b"\r\n\r\n") -> bytes:
     return data
 
 
-def last_outcome(server) -> dict:
+def read_log(server) -> list[dict]:
+    return server.request("GET", "/log").json()["log"]
+
+
+def wait_for_entry(server, position: int, ready) -> dict:
+    """The entry at ``position`` in the log of ``/stream``, when ``ready(entry)`` is true."""
     deadline = time.monotonic() + 5
-    while (last := server.request("GET", "/log").json()["log"][-1])["outcome"] == "running":
-        assert time.monotonic() < deadline, "the handler did not end"
+    while not (entries := read_log(server)[position:]) or not ready(entries[0]):
+        assert time.monotonic() < deadline, f"the handler did not get there: {entries}"
         time.sleep(0.05)
-    return last
+    return entries[0]
 
 
 @pytest.mark.parametrize("path", STREAM_ROUTES)
@@ -76,35 +84,48 @@ def test_each_kind_of_handler(server, path):
     # Declared length: refused before the handler. Chunked: refused in the stream.
     assert server.request("POST", path, content=b"x" * (LIMIT + 1)).status_code == 413
     assert server.request("POST", path, content=chunks(2 * LIMIT)).status_code == 413
-    # The connections stay usable, and no thread waits for a body.
+    # No thread waits for a body.
     assert server.request("POST", path, content=b"abc").json()["size"] == 3
 
 
-def test_an_async_response_streams_while_the_request_arrives(server):
-    with connect(server, "POST /echo HTTP/1.1\nHost: x\nContent-Length: 6", b"abc") as sock:
+@pytest.mark.parametrize("path", ["/echo", "/echo-sync"])
+def test_a_response_streams_while_the_request_arrives(server, path):
+    with connect(server, f"POST {path} HTTP/1.1\nHost: x\nContent-Length: 6", b"abc") as sock:
         assert b"ABC" in receive(sock, b"ABC")
         sock.sendall(b"def")
         assert b"DEF" in receive(sock, b"DEF")
 
 
-def test_a_sync_generator_reads_a_body_that_arrives_after_the_handler_returned(server):
-    """Bolt sends the items of a sync generator in batches, so the client sends the whole body first."""
-    with connect(server, "POST /echo-sync HTTP/1.1\nHost: x\nContent-Length: 6", b"abc") as sock:
-        time.sleep(0.2)
-        sock.sendall(b"def")
-        assert b"DEF" in receive(sock, b"DEF")
+def test_a_form_behind_middleware_that_does_not_read_it_arrives_in_chunks(server):
+    form = {"content-type": "multipart/form-data; boundary=x"}
+    result = server.request("POST", "/common/async", content=chunks(500_000), headers=form).json()
+    assert result["size"] == 500_000
+    assert result["chunks"] > 1
 
 
 def test_the_handler_gets_an_exception_when_the_client_goes_away(server):
+    position = len(read_log(server))
     with connect(server, "POST /stream HTTP/1.1\nHost: x\nContent-Length: 1000", b"abc"):
-        time.sleep(0.3)
-    assert last_outcome(server) == {"outcome": "ClientDisconnect", "size": 3}
+        wait_for_entry(server, position, lambda entry: entry["size"] == 3)
+    entry = wait_for_entry(server, position, lambda entry: entry["outcome"] != "running")
+    assert entry == {"outcome": "ClientDisconnect", "size": 3}
 
 
 @pytest.mark.parametrize("path", ["/stream", "/sync", "/common/sync", "/reader/async"])
 def test_a_client_that_stops_gets_a_408(server, path):
     with connect(server, f"POST {path} HTTP/1.1\nHost: x\nContent-Length: 1000", b"abc") as sock:
-        assert receive(sock).startswith(b"HTTP/1.1 408")
+        # The rest of this body could be read as the next request, so the connection closes.
+        assert receive(sock, b"no more bytes").startswith(b"HTTP/1.1 408")
+
+
+def test_a_connection_stays_usable_after_a_chunked_body_over_the_limit(server):
+    with connect(server, "POST /stream HTTP/1.1\nHost: x\nTransfer-Encoding: chunked") as sock:
+        for chunk in chunks(2 * LIMIT):
+            sock.sendall(b"2710\r\n" + chunk + b"\r\n")
+        sock.sendall(b"0\r\n\r\n")
+        assert receive(sock).startswith(b"HTTP/1.1 413")
+        sock.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+        assert b'{"status":"ok"}' in receive(sock, b'{"status":"ok"}')
 
 
 def test_the_time_of_a_slow_handler_does_not_count(server):

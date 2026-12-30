@@ -10,6 +10,7 @@ use actix_web::HttpResponse;
 use actix_web::body::{BodySize, BoxBody, MessageBody};
 use actix_web::web;
 use bytes::Bytes;
+use futures_util::stream::Fuse;
 use futures_util::{FutureExt, StreamExt};
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::prelude::*;
@@ -61,6 +62,8 @@ type Message = Result<Bytes, BodyEnd>;
 struct Receiver {
     rx: mpsc::Receiver<Message>,
     started: bool,
+    /// The whole body as one chunk, when it is in memory.
+    whole: Option<Bytes>,
     end: Option<BodyEnd>,
 }
 
@@ -79,6 +82,9 @@ impl Receiver {
 
     /// The next chunk when no wait is necessary.
     fn try_next(&mut self) -> Option<PyResult<Option<Bytes>>> {
+        if let Some(body) = self.whole.take() {
+            return Some(Ok(Some(body)));
+        }
         if let Some(end) = &self.end {
             return Some(end.result());
         }
@@ -89,8 +95,8 @@ impl Receiver {
     }
 
     async fn next(&mut self) -> PyResult<Option<Bytes>> {
-        if let Some(end) = &self.end {
-            return end.result();
+        if let Some(chunk) = self.try_next() {
+            return chunk;
         }
         let message = self.rx.recv().await;
         self.take(message)
@@ -127,6 +133,7 @@ impl BodyStream {
         let receiver = Receiver {
             rx,
             started: false,
+            whole: None,
             end: None,
         };
         let stream = Self {
@@ -138,17 +145,21 @@ impl BodyStream {
 
     /// The stream of a body that is in memory: one chunk.
     pub fn buffered(body: Bytes) -> Self {
-        let (tx, stream) = Self::channel();
-        if !body.is_empty() {
-            let _ = tx.try_send(Ok(body));
+        let receiver = Receiver {
+            rx: mpsc::channel(1).1,
+            started: true,
+            whole: (!body.is_empty()).then(|| body.clone()),
+            end: Some(BodyEnd::Complete),
+        };
+        Self {
+            receiver: Arc::new(Mutex::new(receiver)),
+            loaded: Arc::new(body.into()),
         }
-        let _ = tx.try_send(Err(BodyEnd::Complete));
-        stream
     }
 
-    /// The body, when `load` or `load_async` read it.
-    pub fn loaded(&self) -> Option<&Bytes> {
-        self.loaded.get()
+    /// Whether the whole body is in memory.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.get().is_some()
     }
 
     /// Read the whole body into memory. `request.stream()` then gives it as one chunk.
@@ -169,7 +180,9 @@ impl BodyStream {
             while let Some(chunk) = receiver.next().await? {
                 body.extend_from_slice(&chunk);
             }
-            let _ = loaded.set(body.into());
+            let body = Bytes::from(body);
+            receiver.whole = (!body.is_empty()).then(|| body.clone());
+            let _ = loaded.set(body);
             Ok(())
         }
     }
@@ -197,9 +210,10 @@ impl BodyStream {
         if let Ok(mut receiver) = self.receiver.try_lock()
             && let Some(chunk) = receiver.try_next()
         {
-            let chunk = chunk?.ok_or_else(|| PyStopAsyncIteration::new_err(()))?;
-            let chunk = Some(PyBytes::new(py, &chunk).unbind());
-            return Ok(Bound::new(py, ReadyChunk { chunk })?.into_any());
+            let chunk = chunk
+                .and_then(|chunk| chunk.ok_or_else(|| PyStopAsyncIteration::new_err(())))
+                .map(|chunk| PyBytes::new(py, &chunk).unbind());
+            return Ok(Bound::new(py, ReadyChunk(Some(chunk)))?.into_any());
         }
         let receiver = self.receiver.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -227,13 +241,17 @@ impl BodyStream {
         };
         Ok(chunk.map(|chunk| PyBytes::new(py, &chunk).unbind()))
     }
+
+    /// The whole body, for `request.body` of the Django request.
+    fn _load<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        Ok(PyBytes::new(py, self.load(py)?))
+    }
 }
 
-/// An awaitable that is complete: `await` gives the chunk with no suspension.
+/// An awaitable that is complete: `await` gives the chunk, or raises the end of
+/// the stream, with no suspension.
 #[pyclass]
-struct ReadyChunk {
-    chunk: Option<Py<PyBytes>>,
-}
+struct ReadyChunk(Option<PyResult<Py<PyBytes>>>);
 
 #[pymethods]
 impl ReadyChunk {
@@ -246,8 +264,8 @@ impl ReadyChunk {
     }
 
     fn __next__(&mut self) -> PyResult<Py<PyAny>> {
-        match self.chunk.take() {
-            Some(chunk) => Err(PyStopIteration::new_err((chunk,))),
+        match self.0.take() {
+            Some(chunk) => Err(PyStopIteration::new_err((chunk?,))),
             None => Err(PyRuntimeError::new_err("cannot reuse an awaited chunk")),
         }
     }
@@ -258,7 +276,7 @@ impl ReadyChunk {
 /// The drop of a payload tells actix-http to discard the rest of the body. The
 /// drop does not wake a dispatcher that backpressure paused, so the connection
 /// hangs with a full read buffer (actix-http 3.23.3). A read wakes it.
-struct WakingPayload(web::Payload);
+struct WakingPayload(Fuse<web::Payload>);
 
 impl Drop for WakingPayload {
     fn drop(&mut self) {
@@ -267,12 +285,11 @@ impl Drop for WakingPayload {
 }
 
 async fn pump(
-    payload: web::Payload,
+    mut payload: WakingPayload,
     tx: mpsc::Sender<Message>,
     max_payload_size: usize,
     timeout: Duration,
 ) {
-    let mut payload = WakingPayload(payload);
     let mut left = max_payload_size;
     let end = loop {
         // The time that the handler takes does not count: the send below waits for it.
@@ -304,6 +321,9 @@ impl BodyPump {
         timeout: Duration,
     ) -> (Self, BodyStream) {
         let (tx, stream) = BodyStream::channel();
+        // The wrap is here, because a handler that is ready at once drops a pump
+        // that did not start.
+        let payload = WakingPayload(payload.fuse());
         let pump = pump(payload, tx, max_payload_size, timeout);
         (Self(Some(Box::pin(pump))), stream)
     }
@@ -438,6 +458,28 @@ mod tests {
         ))]));
         let (_, end) = block_on(read(payload, 10, LONG));
         assert!(matches!(end, BodyEnd::Disconnected(Some(_))));
+    }
+
+    #[test]
+    fn a_payload_is_read_one_time_after_a_drop_and_never_after_its_end() {
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = reads.clone();
+        // `unfold` panics when a poll comes after its end.
+        let one_chunk = futures_util::stream::unfold(false, move |done| {
+            count.set(count.get() + 1);
+            async move { (!done).then(|| (Ok(Bytes::from_static(b"x")), true)) }
+        });
+        let (_, end) = block_on(read(payload(one_chunk), 10, LONG));
+        assert_eq!((end, reads.get()), (BodyEnd::Complete, 2));
+
+        let count = reads.clone();
+        let endless = futures_util::stream::repeat_with(move || {
+            count.set(count.get() + 1);
+            Ok(Bytes::from_static(b"x"))
+        });
+        // The pump did not start.
+        drop(BodyPump::new(payload(endless), 10, LONG));
+        assert_eq!(reads.get(), 3);
     }
 
     #[test]

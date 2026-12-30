@@ -74,7 +74,7 @@ pub struct PyRequest {
     /// is the path info.
     pub path: String,
     pub body: Vec<u8>,
-    /// The body of a route that reads `request.stream()`. `body` is then empty.
+    /// The body of a request that reads `request.stream()`. `body` is then empty.
     /// A read of `request.body` loads the stream into memory.
     pub body_stream: Option<Py<BodyStream>>,
     /// Path parameters - None when no path params (saves 1 PyDict alloc per request)
@@ -215,22 +215,27 @@ impl PyRequest {
     }
 
     /// The body as an iterator of chunks, for `async for` and for `for`. A body
-    /// that is in memory is one chunk.
-    fn stream(&self, py: Python<'_>) -> PyResult<Py<BodyStream>> {
-        let body = match &self.body_stream {
-            Some(stream) => match stream.get().loaded() {
-                Some(body) => body.clone(),
-                None => return Ok(stream.clone_ref(py)),
-            },
-            None => Bytes::copy_from_slice(&self.body),
-        };
-        Py::new(py, BodyStream::buffered(body))
+    /// that is in memory is one chunk. Each call gives the same iterator.
+    fn stream(slf: &Bound<'_, Self>) -> PyResult<Py<BodyStream>> {
+        let py = slf.py();
+        // A thread that waits in `request.body` has a shared borrow, so take the
+        // exclusive one only for a body that was in memory from the start.
+        if let Some(stream) = &slf.borrow().body_stream {
+            return Ok(stream.clone_ref(py));
+        }
+        let mut request = slf.borrow_mut();
+        let body = Bytes::from(std::mem::take(&mut request.body));
+        let stream = Py::new(py, BodyStream::buffered(body))?;
+        request.body_stream = Some(stream.clone_ref(py));
+        Ok(stream)
     }
 
-    /// Whether the body arrives in chunks. A read of `request.body` then waits.
+    /// Whether a read of `request.body` waits for the client.
     #[getter]
     fn _streams_body(&self) -> bool {
-        self.body_stream.is_some()
+        self.body_stream
+            .as_ref()
+            .is_some_and(|stream| !stream.get().is_loaded())
     }
 
     /// Read a streamed body into memory, for a middleware that runs on the

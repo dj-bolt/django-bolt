@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
+import weakref
 from typing import Annotated
 
 import msgspec
 import pytest
 
 from django_bolt import BoltAPI, Depends, Request
-from django_bolt.middleware import LoggingMiddleware
-from django_bolt.param_functions import Form
+from django_bolt.middleware import DjangoMiddleware, LoggingMiddleware
+from django_bolt.param_functions import Form, Header
 from django_bolt.testing import TestClient
+from django_bolt.views import APIView
 
 from .integration.apps.body_stream import api, hash_async
 
@@ -27,6 +30,9 @@ STREAM_ROUTES = [
     "/reader/async",
     "/reader/sync",
     "/dependency",
+    "/sync-dependency",
+    "/sync-dependency-nested",
+    "/sync-dependency-mixed",
     "/view",
     "/view-sync",
 ]
@@ -75,6 +81,80 @@ def test_the_csrf_check_reads_the_token_of_a_streamed_form(client, path):
 def test_a_second_read_gives_no_bytes(client):
     first, second = client.post("/twice", content=b"abc").json()
     assert (first["size"], second["size"]) == (3, 0)
+
+
+def test_a_second_read_of_a_body_in_memory_gives_no_bytes():
+    api = BoltAPI(django_middleware=["tests.integration.apps.body_stream.BodyReader"])
+
+    async def helper(request: Request) -> list[int]:
+        return [(await hash_async(request.stream()))["size"] for _ in range(2)]
+
+    @api.post("/loaded")
+    async def loaded(request: Request):
+        return [(await hash_async(request.stream()))["size"] for _ in range(2)]
+
+    @api.post("/hidden")
+    async def hidden(request: Request):
+        return [*await helper(request), len(request.body)]
+
+    with TestClient(api) as client:
+        assert client.post("/loaded", content=b"abc").json() == [3, 0]
+        assert client.post("/hidden", content=b"abc").json() == [3, 0, 3]
+
+
+def test_the_end_of_the_stream_is_an_awaitable():
+    """``anext`` can give its default only when ``__anext__`` returns an awaitable."""
+    api = BoltAPI()
+
+    @api.post("/end")
+    async def end(request: Request):
+        stream = request.stream()
+        return [(await anext(stream, b"end")).decode() for _ in range(3)]
+
+    with TestClient(api) as client:
+        assert client.post("/end", content=b"abc").json() == ["abc", "end", "end"]
+
+
+class KeepsAMethod:
+    """Django middleware that keeps a bound method of the request on the request."""
+
+    seen: list[weakref.ref] = []
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        self.seen.append(weakref.ref(request))
+        request.callback = request.get_full_path
+        return self.get_response(request)
+
+
+def test_a_streamed_request_does_not_leak():
+    api = BoltAPI(middleware=[DjangoMiddleware(KeepsAMethod)])
+
+    @api.post("/kept")
+    async def kept(request: Request):
+        return await hash_async(request.stream())
+
+    KeepsAMethod.seen.clear()
+    with TestClient(api) as client:
+        for _ in range(3):
+            assert client.post("/kept", content=b"abc").json()["size"] == 3
+    gc.collect()
+    assert [ref() for ref in KeepsAMethod.seen] == [None] * 3
+
+
+def test_a_typed_content_type_header_behind_the_csrf_check():
+    api = BoltAPI(django_middleware=["django.middleware.csrf.CsrfViewMiddleware"])
+
+    @api.post("/typed-stream")
+    async def typed_stream(request: Request, content_type: Annotated[int, Header(alias="content-type")]):
+        return [content_type, (await hash_async(request.stream()))["size"]]
+
+    token = "a" * 32
+    headers = {"content-type": "123", "cookie": f"csrftoken={token}", "x-csrftoken": token}
+    with TestClient(api) as client:
+        assert client.post("/typed-stream", content=b"abc", headers=headers).json() == [123, 3]
 
 
 def test_a_sync_loop_on_the_event_loop_is_an_error():
@@ -177,3 +257,32 @@ def test_a_route_cannot_stream_and_read_the_whole_body():
     ]:
         with pytest.raises(TypeError, match="reads request.stream.*" + name):
             BoltAPI().post("/x")(handler)
+
+
+def test_a_class_based_view_cannot_stream_and_read_the_whole_body():
+    class Subscript(APIView):
+        async def post(self):
+            return [self.request["body"], [chunk async for chunk in self.request.stream()]]
+
+    class Get(APIView):
+        async def post(self):
+            return [self.request.get("body"), [chunk async for chunk in self.request.stream()]]
+
+    for view in (Subscript, Get):
+        with pytest.raises(TypeError, match="reads request.stream.*request.body"):
+            BoltAPI().view("/x", methods=["POST"])(view)
+
+
+def test_a_nested_function_with_its_own_request_is_not_a_read_of_the_body():
+    api = BoltAPI()
+
+    @api.post("/shadowed")
+    async def shadowed(request: Request):
+        def send(request):
+            return request.stream()
+
+        send_later = lambda request: request.stream()  # noqa: E731
+        return [len(request.body), callable(send), callable(send_later)]
+
+    with TestClient(api) as client:
+        assert client.post("/shadowed", content=b"abc").json() == [3, True, True]

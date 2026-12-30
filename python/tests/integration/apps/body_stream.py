@@ -152,6 +152,35 @@ async def dependency(result: Annotated[dict, Depends(body_digest)]):
     return result
 
 
+def sync_body_digest(request: Request) -> dict:
+    return hash_sync(request.stream())
+
+
+def nested_digest(result: Annotated[dict, Depends(sync_body_digest)]) -> dict:
+    return result
+
+
+async def no_value() -> None:
+    return None
+
+
+@api.post("/sync-dependency")
+async def sync_dependency(result: Annotated[dict, Depends(sync_body_digest)]):
+    return result
+
+
+@api.post("/sync-dependency-nested")
+async def sync_dependency_nested(result: Annotated[dict, Depends(nested_digest)]):
+    return result
+
+
+@api.post("/sync-dependency-mixed")
+def sync_dependency_mixed(
+    result: Annotated[dict, Depends(sync_body_digest)], other: Annotated[None, Depends(no_value)]
+):
+    return result
+
+
 @api.view("/view", methods=["POST"])
 class AsyncView(APIView):
     async def post(self, request: Request):

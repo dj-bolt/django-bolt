@@ -145,11 +145,13 @@ try:
 
         def __init__(self, request: Request):
             super().__init__(request.state)
-            self._bolt_request = request
+            # Not the Bolt request: its state can refer to this object, and the
+            # garbage collector does not see a cycle through the Bolt request.
+            self._bolt_stream = request.stream()
 
         @cached_property
         def _body(self) -> bytes:
-            return self._bolt_request.body
+            return self._bolt_stream._load()
 
         @cached_property
         def _stream(self) -> io.BytesIO:
@@ -362,6 +364,7 @@ class DjangoMiddleware:
         "_needs_lane",
         "_allow_loop_reads_with_lane",
         "_is_djdt",
+        "_reads_form_on_loop",
         "_direct_loop_hooks",  # (process_request, process_response, response_may_block, response_async, get_response_bridge)
     )
 
@@ -409,6 +412,7 @@ class DjangoMiddleware:
         self._lane_hooks = None
         self._is_djdt = _is_debug_toolbar_middleware(self.middleware_class)
         self._needs_lane = _middleware_needs_lane(self.middleware_class)
+        self._reads_form_on_loop = _reads_form_on_loop(self.middleware_class)
         self._allow_loop_reads_with_lane = self._needs_lane and self._is_djdt
         self._direct_loop_hooks = None
 
@@ -610,6 +614,9 @@ class DjangoMiddleware:
 
         # Check if we already have a Django request in context (from outer middleware)
         # This ensures session, user, etc. set by outer middleware are preserved
+        if self._reads_form_on_loop and request._streams_body:
+            await _load_streamed_form(request)
+
         existing_ctx = None
         with contextlib.suppress(LookupError):
             existing_ctx = _request_context.get()
@@ -620,8 +627,6 @@ class DjangoMiddleware:
             token = None
         else:
             # First Django middleware in chain - create new Django request
-            if request._streams_body:
-                await _load_streamed_form(request)
             django_request = _convert_request(request)
 
             # Set up per-request context for the get_response bridge
@@ -897,6 +902,19 @@ def _is_loop_safe_hook_class(middleware_class: Any) -> bool:
     )
 
 
+def _reads_form_on_loop(middleware_class: Any) -> bool:
+    """Return True for Django's ``CsrfViewMiddleware``.
+
+    It is the only middleware that reads ``request.POST`` in a hook that runs on
+    the event loop. A subclass of a project runs on the thread of the request.
+    """
+    return (
+        isinstance(middleware_class, type)
+        and middleware_class.__module__ == "django.middleware.csrf"
+        and middleware_class.__name__ == "CsrfViewMiddleware"
+    )
+
+
 def _is_debug_toolbar_middleware(middleware_class: Any) -> bool:
     """Return True for ``debug_toolbar.middleware.DebugToolbarMiddleware``."""
     return (
@@ -986,6 +1004,7 @@ class DjangoMiddlewareStack:
         "_response_hooks",
         "_ordered_hook_middleware",  # Hook middleware in declared order
         "_needs_lane",
+        "_reads_form_on_loop",
         "_allow_loop_reads_with_lane",
     )
 
@@ -1026,6 +1045,7 @@ class DjangoMiddlewareStack:
         self._request_hooks = self._view_hooks = self._response_hooks = ()
         lane_classes = [mw for mw in middleware_classes if _middleware_needs_lane(mw)]
         self._needs_lane = bool(lane_classes)
+        self._reads_form_on_loop = any(_reads_form_on_loop(mw) for mw in middleware_classes)
         self._allow_loop_reads_with_lane = bool(lane_classes) and all(
             _is_debug_toolbar_middleware(mw) for mw in lane_classes
         )
@@ -1404,7 +1424,7 @@ class DjangoMiddlewareStack:
         3. Convert the Django response to a Bolt response one time.
         """
         # 1. Single Bolt→Django conversion
-        if request._streams_body:
+        if self._reads_form_on_loop and request._streams_body:
             await _load_streamed_form(request)
         django_request = _convert_request(request)
 
@@ -1511,12 +1531,19 @@ _FORM_CONTENT_TYPES = ("multipart/form-data", "application/x-www-form-urlencoded
 
 
 async def _load_streamed_form(request: Request) -> None:
-    """Load a streamed form body before Django middleware runs on the event loop.
+    """Load a streamed form body when ``CsrfViewMiddleware`` reads its token.
 
-    ``CsrfViewMiddleware`` reads ``request.POST`` there, and a read on the event
-    loop cannot wait for the client. On a request lane, the read itself waits.
+    It reads ``request.POST`` on the event loop, and a read there cannot wait for
+    the client. On a request lane, the read itself waits. The content type comes
+    from META, because ``request.headers`` can have converted handler arguments.
     """
-    if not in_lane_mode() and request.headers.get("content-type", "").lower().startswith(_FORM_CONTENT_TYPES):
+    if (
+        not in_lane_mode()
+        and request.method == "POST"
+        and request.META.get("CONTENT_TYPE", "").lower().startswith(_FORM_CONTENT_TYPES)
+        and (view := _view_callback(request)) is not None
+        and not getattr(view, "csrf_exempt", False)
+    ):
         await request._load_body()
 
 

@@ -2005,13 +2005,19 @@ async fn route_request(
             None => fut.await,
         } {
             Ok(result_obj) => {
+                let mut stream_config = state.stream_config;
+                if streams_body {
+                    // A client can wait for an item of the response before it
+                    // sends more of the body, so a batch of items could wait forever.
+                    stream_config.sync_batch_size = 1;
+                }
                 match response_from_wire_result(
                     result_obj,
                     skip_compression,
                     skip_cors,
                     is_head_request,
                     &req,
-                    state.stream_config,
+                    stream_config,
                 )
                 .await
                 {

@@ -68,7 +68,7 @@ BOLT_MAX_UPLOAD_SIZE = FileSize.MB_10
 
 Default: `60`. Type: `int` or `float`, more than 0.
 
-Seconds that `request.stream()` waits for the next bytes from the client. After it, the client gets `408`.
+Seconds that `request.stream()` waits for the next bytes from the client. After it, the read raises `RequestBodyTimeout`, and the client gets `408`. A response that started keeps its status.
 The time that the handler takes for a chunk does not count.
 See [Requests](../topics/requests.md#stream-a-large-body).
 
