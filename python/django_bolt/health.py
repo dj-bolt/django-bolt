@@ -23,7 +23,7 @@ def _failure_message(check_name: str, message: str, exc: Exception) -> str:
     A readiness route is often public, and the text can contain a database host or a user name.
     """
     logger.warning("Health check %r failed", check_name, exc_info=exc)
-    return f"{message}: {exc!s}" if settings.DEBUG else message
+    return f"{message}: {exc!s}" if settings.configured and settings.DEBUG else message
 
 
 class HealthCheck:

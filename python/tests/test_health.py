@@ -7,6 +7,7 @@ import time
 
 import pytest
 from asgiref.sync import sync_to_async
+from django.conf import LazySettings
 from django.contrib.auth.models import User
 from django.db import connection, connections
 from django.db.utils import OperationalError
@@ -322,6 +323,21 @@ class TestReadyEndpoint:
         assert response.json()["checks"]["crashing"] == {"healthy": False, "message": message}
         (record,) = [r for r in caplog.records if r.message == "Health check 'crashing' failed"]
         assert str(record.exc_info[1]) == "boom"
+
+    def test_a_failed_check_hides_its_text_when_settings_are_not_configured(self, monkeypatch):
+        """run_checks() works outside a Django project, so it must not need the DEBUG setting."""
+        monkeypatch.delenv("DJANGO_SETTINGS_MODULE", raising=False)
+        monkeypatch.setattr("django_bolt.health.settings", LazySettings())
+
+        async def crashing():
+            raise RuntimeError("boom")
+
+        health = HealthCheck()
+        health.add_check(crashing)
+
+        results = asyncio.run(health.run_checks())
+
+        assert results["checks"]["crashing"] == {"healthy": False, "message": "Check failed"}
 
     @pytest.mark.django_db(transaction=True)
     def test_ready_keeps_the_database_check_after_add_health_check(self):
