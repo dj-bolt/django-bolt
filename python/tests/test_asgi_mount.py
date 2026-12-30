@@ -803,14 +803,14 @@ def test_mount_asgi_send_after_timeout_is_a_noop(settings):
     (Django <= 6.0 orphans ``process_request`` this way). That task must be
     able to call ``send`` without ``http.response.start sent more than once``.
     """
-    settings.BOLT_ASGI_MOUNT_TIMEOUT = 0.05
+    settings.BOLT_ASGI_MOUNT_TIMEOUT = 0.5
     api = BoltAPI()
     outcome: dict[str, object] = {}
     done = threading.Event()
 
-    async def late_sender(send):
+    async def late_sender(send, cancelled):
         try:
-            await asyncio.sleep(0.2)
+            await cancelled.wait()
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"late", "more_body": False})
             outcome["ok"] = True
@@ -820,9 +820,12 @@ def test_mount_asgi_send_after_timeout_is_a_noop(settings):
             done.set()
 
     async def orphaning_asgi(scope, receive, send):
-        await receive()
-        # shield() mimics asyncio.wait(): cancelling the outer task leaves the inner one running.
-        await asyncio.shield(late_sender(send))
+        # Release the orphan only after Bolt cancels the app on timeout.
+        cancelled = asyncio.Event()
+        try:
+            await asyncio.shield(late_sender(send, cancelled))
+        finally:
+            cancelled.set()
 
     api.mount_asgi("/slow", orphaning_asgi)
 

@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "bolt-asgi"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "actix-web",
  "bolt-core",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "bolt-core"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "actix-files",
  "actix-http",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "bolt-loop"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "libc",
  "log",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "bolt-mcp"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "actix-web",
  "ahash",
@@ -562,7 +562,7 @@ version = "0.1.0"
 
 [[package]]
 name = "bolt-websocket"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "actix",
  "actix-http",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "django-bolt"
-version = "0.14.0"
+version = "0.14.1"
 dependencies = [
  "actix-http",
  "actix-multipart",
