@@ -358,6 +358,18 @@ def test_a_default_of_a_nested_function_uses_the_names_outside_of_it():
     assert not analyze_handler(handler, request_param_names={"request"}).request_streams_body
 
 
+def test_an_annotation_of_a_nested_function_can_read_the_request():
+    async def handler(request: Request):
+        def parse(value: type(request.headers["x-mode"])) -> type(request.query["page"]):
+            return value
+
+        return parse
+
+    analysis = analyze_handler(handler, request_param_names={"request"})
+    assert analysis.request_needs_headers
+    assert analysis.request_needs_query
+
+
 def test_a_nested_function_with_its_own_request_is_not_a_read_of_the_body():
     api = BoltAPI()
 

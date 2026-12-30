@@ -353,8 +353,8 @@ class OrmVisitor(ast.NodeVisitor):
     def _visit_nested_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
         """Visit a function in the handler. Its own parameters hide the names of the handler."""
         args = node.args
-        # The defaults and the decorators run in the outer scope.
-        for outer in (*args.defaults, *args.kw_defaults, *getattr(node, "decorator_list", ())):
+        # The defaults, the annotations and the decorators run in the outer scope.
+        for outer in (args, getattr(node, "returns", None), *getattr(node, "decorator_list", ())):
             if outer is not None:
                 self.visit(outer)
         positional = (*args.posonlyargs, *args.args)
