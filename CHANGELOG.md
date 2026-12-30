@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **`request.stream()`: read a large body in chunks** - `async for chunk in request.stream()` gives the body as it arrives. In a sync handler, use `for`, and Bolt runs the handler on a thread. It works in each kind of handler, in dependencies, in class-based views, behind Django middleware, and in the generator of a `StreamingResponse`. A slow handler slows the client, so the memory stays small. Measured with an upload of 200 MiB: 5 to 18 MiB more memory, and 668 MiB more with `request.body`. `BOLT_MAX_UPLOAD_SIZE` applies. The new setting `BOLT_BODY_STREAM_TIMEOUT` (60 seconds) ends a request whose client stops, with a `408`. A route that uses `request.stream()` and also needs the whole body raises `TypeError` at registration. See [Stream a large body](docs/src/topics/requests.md#stream-a-large-body).
+
 ## [0.14.1]
 
 ### Security
