@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 
+import msgspec
 import pytest
 from _helpers import initialize, parse_rpc, post_rpc
-from bolt_mcp import MCP, ToolError, mount_mcp
+from bolt_mcp import MCP, ToolError, ToolResult, mount_mcp
 
 from django_bolt import BoltAPI
 from django_bolt.testing import TestClient
@@ -106,3 +107,127 @@ def test_resource_and_prompt_exception_text_is_kept_when_unmasked(method, params
         body = _post(client, method, params)
     assert body["error"]["code"] == -32603
     assert body["error"]["message"] == f"MCP dispatch failed: RuntimeError: {SECRET}"
+
+
+class _Upstream(msgspec.Struct):
+    host: str
+
+    def __post_init__(self):
+        raise ValueError(SECRET)
+
+
+class _BrokenArgument(msgspec.Struct):
+    host: str
+
+    def __post_init__(self):
+        raise RuntimeError(SECRET)
+
+
+class _Panic(BaseException):
+    """An exception that is not an ``Exception``, such as the panic of a Rust extension."""
+
+
+def _failing_messages():
+    yield {"role": "user", "content": {"type": "text", "text": "hi"}}
+    raise RuntimeError(SECRET)
+
+
+def _late_failure_server(**options):
+    """Components that fail after their function returns, or with an exception that Bolt could misread."""
+    api = BoltAPI()
+    mcp = MCP("late-errors-test", **options)
+
+    @mcp.tool
+    def lazy_meta() -> ToolResult:
+        return ToolResult(content="ok", meta={"rows": _failing_messages()})
+
+    @mcp.tool
+    def broken_argument(target: _BrokenArgument) -> str:
+        return target.host
+
+    @mcp.tool
+    async def panic_tool() -> dict:
+        raise _Panic(SECRET)
+
+    @mcp.resource("config://lazy")
+    def lazy_resource():
+        return _failing_messages()
+
+    @mcp.resource("config://upstream")
+    def upstream_resource() -> str:
+        return msgspec.convert({"host": "db"}, _Upstream).host
+
+    @mcp.prompt
+    def lazy_prompt():
+        return _failing_messages()
+
+    mount_mcp(api, mcp, path="/mcp")
+    return api
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "masked"),
+    [
+        ("resources/read", {"uri": "config://lazy"}, "Resource 'config://lazy' failed."),
+        ("resources/read", {"uri": "config://upstream"}, "Resource 'config://upstream' failed."),
+        ("prompts/get", {"name": "lazy_prompt"}, "Prompt 'lazy_prompt' failed."),
+        ("tools/call", {"name": "panic_tool", "arguments": {}}, "MCP dispatch failed"),
+    ],
+    ids=["resource-encoding", "resource-validation-error", "prompt-encoding", "base-exception"],
+)
+def test_late_exception_text_is_masked_by_default(method, params, masked):
+    with TestClient(_late_failure_server()) as client:
+        body = _post(client, method, params)
+    assert body["error"]["code"] == -32603
+    assert body["error"]["message"] == masked
+    assert SECRET not in str(body)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [("lazy_meta", {}), ("broken_argument", {"target": {"host": "db"}})],
+    ids=["result-encoding", "argument-conversion"],
+)
+def test_exception_outside_the_tool_function_is_masked_and_logged(caplog, tool, arguments):
+    with caplog.at_level(logging.ERROR), TestClient(_late_failure_server()) as client:
+        result = _tool(client, tool, arguments)
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == f"Tool '{tool}' failed."
+    (record,) = [r for r in caplog.records if r.name == "bolt_mcp._execute"]
+    assert SECRET in str(record.exc_info[1])
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("resources/read", {"uri": "config://lazy"}),
+        ("prompts/get", {"name": "lazy_prompt"}),
+        ("tools/call", {"name": "lazy_meta", "arguments": {}}),
+        ("tools/call", {"name": "broken_argument", "arguments": {"target": {"host": "db"}}}),
+    ],
+    ids=["resource-encoding", "prompt-encoding", "result-encoding", "argument-conversion"],
+)
+def test_late_exception_text_is_kept_when_unmasked(method, params):
+    with TestClient(_late_failure_server(mask_error_details=False)) as client:
+        body = _post(client, method, params)
+    message = body["result"]["content"][0]["text"] if method == "tools/call" else body["error"]["message"]
+    assert SECRET in message
+
+
+def test_tool_middleware_that_returns_none_is_masked():
+    api = BoltAPI()
+    mcp = MCP("none-middleware")
+
+    @mcp.tool
+    def ping() -> str:
+        return "pong"
+
+    @mcp.tool_middleware
+    async def forgets_the_result(call, call_next):
+        await call_next()
+
+    mount_mcp(api, mcp, path="/mcp")
+    with TestClient(api) as client:
+        result = _tool(client, "ping", {})
+    assert result["isError"] is True
+    assert result["content"][0]["text"] == "Tool 'ping' failed."

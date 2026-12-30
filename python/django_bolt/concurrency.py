@@ -716,10 +716,14 @@ def _check_connection_pools() -> None:
         # The vendor covers backends on top of PostgreSQL, such as PostGIS.
         if not pool_options or connections[alias].vendor != "postgresql":
             continue
-        # The `pool` extra installs psycopg_pool. Only a pooled PostgreSQL database needs it.
-        from psycopg_pool import ConnectionPool  # noqa: PLC0415
+        # Ask the connection for its pool. Django's backend creates its psycopg
+        # pool here and raises when psycopg_pool is missing. A backend with its
+        # own pool returns None here.
+        pool = getattr(connections[alias], "pool", None)
+        if pool is None:
+            continue
 
-        if not hasattr(ConnectionPool, "drain"):
+        if not hasattr(pool, "drain"):
             logger.warning(
                 "DATABASES[%r] uses Django's connection pool with a psycopg_pool before 3.3. "
                 "After a database restart, each dead idle connection of the pool fails one request. "
