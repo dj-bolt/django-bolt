@@ -126,6 +126,15 @@ enum PyOutcome<T> {
     Error(McpError),
 }
 
+fn invalid_dispatch_result<T>(error: serde_json::Error) -> PyOutcome<T> {
+    // Serde diagnostics can quote application data.
+    log::error!("MCP dispatch returned invalid result JSON: {error}");
+    PyOutcome::Error(McpError::internal_error(
+        "MCP dispatch returned invalid result JSON",
+        None,
+    ))
+}
+
 fn parse_py_result<T: serde::de::DeserializeOwned>(raw: &str, mode: ProtocolMode) -> PyOutcome<T> {
     // Cheap envelope sniff before typed parsing: envelopes are single-key
     // objects produced by our own dispatch layer.
@@ -135,32 +144,19 @@ fn parse_py_result<T: serde::de::DeserializeOwned>(raw: &str, mode: ProtocolMode
         if let Some(items) = map.get("__inputRequired__") {
             match serde_json::from_value::<Vec<PyInputRequired>>(items.clone()) {
                 Ok(items) => return PyOutcome::InputRequired(items),
-                Err(e) => {
-                    return PyOutcome::Error(McpError::internal_error(
-                        format!("invalid __inputRequired__ envelope: {e}"),
-                        None,
-                    ));
-                }
+                Err(e) => return invalid_dispatch_result(e),
             }
         }
         if let Some(err) = map.get("__error__") {
             match serde_json::from_value::<PyErrorEnvelope>(err.clone()) {
                 Ok(env) => return PyOutcome::Error(map_py_error(&env.kind, env.message, mode)),
-                Err(e) => {
-                    return PyOutcome::Error(McpError::internal_error(
-                        format!("invalid __error__ envelope: {e}"),
-                        None,
-                    ));
-                }
+                Err(e) => return invalid_dispatch_result(e),
             }
         }
     }
     match serde_json::from_str::<T>(raw) {
         Ok(value) => PyOutcome::Ok(value),
-        Err(e) => PyOutcome::Error(McpError::internal_error(
-            format!("MCP dispatch returned invalid result JSON: {e}"),
-            None,
-        )),
+        Err(e) => invalid_dispatch_result(e),
     }
 }
 

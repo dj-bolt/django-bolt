@@ -227,6 +227,11 @@ For example, `get_article(article_id=9)` raises `KeyError`, and the client sees 
 To send the exception text during development, use `MCP("blog", mask_error_details=False)`.
 Do not use it in production.
 
+If a result has an invalid MCP structure, such as a prompt message with an unknown role,
+Bolt logs the parsing error and sends JSON-RPC error `-32603` with the message
+`MCP dispatch returned invalid result JSON`. This also applies with `mask_error_details=False`
+because the parsing error can contain values from the result.
+
 ### Read the request
 
 A tool with a `request` or `req` argument gets the Bolt `Request`.
