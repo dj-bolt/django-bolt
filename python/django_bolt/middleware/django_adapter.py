@@ -59,7 +59,7 @@ try:
     from django.template.response import SimpleTemplateResponse
     from django.utils.deprecation import MiddlewareMixin
     from django.utils.encoding import repercent_broken_unicode
-    from django.utils.functional import LazyObject, empty
+    from django.utils.functional import LazyObject, cached_property, empty
     from django.utils.module_loading import import_string
 
     class _BoltHttpRequest(HttpRequest):
@@ -136,12 +136,35 @@ try:
         POST = property(_get_post, _set_post)
         FILES = property(_get_files, _set_files)
 
+    class _StreamedBodyHttpRequest(_BoltHttpRequest):
+        """The Django request of a route that reads ``request.stream()``.
+
+        The first read of the body here loads it into memory. The handler then
+        gets it as one chunk.
+        """
+
+        def __init__(self, request: Request):
+            super().__init__(request.state)
+            # Not the Bolt request: its state can refer to this object, and the
+            # garbage collector does not see a cycle through the Bolt request.
+            self._bolt_stream = request.stream()
+
+        @cached_property
+        def _body(self) -> bytes:
+            return self._bolt_stream._load()
+
+        @cached_property
+        def _stream(self) -> io.BytesIO:
+            return io.BytesIO(self._body)
+
     DJANGO_AVAILABLE = True
 except ImportError:
     DJANGO_AVAILABLE = False
     django_settings = None
     connections = None
     _BoltHttpRequest = None
+    _StreamedBodyHttpRequest = None
+    cached_property = None
     async_to_sync = None
     ThreadSensitiveContext = None
     SyncToAsync = None
@@ -475,7 +498,9 @@ class DjangoMiddleware:
         # runs on the thread of the request, as in DjangoMiddlewareStack.
         raw_view_hook = getattr(self._middleware_instance, "process_view", None)
         view_hook = raw_view_hook
-        if raw_view_hook is not None and not _is_loop_safe_hook_class(self.middleware_class):
+        if raw_view_hook is not None and _reads_form_on_loop(self.middleware_class):
+            view_hook = _csrf_view_hook(raw_view_hook, thread_sensitive=self._needs_lane)
+        elif raw_view_hook is not None and not _is_loop_safe_hook_class(self.middleware_class):
             view_hook = sync_to_async(raw_view_hook, thread_sensitive=self._needs_lane)
         self._hooks = _pack_hooks(
             _exception_hook_pairs(self._middleware_instance, self.middleware_class, thread_sensitive=self._needs_lane),
@@ -874,6 +899,35 @@ def _is_loop_safe_hook_class(middleware_class: Any) -> bool:
     )
 
 
+def _reads_form_on_loop(middleware_class: Any) -> bool:
+    """Return True for Django's ``CsrfViewMiddleware``.
+
+    It is the only middleware that reads ``request.POST`` in a hook that runs on
+    the event loop. A subclass of a project runs on the thread of the request.
+    """
+    return (
+        isinstance(middleware_class, type)
+        and middleware_class.__module__ == "django.middleware.csrf"
+        and middleware_class.__name__ == "CsrfViewMiddleware"
+    )
+
+
+def _csrf_view_hook(process_view: Callable, *, thread_sensitive: bool) -> Callable:
+    """Return the async form of ``CsrfViewMiddleware.process_view``.
+
+    A read of the token in a streamed form waits for the client. The event loop
+    cannot wait, so the hook then runs on a thread.
+    """
+    process_view_async = sync_to_async(process_view, thread_sensitive=thread_sensitive)
+
+    async def view_hook(django_request: HttpRequest, *args: Any) -> HttpResponse | None:
+        if type(django_request) is _StreamedBodyHttpRequest:
+            return await process_view_async(django_request, *args)
+        return process_view(django_request, *args)
+
+    return view_hook
+
+
 def _is_debug_toolbar_middleware(middleware_class: Any) -> bool:
     """Return True for ``debug_toolbar.middleware.DebugToolbarMiddleware``."""
     return (
@@ -963,6 +1017,7 @@ class DjangoMiddlewareStack:
         "_response_hooks",
         "_ordered_hook_middleware",  # Hook middleware in declared order
         "_needs_lane",
+        "_csrf_phase_async",  # The request phase on a thread, when CsrfViewMiddleware can wait for a form
         "_allow_loop_reads_with_lane",
     )
 
@@ -1003,6 +1058,7 @@ class DjangoMiddlewareStack:
         self._request_hooks = self._view_hooks = self._response_hooks = ()
         lane_classes = [mw for mw in middleware_classes if _middleware_needs_lane(mw)]
         self._needs_lane = bool(lane_classes)
+        self._csrf_phase_async = None
         self._allow_loop_reads_with_lane = bool(lane_classes) and all(
             _is_debug_toolbar_middleware(mw) for mw in lane_classes
         )
@@ -1046,7 +1102,9 @@ class DjangoMiddlewareStack:
             # The compatibility chain calls hook by hook. A third-party hook can
             # block, so there it runs on a thread. Loop-safe contrib response hooks
             # keep a precomputed async wrapper used only when ``response_may_block`` is True.
-            if raw is None or (is_loop_safe and (name != "process_response" or response_blocker is None)):
+            if name == "process_view" and _reads_form_on_loop(middleware_class):
+                entry[name] = _csrf_view_hook(raw, thread_sensitive=self._needs_lane)
+            elif raw is None or (is_loop_safe and (name != "process_response" or response_blocker is None)):
                 entry[name] = raw
             else:
                 entry[name] = sync_to_async(raw, thread_sensitive=self._needs_lane)
@@ -1075,6 +1133,7 @@ class DjangoMiddlewareStack:
         self._call_middleware_chain = None
         self._call_middleware_chain_async = None
         self._request_phase_async = None
+        self._csrf_phase_async = None
         self._response_phase_async = None
         self._conditional_response_checkers = ()
         self._response_phase_conditional_async = None
@@ -1113,6 +1172,8 @@ class DjangoMiddlewareStack:
             if self._response_hooks:
                 self._response_phase_async = sync_to_async(self._run_response_phase, thread_sensitive=self._needs_lane)
         else:
+            if any(_reads_form_on_loop(type(entry["instance"])) for entry in entries):
+                self._csrf_phase_async = sync_to_async(self._run_request_phase, thread_sensitive=self._needs_lane)
             checkers = tuple(
                 e["response_may_block"]
                 for e in entries
@@ -1407,10 +1468,13 @@ class DjangoMiddlewareStack:
             # because that hook can block. All other phases run direct.
             if self._ordered_hook_middleware:
                 inline = in_lane_mode()
-                if inline or self._request_phase_async is None:
+                request_phase_async = self._request_phase_async
+                if request_phase_async is None and self._csrf_phase_async is not None and request._streams_body:
+                    request_phase_async = self._csrf_phase_async
+                if inline or request_phase_async is None:
                     django_response, entered = self._run_request_phase(django_request, request)
                 else:
-                    django_response, entered = await self._request_phase_async(django_request, request)
+                    django_response, entered = await request_phase_async(django_request, request)
                 if django_response is None:
                     try:
                         bolt_response = await self.get_response(request)
@@ -1489,7 +1553,8 @@ def _to_django_request(request: Request) -> HttpRequest:
     - Reuse empty dicts/QueryDicts where possible
     - Use direct attribute assignment (faster than setattr)
     """
-    django_request = _BoltHttpRequest(request.state)
+    streams_body = request._streams_body
+    django_request = _StreamedBodyHttpRequest(request) if streams_body else _BoltHttpRequest(request.state)
 
     # Copy basic attributes (direct assignment is faster)
     django_request.method = request.method
@@ -1522,10 +1587,11 @@ def _to_django_request(request: Request) -> HttpRequest:
         django_request.GET = _get_empty_querydict()  # Reuse singleton (no allocation)
 
     # Store body for raw access
-    body = request.body or b""
-    django_request._body = body
-    # An empty body needs a stream too, so request.read() gives b"" as in Django.
-    django_request._stream = io.BytesIO(body)
+    if not streams_body:
+        body = request.body or b""
+        django_request._body = body
+        # An empty body needs a stream too, so request.read() gives b"" as in Django.
+        django_request._stream = io.BytesIO(body)
 
     # Django parses POST and FILES on first read, from the content type.
     # This gives a multipart form to CsrfViewMiddleware, as with Django.

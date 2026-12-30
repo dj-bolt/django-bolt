@@ -2,7 +2,9 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyString};
 
+use crate::body_stream::BodyStream;
 use ahash::AHashMap;
+use bytes::Bytes;
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
@@ -71,7 +73,11 @@ pub struct PyRequest {
     /// the path info. Build it with `client_path`. Without a script name, it
     /// is the path info.
     pub path: String,
-    pub body: Vec<u8>,
+    pub body: Bytes,
+    /// The body of a request that reads `request.stream()`. `body` is empty when
+    /// the body arrives in chunks.
+    /// A read of `request.body` loads the stream into memory.
+    pub body_stream: PyOnceLock<Py<BodyStream>>,
     /// Path parameters - None when no path params (saves 1 PyDict alloc per request)
     pub path_params: Option<Py<PyDict>>,
     /// Query parameters - None when no query params (saves 1 PyDict alloc per request)
@@ -162,6 +168,15 @@ impl PyRequest {
         }
     }
 
+    /// The body as bytes. The first read of a streamed body waits for its end.
+    fn body_bytes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let body = match self.body_stream.get(py) {
+            Some(stream) => stream.get().load(py)?.as_ref(),
+            None => self.body.as_ref(),
+        };
+        Ok(PyBytes::new(py, body).into_any().unbind())
+    }
+
     #[inline]
     fn dict_or_empty<'py>(value: &Option<Py<PyDict>>, py: Python<'py>) -> Py<PyDict> {
         match value {
@@ -196,8 +211,25 @@ impl PyRequest {
 
     #[getter]
     #[inline]
-    fn body<'py>(&self, py: Python<'py>) -> Py<PyAny> {
-        PyBytes::new(py, &self.body).into_any().unbind()
+    fn body<'py>(&self, py: Python<'py>) -> PyResult<Py<PyAny>> {
+        self.body_bytes(py)
+    }
+
+    /// The body as an iterator of chunks, for `async for` and for `for`. A body
+    /// that is in memory is one chunk. Each call gives the same iterator.
+    fn stream(&self, py: Python<'_>) -> PyResult<Py<BodyStream>> {
+        let stream = self
+            .body_stream
+            .get_or_try_init(py, || Py::new(py, BodyStream::buffered(self.body.clone())))?;
+        Ok(stream.clone_ref(py))
+    }
+
+    /// Whether a read of `request.body` waits for the client.
+    #[getter]
+    fn _streams_body(&self, py: Python<'_>) -> bool {
+        self.body_stream
+            .get(py)
+            .is_some_and(|stream| !stream.get().is_loaded())
     }
 
     #[getter]
@@ -583,11 +615,16 @@ impl PyRequest {
     }
 
     #[pyo3(signature = (key, /, default=None))]
-    fn get<'py>(&self, py: Python<'py>, key: &str, default: Option<Py<PyAny>>) -> Py<PyAny> {
-        match key {
+    fn get<'py>(
+        &self,
+        py: Python<'py>,
+        key: &str,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        Ok(match key {
             "method" => PyString::new(py, &self.method).into_any().unbind(),
             "path" => PyString::new(py, &self.path).into_any().unbind(),
-            "body" => PyBytes::new(py, &self.body).into_any().unbind(),
+            "body" => self.body_bytes(py)?,
             "params" => match &self.path_params {
                 Some(d) => d.clone_ref(py).into_any(),
                 None => PyDict::new(py).into_any().unbind(),
@@ -601,14 +638,14 @@ impl PyRequest {
                 None => default.unwrap_or_else(|| py.None()),
             },
             _ => default.unwrap_or_else(|| py.None()),
-        }
+        })
     }
 
     fn __getitem__<'py>(&self, py: Python<'py>, key: &str) -> PyResult<Py<PyAny>> {
         match key {
             "method" => Ok(PyString::new(py, &self.method).into_any().unbind()),
             "path" => Ok(PyString::new(py, &self.path).into_any().unbind()),
-            "body" => Ok(PyBytes::new(py, &self.body).into_any().unbind()),
+            "body" => self.body_bytes(py),
             "params" => Ok(match &self.path_params {
                 Some(d) => d.clone_ref(py).into_any(),
                 None => PyDict::new(py).into_any().unbind(),
@@ -635,7 +672,7 @@ impl PyRequest {
         if key == "state" {
             return Ok(self.get_or_init_state(py).into_any());
         }
-        Ok(self.get(py, key, default))
+        self.get(py, key, default)
     }
 
     fn __setitem__(&mut self, key: &str, value: Py<PyAny>) -> PyResult<()> {

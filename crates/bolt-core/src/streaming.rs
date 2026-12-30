@@ -89,6 +89,24 @@ fn log_stream_error(py: Python<'_>, err: &PyErr) {
     }
 }
 
+/// The error that ends a response body when `err` says that the upload failed.
+///
+/// The generator read `request.stream()` and did not handle the error. The
+/// connection then closes with no end of the body, so the client does not take
+/// a short body as complete. Any other error ends the body normally.
+fn failed_upload(py: Python<'_>, err: &PyErr) -> Option<std::io::Error> {
+    let exceptions = py.import("django_bolt.exceptions").ok()?;
+    [
+        "RequestBodyTooLarge",
+        "RequestBodyTimeout",
+        "ClientDisconnect",
+    ]
+    .iter()
+    .filter_map(|name| exceptions.getattr(*name).ok())
+    .any(|class| err.is_instance(py, &class))
+    .then(|| std::io::Error::other(format!("the upload of the request failed: {err}")))
+}
+
 const ASYNC_STREAM_FORWARDER: &str = r#"
 import inspect
 import logging
@@ -109,9 +127,12 @@ async def forward(gen, sender):
             break
     except StopAsyncIteration:
         pass
-    except Exception:
+    except Exception as exc:
         # The status and headers are already sent. End the body and log the error.
         logger.exception("The body of a streaming response raised an error. The response body ends here.")
+        sent = sender.fail(exc)
+        if inspect.isawaitable(sent):
+            await sent
     finally:
         try:
             aclose = getattr(iterator, "aclose", None)
@@ -134,35 +155,48 @@ struct AsyncStreamSender {
     tx: Arc<Mutex<Option<mpsc::Sender<Result<Bytes, std::io::Error>>>>>,
 }
 
+impl AsyncStreamSender {
+    /// Send `item`. The result is a bool, or an awaitable of one when the channel is full.
+    fn push(&self, py: Python<'_>, item: Result<Bytes, std::io::Error>) -> PyResult<Py<PyAny>> {
+        let tx = self.tx.lock().unwrap().as_ref().cloned();
+        let Some(tx) = tx else {
+            return false.into_py_any(py);
+        };
+
+        // try_send gives the item back when the channel is full.
+        match tx.try_send(item) {
+            Ok(()) => true.into_py_any(py),
+            Err(TrySendError::Full(item)) => {
+                pyo3_async_runtimes::tokio::future_into_py_with_locals(
+                    py,
+                    self.locals.clone(),
+                    async move { Ok(tx.send(item).await.is_ok()) },
+                )
+                .map(Bound::unbind)
+            }
+            Err(TrySendError::Closed(_)) => false.into_py_any(py),
+        }
+    }
+}
+
 #[pymethods]
 impl AsyncStreamSender {
-    fn send(&mut self, item: Py<PyAny>) -> PyResult<Py<PyAny>> {
-        Python::attach(|py| {
-            let bytes = convert_python_chunk(item.bind(py)).ok_or_else(|| {
-                pyo3::exceptions::PyTypeError::new_err(
-                    "StreamingResponse async iterator yielded an unsupported chunk type",
-                )
-            })?;
-            let tx = self.tx.lock().unwrap().as_ref().cloned();
-            let Some(tx) = tx else {
-                return false.into_py_any(py);
-            };
+    fn send(&mut self, py: Python<'_>, item: Py<PyAny>) -> PyResult<Py<PyAny>> {
+        let bytes = convert_python_chunk(item.bind(py)).ok_or_else(|| {
+            pyo3::exceptions::PyTypeError::new_err(
+                "StreamingResponse async iterator yielded an unsupported chunk type",
+            )
+        })?;
+        self.push(py, Ok(bytes))
+    }
 
-            // try_send consumes the value, so we only clone if the channel is
-            // full and we need to retry with the async path.
-            match tx.try_send(Ok(bytes)) {
-                Ok(()) => true.into_py_any(py),
-                Err(TrySendError::Full(Ok(bytes))) => {
-                    pyo3_async_runtimes::tokio::future_into_py_with_locals(
-                        py,
-                        self.locals.clone(),
-                        async move { Ok(tx.send(Ok(bytes)).await.is_ok()) },
-                    )
-                    .map(Bound::unbind)
-                }
-                Err(TrySendError::Full(_) | TrySendError::Closed(_)) => false.into_py_any(py),
-            }
-        })
+    /// Cut the connection when `error` says that the upload failed.
+    fn fail(&mut self, error: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let py = error.py();
+        match failed_upload(py, &PyErr::from_value(error.clone())) {
+            Some(err) => self.push(py, Err(err)),
+            None => false.into_py_any(py),
+        }
     }
 
     fn close(&mut self) {
@@ -419,6 +453,7 @@ fn create_python_stream_with_config(
             let mut iterator: Option<Py<PyAny>> = None;
             let mut batch_buffer = Vec::with_capacity(sync_batch);
             let mut exhausted = false;
+            let mut upload_error = None;
 
             loop {
                 batch_buffer.clear();
@@ -456,6 +491,7 @@ fn create_python_stream_with_config(
                                 // generator could go on after an error. Do not call it again.
                                 if !err.is_instance_of::<pyo3::exceptions::PyStopIteration>(py) {
                                     log_stream_error(py, &err);
+                                    upload_error = failed_upload(py, &err);
                                 }
                                 return true;
                             }
@@ -491,6 +527,10 @@ fn create_python_stream_with_config(
                 if exhausted {
                     break;
                 }
+            }
+
+            if let Some(err) = upload_error {
+                let _ = tx.blocking_send(Err(err));
             }
 
             // Ensure sync generator cleanup runs

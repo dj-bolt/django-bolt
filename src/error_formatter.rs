@@ -14,6 +14,7 @@ use actix_web::http::StatusCode;
 use actix_web::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
 use actix_web::{HttpRequest, HttpResponse};
 use ahash::AHashMap;
+use bytes::Bytes;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
@@ -246,7 +247,8 @@ fn error_request(py: Python<'_>, req: &HttpRequest, state: &AppState) -> PyResul
     Ok(PyRequest {
         method: req.method().as_str().to_owned().into(),
         path: client_path(state.script_name.as_deref(), req.path().to_owned()),
-        body: Vec::new(),
+        body: Bytes::new(),
+        body_stream: pyo3::sync::PyOnceLock::new(),
         path_params: None,
         query_params: None,
         query_string: req.query_string().to_owned(),

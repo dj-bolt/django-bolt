@@ -6,6 +6,7 @@ import inspect
 from collections.abc import Callable
 from typing import Any
 
+from .concurrency import sync_to_thread
 from .params import Depends as DependsMarker
 
 _POSITIONAL_KINDS = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
@@ -109,6 +110,8 @@ def _compile_dep_arg_plan(
             )
         )
     dep_meta["_is_async_dep"] = is_async_dependency(dep_fn)
+    # Registration sets this for a sync dependency that can wait for request.stream().
+    dep_meta.setdefault("_waits_for_body", False)
     dep_meta["_is_request_only_dep"] = dep_meta.get("mode") == "request_only"
     dep_meta["_dep_nested"] = nested
     dep_meta["_dep_nested_sync"] = nested_sync
@@ -140,13 +143,16 @@ def dependency_needs_event_loop(
 ) -> bool:
     """Whether ``dep_fn``, or a dependency that it depends on, is async.
 
-    The sync injector can resolve a dependency only when this is false. For a
+    For an async handler, this is also true for a sync dependency that waits for
+    the body. The async injector runs it on a thread. The sync injector can resolve a dependency only when this is false. For a
     sync handler, a nested dependency counts in its sync form, as
     :func:`resolve_dependency_sync` resolves it.
     """
     if is_async_dependency(dep_fn):
         return True
     dep_meta = compile_dependency(dep_fn, handler_meta, compile_binder, http_method, path)
+    if dep_meta["_waits_for_body"] and not sync_handler:
+        return True
     nested = dep_meta["_dep_nested_sync"] if sync_handler else dep_meta["_dep_nested"]
     return any(
         dependency_needs_event_loop(
@@ -290,6 +296,8 @@ async def resolve_dependency(
     if dep_meta["_is_request_only_dep"]:
         if dep_meta["_is_async_dep"]:
             value = await dep_fn(request)
+        elif dep_meta["_waits_for_body"]:
+            value = await sync_to_thread(dep_fn, request)
         else:
             value = dep_fn(request)
     elif not dep_meta["_dep_arg_plan"]:
@@ -322,6 +330,8 @@ async def resolve_dependency(
         )
         if dep_meta["_is_async_dep"]:
             value = await dep_fn(*args, **kwargs)
+        elif dep_meta["_waits_for_body"]:
+            value = await sync_to_thread(dep_fn, *args, **kwargs)
         else:
             value = dep_fn(*args, **kwargs)
 

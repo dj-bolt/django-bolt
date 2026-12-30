@@ -22,6 +22,7 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 
 use bolt_asgi::asgi_http;
+use bolt_core::body_stream::BodyPump;
 use bolt_core::error::{self, handle_python_error};
 use bolt_core::form_parsing::{
     DEFAULT_MAX_FIELDS, DEFAULT_MAX_PARTS, DEFAULT_MEMORY_LIMIT, ERROR_TYPE_PAYLOAD_TOO_LARGE,
@@ -1621,7 +1622,8 @@ async fn route_request(
     // Bolt does not read the body of a request that Rust answers: a flood of
     // rejected requests reads no body, and a 413 cannot replace the answer.
     let reads_body = (needs_body || needs_form_parsing) && !answered;
-    let content_length = if reads_body {
+    let streams_body = plan.is_some_and(|p| p.streams_body()) && !answered;
+    let content_length = if reads_body || streams_body {
         parse_content_length(&req)
     } else {
         None
@@ -1632,7 +1634,11 @@ async fn route_request(
 
     // Read body from payload only when needed.
     // For multipart, we need the payload stream directly.
+    let mut stream_payload = None;
     let (body, form_result): (Vec<u8>, Option<FormParseResult>) = if !reads_body {
+        if streams_body {
+            stream_payload = Some(payload);
+        }
         (Vec::new(), None)
     } else if needs_form_parsing && is_multipart {
         // Multipart form parsing - uses the payload stream directly
@@ -1715,6 +1721,8 @@ async fn route_request(
             (body_vec, None)
         }
     };
+
+    let mut body_pump = None;
 
     // Check if this is a HEAD request (needed for body stripping after Python handler)
     let is_head_request = method == "HEAD";
@@ -1843,12 +1851,21 @@ async fn route_request(
             (None, None)
         };
 
+        let body_stream = pyo3::sync::PyOnceLock::new();
+        if let Some(payload) = stream_payload {
+            let (pump, stream) =
+                BodyPump::new(payload, state.max_payload_size, state.body_stream_timeout);
+            body_pump = Some(pump);
+            let _ = body_stream.set(py, Py::new(py, stream)?);
+        }
+
         // OPTIMIZATION: Move owned strings into PyRequest — no .clone() needed.
         // Error paths reconstruct from req.method()/req.path() (cold path, HttpRequest still alive).
         let request = PyRequest {
             method: method_static,
             path: request::client_path(state.script_name.as_deref(), path_owned),
-            body,
+            body: Bytes::from(body),
+            body_stream,
             path_params: path_params_py,
             query_params: query_params_py,
             query_string: query_string.map(str::to_owned).unwrap_or_default(),
@@ -1980,15 +1997,25 @@ async fn route_request(
             )
             .await
         }
-        Ok(DispatchOutcome::Pending(fut)) => match fut.await {
+        Ok(DispatchOutcome::Pending(fut)) => match match &mut body_pump {
+            // Boxed: the future of this function does not grow for other routes.
+            Some(pump) => Box::pin(pump.drive(fut)).await,
+            None => fut.await,
+        } {
             Ok(result_obj) => {
+                let mut stream_config = state.stream_config;
+                if streams_body {
+                    // A client can wait for an item of the response before it
+                    // sends more of the body, so a batch of items could wait forever.
+                    stream_config.sync_batch_size = 1;
+                }
                 match response_from_wire_result(
                     result_obj,
                     skip_compression,
                     skip_cors,
                     is_head_request,
                     &req,
-                    state.stream_config,
+                    stream_config,
                 )
                 .await
                 {
@@ -2016,6 +2043,10 @@ async fn route_request(
             handle_python_error(py, e, req.path(), req.method().as_str(), state.debug)
         }),
     };
+
+    if let Some(pump) = body_pump {
+        response = pump.attach(response);
+    }
 
     // RFC 9110, section 9.3.2: a HEAD answer has the header fields of the GET
     // answer and no body. The compression middleware reads the size of the

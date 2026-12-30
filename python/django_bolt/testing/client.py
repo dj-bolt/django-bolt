@@ -221,7 +221,7 @@ class BoltTestTransport(httpx.BaseTransport):
 
         try:
             # The Rust function waits for the response of a test worker thread.
-            status_code, resp_headers, resp_body = _core.test_request(
+            status_code, resp_headers, resp_body, complete = _core.test_request(
                 app_id=self.app_id,
                 method=method,
                 path=path,
@@ -242,6 +242,9 @@ class BoltTestTransport(httpx.BaseTransport):
 
         if self.exceptions is not None and (error := self.exceptions.take(resp_headers)) is not None:
             raise error
+        if not complete:
+            # httpx gives this error when runbolt cuts the connection.
+            raise httpx.RemoteProtocolError("The server closed the connection before the end of the body.")
         return Response(
             status_code=status_code,
             headers=resp_headers,
@@ -294,7 +297,7 @@ class AsyncBoltTestTransport(httpx.AsyncBaseTransport):
             # Run the synchronous Rust function in a thread executor
             # to avoid blocking the async event loop
             loop = asyncio.get_running_loop()
-            status_code, resp_headers, resp_body = await loop.run_in_executor(
+            status_code, resp_headers, resp_body, complete = await loop.run_in_executor(
                 None,  # Use default executor
                 lambda: _core.test_request(
                     app_id=self.app_id,
@@ -318,6 +321,9 @@ class AsyncBoltTestTransport(httpx.AsyncBaseTransport):
 
         if self.exceptions is not None and (error := self.exceptions.take(resp_headers)) is not None:
             raise error
+        if not complete:
+            # httpx gives this error when runbolt cuts the connection.
+            raise httpx.RemoteProtocolError("The server closed the connection before the end of the body.")
         return Response(
             status_code=status_code,
             headers=resp_headers,

@@ -141,6 +141,9 @@ pub struct AppState {
     pub asgi_mount_timeout: Duration,
     /// How long a native route handler has to call `complete`.
     pub native_route_timeout: Duration,
+    /// `BOLT_BODY_STREAM_TIMEOUT`: the longest wait for the next bytes of a
+    /// body that a handler reads with `request.stream()`.
+    pub body_stream_timeout: Duration,
     /// Streaming limits, read once at startup (see `StreamConfig::read`).
     pub stream_config: StreamConfig,
     pub global_cors_config: Option<CorsConfig>, // Global CORS configuration from Django settings

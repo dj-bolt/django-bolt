@@ -6,6 +6,8 @@ PyRequest from Rust (src/request.rs). This Protocol provides type hints
 and IDE autocomplete.
 """
 
+from __future__ import annotations
+
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -15,6 +17,8 @@ from typing import (
 
 if TYPE_CHECKING:
     from django.contrib.sessions.backends.base import SessionBase
+
+    from .types import BodyStream
 
 
 @runtime_checkable
@@ -50,6 +54,10 @@ class Request(Protocol):
     @property
     def body(self) -> bytes:
         """Request body as bytes"""
+        ...
+
+    def stream(self) -> BodyStream:
+        """The request body in chunks, as they arrive: ``async for`` or, in sync code, ``for``."""
         ...
 
     @property
@@ -101,7 +109,7 @@ class Request(Protocol):
         ...
 
     @property
-    def session(self) -> "SessionBase":
+    def session(self) -> SessionBase:
         """Django session (requires SessionMiddleware)"""
         ...
 

@@ -17,9 +17,10 @@ Example:
 
 import inspect
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable
 from contextlib import suppress
 from functools import cache
+from types import AsyncGeneratorType, GeneratorType
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -32,6 +33,7 @@ from ._view_context import _current_action, _current_request
 from .exceptions import HTTPException
 from .pagination import PaginationBase
 from .request import Request
+from .responses import StreamingResponse
 from .serializers.base import _RELATION_ATTNAMES, Serializer, _relation_attnames
 from .typing import cacheable_response_type
 
@@ -153,6 +155,41 @@ def _column_values(model: type[Model], values: Iterable[tuple[str, Any]], skip: 
     return result
 
 
+_STREAMS = (StreamingResponse, AsyncGeneratorType, GeneratorType)
+
+
+async def _async_items(items: AsyncGenerator, request: Request, action: str) -> AsyncGenerator:
+    _current_request.set(request)
+    _current_action.set(action)
+    try:
+        async for item in items:
+            yield item
+    finally:
+        await items.aclose()
+
+
+def _sync_items(items: Generator, request: Request, action: str) -> Generator:
+    _current_request.set(request)
+    _current_action.set(action)
+    yield from items
+
+
+def _keep_view_context(result: Any) -> Any:
+    """Keep ``self.request`` and ``self.action`` for a generator of a view method.
+
+    Bolt runs the generator after the method, in another context.
+    """
+    items = result.content if isinstance(result, StreamingResponse) else result
+    if isinstance(items, AsyncGeneratorType):
+        items = _async_items(items, _current_request.get(), _current_action.get())
+    elif isinstance(items, GeneratorType):
+        items = _sync_items(items, _current_request.get(), _current_action.get())
+    if isinstance(result, StreamingResponse):
+        result.content = items
+        return result
+    return items
+
+
 class APIView:
     """
     Base class for class-based views in Django-Bolt.
@@ -267,7 +304,8 @@ class APIView:
                 """Auto-generated async view handler that calls bound method directly."""
                 _current_action.set(_action)
                 _current_request.set(args[request_index] if request_name is None else kwargs[request_name])
-                return await bound_method(*args[skip:], **kwargs)
+                result = await bound_method(*args[skip:], **kwargs)
+                return _keep_view_context(result) if isinstance(result, _STREAMS) else result
 
         else:
             # Create sync wrapper for sync methods
@@ -275,7 +313,8 @@ class APIView:
                 """Auto-generated sync view handler that calls bound method directly."""
                 _current_action.set(_action)
                 _current_request.set(args[request_index] if request_name is None else kwargs[request_name])
-                return bound_method(*args[skip:], **kwargs)
+                result = bound_method(*args[skip:], **kwargs)
+                return _keep_view_context(result) if isinstance(result, _STREAMS) else result
 
         view_handler.__wrapped__ = method_handler
 

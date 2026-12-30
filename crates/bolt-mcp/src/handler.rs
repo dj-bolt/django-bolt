@@ -15,6 +15,7 @@
 //! GIL discipline: Python objects are built inside scoped `Python::attach`
 //! blocks; awaits always happen outside them.
 
+use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -245,7 +246,8 @@ fn tool_request(
     let request = PyRequest {
         method: parts.method.clone().into(),
         path: client_path(parts.script_name.as_deref(), parts.path.clone()),
-        body: Vec::new(),
+        body: Bytes::new(),
+        body_stream: pyo3::sync::PyOnceLock::new(),
         path_params: None,
         query_params: Some(
             string_map_to_py_dict(py, &parse_query_string(&parts.query_string), &[])?.unbind(),

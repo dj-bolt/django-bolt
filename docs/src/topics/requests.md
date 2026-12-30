@@ -273,6 +273,56 @@ async def mailer_webhook(request: Request) -> dict:
     return {"size": len(request.body)}
 ```
 
+### Stream a large body
+
+`request.stream()` gives the body in chunks, as they arrive. Use it for a body that is too large for memory:
+
+```python
+import hashlib
+
+
+@api.post("/backups")
+async def upload_backup(request: Request) -> dict:
+    digest = hashlib.sha256()
+    async for chunk in request.stream():
+        digest.update(chunk)
+    return {"sha256": digest.hexdigest()}
+```
+
+In a sync handler, use `for`. Bolt runs the handler on a thread:
+
+```python
+@api.post("/backups/file")
+def save_backup(request: Request) -> dict:
+    with open("/tmp/backup.bin", "wb") as file:
+        for chunk in request.stream():
+            file.write(chunk)
+    return {"saved": True}
+```
+
+A slow handler slows the client. Bolt keeps only a few chunks in memory.
+When the client disconnects, the loop raises `ClientDisconnect`. Delete an incomplete file there.
+
+`BOLT_MAX_UPLOAD_SIZE` limits this body too. The default is 1 MiB, so set a larger value.
+A larger `Content-Length` gets `413` before the handler runs. A larger chunked body raises `RequestBodyTooLarge` in the loop, and the client gets `413`.
+A client that sends nothing for `BOLT_BODY_STREAM_TIMEOUT` seconds gets `408`.
+
+A `StreamingResponse` can read the body while it sends the response. After the first bytes of a `StreamingResponse`, the status cannot change.
+When the upload then fails and the generator does not handle the exception, Bolt logs it and closes the connection.
+The client thus gets an error, not a short body that looks complete.
+
+A handler reads the body in one way. Bolt raises `TypeError` at registration when a handler or its dependencies use `request.stream()` and one of these:
+
+- `request.body`
+- A body, `Form()` or `File()` argument
+
+In two cases the whole body goes to memory, and the loop gets one chunk:
+
+- A Django middleware reads the body. `CsrfViewMiddleware` does this for a form that a client sends with `POST`.
+- Only a helper function calls `request.stream()`. Write the call in the handler, and give the stream to the helper: `save(request.stream())`.
+
+Middleware that runs on the event loop cannot read `request.body` on such a route. The read raises `RuntimeError`. This is true for async Bolt middleware and for async-only Django middleware.
+
 ## Read headers
 
 Use `Header()`. Without an `alias`, Bolt reads the header with the argument name in lower case, with `-` for each `_`:
@@ -510,6 +560,7 @@ These are the most used attributes. The [Request reference](../ref/request.md) l
 | --- | --- |
 | `method`, `path` | The HTTP method and the path, as `str` |
 | `body` | The raw body, as `bytes` |
+| `stream()` | The body in chunks, as they arrive |
 | `headers`, `cookies`, `query` | `dict` of the headers, cookies and query values |
 | `params` | `dict` of the path parameters, converted to their types |
 | `state` | A `dict` for your own data during the request, for example from middleware |

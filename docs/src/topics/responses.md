@@ -354,6 +354,7 @@ id,title
 Pass the generator object, `rows()`, not the function `rows`. A function raises `TypeError`.
 Bolt sends the status and headers before the first chunk. An exception in the generator thus ends the body early, and the status stays 200.
 Bolt logs the exception to the `django_bolt.streaming` logger.
+An exception of a failed upload also closes the connection. See [Stream a large body](requests.md#stream-a-large-body).
 
 A handler can also be an async generator. Annotate it with `AsyncIterator[T]`, and Bolt sends each item as one JSON line:
 

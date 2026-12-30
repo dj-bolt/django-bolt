@@ -598,11 +598,12 @@ fn exceeds_server_head_limits(
 /// - handle_request handler
 ///
 /// The calling thread releases the GIL and waits for the response. The
-/// result is `(status_code, headers, body)`. Each header value is bytes.
+/// result is `(status_code, headers, body, complete)`. Each header value is bytes.
+/// `complete` is false when the server would cut the connection in the body.
 #[pyfunction]
 #[expect(
     clippy::type_complexity,
-    reason = "PyO3 wire format: TestClient reads (status, headers, body) as one tuple"
+    reason = "PyO3 wire format: TestClient reads (status, headers, body, complete) as one tuple"
 )]
 pub fn test_request(
     py: Python<'_>,
@@ -612,7 +613,7 @@ pub fn test_request(
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     query_string: Option<String>,
-) -> PyResult<(u16, Vec<(String, Vec<u8>)>, Vec<u8>)> {
+) -> PyResult<(u16, Vec<(String, Vec<u8>)>, Vec<u8>, bool)> {
     let target_len = path.len() + query_string.as_ref().map_or(0, |query| query.len() + 1);
     if exceeds_server_head_limits(&method, target_len, &headers) {
         // The answer of actix-http: no body, and the connection closes.
@@ -620,7 +621,7 @@ pub fn test_request(
             ("content-length".to_owned(), b"0".to_vec()),
             ("connection".to_owned(), b"close".to_vec()),
         ];
-        return Ok((431, headers, Vec::new()));
+        return Ok((431, headers, Vec::new(), true));
     }
     py.detach(move || {
         // Ensure TASK_LOCALS is initialized for SSE/streaming support
@@ -634,7 +635,7 @@ pub fn test_request(
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let job: TestJob = Box::new(move || {
             Box::pin(async move {
-                let result: PyResult<(u16, Vec<(String, Vec<u8>)>, Vec<u8>)> = async move {
+                let result: PyResult<(u16, Vec<(String, Vec<u8>)>, Vec<u8>, bool)> = async move {
                     Python::attach(refresh_default_executor)?;
 
                     // Read test app state
@@ -681,6 +682,7 @@ pub fn test_request(
                         max_param_length: config.max_param_length,
                         asgi_mount_timeout: config.asgi_mount_timeout,
                         native_route_timeout: config.native_route_timeout,
+                        body_stream_timeout: config.body_stream_timeout,
                         stream_config: config.stream_config,
                         global_cors_config: config.global_cors_config,
                         global_compression_config: compression,
@@ -790,10 +792,15 @@ pub fn test_request(
                         .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
                         .collect();
 
-                    // Use test::read_body which handles various body types including Encoder
-                    let resp_body = test::read_body(response).await.to_vec();
+                    let resp_body = test::try_read_body(response).await;
+                    let complete = resp_body.is_ok();
 
-                    Ok((status, resp_headers, resp_body))
+                    Ok((
+                        status,
+                        resp_headers,
+                        resp_body.map(|body| body.to_vec()).unwrap_or_default(),
+                        complete,
+                    ))
                 }
                 .await;
                 let _ = done_tx.send(result);
@@ -1269,6 +1276,7 @@ mod tests {
                 max_param_length: 1024,
                 asgi_mount_timeout: Duration::from_secs(30),
                 native_route_timeout: Duration::from_secs(30),
+                body_stream_timeout: Duration::from_secs(60),
                 stream_config: StreamConfig {
                     sync_batch_size: 5,
                     channel_capacity: 32,

@@ -99,10 +99,13 @@ class DependencyNeeds:
     needs_query: bool = False
     needs_headers: bool = False
     needs_cookies: bool = False
-
-    @property
-    def saturated(self) -> bool:
-        return self.needs_body and self.needs_query and self.needs_headers and self.needs_cookies
+    streams_body: bool = False
+    """Whether a dependency reads request.stream()"""
+    reads_body: bool = False
+    """Whether the source of a dependency has a read of request.body"""
+    stream_readers: list[dict[str, Any]] = field(default_factory=list)
+    """The bindings of the dependencies that call request.stream(), or that give
+    the request to other code, which can call it."""
 
     def set_all(self) -> None:
         self.needs_body = True
@@ -284,6 +287,16 @@ class HandlerAnalysis:
     request_needs_body: bool = False
     """Whether the handler reads request.body"""
 
+    request_streams_body: bool = False
+    """Whether the handler reads request.stream()"""
+
+    request_reads_body: bool = False
+    """Whether the source has a read of request.body. A request that the
+    handler hands on sets only request_needs_body."""
+
+    request_handed_on: bool = False
+    """Whether the handler gives the request to other code, which can read any part of it"""
+
     request_needs_query: bool = False
     """Whether the handler reads request.query or query-derived helpers"""
 
@@ -339,9 +352,38 @@ class OrmVisitor(ast.NodeVisitor):
     def __init__(self, request_param_names: set[str] | None = None) -> None:
         self.analysis = HandlerAnalysis()
         self.request_param_names = request_param_names or set()
+        self.self_is_view = True
 
     def _is_request_name(self, node: ast.AST) -> bool:
         return isinstance(node, ast.Name) and node.id in self.request_param_names
+
+    def _visit_nested_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
+        """Visit a function in the handler. Its own parameters hide the names of the handler."""
+        args = node.args
+        # The defaults, the annotations and the decorators run in the outer scope.
+        for outer in (args, getattr(node, "returns", None), *getattr(node, "decorator_list", ())):
+            if outer is not None:
+                self.visit(outer)
+        positional = (*args.posonlyargs, *args.args)
+        own = {arg.arg for arg in (*positional, *args.kwonlyargs, args.vararg, args.kwarg) if arg is not None}
+        # A parameter whose default is the request, as in ``request=request``, is the request.
+        with_default = (
+            *zip(positional[::-1], args.defaults[::-1], strict=False),
+            *zip(args.kwonlyargs, args.kw_defaults, strict=True),
+        )
+        captured = {arg.arg for arg, default in with_default if default is not None and self._is_request(default)}
+        outer_names = self.request_param_names, self.self_is_view
+        self.request_param_names = (self.request_param_names - own) | captured
+        self.self_is_view = self.self_is_view and "self" not in own
+        for inner in [node.body] if isinstance(node, ast.Lambda) else node.body:
+            self.visit(inner)
+        self.request_param_names, self.self_is_view = outer_names
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _visit_nested_function
+
+    def _is_request(self, node: ast.AST) -> bool:
+        """Whether ``node`` is the request. A class-based view has it in ``self.request`` too."""
+        return self._is_request_name(node) or (self.self_is_view and _dotted_name(node) == "self.request")
 
     def _mark_request_component_attr(self, attr_name: str) -> None:
         if attr_name == "body":
@@ -361,7 +403,7 @@ class OrmVisitor(ast.NodeVisitor):
             # These read META, as the "META" branch above.
             self.analysis.request_needs_headers = True
             self.analysis.request_needs_query = True
-        elif attr_name not in {"method", "path", "params", "context", "state", "user", "auser"}:
+        elif attr_name not in {"stream", "method", "path", "params", "context", "state", "user", "auser"}:
             # Unknown methods and descriptors can read any request component.
             self._mark_all_request_components()
 
@@ -374,6 +416,10 @@ class OrmVisitor(ast.NodeVisitor):
         # these. Another key, such as "META", gives the default or a KeyError.
         if key in ("body", "query", "headers", "cookies"):
             self._mark_request_component_attr(key)
+
+    def _mark_body_key(self, key: ast.AST) -> None:
+        if isinstance(key, ast.Constant) and key.value == "body":
+            self.analysis.request_reads_body = True
 
     def _check_for_objects_chain(self, node: ast.AST) -> bool:
         """Return whether ``node`` reaches a manager through attributes and calls.
@@ -406,6 +452,11 @@ class OrmVisitor(ast.NodeVisitor):
         reads_request = self._is_request_name(node.value)
         if reads_request:
             self._mark_request_component_attr(attr_name)
+        if self._is_request(node.value):
+            if attr_name == "stream":
+                self.analysis.request_streams_body = True
+            elif attr_name == "body":
+                self.analysis.request_reads_body = True
 
         # Check for .objects manager access
         if attr_name in ORM_MANAGER_ATTRS:
@@ -443,9 +494,17 @@ class OrmVisitor(ast.NodeVisitor):
         """
         if isinstance(node.ctx, ast.Load) and node.id in self.request_param_names:
             self._mark_all_request_components()
+            self.analysis.request_handed_on = True
 
     def visit_Call(self, node: ast.Call) -> None:
         """Detect function calls that might be blocking."""
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("get", "setdefault")
+            and node.args
+            and self._is_request(node.func.value)
+        ):
+            self._mark_body_key(node.args[0])
         if isinstance(node.func, ast.Attribute) and self._is_request_name(node.func.value) and node.func.attr == "get":
             if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                 self._mark_request_component_key(node.args[0].value)
@@ -475,6 +534,8 @@ class OrmVisitor(ast.NodeVisitor):
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
         """Detect request['headers'] style access."""
+        if self._is_request(node.value):
+            self._mark_body_key(node.slice)
         if self._is_request_name(node.value):
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
                 self._mark_request_component_key(node.slice.value)
@@ -644,8 +705,6 @@ def _walk_dep_tree(
     visited: set[int],
 ) -> None:
     for dep_field in meta["fields"]:
-        if acc.saturated:
-            return
         if dep_field.source != "dependency":
             continue
         # A bare Depends() has no callable. compile_dep_fn raises for it below.
@@ -660,7 +719,7 @@ def _walk_dep_tree(
         except Exception:
             # Unknown introspection failure — assume the dep needs every component.
             acc.set_all()
-            return
+            continue
 
         # A request_only dependency has no needs_* flags.
         acc.needs_body |= bool(dep_meta.get("needs_body"))
@@ -673,7 +732,10 @@ def _walk_dep_tree(
             dep_analysis = analyze_handler(dep_fn, request_param_names=dep_request_names)
             if dep_analysis.analysis_failed:
                 acc.set_all()
-                return
+            acc.streams_body |= dep_analysis.request_streams_body
+            acc.reads_body |= dep_analysis.request_reads_body
+            if dep_analysis.request_streams_body or dep_analysis.request_handed_on or dep_analysis.analysis_failed:
+                acc.stream_readers.append(dep_meta)
             acc.needs_body |= dep_analysis.request_needs_body
             acc.needs_query |= dep_analysis.request_needs_query
             acc.needs_headers |= dep_analysis.request_needs_headers

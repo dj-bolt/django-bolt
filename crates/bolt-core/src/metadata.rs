@@ -429,6 +429,7 @@ impl RouteExecutionPlan {
     const IS_ASYNC: u16 = 1 << 10;
     const CAN_LANE_DISPATCH: u16 = 1 << 11;
     const RUNS_PYTHON_MIDDLEWARE: u16 = 1 << 12;
+    const STREAMS_BODY: u16 = 1 << 13;
 
     #[allow(clippy::too_many_arguments)]
     pub fn from_parts(
@@ -445,6 +446,7 @@ impl RouteExecutionPlan {
         is_async: bool,
         can_lane_dispatch: bool,
         runs_python_middleware: bool,
+        streams_body: bool,
     ) -> Self {
         let mut bits = 0u16;
         if needs_body {
@@ -485,6 +487,9 @@ impl RouteExecutionPlan {
         }
         if runs_python_middleware {
             bits |= Self::RUNS_PYTHON_MIDDLEWARE;
+        }
+        if streams_body {
+            bits |= Self::STREAMS_BODY;
         }
         Self { bits }
     }
@@ -554,6 +559,12 @@ impl RouteExecutionPlan {
     #[inline]
     pub const fn runs_python_middleware(self) -> bool {
         (self.bits & Self::RUNS_PYTHON_MIDDLEWARE) != 0
+    }
+
+    /// The handler reads the body with `request.stream()`. `needs_body` is false.
+    #[inline]
+    pub const fn streams_body(self) -> bool {
+        (self.bits & Self::STREAMS_BODY) != 0
     }
 }
 
@@ -917,6 +928,12 @@ impl RouteMetadata {
             .flatten()
             .and_then(|v| v.extract::<bool>().ok())
             .unwrap_or(false);
+        let streams_body = py_meta
+            .get_item("streams_body")
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract::<bool>().ok())
+            .unwrap_or(false);
         let plan = RouteExecutionPlan::from_parts(
             needs_body,
             needs_query,
@@ -931,6 +948,7 @@ impl RouteMetadata {
             is_async,
             can_lane_dispatch,
             runs_python_middleware,
+            streams_body,
         );
 
         // Form field type hints (same format as path_types)
@@ -1767,7 +1785,7 @@ mod tests {
     // ---- RouteExecutionPlan ----
 
     /// The plan in the order of the arguments of `from_parts`.
-    fn readings(plan: RouteExecutionPlan) -> [bool; 13] {
+    fn readings(plan: RouteExecutionPlan) -> [bool; 14] {
         [
             plan.needs_body(),
             plan.needs_query(),
@@ -1782,37 +1800,38 @@ mod tests {
             plan.is_async(),
             plan.can_lane_dispatch(),
             plan.runs_python_middleware(),
+            plan.streams_body(),
         ]
     }
 
-    fn only(index: usize) -> [bool; 13] {
-        let mut flags = [false; 13];
+    fn only(index: usize) -> [bool; 14] {
+        let mut flags = [false; 14];
         flags[index] = true;
         flags
     }
 
-    fn plan_of(f: [bool; 13]) -> RouteExecutionPlan {
+    fn plan_of(f: [bool; 14]) -> RouteExecutionPlan {
         RouteExecutionPlan::from_parts(
-            f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12],
+            f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13],
         )
     }
 
     #[test]
     fn an_empty_plan_has_no_flag() {
-        assert_eq!(readings(plan_of([false; 13])), [false; 13]);
-        assert_eq!(readings(RouteExecutionPlan::default()), [false; 13]);
+        assert_eq!(readings(plan_of([false; 14])), [false; 14]);
+        assert_eq!(readings(RouteExecutionPlan::default()), [false; 14]);
     }
 
     #[test]
     fn each_plan_argument_sets_only_its_own_flag() {
-        for index in 0..13 {
+        for index in 0..readings(RouteExecutionPlan::default()).len() {
             assert_eq!(readings(plan_of(only(index))), only(index), "flag {index}");
         }
     }
 
     #[test]
     fn a_plan_keeps_all_flags_when_all_are_set() {
-        assert_eq!(readings(plan_of([true; 13])), [true; 13]);
+        assert_eq!(readings(plan_of([true; 14])), [true; 14]);
     }
 
     // ---- RateLimitKey and the config defaults ----
@@ -2409,7 +2428,7 @@ mod tests {
     #[test]
     fn a_route_with_every_flag_off_has_an_empty_plan() {
         let meta = route("");
-        assert_eq!(readings(meta.plan), [false; 13]);
+        assert_eq!(readings(meta.plan), [false; 14]);
         assert!(!meta.needs_path_params && !meta.is_static_route);
         assert_eq!(meta.default_status_code, 200);
         assert!(meta.auth_backends.is_empty() && meta.guards.is_empty());
@@ -2555,7 +2574,7 @@ mod tests {
 
         assert_eq!(readings(route("'skip': ['cors']").plan), only(5));
         assert_eq!(readings(route("'skip': ['compression']").plan), only(6));
-        assert_eq!(readings(route("'skip': ['other']").plan), [false; 13]);
+        assert_eq!(readings(route("'skip': ['other']").plan), [false; 14]);
         // A skip value that is not a list of str is ignored.
         assert!(route("'skip': 'cors'").skip.is_empty());
         assert!(route("'skip': None").skip.is_empty());
@@ -2567,7 +2586,7 @@ mod tests {
         assert_eq!(readings(route("'is_async': True").plan), only(10));
         assert_eq!(readings(route("'can_lane_dispatch': True").plan), only(11));
         let off = route("'can_sync_dispatch': 'yes', 'is_async': 1, 'can_lane_dispatch': None");
-        assert_eq!(readings(off.plan), [false; 13]);
+        assert_eq!(readings(off.plan), [false; 14]);
         let all = route("'can_sync_dispatch': True, 'is_async': True, 'can_lane_dispatch': True");
         assert_eq!(readings(all.plan)[9..12], [true, true, true]);
         assert_eq!(
@@ -2576,7 +2595,7 @@ mod tests {
         );
         assert_eq!(
             readings(route("'runs_python_middleware': 1").plan),
-            [false; 13]
+            [false; 14]
         );
     }
 
@@ -2746,11 +2765,11 @@ mod tests {
 
         let meta = route("'guards': [{'type': 'allow_any'}]");
         assert!(!meta.guards.is_empty() && !meta.guards.is_enforcing());
-        assert_eq!(readings(meta.plan), [false; 13]);
+        assert_eq!(readings(meta.plan), [false; 14]);
 
         let meta = route("'guards': None");
         assert!(meta.guards.is_empty());
-        assert_eq!(readings(meta.plan), [false; 13]);
+        assert_eq!(readings(meta.plan), [false; 14]);
     }
 
     #[test]
