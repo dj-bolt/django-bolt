@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`auth_claims` kept nested JWT claims as `None`** - A custom claim whose value was a JSON object or array appeared in `auth_claims` as `None`. Scalar claims were correct. Now `auth_claims` converts nested objects and arrays to Python `dict` and `list`, as `json.loads` does. (#1038)
+
 ## [0.14.1]
 
 ### Security
@@ -15,7 +19,6 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- **`auth_claims` kept nested JWT claims as `None`** - A custom claim whose value was a JSON object or array appeared in `auth_claims` as `None`. Scalar claims were correct. Now `auth_claims` converts nested objects and arrays to Python `dict` and `list`, as `json.loads` does. (#1038)
 - **Paginated ViewSet schemas and response annotations** - Bolt uses the ViewSet serializer to infer the page item schema. Response annotations can now include unhashable `Annotated` metadata, such as a dictionary.
 - **A paginated list sends only the fields of its declared item type** - Some routes with `@paginate` or `pagination_class` ignored the declared item type. Each item then had all the columns of the model. With the `User` model, the columns include the password hash. Now Bolt converts each item to the declared type, as for a route with no `@paginate`. These routes had the problem:
   - A route with an item type that is not a plain `Serializer` or `msgspec.Struct`: a dataclass, an attrs class, a `TypedDict`, a generic Struct or Serializer, `Annotated[...]`, a `type` alias, a `NewType` or `Item | None`.
