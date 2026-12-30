@@ -122,8 +122,16 @@ from .serialization import (
     serialize_response_sync,
 )
 from .status_codes import HTTP_201_CREATED, HTTP_204_NO_CONTENT
-from .typing import HandlerMetadata, HandlerPattern
-from .views import APIView, ViewSet, _copy_route_middleware, _layer, _plan_request_argument, request_item_type
+from .typing import HandlerMetadata, HandlerPattern, cacheable_response_type
+from .views import (
+    APIView,
+    ViewSet,
+    _copy_route_middleware,
+    _layer,
+    _plan_request_argument,
+    request_item_type,
+    serializer_action_args,
+)
 from .websocket import mark_websocket_handler
 
 logger = logging.getLogger(__name__)
@@ -1731,6 +1739,7 @@ class BoltAPI:
                     inferred_serializer = self._infer_viewset_serializer_class(
                         viewset_cls,
                         action_name if action_name == "list" else "retrieve",
+                        view_kwargs,
                     )
                     if (
                         inferred_serializer is None
@@ -1822,19 +1831,22 @@ class BoltAPI:
 
         return decorator
 
-    def _infer_viewset_serializer_class(self, viewset_cls: type[ViewSet], action_name: str):
+    def _infer_viewset_serializer_class(
+        self, viewset_cls: type[ViewSet], action_name: str, view_kwargs: dict[str, Any]
+    ):
         """
         Best-effort serializer inference for unannotated viewset actions.
 
-        Called at registration time (no request context). We pass *action_name*
-        explicitly, and ``self.action`` has the same value during the call, so
-        an override can read either of them. ``self.request`` is not available.
+        Use the same lookup field as the registered view. Set ``self.action``
+        and pass the action if the override accepts it. There is no request.
         """
         token = _current_action.set(action_name)
         try:
-            view_instance = viewset_cls()
-            return view_instance.get_serializer_class(action_name)
-        except (AttributeError, LookupError, TypeError, ValueError):
+            view = viewset_cls(**view_kwargs)
+            return view.get_serializer_class(*serializer_action_args(viewset_cls, action_name))
+        except Exception:
+            # A serializer can depend on the request. Only inference may omit it.
+            logger.debug("Cannot infer the serializer for %s.%s", viewset_cls.__name__, action_name, exc_info=True)
             return _RESPONSE_MODEL_UNSET
         finally:
             _current_action.reset(token)
@@ -2233,12 +2245,13 @@ class BoltAPI:
                         )
 
                     meta["is_multi_response"] = True
-                    meta["response_map"] = response_model
+                    response_map = {code: cacheable_response_type(tp) for code, tp in response_model.items()}
+                    meta["response_map"] = response_map
 
                     # Pre-compute field names for each code's type, and for
                     # the ... entry, which serves each unlisted status.
                     field_names_map = {}
-                    for code, resp_type in response_model.items():
+                    for code, resp_type in response_map.items():
                         if resp_type is not None:
                             resp_meta = extract_response_metadata(resp_type)
                             if "response_field_names" in resp_meta:
@@ -2257,20 +2270,20 @@ class BoltAPI:
                     # A map with no 2xx code keeps the default status 200: a map of
                     # error types does not make an error status the default.
                     default_code = effective_status if effective_status is not None else 200
-                    default_type = response_model.get(default_code)
+                    default_type = response_map.get(default_code)
                     if default_type is not None:
                         final_response_type = default_type
                 else:
                     # Single type (existing behavior, unchanged)
                     meta["is_multi_response"] = False
-                    final_response_type = response_model
+                    final_response_type = cacheable_response_type(response_model)
             else:
                 # No response_model - check for return annotation
                 meta["is_multi_response"] = False
                 # Need to resolve string annotations (from __future__ import annotations)
                 globalns = annotation_globals(fn)
                 type_hints = get_type_hints(fn, globalns=globalns, include_extras=True)
-                final_response_type = type_hints.get("return", None)
+                final_response_type = cacheable_response_type(type_hints.get("return"))
 
             # Extract metadata from final type (after priority resolution)
             if final_response_type is not None:
@@ -2293,7 +2306,7 @@ class BoltAPI:
                 page_type = final_response_type
                 if page_type is None and meta["is_multi_response"]:
                     # The ... entry serves each status that the dict does not list.
-                    page_type = response_model.get(...)
+                    page_type = meta["response_map"].get(...)
                 item_type = declared_item_type(page_type, envelope)
                 fn.__pagination_items__.is_registered = True
                 if item_type is not None:
@@ -2302,6 +2315,10 @@ class BoltAPI:
                     # The wire shape is the pagination envelope, not the item
                     # list: validate and document ``response_class[item]``.
                     meta["response_type"] = envelope[item_type]
+                    if meta["is_multi_response"]:
+                        # OpenAPI shows the page. Runtime conversion still uses the declared status types.
+                        page_code = default_code if default_type is not None else ...
+                        meta["response_map"] = {**response_map, page_code: meta["response_type"]}
 
             # Guarantee all keys exist at registration time for direct access
             if meta["is_multi_response"]:
@@ -2330,7 +2347,6 @@ class BoltAPI:
                 handler_default_status = meta["default_status_code"]
                 # Per-status bodies are encoded as-is, never validated.
                 # The dict documents the schema only.
-                response_map = meta["response_map"]
                 if ... not in response_map:
                     response_map = {**response_map, ...: Any}
                 for code, resp_type in response_map.items():

@@ -25,8 +25,8 @@ use bolt_asgi::asgi_http;
 use bolt_core::error::{self, handle_python_error};
 use bolt_core::form_parsing::{
     DEFAULT_MAX_FIELDS, DEFAULT_MAX_PARTS, DEFAULT_MEMORY_LIMIT, ERROR_TYPE_PAYLOAD_TOO_LARGE,
-    FileContent, FileFieldConstraints, FileInfo, FormParseResult, FormValue, LimitedPayload,
-    parse_multipart, parse_urlencoded,
+    ERROR_TYPE_SPOOL_FAILED, FileContent, FileFieldConstraints, FileInfo, FormParseResult,
+    FormValue, LimitedPayload, parse_multipart, parse_urlencoded,
 };
 use bolt_core::metadata::{RustArgBinding, RustArgSource};
 use bolt_core::middleware;
@@ -624,6 +624,17 @@ fn log_invalid_response(req: &HttpRequest, err: &PyErr) {
         req.method(),
         req.path()
     );
+}
+
+/// The 500 of an upload that Bolt cannot write to a temporary file. `reason`
+/// has a path of the server, so only the log gets it.
+#[cold]
+fn spool_failed_response(req: &HttpRequest, reason: &str) -> HttpResponse {
+    log::error!("{} {}: {reason}", req.method(), req.path());
+    let detail = "Internal Server Error";
+    error::with_error_info(error::internal_error_response(detail), || {
+        error::ErrorInfo::core("internal_error", detail)
+    })
 }
 
 pub async fn response_from_wire_result(
@@ -1663,6 +1674,9 @@ async fn route_request(
                 // path; other multipart failures stay 422 validation errors.
                 if exceeded.get() || validation_error.error_type == ERROR_TYPE_PAYLOAD_TOO_LARGE {
                     return responses::error_413();
+                }
+                if validation_error.error_type == ERROR_TYPE_SPOOL_FAILED {
+                    return spool_failed_response(&req, &validation_error.msg);
                 }
                 return build_validation_error_response(&validation_error);
             }

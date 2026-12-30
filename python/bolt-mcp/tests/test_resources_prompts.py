@@ -100,7 +100,9 @@ def test_resource_template_uncoercible_param_is_error():
         _, session_id = initialize(client)
         # Matches the template, but "abc" cannot coerce to int → invalid params.
         read = post_rpc(client, "resources/read", {"uri": "users://abc/profile"}, session_id=session_id)
-        assert "error" in parse_rpc(read)
+        error = parse_rpc(read)["error"]
+        assert error["code"] == -32602
+        assert error["message"].startswith("Invalid resource URI 'users://abc/profile': Expected `int`")
 
 
 def test_resource_template_param_mismatch_raises_at_registration():

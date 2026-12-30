@@ -47,6 +47,21 @@ fn payload_too_large_error(max_total_size: usize) -> ValidationError {
     }
 }
 
+/// `ValidationError::error_type` value when Bolt cannot write an upload to a
+/// temporary file. This is a fault of the server, so the handler maps it to a 500.
+pub const ERROR_TYPE_SPOOL_FAILED: &str = "io_error";
+
+/// Build the error of a failed temporary file. `msg` has the path of the file:
+/// it is for the log, not for the client.
+fn spool_error(action: &str, err: &std::io::Error) -> ValidationError {
+    ValidationError {
+        error_type: ERROR_TYPE_SPOOL_FAILED.to_string(),
+        loc: vec!["body".to_string()],
+        msg: format!("Failed to {action} temp file: {err}"),
+        ctx: HashMap::new(),
+    }
+}
+
 /// A request body stream that fails when its bytes pass a limit.
 ///
 /// actix-multipart buffers a part header, and the text before the first
@@ -632,30 +647,17 @@ async fn read_file_content(
             // Spool to disk
             if temp_file.is_none() {
                 // Create temp file and write existing buffer
-                let mut tf = NamedTempFile::new().map_err(|e| ValidationError {
-                    error_type: "io_error".to_string(),
-                    loc: vec!["body".to_string()],
-                    msg: format!("Failed to create temp file: {}", e),
-                    ctx: HashMap::new(),
-                })?;
-                tf.write_all(&buffer).map_err(|e| ValidationError {
-                    error_type: "io_error".to_string(),
-                    loc: vec!["body".to_string()],
-                    msg: format!("Failed to write to temp file: {}", e),
-                    ctx: HashMap::new(),
-                })?;
+                let mut tf = NamedTempFile::new().map_err(|e| spool_error("create", &e))?;
+                tf.write_all(&buffer)
+                    .map_err(|e| spool_error("write to", &e))?;
                 buffer.clear();
                 temp_file = Some(tf);
             }
 
             // Write chunk to temp file
             if let Some(ref mut tf) = temp_file {
-                tf.write_all(&data).map_err(|e| ValidationError {
-                    error_type: "io_error".to_string(),
-                    loc: vec!["body".to_string()],
-                    msg: format!("Failed to write to temp file: {}", e),
-                    ctx: HashMap::new(),
-                })?;
+                tf.write_all(&data)
+                    .map_err(|e| spool_error("write to", &e))?;
             }
         }
     }
