@@ -121,7 +121,7 @@ class HandlerMetadata(TypedDict, total=False):
     """Pre-computed field names for QuerySet.values() call"""
 
     # Multi-response (per-status-code) metadata
-    response_map: dict[int | type, Any]
+    response_map: dict[int | types.EllipsisType, Any]
     """Status code → response type mapping (when response_model is a dict).
     Keys are int status codes or ``...`` (Ellipsis) for catch-all."""
 
@@ -345,7 +345,37 @@ def resolve_type_alias(annotation: Any) -> Any:
     return annotation
 
 
-# The constraint arguments of Query() and Path(), with the msgspec.Meta names.
+def _is_hashable(value: Any) -> bool:
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+def cacheable_response_type(annotation: Any) -> Any:
+    """Remove unhashable Annotated metadata before Bolt uses the type as a cache key.
+
+    Keep msgspec constraints and schema metadata. Leave the handler's annotations unchanged.
+    """
+    if _is_hashable(annotation):
+        return annotation
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        inner, *metadata = get_args(annotation)
+        inner = cacheable_response_type(inner)
+        kept = tuple(value for value in metadata if _is_hashable(value))
+        return Annotated[(inner, *kept)] if kept else inner
+    if origin is None:
+        return annotation
+    args = tuple(cacheable_response_type(arg) for arg in get_args(annotation))
+    if origin is Union or origin is types.UnionType:
+        return reduce(or_, args)
+    if hasattr(annotation, "copy_with"):
+        return annotation.copy_with(args)
+    return origin[args]
+
+
 def unwrap_response_type(annotation: Any) -> Any:
     """Return ``annotation`` without a ``type`` alias, ``Annotated`` metadata and ``| None``."""
     while True:
@@ -357,6 +387,7 @@ def unwrap_response_type(annotation: Any) -> Any:
         annotation = resolved
 
 
+# The constraint arguments of Query() and Path(), with the msgspec.Meta names.
 _MARKER_CONSTRAINTS = ("gt", "ge", "lt", "le", "multiple_of", "min_length", "max_length", "pattern")
 
 # The msgspec.Meta names that the OpenAPI schema shows next to the $ref of a struct.
