@@ -6,7 +6,6 @@ import inspect
 from collections.abc import Callable
 from typing import Any
 
-from .analysis import _dep_request_param_names, analyze_handler
 from .concurrency import sync_to_thread
 from .params import Depends as DependsMarker
 
@@ -111,7 +110,8 @@ def _compile_dep_arg_plan(
             )
         )
     dep_meta["_is_async_dep"] = is_async_dependency(dep_fn)
-    dep_meta["_waits_for_body"] = _waits_for_body(dep_fn, dep_meta)
+    # Registration sets this for a sync dependency that can wait for request.stream().
+    dep_meta.setdefault("_waits_for_body", False)
     dep_meta["_is_request_only_dep"] = dep_meta.get("mode") == "request_only"
     dep_meta["_dep_nested"] = nested
     dep_meta["_dep_nested_sync"] = nested_sync
@@ -119,17 +119,6 @@ def _compile_dep_arg_plan(
     # a nested dependency then leaves no part of this binding in the cache. A
     # cycle of dependencies raises RecursionError at registration.
     dep_meta["_dep_arg_plan"] = plan
-
-
-def _waits_for_body(dep_fn: Callable, dep_meta: dict[str, Any]) -> bool:
-    """Whether ``dep_fn`` is a sync function that reads ``request.stream()``.
-
-    It waits for the client, so it cannot run on the event loop.
-    """
-    if is_async_dependency(dep_fn):
-        return False
-    request_names = _dep_request_param_names(dep_meta)
-    return bool(request_names) and analyze_handler(dep_fn, request_param_names=request_names).request_streams_body
 
 
 def sync_form(marker: DependsMarker) -> DependsMarker:

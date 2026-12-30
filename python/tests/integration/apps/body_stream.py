@@ -14,7 +14,7 @@ from django.http import HttpResponse
 from django.utils.deprecation import MiddlewareMixin
 
 from django_bolt import BoltAPI, Depends, Request, StreamingResponse
-from django_bolt.exceptions import RequestBodyTooLarge
+from django_bolt.exceptions import RequestBodyTimeout, RequestBodyTooLarge
 from django_bolt.middleware import DjangoMiddleware
 from django_bolt.views import APIView
 
@@ -233,6 +233,70 @@ def echo_sync(request: Request):
             yield chunk.upper()
 
     return StreamingResponse(upper(), media_type="text/plain")
+
+
+@api.post("/echo-until-timeout")
+async def echo_until_timeout(request: Request):
+    """The generator handles the error of the upload, so its response is complete."""
+
+    async def upper():
+        try:
+            async for chunk in request.stream():
+                yield chunk.upper()
+        except RequestBodyTimeout:
+            yield b"TIMEOUT"
+
+    return StreamingResponse(upper(), media_type="text/plain")
+
+
+@api.view("/view-echo", methods=["POST"])
+class EchoView(APIView):
+    async def post(self):
+        async def upper():
+            async for chunk in self.request.stream():
+                yield chunk.upper()
+
+        return StreamingResponse(upper(), media_type="text/plain")
+
+
+@api.view("/view-echo-sync", methods=["POST"])
+class SyncEchoView(APIView):
+    def post(self):
+        def upper():
+            for chunk in self.request.stream():
+                yield chunk.upper()
+
+        return StreamingResponse(upper(), media_type="text/plain")
+
+
+@api.view("/view-generator", methods=["POST"])
+class GeneratorView(APIView):
+    async def post(self) -> AsyncIterable[dict]:
+        async for chunk in self.request.stream():
+            yield {"size": len(chunk)}
+
+
+def next_chunk(request: Request) -> bytes:
+    return next(request.stream())
+
+
+def first_chunk(request: Request) -> bytes:
+    """The analysis does not see the read, because a helper does it."""
+    return next_chunk(request)
+
+
+def nested_first_chunk(first: Annotated[bytes, Depends(first_chunk)]) -> bytes:
+    return first
+
+
+@api.post("/helper-dependency")
+async def helper_dependency(request: Request, first: Annotated[bytes, Depends(first_chunk)]):
+    return {"first": len(first), "rest": (await hash_async(request.stream()))["size"]}
+
+
+@api.post("/helper-dependency-nested")
+async def helper_dependency_nested(request: Request, first: Annotated[bytes, Depends(nested_first_chunk)]):
+    return {"first": len(first), "rest": (await hash_async(request.stream()))["size"]}
 
 
 @api.post("/early")

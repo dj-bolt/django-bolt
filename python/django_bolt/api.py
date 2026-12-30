@@ -2187,6 +2187,9 @@ class BoltAPI:
                     meta, handler_analysis.request_reads_body or dep_needs.reads_body, f"{method} {full_path}"
                 )
                 meta["needs_body"] = False
+                # These wait for the client, so an async handler runs them on a thread.
+                for dep_meta in dep_needs.stream_readers:
+                    dep_meta["_waits_for_body"] = True
 
             # Normalize route-level middleware declared via @middleware / @cors / @rate_limit.
             # Validation happens at registration time to fail fast and deterministically.

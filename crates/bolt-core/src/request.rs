@@ -73,7 +73,7 @@ pub struct PyRequest {
     /// the path info. Build it with `client_path`. Without a script name, it
     /// is the path info.
     pub path: String,
-    pub body: Vec<u8>,
+    pub body: Bytes,
     /// The body of a request that reads `request.stream()`. `body` is empty when
     /// the body arrives in chunks.
     /// A read of `request.body` loads the stream into memory.
@@ -172,7 +172,7 @@ impl PyRequest {
     fn body_bytes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let body = match self.body_stream.get(py) {
             Some(stream) => stream.get().load(py)?.as_ref(),
-            None => self.body.as_slice(),
+            None => self.body.as_ref(),
         };
         Ok(PyBytes::new(py, body).into_any().unbind())
     }
@@ -218,9 +218,9 @@ impl PyRequest {
     /// The body as an iterator of chunks, for `async for` and for `for`. A body
     /// that is in memory is one chunk. Each call gives the same iterator.
     fn stream(&self, py: Python<'_>) -> PyResult<Py<BodyStream>> {
-        let stream = self.body_stream.get_or_try_init(py, || {
-            Py::new(py, BodyStream::buffered(Bytes::copy_from_slice(&self.body)))
-        })?;
+        let stream = self
+            .body_stream
+            .get_or_try_init(py, || Py::new(py, BodyStream::buffered(self.body.clone())))?;
         Ok(stream.clone_ref(py))
     }
 

@@ -224,6 +224,7 @@ You also get the 4xx of a validation error, a `PermissionDenied` or an `Http404`
 An `error_formatter` that answers with a 4xx also gives you the response.
 
 To get the 500 response that `runbolt` sends, set `raise_server_exceptions=False`. `AsyncTestClient` takes the same option.
+With this option, a response that `runbolt` cuts gives `httpx.RemoteProtocolError`. An example is a failed upload in a `StreamingResponse` that started.
 
 ## Test validation errors
 

@@ -307,7 +307,9 @@ When the client disconnects, the loop raises `ClientDisconnect`. Delete an incom
 A larger `Content-Length` gets `413` before the handler runs. A larger chunked body raises `RequestBodyTooLarge` in the loop, and the client gets `413`.
 A client that sends nothing for `BOLT_BODY_STREAM_TIMEOUT` seconds gets `408`.
 
-A `StreamingResponse` can read the body while it sends the response. After the first bytes of a `StreamingResponse`, the status cannot change. The response then ends early, and Bolt logs the exception.
+A `StreamingResponse` can read the body while it sends the response. After the first bytes of a `StreamingResponse`, the status cannot change.
+When the upload then fails and the generator does not handle the exception, Bolt logs it and closes the connection.
+The client thus gets an error, not a short body that looks complete.
 
 A handler reads the body in one way. Bolt raises `TypeError` at registration when a handler or its dependencies use `request.stream()` and one of these:
 

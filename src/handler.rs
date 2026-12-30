@@ -1864,7 +1864,7 @@ async fn route_request(
         let request = PyRequest {
             method: method_static,
             path: request::client_path(state.script_name.as_deref(), path_owned),
-            body,
+            body: Bytes::from(body),
             body_stream,
             path_params: path_params_py,
             query_params: query_params_py,

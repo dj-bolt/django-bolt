@@ -88,7 +88,7 @@ def test_each_kind_of_handler(server, path):
     assert server.request("POST", path, content=b"abc").json()["size"] == 3
 
 
-@pytest.mark.parametrize("path", ["/echo", "/echo-sync"])
+@pytest.mark.parametrize("path", ["/echo", "/echo-sync", "/view-echo", "/view-echo-sync"])
 def test_a_response_streams_while_the_request_arrives(server, path):
     with connect(server, f"POST {path} HTTP/1.1\nHost: x\nContent-Length: 6", b"abc") as sock:
         assert b"ABC" in receive(sock, b"ABC")
@@ -163,6 +163,24 @@ def test_a_client_that_stops_gets_a_408(server, path):
     with connect(server, f"POST {path} HTTP/1.1\nHost: x\nContent-Length: 1000", b"abc") as sock:
         # The rest of this body could be read as the next request, so the connection closes.
         assert receive(sock, b"no more bytes").startswith(b"HTTP/1.1 408")
+
+
+@pytest.mark.parametrize("path", ["/echo", "/echo-sync"])
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+def test_an_upload_that_fails_in_a_started_response_cuts_the_connection(server, path, encoding):
+    """The status is sent. With a normal end, the client would take a short body as complete."""
+    head = f"POST {path} HTTP/1.1\nHost: x\nAccept-Encoding: {encoding}\nContent-Length: 1000"
+    with connect(server, head, b"abc") as sock:
+        data = receive(sock, b"\r\n0\r\n\r\n")
+    assert data.startswith(b"HTTP/1.1 200")
+    assert not data.endswith(b"\r\n0\r\n\r\n")
+
+
+def test_a_generator_that_handles_a_failed_upload_ends_its_response(server):
+    with connect(server, "POST /echo-until-timeout HTTP/1.1\nHost: x\nContent-Length: 1000", b"abc") as sock:
+        data = receive(sock, b"\r\n0\r\n\r\n")
+    assert b"TIMEOUT" in data
+    assert data.endswith(b"\r\n0\r\n\r\n")
 
 
 def test_a_connection_stays_usable_after_a_chunked_body_over_the_limit(server):

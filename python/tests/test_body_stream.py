@@ -7,12 +7,14 @@ import hashlib
 import weakref
 from typing import Annotated
 
+import httpx
 import msgspec
 import pytest
 from django.http import HttpRequest
 
-from django_bolt import BoltAPI, Depends, Request
+from django_bolt import BoltAPI, Depends, Request, StreamingResponse
 from django_bolt.analysis import analyze_handler
+from django_bolt.exceptions import RequestBodyTooLarge
 from django_bolt.middleware import DjangoMiddleware, LoggingMiddleware
 from django_bolt.param_functions import Form, Header
 from django_bolt.testing import TestClient
@@ -62,6 +64,37 @@ def test_each_kind_of_handler_gets_the_body(client, path, body):
 @pytest.mark.parametrize("path", ["/echo", "/echo-sync"])
 def test_a_streaming_response_reads_the_request(client, path):
     assert client.post(path, content=b"abc").content == b"ABC"
+
+
+def test_a_generator_method_of_a_view_reads_the_request(client):
+    response = client.post("/view-generator", content=BODY)
+    assert sum(msgspec.json.decode(line)["size"] for line in response.text.splitlines()) == len(BODY)
+
+
+@pytest.mark.parametrize("path", ["/helper-dependency", "/helper-dependency-nested"])
+def test_a_sync_dependency_can_read_the_stream_in_a_helper(client, path):
+    result = client.post(path, content=BODY).json()
+    assert result["first"] > 0
+    assert result["first"] + result["rest"] == len(BODY)
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_the_test_client_reports_an_upload_that_fails_in_a_started_response(raises):
+    api = BoltAPI()
+
+    @api.post("/fails")
+    async def fails(request: Request):
+        async def body():
+            async for chunk in request.stream():
+                yield chunk
+            raise RequestBodyTooLarge()
+
+        return StreamingResponse(body())
+
+    # runbolt cuts the connection, and httpx gives this error for it.
+    error = RequestBodyTooLarge if raises else httpx.RemoteProtocolError
+    with TestClient(api, raise_server_exceptions=raises) as client, pytest.raises(error):
+        client.post("/fails", content=b"abc")
 
 
 def test_a_django_middleware_that_reads_the_body_leaves_it_for_the_handler(client):
@@ -368,6 +401,20 @@ def test_an_annotation_of_a_nested_function_can_read_the_request():
     analysis = analyze_handler(handler, request_param_names={"request"})
     assert analysis.request_needs_headers
     assert analysis.request_needs_query
+
+
+def test_a_nested_function_with_its_own_self_does_not_read_the_request_of_the_view():
+    async def handler(request: Request):
+        def factory(self):
+            async def chunks(req=self.request):
+                async for chunk in req.stream():
+                    yield chunk
+
+            return chunks, self.request.stream()
+
+        return factory
+
+    assert not analyze_handler(handler, request_param_names={"request"}).request_streams_body
 
 
 def test_a_nested_function_with_its_own_request_is_not_a_read_of_the_body():

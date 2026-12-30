@@ -178,7 +178,7 @@ A response that Bolt sends in chunks, one for each item of `content`.
 
 - `TypeError`: `content` is a function, for example a generator function with no call, or is not an iterator.
 
-Bolt sends the status and the headers before the first chunk. An exception in the generator ends the body. Bolt logs it to the `django_bolt.streaming` logger.
+Bolt sends the status and the headers before the first chunk. An exception in the generator ends the body. Bolt logs it to the `django_bolt.streaming` logger. An uncaught `RequestBodyTooLarge`, `RequestBodyTimeout` or `ClientDisconnect` also closes the connection.
 
 ## EventSourceResponse
 
