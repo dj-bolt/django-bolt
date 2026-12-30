@@ -364,10 +364,11 @@ class OrmVisitor(ast.NodeVisitor):
             *zip(positional[::-1], args.defaults[::-1], strict=False),
             *zip(args.kwonlyargs, args.kw_defaults, strict=True),
         )
-        captured = {arg.arg for arg, default in with_default if default is not None and self._is_request_name(default)}
+        captured = {arg.arg for arg, default in with_default if default is not None and self._is_request(default)}
         request_param_names = self.request_param_names
         self.request_param_names = (request_param_names - own) | captured
-        self.generic_visit(node)
+        for inner in [node.body] if isinstance(node, ast.Lambda) else node.body:
+            self.visit(inner)
         self.request_param_names = request_param_names
 
     visit_FunctionDef = visit_AsyncFunctionDef = visit_Lambda = _visit_nested_function

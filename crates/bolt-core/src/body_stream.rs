@@ -217,6 +217,7 @@ impl BodyStream {
         NextChunk {
             receiver: self.receiver.clone(),
             wait: None,
+            done: false,
         }
     }
 
@@ -253,6 +254,7 @@ struct NextChunk {
     receiver: Arc<Mutex<Receiver>>,
     /// The iterator of the asyncio future that waits for a chunk.
     wait: Option<Py<PyAny>>,
+    done: bool,
 }
 
 #[pymethods]
@@ -266,6 +268,9 @@ impl NextChunk {
     }
 
     fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        if self.done {
+            return Err(PyRuntimeError::new_err("cannot reuse an awaited chunk"));
+        }
         loop {
             if let Some(wait) = &self.wait {
                 match wait.call_method0(py, pyo3::intern!(py, "__next__")) {
@@ -276,6 +281,7 @@ impl NextChunk {
             if let Ok(mut receiver) = self.receiver.try_lock()
                 && let Some(chunk) = receiver.try_next()
             {
+                self.done = true;
                 let chunk = chunk?.ok_or_else(|| PyStopAsyncIteration::new_err(()))?;
                 return Err(PyStopIteration::new_err((
                     PyBytes::new(py, &chunk).unbind(),
@@ -297,6 +303,7 @@ impl NextChunk {
     /// `anext` with a default sends the exception of a cancellation here.
     #[pyo3(signature = (*args))]
     fn throw(&mut self, py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        self.done = true;
         match self.wait.take() {
             Some(wait) => wait.call_method1(py, "throw", args),
             None => Err(PyErr::from_value(args.get_item(0)?)),
@@ -304,6 +311,7 @@ impl NextChunk {
     }
 
     fn close(&mut self) {
+        self.done = true;
         self.wait = None;
     }
 }

@@ -144,6 +144,22 @@ def test_a_first_read_during_another_method_of_the_request(monkeypatch):
         assert client.post("/borrowed", content=b"abc").json() == [3]
 
 
+def test_a_second_await_of_one_read_is_an_error():
+    """It must not take the next chunk."""
+    api = BoltAPI()
+
+    @api.post("/reused")
+    async def reused(request: Request):
+        read = anext(request.stream())
+        first = await read
+        with pytest.raises(RuntimeError, match="cannot reuse"):
+            await read
+        return len(first)
+
+    with TestClient(api) as client:
+        assert client.post("/reused", content=b"abc").json() == 3
+
+
 class KeepsAMethod:
     """Django middleware that keeps a bound method of the request on the request."""
 
@@ -321,8 +337,25 @@ def test_a_nested_function_can_take_the_request_as_a_default():
 
         return [chunk async for chunk in chunks()]
 
-    for handler in (positional, keyword):
+    async def of_a_view(self):
+        async def chunks(req=self.request):
+            async for chunk in req.stream():
+                yield chunk
+
+        return [chunk async for chunk in chunks()]
+
+    for handler in (positional, keyword, of_a_view):
         assert analyze_handler(handler, request_param_names={"request"}).request_streams_body
+
+
+def test_a_default_of_a_nested_function_uses_the_names_outside_of_it():
+    async def handler(request: Request, client: object):
+        def inner(client=request, response=client.stream()):
+            return client, response
+
+        return inner
+
+    assert not analyze_handler(handler, request_param_names={"request"}).request_streams_body
 
 
 def test_a_nested_function_with_its_own_request_is_not_a_read_of_the_body():
