@@ -74,9 +74,10 @@ pub struct PyRequest {
     /// is the path info.
     pub path: String,
     pub body: Vec<u8>,
-    /// The body of a request that reads `request.stream()`. `body` is then empty.
+    /// The body of a request that reads `request.stream()`. `body` is empty when
+    /// the body arrives in chunks.
     /// A read of `request.body` loads the stream into memory.
-    pub body_stream: Option<Py<BodyStream>>,
+    pub body_stream: PyOnceLock<Py<BodyStream>>,
     /// Path parameters - None when no path params (saves 1 PyDict alloc per request)
     pub path_params: Option<Py<PyDict>>,
     /// Query parameters - None when no query params (saves 1 PyDict alloc per request)
@@ -169,7 +170,7 @@ impl PyRequest {
 
     /// The body as bytes. The first read of a streamed body waits for its end.
     fn body_bytes(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let body = match &self.body_stream {
+        let body = match self.body_stream.get(py) {
             Some(stream) => stream.get().load(py)?.as_ref(),
             None => self.body.as_slice(),
         };
@@ -216,37 +217,19 @@ impl PyRequest {
 
     /// The body as an iterator of chunks, for `async for` and for `for`. A body
     /// that is in memory is one chunk. Each call gives the same iterator.
-    fn stream(slf: &Bound<'_, Self>) -> PyResult<Py<BodyStream>> {
-        let py = slf.py();
-        // A thread that waits in `request.body` has a shared borrow, so take the
-        // exclusive one only for a body that was in memory from the start.
-        if let Some(stream) = &slf.borrow().body_stream {
-            return Ok(stream.clone_ref(py));
-        }
-        let mut request = slf.borrow_mut();
-        let body = Bytes::from(std::mem::take(&mut request.body));
-        let stream = Py::new(py, BodyStream::buffered(body))?;
-        request.body_stream = Some(stream.clone_ref(py));
-        Ok(stream)
+    fn stream(&self, py: Python<'_>) -> PyResult<Py<BodyStream>> {
+        let stream = self.body_stream.get_or_try_init(py, || {
+            Py::new(py, BodyStream::buffered(Bytes::copy_from_slice(&self.body)))
+        })?;
+        Ok(stream.clone_ref(py))
     }
 
     /// Whether a read of `request.body` waits for the client.
     #[getter]
-    fn _streams_body(&self) -> bool {
+    fn _streams_body(&self, py: Python<'_>) -> bool {
         self.body_stream
-            .as_ref()
+            .get(py)
             .is_some_and(|stream| !stream.get().is_loaded())
-    }
-
-    /// Read a streamed body into memory, for a middleware that runs on the
-    /// event loop and reads `request.body` there. Only for `_streams_body`.
-    fn _load_body<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        match &self.body_stream {
-            Some(stream) => stream.get().load_async(py),
-            None => Err(pyo3::exceptions::PyRuntimeError::new_err(
-                "the body of this request is in memory",
-            )),
-        }
     }
 
     #[getter]

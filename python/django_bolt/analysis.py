@@ -357,9 +357,16 @@ class OrmVisitor(ast.NodeVisitor):
         for outer in (*args.defaults, *args.kw_defaults, *getattr(node, "decorator_list", ())):
             if outer is not None:
                 self.visit(outer)
-        own = (*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg)
+        positional = (*args.posonlyargs, *args.args)
+        own = {arg.arg for arg in (*positional, *args.kwonlyargs, args.vararg, args.kwarg) if arg is not None}
+        # A parameter whose default is the request, as in ``request=request``, is the request.
+        with_default = (
+            *zip(positional[::-1], args.defaults[::-1], strict=False),
+            *zip(args.kwonlyargs, args.kw_defaults, strict=True),
+        )
+        captured = {arg.arg for arg, default in with_default if default is not None and self._is_request_name(default)}
         request_param_names = self.request_param_names
-        self.request_param_names = request_param_names - {arg.arg for arg in own if arg is not None}
+        self.request_param_names = (request_param_names - own) | captured
         self.generic_visit(node)
         self.request_param_names = request_param_names
 
@@ -483,7 +490,7 @@ class OrmVisitor(ast.NodeVisitor):
         """Detect function calls that might be blocking."""
         if (
             isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get"
+            and node.func.attr in ("get", "setdefault")
             and node.args
             and self._is_request(node.func.value)
         ):

@@ -1851,15 +1851,13 @@ async fn route_request(
             (None, None)
         };
 
-        let body_stream = match stream_payload {
-            Some(payload) => {
-                let (pump, stream) =
-                    BodyPump::new(payload, state.max_payload_size, state.body_stream_timeout);
-                body_pump = Some(pump);
-                Some(Py::new(py, stream)?)
-            }
-            None => None,
-        };
+        let body_stream = pyo3::sync::PyOnceLock::new();
+        if let Some(payload) = stream_payload {
+            let (pump, stream) =
+                BodyPump::new(payload, state.max_payload_size, state.body_stream_timeout);
+            body_pump = Some(pump);
+            let _ = body_stream.set(py, Py::new(py, stream)?);
+        }
 
         // OPTIMIZATION: Move owned strings into PyRequest — no .clone() needed.
         // Error paths reconstruct from req.method()/req.path() (cold path, HttpRequest still alive).

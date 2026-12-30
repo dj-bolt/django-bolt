@@ -96,6 +96,53 @@ def test_a_response_streams_while_the_request_arrives(server, path):
         assert b"DEF" in receive(sock, b"DEF")
 
 
+@pytest.mark.parametrize(
+    "path", ["/csrf-after-hook/async?deny=1", "/csrf-after-call/async", "/csrf/async", "/csrf-wrapped/async"]
+)
+def test_a_rejection_does_not_wait_for_a_form(server, path):
+    """The first middleware, or the CSRF check of a request with no cookie, answers before the body arrives."""
+    form = "Content-Type: application/x-www-form-urlencoded"
+    with connect(server, f"POST {path} HTTP/1.1\nHost: x\n{form}\nContent-Length: 6", b"abc") as sock:
+        assert receive(sock).startswith(b"HTTP/1.1 403")
+
+
+@pytest.mark.parametrize(
+    "path", ["/csrf/async", "/csrf-after-hook/async", "/csrf-after-call/async", "/csrf-wrapped/async"]
+)
+def test_the_csrf_check_keeps_the_stream_of_another_content_type(server, path):
+    token = "a" * 32
+    headers = {
+        "content-type": "application/x-www-form-urlencoded-extra",
+        "cookie": f"csrftoken={token}",
+        "x-csrftoken": token,
+    }
+    result = server.request("POST", path, content=chunks(500_000), headers=headers).json()
+    assert result["size"] == 500_000
+    assert result["chunks"] > 1
+
+
+def test_a_cancelled_read_loses_no_bytes(server):
+    body = [bytes([number % 256]) * 997 for number in range(300)]
+
+    def slow():
+        for number, chunk in enumerate(body):
+            if number % 20 == 0:
+                time.sleep(0.002)
+            yield chunk
+
+    result = server.request("POST", "/cancelled-reads", content=slow()).json()
+    assert result["cancelled"] > 0
+    assert (result["size"], result["sha256"]) == (997 * 300, hashlib.sha256(b"".join(body)).hexdigest())
+
+
+def test_a_cancelled_read_with_a_default(server):
+    with connect(server, "POST /cancelled-default HTTP/1.1\nHost: x\nContent-Length: 3") as sock:
+        time.sleep(0.2)
+        sock.sendall(b"abc")
+        data = receive(sock, b"}")
+        assert b'"timed_out":true' in data and b'"size":3' in data
+
+
 def test_a_form_behind_middleware_that_does_not_read_it_arrives_in_chunks(server):
     form = {"content-type": "multipart/form-data; boundary=x"}
     result = server.request("POST", "/common/async", content=chunks(500_000), headers=form).json()

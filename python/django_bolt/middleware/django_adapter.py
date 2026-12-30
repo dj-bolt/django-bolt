@@ -364,7 +364,6 @@ class DjangoMiddleware:
         "_needs_lane",
         "_allow_loop_reads_with_lane",
         "_is_djdt",
-        "_reads_form_on_loop",
         "_direct_loop_hooks",  # (process_request, process_response, response_may_block, response_async, get_response_bridge)
     )
 
@@ -412,7 +411,6 @@ class DjangoMiddleware:
         self._lane_hooks = None
         self._is_djdt = _is_debug_toolbar_middleware(self.middleware_class)
         self._needs_lane = _middleware_needs_lane(self.middleware_class)
-        self._reads_form_on_loop = _reads_form_on_loop(self.middleware_class)
         self._allow_loop_reads_with_lane = self._needs_lane and self._is_djdt
         self._direct_loop_hooks = None
 
@@ -500,7 +498,9 @@ class DjangoMiddleware:
         # runs on the thread of the request, as in DjangoMiddlewareStack.
         raw_view_hook = getattr(self._middleware_instance, "process_view", None)
         view_hook = raw_view_hook
-        if raw_view_hook is not None and not _is_loop_safe_hook_class(self.middleware_class):
+        if raw_view_hook is not None and _reads_form_on_loop(self.middleware_class):
+            view_hook = _csrf_view_hook(raw_view_hook, thread_sensitive=self._needs_lane)
+        elif raw_view_hook is not None and not _is_loop_safe_hook_class(self.middleware_class):
             view_hook = sync_to_async(raw_view_hook, thread_sensitive=self._needs_lane)
         self._hooks = _pack_hooks(
             _exception_hook_pairs(self._middleware_instance, self.middleware_class, thread_sensitive=self._needs_lane),
@@ -614,9 +614,6 @@ class DjangoMiddleware:
 
         # Check if we already have a Django request in context (from outer middleware)
         # This ensures session, user, etc. set by outer middleware are preserved
-        if self._reads_form_on_loop and request._streams_body:
-            await _load_streamed_form(request)
-
         existing_ctx = None
         with contextlib.suppress(LookupError):
             existing_ctx = _request_context.get()
@@ -915,6 +912,22 @@ def _reads_form_on_loop(middleware_class: Any) -> bool:
     )
 
 
+def _csrf_view_hook(process_view: Callable, *, thread_sensitive: bool) -> Callable:
+    """Return the async form of ``CsrfViewMiddleware.process_view``.
+
+    A read of the token in a streamed form waits for the client. The event loop
+    cannot wait, so the hook then runs on a thread.
+    """
+    process_view_async = sync_to_async(process_view, thread_sensitive=thread_sensitive)
+
+    async def view_hook(django_request: HttpRequest, *args: Any) -> HttpResponse | None:
+        if type(django_request) is _StreamedBodyHttpRequest:
+            return await process_view_async(django_request, *args)
+        return process_view(django_request, *args)
+
+    return view_hook
+
+
 def _is_debug_toolbar_middleware(middleware_class: Any) -> bool:
     """Return True for ``debug_toolbar.middleware.DebugToolbarMiddleware``."""
     return (
@@ -1004,7 +1017,7 @@ class DjangoMiddlewareStack:
         "_response_hooks",
         "_ordered_hook_middleware",  # Hook middleware in declared order
         "_needs_lane",
-        "_reads_form_on_loop",
+        "_csrf_phase_async",  # The request phase on a thread, when CsrfViewMiddleware can wait for a form
         "_allow_loop_reads_with_lane",
     )
 
@@ -1045,7 +1058,7 @@ class DjangoMiddlewareStack:
         self._request_hooks = self._view_hooks = self._response_hooks = ()
         lane_classes = [mw for mw in middleware_classes if _middleware_needs_lane(mw)]
         self._needs_lane = bool(lane_classes)
-        self._reads_form_on_loop = any(_reads_form_on_loop(mw) for mw in middleware_classes)
+        self._csrf_phase_async = None
         self._allow_loop_reads_with_lane = bool(lane_classes) and all(
             _is_debug_toolbar_middleware(mw) for mw in lane_classes
         )
@@ -1089,7 +1102,9 @@ class DjangoMiddlewareStack:
             # The compatibility chain calls hook by hook. A third-party hook can
             # block, so there it runs on a thread. Loop-safe contrib response hooks
             # keep a precomputed async wrapper used only when ``response_may_block`` is True.
-            if raw is None or (is_loop_safe and (name != "process_response" or response_blocker is None)):
+            if name == "process_view" and _reads_form_on_loop(middleware_class):
+                entry[name] = _csrf_view_hook(raw, thread_sensitive=self._needs_lane)
+            elif raw is None or (is_loop_safe and (name != "process_response" or response_blocker is None)):
                 entry[name] = raw
             else:
                 entry[name] = sync_to_async(raw, thread_sensitive=self._needs_lane)
@@ -1118,6 +1133,7 @@ class DjangoMiddlewareStack:
         self._call_middleware_chain = None
         self._call_middleware_chain_async = None
         self._request_phase_async = None
+        self._csrf_phase_async = None
         self._response_phase_async = None
         self._conditional_response_checkers = ()
         self._response_phase_conditional_async = None
@@ -1156,6 +1172,8 @@ class DjangoMiddlewareStack:
             if self._response_hooks:
                 self._response_phase_async = sync_to_async(self._run_response_phase, thread_sensitive=self._needs_lane)
         else:
+            if any(_reads_form_on_loop(type(entry["instance"])) for entry in entries):
+                self._csrf_phase_async = sync_to_async(self._run_request_phase, thread_sensitive=self._needs_lane)
             checkers = tuple(
                 e["response_may_block"]
                 for e in entries
@@ -1424,8 +1442,6 @@ class DjangoMiddlewareStack:
         3. Convert the Django response to a Bolt response one time.
         """
         # 1. Single Bolt→Django conversion
-        if self._reads_form_on_loop and request._streams_body:
-            await _load_streamed_form(request)
         django_request = _convert_request(request)
 
         # An inner Django middleware and the render of a TemplateResponse call
@@ -1452,10 +1468,13 @@ class DjangoMiddlewareStack:
             # because that hook can block. All other phases run direct.
             if self._ordered_hook_middleware:
                 inline = in_lane_mode()
-                if inline or self._request_phase_async is None:
+                request_phase_async = self._request_phase_async
+                if request_phase_async is None and self._csrf_phase_async is not None and request._streams_body:
+                    request_phase_async = self._csrf_phase_async
+                if inline or request_phase_async is None:
                     django_response, entered = self._run_request_phase(django_request, request)
                 else:
-                    django_response, entered = await self._request_phase_async(django_request, request)
+                    django_response, entered = await request_phase_async(django_request, request)
                 if django_response is None:
                     try:
                         bolt_response = await self.get_response(request)
@@ -1525,26 +1544,6 @@ class DjangoMiddlewareStack:
 # ============================================================================
 # Module-level helper functions (shared by DjangoMiddleware and DjangoMiddlewareStack)
 # ============================================================================
-
-
-_FORM_CONTENT_TYPES = ("multipart/form-data", "application/x-www-form-urlencoded")
-
-
-async def _load_streamed_form(request: Request) -> None:
-    """Load a streamed form body when ``CsrfViewMiddleware`` reads its token.
-
-    It reads ``request.POST`` on the event loop, and a read there cannot wait for
-    the client. On a request lane, the read itself waits. The content type comes
-    from META, because ``request.headers`` can have converted handler arguments.
-    """
-    if (
-        not in_lane_mode()
-        and request.method == "POST"
-        and request.META.get("CONTENT_TYPE", "").lower().startswith(_FORM_CONTENT_TYPES)
-        and (view := _view_callback(request)) is not None
-        and not getattr(view, "csrf_exempt", False)
-    ):
-        await request._load_body()
 
 
 def _to_django_request(request: Request) -> HttpRequest:

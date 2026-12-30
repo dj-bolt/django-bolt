@@ -14,7 +14,7 @@ use futures_util::stream::Fuse;
 use futures_util::{FutureExt, StreamExt};
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyStopIteration};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyTuple};
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
@@ -62,8 +62,9 @@ type Message = Result<Bytes, BodyEnd>;
 struct Receiver {
     rx: mpsc::Receiver<Message>,
     started: bool,
-    /// The whole body as one chunk, when it is in memory.
-    whole: Option<Bytes>,
+    /// A chunk that no reader took: the whole body when it is in memory, or a
+    /// chunk that `fill` received.
+    next: Option<Bytes>,
     end: Option<BodyEnd>,
 }
 
@@ -82,7 +83,7 @@ impl Receiver {
 
     /// The next chunk when no wait is necessary.
     fn try_next(&mut self) -> Option<PyResult<Option<Bytes>>> {
-        if let Some(body) = self.whole.take() {
+        if let Some(body) = self.next.take() {
             return Some(Ok(Some(body)));
         }
         if let Some(end) = &self.end {
@@ -100,6 +101,17 @@ impl Receiver {
         }
         let message = self.rx.recv().await;
         self.take(message)
+    }
+
+    /// Wait until `try_next` has a result. A cancelled wait loses no chunk.
+    async fn fill(&mut self) {
+        if self.next.is_none() && self.end.is_none() {
+            let message = self.rx.recv().await;
+            // `take` keeps the end, and `try_next` gives its exception.
+            if let Ok(Some(chunk)) = self.take(message) {
+                self.next = Some(chunk);
+            }
+        }
     }
 }
 
@@ -133,7 +145,7 @@ impl BodyStream {
         let receiver = Receiver {
             rx,
             started: false,
-            whole: None,
+            next: None,
             end: None,
         };
         let stream = Self {
@@ -148,7 +160,7 @@ impl BodyStream {
         let receiver = Receiver {
             rx: mpsc::channel(1).1,
             started: true,
-            whole: (!body.is_empty()).then(|| body.clone()),
+            next: (!body.is_empty()).then(|| body.clone()),
             end: Some(BodyEnd::Complete),
         };
         Self {
@@ -181,7 +193,7 @@ impl BodyStream {
                 body.extend_from_slice(&chunk);
             }
             let body = Bytes::from(body);
-            receiver.whole = (!body.is_empty()).then(|| body.clone());
+            receiver.next = (!body.is_empty()).then(|| body.clone());
             let _ = loaded.set(body);
             Ok(())
         }
@@ -193,10 +205,6 @@ impl BodyStream {
         }
         Ok(self.loaded.get().expect("load_future set the body"))
     }
-
-    pub fn load_async<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, self.load_future())
-    }
 }
 
 #[pymethods]
@@ -205,22 +213,11 @@ impl BodyStream {
         slf
     }
 
-    fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        // A chunk that already waits needs no asyncio future and no loop trip.
-        if let Ok(mut receiver) = self.receiver.try_lock()
-            && let Some(chunk) = receiver.try_next()
-        {
-            let chunk = chunk
-                .and_then(|chunk| chunk.ok_or_else(|| PyStopAsyncIteration::new_err(())))
-                .map(|chunk| PyBytes::new(py, &chunk).unbind());
-            return Ok(Bound::new(py, ReadyChunk(Some(chunk)))?.into_any());
+    fn __anext__(&self) -> NextChunk {
+        NextChunk {
+            receiver: self.receiver.clone(),
+            wait: None,
         }
-        let receiver = self.receiver.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let chunk = receiver.lock().await.next().await?;
-            let chunk = chunk.ok_or_else(|| PyStopAsyncIteration::new_err(()))?;
-            Python::attach(|py| Ok(PyBytes::new(py, &chunk).unbind()))
-        })
     }
 
     fn __iter__(slf: Py<Self>) -> Py<Self> {
@@ -248,13 +245,18 @@ impl BodyStream {
     }
 }
 
-/// An awaitable that is complete: `await` gives the chunk, or raises the end of
-/// the stream, with no suspension.
+/// The awaitable of `__anext__`. It takes a chunk only when it gives the chunk
+/// to the `await`, so a cancelled read loses no bytes. A chunk that already
+/// waits needs no asyncio future and no loop trip.
 #[pyclass]
-struct ReadyChunk(Option<PyResult<Py<PyBytes>>>);
+struct NextChunk {
+    receiver: Arc<Mutex<Receiver>>,
+    /// The iterator of the asyncio future that waits for a chunk.
+    wait: Option<Py<PyAny>>,
+}
 
 #[pymethods]
-impl ReadyChunk {
+impl NextChunk {
     fn __await__(slf: Py<Self>) -> Py<Self> {
         slf
     }
@@ -263,11 +265,46 @@ impl ReadyChunk {
         slf
     }
 
-    fn __next__(&mut self) -> PyResult<Py<PyAny>> {
-        match self.0.take() {
-            Some(chunk) => Err(PyStopIteration::new_err((chunk?,))),
-            None => Err(PyRuntimeError::new_err("cannot reuse an awaited chunk")),
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        loop {
+            if let Some(wait) = &self.wait {
+                match wait.call_method0(py, pyo3::intern!(py, "__next__")) {
+                    Err(err) if err.is_instance_of::<PyStopIteration>(py) => self.wait = None,
+                    result => return result,
+                }
+            }
+            if let Ok(mut receiver) = self.receiver.try_lock()
+                && let Some(chunk) = receiver.try_next()
+            {
+                let chunk = chunk?.ok_or_else(|| PyStopAsyncIteration::new_err(()))?;
+                return Err(PyStopIteration::new_err((
+                    PyBytes::new(py, &chunk).unbind(),
+                )));
+            }
+            let receiver = self.receiver.clone();
+            let future = pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                receiver.lock().await.fill().await;
+                Ok(())
+            })?;
+            self.wait = Some(
+                future
+                    .call_method0(pyo3::intern!(py, "__await__"))?
+                    .unbind(),
+            );
         }
+    }
+
+    /// `anext` with a default sends the exception of a cancellation here.
+    #[pyo3(signature = (*args))]
+    fn throw(&mut self, py: Python<'_>, args: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        match self.wait.take() {
+            Some(wait) => wait.call_method1(py, "throw", args),
+            None => Err(PyErr::from_value(args.get_item(0)?)),
+        }
+    }
+
+    fn close(&mut self) {
+        self.wait = None;
     }
 }
 

@@ -11,9 +11,11 @@ from collections.abc import AsyncIterable, Iterable
 from typing import Annotated
 
 from django.http import HttpResponse
+from django.utils.deprecation import MiddlewareMixin
 
 from django_bolt import BoltAPI, Depends, Request, StreamingResponse
 from django_bolt.exceptions import RequestBodyTooLarge
+from django_bolt.middleware import DjangoMiddleware
 from django_bolt.views import APIView
 
 api = BoltAPI()
@@ -36,6 +38,25 @@ class BodyReader:
         return response
 
 
+class Deny(MiddlewareMixin):
+    """Django middleware that rejects a request with the query ``deny=1``."""
+
+    def process_request(self, request):
+        return HttpResponse("denied", status=403) if request.GET.get("deny") else None
+
+
+class PassThrough:
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        return self.get_response(request)
+
+
+CSRF = "django.middleware.csrf.CsrfViewMiddleware"
+csrf_after_hook = BoltAPI(prefix="/csrf-after-hook", django_middleware=[f"{__name__}.Deny", CSRF])
+csrf_after_call = BoltAPI(prefix="/csrf-after-call", django_middleware=[f"{__name__}.PassThrough", CSRF])
+csrf_wrapped = BoltAPI(prefix="/csrf-wrapped", middleware=[DjangoMiddleware(CSRF)])
 reader = BoltAPI(prefix="/reader", django_middleware=[f"{__name__}.BodyReader"])
 log: list[dict] = []
 
@@ -123,6 +144,9 @@ def common_sync(request: Request):
     return hash_sync(request.stream())
 
 
+@csrf_after_hook.post("/async")
+@csrf_after_call.post("/async")
+@csrf_wrapped.post("/async")
 @csrf.post("/async")
 async def csrf_async(request: Request):
     return await hash_async(request.stream())
@@ -218,6 +242,29 @@ async def early(request: Request):
         return {"first": len(chunk)}
 
 
+@api.post("/cancelled-reads")
+async def cancelled_reads(request: Request):
+    """Cancel many reads before they end. No byte goes away."""
+    stream, body, cancelled = request.stream(), b"", 0
+    while True:
+        try:
+            body += await asyncio.wait_for(anext(stream), timeout=0 if cancelled % 2 else 0.0005)
+        except TimeoutError:
+            cancelled += 1
+            await asyncio.sleep(0)
+        except StopAsyncIteration:
+            return {"size": len(body), "sha256": hashlib.sha256(body).hexdigest(), "cancelled": cancelled}
+
+
+@api.post("/cancelled-default")
+async def cancelled_default(request: Request):
+    """``anext`` with a default sends the cancellation to the awaitable of the stream."""
+    try:
+        await asyncio.wait_for(anext(request.stream(), b""), timeout=0.05)
+    except TimeoutError:
+        return {"timed_out": True, **await hash_async(request.stream())}
+
+
 @api.post("/raise")
 async def raise_mid_stream(request: Request):
     async for _chunk in request.stream():
@@ -243,4 +290,7 @@ async def again_after_413(request: Request):
 
 api.mount("", common)
 api.mount("", csrf)
+api.mount("", csrf_after_hook)
+api.mount("", csrf_after_call)
+api.mount("", csrf_wrapped)
 api.mount("", reader)

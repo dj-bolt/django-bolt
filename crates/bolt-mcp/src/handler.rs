@@ -246,7 +246,7 @@ fn tool_request(
         method: parts.method.clone().into(),
         path: client_path(parts.script_name.as_deref(), parts.path.clone()),
         body: Vec::new(),
-        body_stream: None,
+        body_stream: pyo3::sync::PyOnceLock::new(),
         path_params: None,
         query_params: Some(
             string_map_to_py_dict(py, &parse_query_string(&parts.query_string), &[])?.unbind(),

@@ -9,8 +9,10 @@ from typing import Annotated
 
 import msgspec
 import pytest
+from django.http import HttpRequest
 
 from django_bolt import BoltAPI, Depends, Request
+from django_bolt.analysis import analyze_handler
 from django_bolt.middleware import DjangoMiddleware, LoggingMiddleware
 from django_bolt.param_functions import Form, Header
 from django_bolt.testing import TestClient
@@ -68,7 +70,10 @@ def test_a_django_middleware_that_reads_the_body_leaves_it_for_the_handler(clien
         assert client.post(f"{path}?deny=1", content=BODY).status_code == 403
 
 
-@pytest.mark.parametrize("path", ["/csrf/async", "/csrf/sync"])
+@pytest.mark.parametrize(
+    "path",
+    ["/csrf/async", "/csrf/sync", "/csrf-after-hook/async", "/csrf-after-call/async", "/csrf-wrapped/async"],
+)
 def test_the_csrf_check_reads_the_token_of_a_streamed_form(client, path):
     token = "a" * 32
     body = f"csrfmiddlewaretoken={token}&x=1".encode()
@@ -113,6 +118,30 @@ def test_the_end_of_the_stream_is_an_awaitable():
 
     with TestClient(api) as client:
         assert client.post("/end", content=b"abc").json() == ["abc", "end", "end"]
+
+
+def test_a_first_read_during_another_method_of_the_request(monkeypatch):
+    """The other method has a borrow of the request. The read must not panic."""
+    api = BoltAPI()
+    seen = []
+
+    def read(request: Request) -> None:
+        seen.append(request.stream())
+
+    @api.post("/borrowed")
+    async def borrowed(request: Request):
+        original = HttpRequest.build_absolute_uri
+
+        def build(django_request, location=None):
+            read(request)
+            return original(django_request, location)
+
+        monkeypatch.setattr(HttpRequest, "build_absolute_uri", build)
+        request.build_absolute_uri()
+        return [(await hash_async(stream))["size"] for stream in seen]
+
+    with TestClient(api) as client:
+        assert client.post("/borrowed", content=b"abc").json() == [3]
 
 
 class KeepsAMethod:
@@ -268,9 +297,32 @@ def test_a_class_based_view_cannot_stream_and_read_the_whole_body():
         async def post(self):
             return [self.request.get("body"), [chunk async for chunk in self.request.stream()]]
 
-    for view in (Subscript, Get):
+    class SetDefault(APIView):
+        async def post(self):
+            return [self.request.setdefault("body"), [chunk async for chunk in self.request.stream()]]
+
+    for view in (Subscript, Get, SetDefault):
         with pytest.raises(TypeError, match="reads request.stream.*request.body"):
             BoltAPI().view("/x", methods=["POST"])(view)
+
+
+def test_a_nested_function_can_take_the_request_as_a_default():
+    async def positional(request: Request):
+        async def chunks(first=1, request=request):
+            async for chunk in request.stream():
+                yield chunk
+
+        return [chunk async for chunk in chunks()]
+
+    async def keyword(request: Request):
+        async def chunks(*, request=request):
+            async for chunk in request.stream():
+                yield chunk
+
+        return [chunk async for chunk in chunks()]
+
+    for handler in (positional, keyword):
+        assert analyze_handler(handler, request_param_names={"request"}).request_streams_body
 
 
 def test_a_nested_function_with_its_own_request_is_not_a_read_of_the_body():
