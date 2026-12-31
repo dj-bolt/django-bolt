@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import secrets
 import socket
 import sys
@@ -1464,6 +1465,87 @@ def test_a_route_with_django_middleware_reads_on_its_lane(on_loop):
     assert lane != threads["handler"], threads
     assert not lane.startswith(ORM_THREAD), threads
     assert threads["async_for"] == [lane, lane]
+
+
+@pytest.fixture
+def postgis_db(on_loop, monkeypatch):
+    """Use the PostGIS wrapper for all new connections to this database."""
+    if os.environ.get("DJANGO_BOLT_TEST_POSTGIS") != "1":
+        pytest.skip("Set DJANGO_BOLT_TEST_POSTGIS=1 to run the PostGIS tests.")
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute("CREATE EXTENSION IF NOT EXISTS postgis")
+    connections[ALIAS].close()
+    del connections[ALIAS]
+    database = {**connections.settings[ALIAS], "ENGINE": "django.contrib.gis.db.backends.postgis"}
+    monkeypatch.setitem(connections.settings, ALIAS, database)
+    return on_loop
+
+
+def test_postgis_converts_spatial_rows_on_the_loop_after_a_reconnect(postgis_db):
+    # Only the PostGIS tests need the GDAL and GEOS libraries.
+    from django.contrib.gis.db.models import PointField  # noqa: PLC0415
+    from django.contrib.gis.db.models.functions import Distance  # noqa: PLC0415
+    from django.contrib.gis.geos import Point  # noqa: PLC0415
+    from django.contrib.gis.measure import D  # noqa: PLC0415
+
+    class Place(models.Model):
+        point = PointField(srid=4326, null=True)
+        location = PointField(srid=4326, geography=True, null=True)
+        built_on = ThreadNameField(max_length=50, default="")
+
+        class Meta:
+            app_label = "django_bolt"
+
+    with connections[ALIAS].schema_editor() as editor:
+        editor.create_model(Place)
+    origin = Point(2, 48, srid=4326)
+    places = Place.objects.using(ALIAS)
+    places.create(point=origin, location=origin)
+    other = Point(3, 49, srid=4326)
+    places.create(point=other, location=other)
+    places.create()
+
+    def api() -> BoltAPI:
+        app = BoltAPI()
+
+        @app.get("/places")
+        async def nearby():
+            query = places.filter(location__dwithin=(origin, D(m=100))).annotate(distance=Distance("location", origin))
+            place = await query.aget()
+            empty = await places.aget(location__isnull=True)
+            return {
+                "on_loop": place.built_on == empty.built_on == threading.current_thread().name,
+                "geometry": place.point.coords,
+                "geography": place.location.coords,
+                "srid": place.location.srid,
+                "distance": place.distance.m,
+                "nulls": [empty.point, empty.location],
+            }
+
+        return app
+
+    expected = _with_the_setting_off(api, "/places")
+    assert expected == {
+        "on_loop": False,
+        "geometry": [2, 48],
+        "geography": [2, 48],
+        "srid": 4326,
+        "distance": 0,
+        "nulls": [None, None],
+    }
+    expected["on_loop"] = True
+    with TestClient(api()) as client:
+        assert client.get("/places").json() == expected
+        connections[ALIAS].close()
+        assert terminate_backends(postgis_db.params, postgis_db.application_name) >= 1
+        assert client.get("/places").json() == expected
+
+
+def test_postgis_keeps_the_transaction_and_reuses_the_connection_after_cancellation(postgis_db, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    with TestClient(_api()) as client:
+        assert client.get("/thread-transaction").json() == ["Uncommitted"]
+        assert client.get("/cancelled-query").json() == {"same_connection": True}
 
 
 def test_a_database_with_a_custom_backend_reads_on_the_orm_pool(on_loop, monkeypatch):

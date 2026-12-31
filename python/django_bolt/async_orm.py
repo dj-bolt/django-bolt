@@ -86,10 +86,9 @@ _SLOW_MARGIN = 0.001
 # ``_Connection.abandon``. ``cancel_safe`` of psycopg waits for the same time.
 _CANCEL_SECONDS = 30.0
 
-# The module of the backend that Bolt supports. A subclass can change how a
-# connection opens or how a cursor runs a query, and a loop connection would
-# not have that behavior.
-_BACKEND_MODULE = "django.db.backends.postgresql.base"
+# Django opens each loop connection and registers the PostGIS adapters.
+# Other backends can change how a cursor runs a query.
+_BACKEND_MODULES = ("django.db.backends.postgresql.base", "django.contrib.gis.db.backends.postgis.base")
 
 # The order of ``DatabaseErrorWrapper``: the first match gives the Django class.
 _DJANGO_ERRORS = (
@@ -1192,7 +1191,7 @@ def _new_pool(loop: WorkerLoop, alias: str) -> _Pool | None:
     wrapper = connections[alias]
     database = wrapper.Database
     # psycopg 2 has no async connection.
-    if type(wrapper).__module__ != _BACKEND_MODULE or getattr(database, "AsyncClientCursor", None) is None:
+    if type(wrapper).__module__ not in _BACKEND_MODULES or getattr(database, "AsyncClientCursor", None) is None:
         return None
     settings_dict = wrapper.settings_dict
     addresses = None

@@ -364,7 +364,8 @@ jobs:
     # a revocation store that worker processes share) skip without a URL.
     services:
       postgres:
-        image: postgres:18
+        # Exercise GeoDjango on one interpreter. Keep the other jobs on stock PostgreSQL.
+        image: ${{ matrix.python-version == needs.python-versions.outputs.newest-version && 'postgis/postgis:18-3.7' || 'postgres:18' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -421,6 +422,13 @@ jobs:
       # test makes its own database, so the tests run in parallel.
       - name: Run server integration tests
         run: uv run --no-sync pytest python/tests/integration -m "server_integration and not artifact_smoke" -n auto --dist loadfile -v
+
+      - name: Install the GIS libraries for the PostGIS tests
+        if: matrix.python-version == needs.python-versions.outputs.newest-version
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdal-bin
+          echo "DJANGO_BOLT_TEST_POSTGIS=1" >> "$GITHUB_ENV"
 
       # The in-process tests that need a service (`-m redis`, `-m postgres`
       # without `server_integration`) skip in the `test` job, which has no
