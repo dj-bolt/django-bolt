@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import secrets
 import socket
 import sys
@@ -59,6 +60,14 @@ from tests.test_models import Author, BlogPost, Tag
 from tests.thread_pools import shutdown_closing_connections
 
 from .test_dead_connection_recovery_server_integration import backend_pids, terminate_backends
+
+POSTGIS = os.environ.get("DJANGO_BOLT_TEST_POSTGIS") == "1"
+if POSTGIS:
+    # Only the PostGIS tests need the GDAL and GEOS libraries.
+    from django.contrib.gis.db.models import PointField
+    from django.contrib.gis.db.models.functions import Distance
+    from django.contrib.gis.geos import Point
+    from django.contrib.gis.measure import D
 
 pytestmark = pytest.mark.postgres
 
@@ -1464,6 +1473,239 @@ def test_a_route_with_django_middleware_reads_on_its_lane(on_loop):
     assert lane != threads["handler"], threads
     assert not lane.startswith(ORM_THREAD), threads
     assert threads["async_for"] == [lane, lane]
+
+
+@pytest.fixture
+def postgis_db(on_loop, monkeypatch):
+    """Use the PostGIS wrapper for all new connections to this database."""
+    if not POSTGIS:
+        pytest.skip("Set DJANGO_BOLT_TEST_POSTGIS=1 to run the PostGIS tests.")
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute("CREATE EXTENSION IF NOT EXISTS postgis")
+    connections[ALIAS].close()
+    del connections[ALIAS]
+    database = {**connections.settings[ALIAS], "ENGINE": "django.contrib.gis.db.backends.postgis"}
+    monkeypatch.setitem(connections.settings, ALIAS, database)
+    return on_loop
+
+
+def test_postgis_converts_spatial_rows_on_the_loop_after_a_reconnect(postgis_db):
+    class Place(models.Model):
+        point = PointField(srid=4326, null=True)
+        location = PointField(srid=4326, geography=True, null=True)
+        built_on = ThreadNameField(max_length=50, default="")
+
+        class Meta:
+            app_label = "django_bolt"
+
+    with connections[ALIAS].schema_editor() as editor:
+        editor.create_model(Place)
+    origin = Point(2, 48, srid=4326)
+    places = Place.objects.using(ALIAS)
+    places.create(point=origin, location=origin)
+    other = Point(3, 49, srid=4326)
+    places.create(point=other, location=other)
+    places.create()
+
+    def api() -> BoltAPI:
+        app = BoltAPI()
+
+        @app.get("/places")
+        async def nearby():
+            query = places.filter(location__dwithin=(origin, D(m=100))).annotate(distance=Distance("location", origin))
+            place = await query.aget()
+            empty = await places.aget(location__isnull=True)
+            return {
+                "on_loop": place.built_on == empty.built_on == threading.current_thread().name,
+                "geometry": place.point.coords,
+                "geography": place.location.coords,
+                "srid": place.location.srid,
+                "distance": place.distance.m,
+                "nulls": [empty.point, empty.location],
+            }
+
+        return app
+
+    expected = _with_the_setting_off(api, "/places")
+    assert expected == {
+        "on_loop": False,
+        "geometry": [2, 48],
+        "geography": [2, 48],
+        "srid": 4326,
+        "distance": 0,
+        "nulls": [None, None],
+    }
+    expected["on_loop"] = True
+    with TestClient(api()) as client:
+        assert client.get("/places").json() == expected
+        connections[ALIAS].close()
+        assert terminate_backends(postgis_db.params, postgis_db.application_name) >= 1
+        assert client.get("/places").json() == expected
+
+
+def test_postgis_keeps_the_transaction_and_reuses_the_connection_after_cancellation(postgis_db, monkeypatch):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    with TestClient(_api()) as client:
+        assert client.get("/thread-transaction").json() == ["Uncommitted"]
+        assert client.get("/cancelled-query").json() == {"same_connection": True}
+
+
+@pytest.mark.parametrize("method", ["aget", "aiterator", "aaggregate"])
+def test_postgis_distance_with_a_cold_srid_cache(postgis_db, method):
+    # Each test has a new database alias. Django has no SRID metadata for it yet.
+    app = BoltAPI()
+
+    @app.get("/distance")
+    async def distance():
+        origin = Point(2, 48, srid=4326)
+        location = models.Value(origin, output_field=PointField(geography=True, srid=4326))
+        expression = Distance(location, origin)
+        probes = _probes().filter(label="a")
+        if method == "aaggregate":
+            result = await probes.aaggregate(farthest=Max(expression))
+            return result["farthest"].m
+        annotated = probes.annotate(distance=expression)
+        if method == "aget":
+            row = await annotated.aget()
+        else:
+            (row,) = [item async for item in annotated.aiterator(chunk_size=1)]
+        return row.distance.m
+
+    @app.get("/next-read")
+    async def next_read():
+        row = await _probes().aget(label="b")
+        return {"on_loop": row.built_on == threading.current_thread().name}
+
+    with TestClient(app) as client:
+        assert client.get("/distance").json() == 0
+        assert client.get("/next-read").json() == {"on_loop": True}
+
+
+def test_aget_uses_the_database_that_filter_selects(postgis_db, monkeypatch):
+    """The filtered clone can select a different connection from the original QuerySet."""
+    archive = f"{ALIAS}_archive"
+    options = {**connections.settings[ALIAS]["OPTIONS"], "application_name": archive}
+    monkeypatch.setitem(connections.settings, archive, {**connections.settings[ALIAS], "OPTIONS": options})
+
+    class Routed(QuerySet):
+        def filter(self, *args: Any, **kwargs: Any) -> QuerySet:
+            return super().filter(*args, **kwargs).using(archive)
+
+    def api() -> BoltAPI:
+        app = BoltAPI()
+
+        @app.get("/routed")
+        async def routed():
+            authors = Routed(model=Author, using=ALIAS).annotate(
+                source=RawSQL("current_setting('application_name')", [])
+            )
+            author = await authors.aget(name="Ada")
+            return {"connection": author.source, "alias": author._state.db}
+
+        return app
+
+    expected = _with_the_setting_off(api, "/routed")
+    assert expected == {"connection": archive, "alias": archive}
+    with TestClient(api()) as client:
+        assert client.get("/routed").json() == expected
+
+
+def test_aaggregate_uses_a_thread_when_a_converter_queries(postgis_db):
+    class AuthorName(models.IntegerField):
+        def from_db_value(self, value, expression, connection):
+            return Author.objects.using(connection.alias).get(pk=value).name
+
+    def api() -> BoltAPI:
+        app = BoltAPI()
+
+        @app.get("/aggregate-name")
+        async def aggregate_name():
+            return await Author.objects.using(ALIAS).aaggregate(last=Max("pk", output_field=AuthorName()))
+
+        return app
+
+    expected = _with_the_setting_off(api, "/aggregate-name")
+    assert expected == {"last": "Cy"}
+    with TestClient(api()) as client:
+        assert client.get("/aggregate-name").json() == expected
+
+
+class ReadNumber(IntegerField):
+    def from_db_value(self, value, expression, connection):
+        with connection.cursor() as cursor:
+            assert connection is connections[ALIAS]
+            cursor.execute("SELECT %s", [value])
+            return cursor.fetchone()[0]
+
+
+@pytest.mark.parametrize("disable_cursors", [False, True])
+@pytest.mark.parametrize("loop_reads", [False, True])
+def test_postgis_aiterator_converter_uses_the_connection_of_each_thread(
+    postgis_db, monkeypatch, disable_cursors, loop_reads
+):
+    monkeypatch.setitem(connections.settings[ALIAS], "DISABLE_SERVER_SIDE_CURSORS", disable_cursors)
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute("CREATE SEQUENCE read_number")
+
+    app = BoltAPI()
+
+    @app.get("/numbers")
+    async def numbers():
+        counter = RawSQL("nextval('read_number')", (), output_field=ReadNumber())
+        probes = _probes().order_by("label").annotate(number=counter)
+        return [[row.label, row.number] async for row in probes.aiterator(chunk_size=1)]
+
+    with override_settings(BOLT_ASYNC_ORM_ON_LOOP=loop_reads), TestClient(app) as client:
+        response = client.get("/numbers")
+    assert response.status_code == 200, response.text
+    assert response.json() == [["a", 1], ["b", 2]]
+
+
+def test_postgis_aggregate_converts_the_original_row_once_on_a_thread(postgis_db):
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute("CREATE SEQUENCE read_number")
+
+    app = BoltAPI()
+
+    @app.get("/number")
+    async def number():
+        counter = RawSQL("nextval('read_number')", ())
+        return await _probes().filter(label="a").aaggregate(number=Max(counter, output_field=ReadNumber()))
+
+    with TestClient(app) as client:
+        assert client.get("/number").json() == {"number": 1}
+        assert client.get("/number").json() == {"number": 2}
+
+
+@pytest.mark.parametrize("method", ["aget", "aiterator"])
+def test_postgis_annotated_models_remember_a_querying_receiver(postgis_db, method):
+    built = []
+
+    def receiver(sender, instance, **kwargs):
+        built.append(threading.current_thread().name)
+        instance.authors = Author.objects.using(ALIAS).count()
+
+    app = BoltAPI()
+
+    @app.get("/annotated")
+    async def annotated():
+        probes = _probes().filter(label="a").annotate(marker=models.Value(1))
+        if method == "aget":
+            row = await probes.aget()
+        else:
+            (row,) = [item async for item in probes.aiterator(chunk_size=1)]
+        return row.marker
+
+    post_init.connect(receiver, sender=LoopProbe)
+    try:
+        with TestClient(app) as client:
+            assert client.get("/annotated").json() == 1
+            built.clear()
+            assert client.get("/annotated").json() == 1
+    finally:
+        post_init.disconnect(receiver, sender=LoopProbe)
+    assert len(built) == 1
+    assert built[0].startswith(ORM_THREAD)
 
 
 def test_a_database_with_a_custom_backend_reads_on_the_orm_pool(on_loop, monkeypatch):

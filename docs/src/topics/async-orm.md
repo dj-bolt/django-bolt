@@ -227,7 +227,14 @@ Measured on six routes with one process, a local PostgreSQL and 64 connections, 
 | One core | 4 to 11% more requests in one second | 6 to 57% more |
 | Two cores | 82 to 119% more | 97 to 155% more |
 
-It needs PostgreSQL, psycopg 3 with libpq 14 or later, and the `django.db.backends.postgresql` engine. It has no effect on Windows.
+Use psycopg 3 with libpq 14 or later.
+Bolt supports Django's PostgreSQL engine (`django.db.backends.postgresql`) and PostGIS engine (`django.contrib.gis.db.backends.postgis`).
+Django registers the spatial types on each PostGIS connection that Bolt opens.
+The setting has no effect on Windows.
+
+The first PostGIS distance calculation can read the units of the spatial reference system from the database.
+If a field converter needs this read, Bolt uses a thread.
+Django caches the units, so later reads can use the event loop.
 
 For each worker thread and database, the `django_bolt.async_orm` logger tells where the reads run, at the `INFO` level.
 
@@ -241,7 +248,7 @@ Some reads need the database connection of a thread, or sync code. For these rea
 | A read on a route with custom sync Django middleware | The thread of the request keeps state, for example the schema of a tenant. Built-in Django middleware (including `SessionMiddleware`, `AuthenticationMiddleware` and `MessageMiddleware`), async-only Django middleware, and `DebugToolbarMiddleware` keep reads on the event loop. |
 | A read in a transaction | Only the connection of the transaction has its rows. A `TestClient` in a Django `TestCase` gives such a connection to the handlers. |
 | A read in async code that sync code calls with `async_to_sync()` | The thread of the sync code can have a transaction. |
-| A database with another `ENGINE`, for example PostGIS or django-tenants | Another backend can change how a connection opens. |
+| A database with another `ENGINE`, for example django-tenants | Another backend can change how a connection opens. |
 | A database with `OPTIONS["server_side_binding"]` or `OPTIONS["cursor_factory"]`, or with `AUTOCOMMIT` off | Bolt sends a statement with its parameters in it, outside a transaction. The cursor of Django puts the parameters in. |
 | A database whose connections have an execute wrapper from a `connection_created` receiver | A wrapper of `connection.execute_wrapper()` is sync code around the query. It measures the time of the query and gets its error. |
 | A QuerySet class with its own `get()`, `first()`, `last()`, `exists()`, `count()`, `aggregate()` or `_fetch_all()`, or with its own iterable class | Your code runs in place of Django's code, and it can query. |

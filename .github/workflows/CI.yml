@@ -176,10 +176,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
+      # Share the cache with the integration tests for the same Python.
+      # This keeps wheels that uv builds from source, such as zstandard on 3.14t.
+      - &install-test-uv
+        name: Install uv
         uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "latest"
+          cache-suffix: ${{ matrix.python-version }}
+          prune-cache: true
 
       - name: Set up Python
         run: |
@@ -248,6 +253,13 @@ jobs:
           # Clippy below runs with `-D warnings`; the build itself keeps
           # warnings as warnings, like the other jobs.
           build-warnings: ""
+          # PyO3 builds different code for each interpreter. The fuzz crate has its own workspace.
+          cache-key: ${{ matrix.python-version }}
+          cache-workspaces: |
+            .
+            fuzz
+          # Only the default branch saves Rust caches. Other branches can reuse them.
+          cache-save-if: &save-rust-cache ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -364,7 +376,8 @@ jobs:
     # a revocation store that worker processes share) skip without a URL.
     services:
       postgres:
-        image: postgres:18
+        # Exercise GeoDjango on one interpreter. Keep the other jobs on stock PostgreSQL.
+        image: ${{ matrix.python-version == needs.python-versions.outputs.newest-version && 'postgis/postgis:18-3.7' || 'postgres:18' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -392,10 +405,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-        with:
-          version: "latest"
+      - *install-test-uv
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -421,6 +431,13 @@ jobs:
       # test makes its own database, so the tests run in parallel.
       - name: Run server integration tests
         run: uv run --no-sync pytest python/tests/integration -m "server_integration and not artifact_smoke" -n auto --dist loadfile -v
+
+      - name: Install the GIS libraries for the PostGIS tests
+        if: matrix.python-version == needs.python-versions.outputs.newest-version
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdal-bin
+          echo "DJANGO_BOLT_TEST_POSTGIS=1" >> "$GITHUB_ENV"
 
       # The in-process tests that need a service (`-m redis`, `-m postgres`
       # without `server_integration`) skip in the `test` job, which has no
@@ -584,12 +601,20 @@ jobs:
           docker system prune -af
           docker volume prune -f
 
+      # Cache dependencies in one archive per job and ABI. Each job still builds the workspace and packages a new wheel.
+      - &wheel-cache
+        name: Cache Rust dependencies for the wheel
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: ${{ matrix.build.name }}-${{ matrix.build.interpreter }}
+          cache-bin: false
+          save-if: *save-rust-cache
+
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: x86_64
           args: --release --out dist --interpreter ${{ matrix.build.interpreter }}
-          sccache: "true"
           manylinux: auto
           docker-options: --pull always
 
@@ -619,12 +644,13 @@ jobs:
           docker system prune -af
           docker volume prune -f
 
+      - *wheel-cache
+
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: aarch64
           args: --release --out dist --interpreter ${{ matrix.build.interpreter }}
-          sccache: "true"
           manylinux: auto
           docker-options: --pull always
 
@@ -661,12 +687,19 @@ jobs:
         with:
           python-version: ${{ matrix.build.interpreter }}
 
+      # Both targets use the same runner architecture. Include the target in the key.
+      - name: Cache Rust dependencies for the wheel
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: ${{ matrix.platform.target }}-${{ matrix.build.name }}-${{ matrix.build.interpreter }}
+          cache-bin: false
+          save-if: *save-rust-cache
+
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: ${{ matrix.platform.target }}
           args: --release --out dist --interpreter ${{ steps.python.outputs.python-path }}
-          sccache: "true"
 
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -697,12 +730,13 @@ jobs:
         with:
           python-version: ${{ matrix.build.interpreter }}
 
+      - *wheel-cache
+
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           target: x64
           args: --release --out dist --interpreter ${{ steps.python.outputs.python-path }}
-          sccache: "true"
 
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -847,6 +881,7 @@ jobs:
           # defaulting it to "deny". Empty means "leave the variable unset", so
           # warnings stay warnings and don't block tests.
           build-warnings: ""
+          cache-save-if: *save-rust-cache
 
       - name: cargo audit (Rust deps in Cargo.lock)
         run: |

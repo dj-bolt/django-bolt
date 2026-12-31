@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- `BOLT_ASYNC_ORM_ON_LOOP` now supports Django's PostGIS backend with psycopg 3. The setting stays off by default.
+
 ### Fixed
 
 - **A mounted ASGI app that raises `SystemExit` does not stop the other mounts** - All mounted apps share one event loop. An app that raised `SystemExit` or `KeyboardInterrupt`, for example with `sys.exit()`, stopped the loop. Each later request to a mounted app then timed out with a 504 until the process started again. Bolt routes did not stop. Now the loop continues, and the request gets a 500 if the app did not start its response.
