@@ -106,6 +106,8 @@ jobs:
         run: uv sync --all-extras --no-install-project
 
       - name: Measure coverage
+        env:
+          DJANGO_BOLT_COVERAGE_DEPS_SYNCED: "1"
         run: ./scripts/coverage.sh
 
       - name: Write the job summary
