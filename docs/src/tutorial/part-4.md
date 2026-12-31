@@ -9,6 +9,12 @@ This part starts where [part 3](part-3.md) stops.
 
 ## Write the tests
 
+The test client needs httpx. Install it with the `testing` extra:
+
+```bash
+python -m pip install "django-bolt[testing]"
+```
+
 Replace the contents of `articles/tests.py`:
 
 ```python title="articles/tests.py"

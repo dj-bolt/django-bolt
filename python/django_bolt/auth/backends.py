@@ -19,15 +19,19 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
+import ssl
 import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-import httpx
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
@@ -43,6 +47,37 @@ logger = logging.getLogger("django_bolt.auth")
 
 # (jti) -> True if the token is revoked, False otherwise.
 RevokedTokenHandler = Callable[[str], Awaitable[bool]] | Callable[[str, dict[str, Any]], Awaitable[bool]]
+
+_FETCH_TIMEOUT = 10.0  # seconds, for the connection and for each read
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """Refuse a redirect. It could lead from the HTTPS URL of the project to plain HTTP or to another host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # urllib then raises HTTPError with the 3xx status
+
+
+def _fetch(url: str) -> str:
+    """GET a JSON document as text. Raises for a status that is not 2xx.
+
+    The callers check that ``url`` is HTTPS, because urllib also opens ``file:`` URLs.
+    """
+    # Pass a context: the default one of urllib is process-wide, and a package can turn off its verification.
+    # With SSL_CERT_FILE, trust only the certificates of that file.
+    context = ssl.create_default_context(
+        cafile=os.environ.get("SSL_CERT_FILE") or None, capath=os.environ.get("SSL_CERT_DIR") or None
+    )
+    opener = build_opener(_NoRedirect, HTTPSHandler(context=context))
+    # Some firewalls refuse the default User-Agent of urllib.
+    request = Request(url, headers={"User-Agent": "django-bolt"})
+    try:
+        with opener.open(request, timeout=_FETCH_TIMEOUT) as response:
+            return response.read().decode("utf-8-sig")
+    except HTTPError as exc:
+        exc.close()  # It holds the connection.
+        raise
+
 
 _POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 
@@ -265,12 +300,12 @@ class JWTAuthentication(BaseAuthentication):
             parsed_oidc_issuer = urlsplit(oidc_issuer)
             if parsed_oidc_issuer.scheme.lower() != "https" or not parsed_oidc_issuer.hostname:
                 raise ImproperlyConfigured("JWTAuthentication oidc_issuer must be an absolute HTTPS URL.")
+            if "@" in parsed_oidc_issuer.netloc:
+                raise ImproperlyConfigured("JWTAuthentication oidc_issuer must not contain a user name or password.")
             if audience is None:
                 raise ImproperlyConfigured("JWTAuthentication with oidc_issuer requires 'audience'.")
             discovery_url = f"{oidc_issuer.rstrip('/')}/.well-known/openid-configuration"
-            discovery_response = httpx.get(discovery_url, timeout=10.0)
-            discovery_response.raise_for_status()
-            discovery = discovery_response.json()
+            discovery = json.loads(_fetch(discovery_url))
             discovered_issuer = discovery.get("issuer")
             discovered_jwks_url = discovery.get("jwks_uri")
             discovered_algorithms = discovery.get("id_token_signing_alg_values_supported")
@@ -286,6 +321,8 @@ class JWTAuthentication(BaseAuthentication):
             parsed_jwks_url = urlsplit(jwks_url)
             if parsed_jwks_url.scheme.lower() != "https" or not parsed_jwks_url.hostname:
                 raise ImproperlyConfigured("JWTAuthentication jwks_url must be an absolute HTTPS URL.")
+            if "@" in parsed_jwks_url.netloc:
+                raise ImproperlyConfigured("JWTAuthentication jwks_url must not contain a user name or password.")
             if audience is None or issuer is None:
                 raise ImproperlyConfigured(
                     "JWTAuthentication with jwks_url requires both 'issuer' and 'audience' "
@@ -379,9 +416,7 @@ class JWTAuthentication(BaseAuthentication):
         if self._jwks is not None:
             return self._jwks if isinstance(self._jwks, str) else json.dumps(self._jwks)
         if self.jwks_url is not None:
-            response = httpx.get(self.jwks_url, timeout=10.0)
-            response.raise_for_status()
-            self._jwks = response.text
+            self._jwks = _fetch(self.jwks_url)
             return self._jwks
         return None
 
@@ -392,15 +427,14 @@ class JWTAuthentication(BaseAuthentication):
         if not self._jwks_refresh_lock.acquire(blocking=False):
             return None
         try:
-            response = httpx.get(self.jwks_url, timeout=10.0)
-            response.raise_for_status()
+            text = _fetch(self.jwks_url)
             # Validate the shape before replacing a known-good cached value.
-            document = response.json()
+            document = json.loads(text)
             if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
                 raise ValueError("JWKS response must contain a keys array")
-            self._jwks = response.text
+            self._jwks = text
             return self._jwks
-        except (httpx.HTTPError, ValueError):
+        except (OSError, HTTPException, ValueError):
             # Bolt keeps the last keys. A token from a new key gets a 401 until a refresh works.
             logger.warning("JWKS refresh from %s failed. Bolt keeps the last keys.", self.jwks_url, exc_info=True)
             return None

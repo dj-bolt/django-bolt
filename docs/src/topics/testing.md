@@ -6,7 +6,11 @@ description: Test Django-Bolt routes with TestClient. It sends each request thro
 
 `TestClient` sends requests to a `BoltAPI` in the test process. Each request goes through the same Rust pipeline as under `runbolt`: routing, validation, authentication, guards, middleware, CORS and compression. You start no server and open no port.
 
-`TestClient` is an [`httpx.Client`](https://www.python-httpx.org/api/#client). Bolt depends on httpx, so you install nothing more.
+`TestClient` is an [`httpx.Client`](https://www.python-httpx.org/api/#client). Install httpx with the `testing` extra:
+
+```bash
+pip install "django-bolt[testing]"
+```
 
 ```python title="tests/test_hello.py"
 from django_bolt import BoltAPI

@@ -20,8 +20,13 @@ from collections.abc import Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
-from httpx import Response
+try:
+    import httpx
+    from httpx import Response
+except ModuleNotFoundError as exc:
+    raise ModuleNotFoundError(
+        'django_bolt.testing needs httpx. Install it with: pip install "django-bolt[testing]"', name=exc.name
+    ) from exc
 
 from django_bolt import BoltAPI, _core, async_orm
 from django_bolt._script_prefix import asgi_mounts, lifespan_entry, mcp_mounts, refuse_files_at_script_name

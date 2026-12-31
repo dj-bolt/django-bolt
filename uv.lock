@@ -453,7 +453,6 @@ dependencies = [
     { name = "asgiref" },
     { name = "click" },
     { name = "django" },
-    { name = "httpx" },
     { name = "msgspec" },
     { name = "pyjwt" },
     { name = "pyyaml" },
@@ -475,6 +474,9 @@ pool = [
     { name = "psycopg", extra = ["pool"] },
     { name = "psycopg-pool" },
 ]
+testing = [
+    { name = "httpx" },
+]
 yaml = [
     { name = "pyyaml" },
 ]
@@ -489,6 +491,7 @@ dev = [
     { name = "django-allauth" },
     { name = "django-debug-toolbar" },
     { name = "django-tenants" },
+    { name = "httpx" },
     { name = "hypothesis" },
     { name = "maturin" },
     { name = "nanodjango" },
@@ -522,7 +525,7 @@ requires-dist = [
     { name = "bolt-mcp", marker = "extra == 'mcp'", editable = "python/bolt-mcp" },
     { name = "click", specifier = ">=8.1" },
     { name = "django", specifier = ">=5.2.19" },
-    { name = "httpx", specifier = ">=0.28.1" },
+    { name = "httpx", marker = "extra == 'testing'", specifier = ">=0.28.1" },
     { name = "msgspec", specifier = ">=0.23.0" },
     { name = "nanodjango", marker = "extra == 'nanodjango'", specifier = ">=0.16" },
     { name = "psycopg", extras = ["pool"], marker = "extra == 'pool'", specifier = ">=3.3" },
@@ -533,7 +536,7 @@ requires-dist = [
     { name = "typing-extensions", specifier = ">=4.5.0" },
     { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.22.1" },
 ]
-provides-extras = ["yaml", "nanodjango", "mcp", "bolt-mcp", "pool"]
+provides-extras = ["yaml", "nanodjango", "testing", "mcp", "bolt-mcp", "pool"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -545,6 +548,7 @@ dev = [
     { name = "django-allauth", specifier = ">=65.19" },
     { name = "django-debug-toolbar", specifier = ">=7.1.1" },
     { name = "django-tenants", specifier = ">=3.14" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "hypothesis", specifier = ">=6.140" },
     { name = "maturin", specifier = ">=1.9.6" },
     { name = "nanodjango", specifier = ">=0.16" },

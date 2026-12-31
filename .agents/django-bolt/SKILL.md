@@ -771,6 +771,8 @@ async def create_item(name: str, price: float):
 
 ### Testing
 
+The test clients need httpx: `pip install "django-bolt[testing]"`.
+
 ```python
 from django_bolt import BoltAPI
 from django_bolt.testing import TestClient

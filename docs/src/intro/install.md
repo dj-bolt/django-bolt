@@ -160,6 +160,7 @@ Open `http://127.0.0.1:8000/docs` in a browser. It shows the Swagger UI page for
 | `mcp` | `pip install "django-bolt[mcp]"` | The `bolt-mcp` package, for MCP servers. See [MCP](../topics/mcp.md). |
 | `nanodjango` | `pip install "django-bolt[nanodjango]"` | nanodjango, for single-file projects. See [nanodjango](../topics/nanodjango.md). |
 | `pool` | `pip install "django-bolt[pool]"` | psycopg with `psycopg-pool` 3.3 or later, for the connection pool of Django on PostgreSQL. |
+| `testing` | `pip install "django-bolt[testing]"` | httpx, for `TestClient` and the other test clients. See [Testing](../topics/testing.md). |
 
 ## Troubleshooting
 

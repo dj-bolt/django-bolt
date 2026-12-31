@@ -6,6 +6,8 @@ description: Reference for django_bolt.testing - TestClient, AsyncTestClient, We
 
 The `django_bolt.testing` module has the test clients of Django-Bolt. For a task-based guide, see [Testing](../topics/testing.md).
 
+The module needs httpx. Install it with `pip install "django-bolt[testing]"`.
+
 <!-- fragment -->
 ```python
 from django_bolt.testing import (

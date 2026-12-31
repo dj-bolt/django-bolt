@@ -8,6 +8,14 @@ All notable changes to this project will be documented in this file.
 
 - `BOLT_ASYNC_ORM_ON_LOOP` now supports Django's PostGIS backend with psycopg 3. The setting stays off by default.
 
+### Changed
+
+- **httpx is no longer a required dependency** - Bolt used httpx for its test clients, and to get the keys of `JWTAuthentication(jwks_url=...)` and `oidc_issuer`. Now the standard library gets the keys, and httpx is in the new `testing` extra. A server process does not load httpx. (#1041) **Behavior change:**
+  - A project that uses `django_bolt.testing` must install `django-bolt[testing]`. Without httpx, the import raises an error that names the extra.
+  - The fetch of the keys trusts the default CA certificates of Python, not those of certifi. A minimal container image can have none: install its `ca-certificates` package, or set `SSL_CERT_FILE`. For Python from python.org on macOS, run `Install Certificates.command`.
+  - The fetch uses `HTTPS_PROXY` only with an `http://` proxy URL. Do not set an `https://` proxy URL: the fetch fails, and it sends the proxy password without encryption. The fetch does not use `ALL_PROXY` or a SOCKS proxy.
+  - A `jwks_url` or `oidc_issuer` that contains a user name or password raises `ImproperlyConfigured`.
+
 ## [0.14.1]
 
 ### Security
