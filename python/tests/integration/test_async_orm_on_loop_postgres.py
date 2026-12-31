@@ -1632,6 +1632,59 @@ def test_aaggregate_uses_a_thread_when_a_converter_queries(postgis_db):
         assert client.get("/aggregate-name").json() == expected
 
 
+def test_postgis_aggregate_converts_the_original_row_once_on_a_thread(postgis_db):
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute("CREATE SEQUENCE read_number")
+
+    class ReadNumber(IntegerField):
+        def from_db_value(self, value, expression, connection):
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT %s", [value])
+                return cursor.fetchone()[0]
+
+    app = BoltAPI()
+
+    @app.get("/number")
+    async def number():
+        counter = RawSQL("nextval('read_number')", ())
+        return await _probes().filter(label="a").aaggregate(number=Max(counter, output_field=ReadNumber()))
+
+    with TestClient(app) as client:
+        assert client.get("/number").json() == {"number": 1}
+        assert client.get("/number").json() == {"number": 2}
+
+
+@pytest.mark.parametrize("method", ["aget", "aiterator"])
+def test_postgis_annotated_models_remember_a_querying_receiver(postgis_db, method):
+    built = []
+
+    def receiver(sender, instance, **kwargs):
+        built.append(threading.current_thread().name)
+        instance.authors = Author.objects.using(ALIAS).count()
+
+    app = BoltAPI()
+
+    @app.get("/annotated")
+    async def annotated():
+        probes = _probes().filter(label="a").annotate(marker=models.Value(1))
+        if method == "aget":
+            row = await probes.aget()
+        else:
+            (row,) = [item async for item in probes.aiterator(chunk_size=1)]
+        return row.marker
+
+    post_init.connect(receiver, sender=LoopProbe)
+    try:
+        with TestClient(app) as client:
+            assert client.get("/annotated").json() == 1
+            built.clear()
+            assert client.get("/annotated").json() == 1
+    finally:
+        post_init.disconnect(receiver, sender=LoopProbe)
+    assert len(built) == 1
+    assert built[0].startswith(ORM_THREAD)
+
+
 def test_a_database_with_a_custom_backend_reads_on_the_orm_pool(on_loop, monkeypatch):
     """A custom backend can change how a connection opens. A loop connection would not have that change."""
     custom = {**connections.settings[ALIAS], "ENGINE": "tests.integration.custom_postgresql_backend"}

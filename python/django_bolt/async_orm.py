@@ -1415,11 +1415,17 @@ def _build(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: 
         del query.get_compiler
 
 
-def _remember_thread_model(queryset: QuerySet, compiler: Any) -> None:
-    # The first conversion of a spatial annotation can read the units of the SRID.
-    # The thread fills Django's cache. The next read can use the loop.
-    if type(compiler.connection).__module__ == _POSTGIS_MODULE and compiler.query.annotation_select:
-        return
+def _remember_thread_model(queryset: QuerySet, compiler: Any, error: SynchronousOnlyOperation) -> None:
+    if type(compiler.connection).__module__ == _POSTGIS_MODULE:
+        # Only a failed lookup of the SRID itself is transient. A signal or a
+        # model hook can query even when the read has spatial annotations.
+        from django.contrib.gis.db.models.fields import get_srid_info  # noqa: PLC0415
+
+        trace = error.__traceback__
+        while trace is not None:
+            if trace.tb_frame.f_code is get_srid_info.__code__:
+                return
+            trace = trace.tb_next
     _models_on_threads.add(queryset.model)
 
 
@@ -1440,11 +1446,11 @@ async def _fetch_all(queryset: QuerySet, pool: _Pool) -> None:
     try:
         queryset._result_cache = _build(queryset, compiler, rows, alias)
         return
-    except SynchronousOnlyOperation:
+    except SynchronousOnlyOperation as error:
         # The code that builds a row queried: a ``from_db`` method, a field
         # converter or a signal receiver. Only a thread can run it. The
         # thread reads the rows again.
-        _remember_thread_model(queryset, compiler)
+        _remember_thread_model(queryset, compiler, error)
     await SyncToAsync(queryset._fetch_all)()
 
 
@@ -1533,10 +1539,10 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
             if not on_thread:
                 try:
                     items = _build(self, compiler, chunk, alias, **options)
-                except SynchronousOnlyOperation:
+                except SynchronousOnlyOperation as error:
                     # The code that builds a row queried: see ``_fetch_all``. A thread builds
                     # this chunk again, and each later chunk.
-                    _remember_thread_model(self, compiler)
+                    _remember_thread_model(self, compiler, error)
                     on_thread = True
             if on_thread:
                 items = await SyncToAsync(_build)(self, compiler, chunk, alias, **options)
@@ -1717,6 +1723,19 @@ def _to_the_statement(queryset: QuerySet, alias: str, ops: Any, method: Any, arg
         queryset._db = database_of_the_queryset
 
 
+def _convert_aggregate(compiler: Any, row: Any) -> Any:
+    cols = compiler.query.annotation_select.values()
+    converted = compiler.apply_converters((row,), compiler.get_converters(cols))
+    if compiler.has_composite_fields(cols):
+        converted = compiler.composite_fields_to_tuples(converted, cols)
+    return next(converted)
+
+
+def _convert_aggregate_on_thread(query: Any, alias: str, row: Any) -> Any:
+    # Converters receive the connection of the compiler. Get this thread's wrapper.
+    return _convert_aggregate(query.get_compiler(using=alias), row)
+
+
 async def _aggregation(queryset: QuerySet, pool: _Pool, method: Any, args: Any, kwargs: Any, key: str | None) -> Any:
     """Run ``count`` or ``aggregate`` of Django, with the statement on the event loop.
 
@@ -1750,15 +1769,12 @@ async def _aggregation(queryset: QuerySet, pool: _Pool, method: Any, args: Any, 
     annotations = compiler.query.annotation_select
     if rows:
         # ``execute_sql`` gives the first row, with the columns that the query asked for.
+        row = rows[0][: compiler.col_count]
         try:
-            cols = annotations.values()
-            converted = compiler.apply_converters((rows[0][: compiler.col_count],), compiler.get_converters(cols))
-            if compiler.has_composite_fields(cols):
-                converted = compiler.composite_fields_to_tuples(converted, cols)
-            result = next(converted)
+            result = _convert_aggregate(compiler, row)
         except SynchronousOnlyOperation:
-            # A field converter can query. Let Django run the aggregate on a thread.
-            return _MISSING
+            # The SQL has already run and can have effects, for example nextval().
+            result = await SyncToAsync(_convert_aggregate_on_thread)(compiler.query, alias, row)
     else:
         # Django sends no statement for a query that can match nothing.
         result = [expression.empty_result_set_value for expression in annotations.values()]
