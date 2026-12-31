@@ -1265,14 +1265,18 @@ def _api() -> BoltAPI:
         slow = asyncio.ensure_future(_backend_pid(nap=1.5))
         # The statement of the slow read is now in flight for much longer than a fast read.
         await asyncio.sleep(0.2)
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-        fast = await asyncio.gather(*(_backend_pid(nap=0) for _ in range(20)))
-        seconds = loop.time() - start
+
+        async def fast_read() -> tuple[int, bool]:
+            pid = await _backend_pid(nap=0)
+            return pid, not slow.done()
+
+        fast = await asyncio.gather(*(fast_read() for _ in range(20)))
+        slow_pid = await slow
+        fast_pids = {pid for pid, _ in fast}
         return {
-            "connections_of_the_fast_reads": len(set(fast)),
-            "a_fast_read_behind_the_slow_read": await slow in fast,
-            "fast_reads_in_time": seconds < 1,
+            "connections_of_the_fast_reads": len(fast_pids),
+            "a_fast_read_behind_the_slow_read": slow_pid in fast_pids,
+            "fast_reads_finished_first": all(finished_first for _, finished_first in fast),
         }
 
     @api.get("/stop-a-read-behind-another")
@@ -2434,7 +2438,7 @@ def test_a_read_does_not_go_out_behind_a_slow_statement(on_loop, monkeypatch):
     assert response.json() == {
         "connections_of_the_fast_reads": 1,
         "a_fast_read_behind_the_slow_read": False,
-        "fast_reads_in_time": True,
+        "fast_reads_finished_first": True,
     }
 
 

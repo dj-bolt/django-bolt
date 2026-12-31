@@ -116,10 +116,8 @@ jobs:
     outputs:
       # GIL builds only (one abi3 wheel covers them all).
       versions-json: ${{ steps.extract.outputs.versions-json }}
-      # GIL builds plus the free-threaded builds (3.14t, ...): the test matrix
-      # and the wheel `--interpreter` list. Free-threaded builds are emitted
-      # only while the "Free Threading" classifier is present.
-      test-versions-json: ${{ steps.extract.outputs.test-versions-json }}
+      # Run each supported Python with the newest Django. Test older Django versions on the oldest Python.
+      test-matrix-json: ${{ steps.extract.outputs.test-matrix-json }}
       # One wheel build per entry: the abi3 wheel, and one per free-threaded
       # interpreter. The wheel jobs build them in parallel.
       wheel-builds-json: ${{ steps.extract.outputs.wheel-builds-json }}
@@ -139,11 +137,6 @@ jobs:
       # The whole artifact-smoke include list. Generated here so each entry's
       # wheel pattern is derived from its interpreter and the two cannot drift.
       artifact-include-json: ${{ steps.extract.outputs.artifact-include-json }}
-      # Newest supported Django series: the base django-version axis.
-      django-newest-json: ${{ steps.extract.outputs.django-newest-json }}
-      # Older supported Django series, each pinned to the oldest supported
-      # Python: extra `include` entries for the test matrix.
-      django-include-json: ${{ steps.extract.outputs.django-include-json }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -162,14 +155,34 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Includes the free-threaded builds (e.g. 3.14t): `uv python install`
-        # resolves the "t" suffix, and linux-amd64 builds a cp314t wheel for it.
-        python-version: ${{ fromJSON(needs.python-versions.outputs.test-versions-json) }}
-        # Newest supported Django on every Python; each older series once on the
-        # oldest Python. Both derived from the pyproject classifiers, so dropping
-        # or adding a Django series needs no change here.
-        django-version: ${{ fromJSON(needs.python-versions.outputs.django-newest-json) }}
-        include: ${{ fromJSON(needs.python-versions.outputs.django-include-json) }}
+        include: ${{ fromJSON(needs.python-versions.outputs.test-matrix-json) }}
+
+    # Empty images disable the containers on rows that do not run service tests.
+    services: &test-services
+      postgres:
+        # Exercise GeoDjango on one interpreter. Keep the other jobs on stock PostgreSQL.
+        image: ${{ matrix.services && (matrix.python-version == needs.python-versions.outputs.newest-version && 'postgis/postgis:18-3.7' || 'postgres:18') || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: ${{ matrix.services && 'redis:8' || '' }}
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env: &test-service-env
+      DJANGO_BOLT_TEST_POSTGRES_DSN: ${{ matrix.services && 'postgresql://postgres:postgres@127.0.0.1:5432/postgres' || '' }}
+      DJANGO_BOLT_TEST_REDIS_URL: ${{ matrix.services && 'redis://127.0.0.1:6379/0' || '' }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -208,13 +221,23 @@ jobs:
           artifacts: wheels-linux-x86_64-*
           wheel-pattern: ${{ fromJSON(needs.python-versions.outputs.wheel-patterns-json)[matrix.python-version] }}
 
+      - name: Install the GIS libraries for the PostGIS tests
+        if: matrix.services && matrix.python-version == needs.python-versions.outputs.newest-version
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gdal-bin
+          echo "DJANGO_BOLT_TEST_POSTGIS=1" >> "$GITHUB_ENV"
+
+      # Collect once with the services available. Each test uses its own database or Redis key prefix.
       - name: Run tests
         run: uv run --no-sync pytest python/tests -m "not server_integration and not artifact_smoke" -n auto -v
 
       # Separate invocation: bolt-mcp's conftest configures Django (OAuth app,
       # file-backed sqlite) incompatibly with the main suite's settings.
       - name: Run bolt-mcp tests
-        run: uv run --no-sync pytest python/bolt-mcp/tests -m "not server_integration and not artifact_smoke" -v
+        env:
+          MARKERS: ${{ matrix.services && 'not artifact_smoke' || 'not server_integration and not artifact_smoke' }}
+        run: uv run --no-sync pytest python/bolt-mcp/tests -m "$MARKERS" -v
 
   rust:
     name: Rust tests and clippy Python ${{ matrix.python-version }}
@@ -370,35 +393,9 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(needs.python-versions.outputs.integration-versions-json) }}
-    # The PostgreSQL tests (`-m postgres`: dead-connection recovery and the
-    # django-tenants request lanes) skip without a DSN, so the service is what
-    # keeps those fixes from regressing in silence. The Redis tests (`-m redis`:
-    # a revocation store that worker processes share) skip without a URL.
-    services:
-      postgres:
-        # Exercise GeoDjango on one interpreter. Keep the other jobs on stock PostgreSQL.
-        image: ${{ matrix.python-version == needs.python-versions.outputs.newest-version && 'postgis/postgis:18-3.7' || 'postgres:18' }}
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:8
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      DJANGO_BOLT_TEST_POSTGRES_DSN: postgresql://postgres:postgres@127.0.0.1:5432/postgres
-      DJANGO_BOLT_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+        services: [true]
+    services: *test-services
+    env: *test-service-env
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -431,22 +428,6 @@ jobs:
       # test makes its own database, so the tests run in parallel.
       - name: Run server integration tests
         run: uv run --no-sync pytest python/tests/integration -m "server_integration and not artifact_smoke" -n auto --dist loadfile -v
-
-      - name: Install the GIS libraries for the PostGIS tests
-        if: matrix.python-version == needs.python-versions.outputs.newest-version
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gdal-bin
-          echo "DJANGO_BOLT_TEST_POSTGIS=1" >> "$GITHUB_ENV"
-
-      # The in-process tests that need a service (`-m redis`, `-m postgres`
-      # without `server_integration`) skip in the `test` job, which has no
-      # service. They run here.
-      - name: Run in-process service tests
-        run: uv run --no-sync pytest python/tests -m "(redis or postgres) and not server_integration and not artifact_smoke" -v
-
-      - name: Run bolt-mcp server integration tests
-        run: uv run --no-sync pytest python/bolt-mcp/tests/integration -m "server_integration and not artifact_smoke" -v
 
   platform_smoke:
     name: Platform Smoke ${{ matrix.os }}
@@ -596,10 +577,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Free disk space
+      - &free-disk-space
+        name: Free disk space if less than 10 GiB remains
+        shell: bash
         run: |
-          docker system prune -af
-          docker volume prune -f
+          available_kib=$(df -Pk . / | awk 'NR > 1 {print $4}' | sort -n | head -1)
+          echo "Available space: $available_kib KiB"
+          if (( available_kib < 10 * 1024 * 1024 )); then
+            docker system prune -af
+            docker volume prune -f
+          fi
 
       # Cache dependencies in one archive per job and ABI. Each job still builds the workspace and packages a new wheel.
       - &wheel-cache
@@ -639,10 +626,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Free disk space
-        run: |
-          docker system prune -af
-          docker volume prune -f
+      - *free-disk-space
 
       - *wheel-cache
 
@@ -753,10 +737,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Free disk space
-        run: |
-          docker system prune -af
-          docker volume prune -f
+      - *free-disk-space
 
       - name: Build sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
