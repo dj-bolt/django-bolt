@@ -31,6 +31,7 @@ import asyncio
 import collections
 import contextlib
 import contextvars
+import copy
 import ctypes
 import logging
 import math
@@ -1415,6 +1416,15 @@ def _build(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: 
         del query.get_compiler
 
 
+def _build_on_thread(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: Any) -> list[Any]:
+    # Keep the selected columns and model layout of the executed statement.
+    # Each chunk can reach a different thread. Give converters its connection
+    # without changing the compiler that owns the read on the event loop.
+    local = copy.copy(compiler)
+    local.connection = connections[alias]
+    return _build(queryset, local, rows, alias, **options)
+
+
 def _remember_thread_model(queryset: QuerySet, compiler: Any, error: SynchronousOnlyOperation) -> None:
     if type(compiler.connection).__module__ == _POSTGIS_MODULE:
         # Only a failed lookup of the SRID itself is transient. A signal or a
@@ -1546,7 +1556,7 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
                     _remember_thread_model(self, compiler, error)
                     on_thread = True
             if on_thread:
-                items = await SyncToAsync(_build)(self, compiler, chunk, alias, **options)
+                items = await SyncToAsync(_build_on_thread)(self, compiler, chunk, alias, **options)
             for item in items:
                 yield item
             if len(chunk) < chunk_size:

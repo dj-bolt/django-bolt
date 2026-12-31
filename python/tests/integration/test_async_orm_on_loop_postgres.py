@@ -1630,15 +1630,40 @@ def test_aaggregate_uses_a_thread_when_a_converter_queries(postgis_db):
         assert client.get("/aggregate-name").json() == expected
 
 
-def test_postgis_aggregate_converts_the_original_row_once_on_a_thread(postgis_db):
+class ReadNumber(IntegerField):
+    def from_db_value(self, value, expression, connection):
+        with connection.cursor() as cursor:
+            assert connection is connections[ALIAS]
+            cursor.execute("SELECT %s", [value])
+            return cursor.fetchone()[0]
+
+
+@pytest.mark.parametrize("disable_cursors", [False, True])
+@pytest.mark.parametrize("loop_reads", [False, True])
+def test_postgis_aiterator_converter_uses_the_connection_of_each_thread(
+    postgis_db, monkeypatch, disable_cursors, loop_reads
+):
+    monkeypatch.setitem(connections.settings[ALIAS], "DISABLE_SERVER_SIDE_CURSORS", disable_cursors)
     with connections[ALIAS].cursor() as cursor:
         cursor.execute("CREATE SEQUENCE read_number")
 
-    class ReadNumber(IntegerField):
-        def from_db_value(self, value, expression, connection):
-            with connection.cursor() as cursor:
-                cursor.execute("SELECT %s", [value])
-                return cursor.fetchone()[0]
+    app = BoltAPI()
+
+    @app.get("/numbers")
+    async def numbers():
+        counter = RawSQL("nextval('read_number')", (), output_field=ReadNumber())
+        probes = _probes().order_by("label").annotate(number=counter)
+        return [[row.label, row.number] async for row in probes.aiterator(chunk_size=1)]
+
+    with override_settings(BOLT_ASYNC_ORM_ON_LOOP=loop_reads), TestClient(app) as client:
+        response = client.get("/numbers")
+    assert response.status_code == 200, response.text
+    assert response.json() == [["a", 1], ["b", 2]]
+
+
+def test_postgis_aggregate_converts_the_original_row_once_on_a_thread(postgis_db):
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute("CREATE SEQUENCE read_number")
 
     app = BoltAPI()
 
