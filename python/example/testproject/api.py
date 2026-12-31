@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from collections.abc import AsyncIterable
@@ -63,6 +64,8 @@ async def lifespan(app):
 DEBUG_TOOLBAR_MIDDLEWARE = (
     ["debug_toolbar.middleware.DebugToolbarMiddleware"] if "debug_toolbar" in settings.INSTALLED_APPS else None
 )
+
+logger = logging.getLogger(__name__)
 
 api = BoltAPI(
     lifespan=lifespan,
@@ -774,8 +777,10 @@ async def check_external_api():
         # In real app: await httpx.get("https://api.example.com/health")
         await asyncio.sleep(0.001)
         return True, "External API OK"
-    except Exception as e:
-        return False, f"External API error: {str(e)}"
+    except Exception:
+        # /ready sends this message to the client. Log the exception instead.
+        logger.exception("External API check failed")
+        return False, "External API error"
 
 
 # Add custom health check to /ready endpoint

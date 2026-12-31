@@ -77,13 +77,15 @@ content-type: application/json
   "checks": {
     "check_database": {"healthy": true, "message": "Database connection OK"},
     "check_search_index": {"healthy": false, "message": "Search index is rebuilding"},
-    "check_cache": {"healthy": false, "message": "Check failed: cache refused the connection"}
+    "check_cache": {"healthy": false, "message": "Check failed"}
   }
 }
 ```
 
 - The checks run at the same time. The name of each check is the name of its function.
-- A check that raises an exception is unhealthy. Its message is `Check failed: ` and the text of the exception.
+- A check that raises an exception is unhealthy. Its message is `Check failed`, and the exception goes to the `django_bolt.health` logger.
+  With `DEBUG=True`, the message also has the text of the exception. The text can contain a host or a user name, so `/ready` does not send it in production.
+- Bolt sends a message that a check returns, as `Search index is rebuilding` above. Do not put the text of an exception in it.
 - `status` is `"unhealthy"` when one check or more is unhealthy. The status code is then `503`.
 - `check_database` runs first. `add_health_check()` adds a check after it.
 - The list of checks is one list for the process. Add the checks at import time, in `api.py`.
@@ -131,7 +133,7 @@ When Django cannot open the database, here an SQLite file in a directory that do
 HTTP/1.1 503 Service Unavailable
 content-type: application/json
 
-{"status":"unhealthy","checks":{"check_database":{"healthy":false,"message":"Database error: unable to open database file"}}}
+{"status":"unhealthy","checks":{"check_database":{"healthy":false,"message":"Database error"}}}
 ```
 
 `HealthCheck` has two methods: `add_check(check)` and `await run_checks()`.

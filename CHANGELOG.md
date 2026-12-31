@@ -8,6 +8,10 @@ All notable changes to this project will be documented in this file.
 
 - `BOLT_ASYNC_ORM_ON_LOOP` now supports Django's PostGIS backend with psycopg 3. The setting stays off by default.
 
+### Security
+
+- **`/ready` does not send the text of an exception** - When the database was down, the response of `/ready` had the text of the database error. The text can contain the host, the port and the user name of the database. Now the message is `Database error`, and `Check failed` for another check that raises. The exception goes to the `django_bolt.health` logger. With `DEBUG=True`, the message has the text as before. **Behavior change:** a tool that reads the text from the response must read the log. The messages of `check_database()` and `HealthCheck.run_checks()` change in the same way, also in your own route. A message that a check returns does not change.
+
 ## [0.14.1]
 
 ### Security

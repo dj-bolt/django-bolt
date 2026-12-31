@@ -2,13 +2,16 @@
 
 import asyncio
 import concurrent.futures
+import logging
 import time
 
 import pytest
 from asgiref.sync import sync_to_async
+from django.conf import LazySettings
 from django.contrib.auth.models import User
 from django.db import connection, connections
 from django.db.utils import OperationalError
+from django.test import override_settings
 
 from django_bolt import BoltAPI, concurrency
 from django_bolt.health import (
@@ -105,7 +108,7 @@ class TestHealthCheck:
         results = await hc.run_checks()
         assert results["status"] == "unhealthy"
         assert results["checks"]["failing_check"]["healthy"] is False
-        assert "Check crashed" in results["checks"]["failing_check"]["message"]
+        assert results["checks"]["failing_check"]["message"] == "Check failed"
 
 
 class TestDatabaseCheck:
@@ -130,7 +133,7 @@ class TestDatabaseCheck:
 
     @pytest.mark.asyncio
     @pytest.mark.django_db(transaction=True)
-    async def test_check_database_sees_a_database_that_went_away(self, monkeypatch):
+    async def test_check_database_sees_a_database_that_went_away(self, monkeypatch, caplog):
         """Each check connects, so the second check sees the lost database.
 
         ensure_connection does nothing for an open connection. A check that
@@ -143,7 +146,8 @@ class TestDatabaseCheck:
 
         monkeypatch.setattr(type(connections["default"]), "get_new_connection", refuse)
 
-        assert await check_database() == (False, "Database error: the database went away")
+        assert await check_database() == (False, "Database error")
+        assert "the database went away" in caplog.text
 
     @pytest.mark.asyncio
     @pytest.mark.django_db(transaction=True)
@@ -176,7 +180,7 @@ class TestDatabaseCheck:
         """
         healthy, message = await check_database()
         assert healthy is False
-        assert message.startswith("Database error:")
+        assert message == "Database error"
 
 
 class TestHealthHandlers:
@@ -293,8 +297,13 @@ class TestReadyEndpoint:
         assert body["status"] == "unhealthy"
         assert body["checks"]["failing"] == {"healthy": False, "message": "cache down"}
 
-    def test_ready_returns_503_when_a_check_raises(self):
-        """A check that raises counts as a failed check."""
+    @pytest.mark.parametrize(
+        ("debug", "message"),
+        [(False, "Check failed"), (True, "Check failed: boom")],
+        ids=["production", "debug"],
+    )
+    def test_ready_returns_503_when_a_check_raises(self, caplog, debug, message):
+        """A check that raises counts as a failed check. Its text goes to the log, and to the client only in debug."""
         api = BoltAPI()
         register_health_checks(api)
 
@@ -303,11 +312,32 @@ class TestReadyEndpoint:
 
         add_health_check(crashing)
 
-        with TestClient(api) as client:
+        with (
+            override_settings(DEBUG=debug),
+            caplog.at_level(logging.WARNING, logger="django_bolt.health"),
+            TestClient(api) as client,
+        ):
             response = client.get("/ready")
 
         assert response.status_code == 503
-        assert response.json()["checks"]["crashing"] == {"healthy": False, "message": "Check failed: boom"}
+        assert response.json()["checks"]["crashing"] == {"healthy": False, "message": message}
+        (record,) = [r for r in caplog.records if r.message == "Health check 'crashing' failed"]
+        assert str(record.exc_info[1]) == "boom"
+
+    def test_a_failed_check_hides_its_text_when_settings_are_not_configured(self, monkeypatch):
+        """run_checks() works outside a Django project, so it must not need the DEBUG setting."""
+        monkeypatch.delenv("DJANGO_SETTINGS_MODULE", raising=False)
+        monkeypatch.setattr("django_bolt.health.settings", LazySettings())
+
+        async def crashing():
+            raise RuntimeError("boom")
+
+        health = HealthCheck()
+        health.add_check(crashing)
+
+        results = asyncio.run(health.run_checks())
+
+        assert results["checks"]["crashing"] == {"healthy": False, "message": "Check failed"}
 
     @pytest.mark.django_db(transaction=True)
     def test_ready_keeps_the_database_check_after_add_health_check(self):
