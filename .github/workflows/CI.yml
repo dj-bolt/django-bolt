@@ -442,10 +442,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends gdal-bin
           echo "DJANGO_BOLT_TEST_POSTGIS=1" >> "$GITHUB_ENV"
 
-      # The full test job checks this list against the markers that pytest collects.
+      # Collect all modules once with services enabled. Some modules can skip at import without a service.
+      # Other interpreters use the module list that the full test job checks.
       - name: Run in-process service tests
         if: matrix.suite == 'services'
-        run: uv run --no-sync pytest @python/tests/service_tests.txt -m "(redis or postgres) and not server_integration and not artifact_smoke" -v
+        run: |
+          target=@python/tests/service_tests.txt
+          if [[ "${DJANGO_BOLT_TEST_POSTGIS:-}" == 1 ]]; then
+            target=python/tests
+          fi
+          uv run --no-sync pytest "$target" -m "(redis or postgres) and not server_integration and not artifact_smoke" -v
 
       - name: Run bolt-mcp server integration tests
         if: matrix.suite == 'services'
