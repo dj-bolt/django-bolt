@@ -606,7 +606,7 @@ jobs:
         name: Cache Rust dependencies for the wheel
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: ${{ matrix.build.name }}-${{ matrix.build.interpreter }}
+          key: ${{ env.WHEEL_CACHE_PREFIX }}${{ matrix.build.name }}-${{ matrix.build.interpreter }}
           cache-bin: false
           save-if: *save-rust-cache
 
@@ -673,6 +673,9 @@ jobs:
         platform:
           - { arch: arm64, target: aarch64-apple-darwin }
           - { arch: x86_64, target: x86_64-apple-darwin }
+    env:
+      # Both macOS targets use the same runner architecture. Only macOS needs a target prefix.
+      WHEEL_CACHE_PREFIX: ${{ matrix.platform.target }}-
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -687,13 +690,7 @@ jobs:
         with:
           python-version: ${{ matrix.build.interpreter }}
 
-      # Both targets use the same runner architecture. Include the target in the key.
-      - name: Cache Rust dependencies for the wheel
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          key: ${{ matrix.platform.target }}-${{ matrix.build.name }}-${{ matrix.build.interpreter }}
-          cache-bin: false
-          save-if: *save-rust-cache
+      - *wheel-cache
 
       - name: Build wheels
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
