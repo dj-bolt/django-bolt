@@ -1,0 +1,3 @@
+python/tests/integration/test_async_orm_on_loop_postgres.py
+python/tests/integration/test_pooled_connections_postgres.py
+python/tests/test_revocation_redis.py

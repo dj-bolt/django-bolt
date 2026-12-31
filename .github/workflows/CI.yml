@@ -442,14 +442,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends gdal-bin
           echo "DJANGO_BOLT_TEST_POSTGIS=1" >> "$GITHUB_ENV"
 
-      # Limit collection to modules that mention the service markers.
-      # Let pytest select the tests in each module, including files with both kinds of tests.
+      # The full test job checks this list against the markers that pytest collects.
       - name: Run in-process service tests
         if: matrix.suite == 'services'
-        shell: bash
-        run: |
-          git grep -lzE 'redis|postgres' -- ':(glob)python/tests/**/test_*.py' ':(glob)python/tests/**/*_test.py' |
-            xargs -0 -r uv run --no-sync pytest -m "(redis or postgres) and not server_integration and not artifact_smoke" -v
+        run: uv run --no-sync pytest @python/tests/service_tests.txt -m "(redis or postgres) and not server_integration and not artifact_smoke" -v
 
       - name: Run bolt-mcp server integration tests
         if: matrix.suite == 'services'
