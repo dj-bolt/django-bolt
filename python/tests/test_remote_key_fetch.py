@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import ipaddress
 import json
+import socket
 import ssl
 import subprocess
 import sys
@@ -27,7 +28,7 @@ KEYS = {"keys": []}
 
 @pytest.fixture(autouse=True)
 def no_proxy(monkeypatch):
-    for name in ("https_proxy", "HTTPS_PROXY"):
+    for name in ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -132,6 +133,36 @@ def test_the_certificate_is_checked_when_a_package_turns_off_the_default_check(p
     monkeypatch.setattr(ssl, "_create_default_https_context", ssl._create_unverified_context)
     with pytest.raises(URLError, match="CERTIFICATE_VERIFY_FAILED"):
         _auth(f"{provider.url}/keys")._resolve_jwks()
+
+
+def test_ssl_cert_file_has_priority_over_ssl_cert_dir(provider, tmp_path, monkeypatch):
+    """With the two variables, a certificate that only the directory has is not trusted."""
+    contexts = []
+    create = ssl.create_default_context
+    monkeypatch.setattr(ssl, "create_default_context", lambda **kwargs: contexts.append(kwargs) or create(**kwargs))
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    _auth(f"{provider.url}/keys")._resolve_jwks()
+    monkeypatch.delenv("SSL_CERT_FILE")
+    with pytest.raises(URLError, match="CERTIFICATE_VERIFY_FAILED"):
+        _auth(f"{provider.url}/keys")._resolve_jwks()
+    assert [context.get("capath") for context in contexts] == [None, str(tmp_path)]
+
+
+@pytest.mark.parametrize("scheme", ["https", "socks5"])
+def test_a_proxy_that_urllib_cannot_use_does_not_get_the_password(provider, monkeypatch, scheme):
+    """urllib sends the password without encryption to each proxy, also to an ``https://`` one."""
+    with socket.create_server(("127.0.0.1", 0)) as proxy:
+        proxy.setblocking(False)
+        monkeypatch.setenv("HTTPS_PROXY", f"{scheme}://user:secret@127.0.0.1:{proxy.getsockname()[1]}")
+        monkeypatch.setattr(auth_backends, "_FETCH_TIMEOUT", 0.2)
+        auth = _auth(f"{provider.url}/keys")
+        with pytest.raises(URLError, match="http://") as error:
+            auth._resolve_jwks()
+        assert "secret" not in str(error.value)
+        with pytest.raises(BlockingIOError):  # No connection came in.
+            proxy.accept()
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        assert json.loads(auth._resolve_jwks()) == KEYS
 
 
 def test_a_missing_ssl_cert_file_is_an_error(monkeypatch):

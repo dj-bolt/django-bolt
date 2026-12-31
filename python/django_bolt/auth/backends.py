@@ -28,9 +28,9 @@ from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from http.client import HTTPException
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies, proxy_bypass
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -64,13 +64,17 @@ def _fetch(url: str) -> str:
     The callers check that ``url`` is HTTPS, because urllib also opens ``file:`` URLs.
     """
     # Pass a context: the default one of urllib is process-wide, and a package can turn off its verification.
-    # With SSL_CERT_FILE, trust only the certificates of that file.
-    context = ssl.create_default_context(
-        cafile=os.environ.get("SSL_CERT_FILE") or None, capath=os.environ.get("SSL_CERT_DIR") or None
-    )
+    # With SSL_CERT_FILE, trust only the certificates of that file, also when SSL_CERT_DIR is set.
+    cafile = os.environ.get("SSL_CERT_FILE") or None
+    capath = None if cafile else os.environ.get("SSL_CERT_DIR") or None
+    context = ssl.create_default_context(cafile=cafile, capath=capath)
     opener = build_opener(_NoRedirect, HTTPSHandler(context=context))
     # Some firewalls refuse the default User-Agent of urllib.
     request = Request(url, headers={"User-Agent": "django-bolt"})
+    # urllib talks plain HTTP to each proxy. Another type of proxy fails, but only after it got the password.
+    scheme, separator, _ = getproxies().get("https", "").partition("://")
+    if separator and scheme.lower() != "http" and not proxy_bypass(request.host):
+        raise URLError("the proxy for HTTPS must have an http:// URL")
     try:
         with opener.open(request, timeout=_FETCH_TIMEOUT) as response:
             return response.read().decode("utf-8-sig")
