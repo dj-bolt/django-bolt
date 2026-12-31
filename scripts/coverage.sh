@@ -84,8 +84,8 @@ export LD_LIBRARY_PATH="$pylib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 # against the last objects that the build wrote. A fixed proptest seed gives
 # each run the same cases, as in CI, so two reports can be compared.
 PROPTEST_RNG_SEED=0 uv run --no-sync cargo test --workspace || status=1
-# The Coverage workflow already installed all dependencies. Local runs still need the normal installer.
-if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+# Skip transitive dependencies only when the caller has already installed them.
+if [[ "${DJANGO_BOLT_COVERAGE_DEPS_SYNCED:-}" == 1 ]]; then
     uv run --no-sync env UV_CONFIG_FILE="$PWD/scripts/coverage-uv.toml" maturin develop --uv
 else
     uv run --no-sync maturin develop
