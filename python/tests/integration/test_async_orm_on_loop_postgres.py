@@ -1548,6 +1548,90 @@ def test_postgis_keeps_the_transaction_and_reuses_the_connection_after_cancellat
         assert client.get("/cancelled-query").json() == {"same_connection": True}
 
 
+@pytest.mark.parametrize("method", ["aget", "aiterator", "aaggregate"])
+def test_postgis_distance_with_a_cold_srid_cache(postgis_db, method):
+    # Each test has a new database alias. Django has no SRID metadata for it yet.
+    from django.contrib.gis.db.models import PointField  # noqa: PLC0415
+    from django.contrib.gis.db.models.functions import Distance  # noqa: PLC0415
+    from django.contrib.gis.geos import Point  # noqa: PLC0415
+
+    app = BoltAPI()
+
+    @app.get("/distance")
+    async def distance():
+        origin = Point(2, 48, srid=4326)
+        location = models.Value(origin, output_field=PointField(geography=True, srid=4326))
+        expression = Distance(location, origin)
+        probes = _probes().filter(label="a")
+        if method == "aaggregate":
+            result = await probes.aaggregate(farthest=Max(expression))
+            return result["farthest"].m
+        annotated = probes.annotate(distance=expression)
+        if method == "aget":
+            row = await annotated.aget()
+        else:
+            (row,) = [item async for item in annotated.aiterator(chunk_size=1)]
+        return row.distance.m
+
+    @app.get("/next-read")
+    async def next_read():
+        row = await _probes().aget(label="b")
+        return {"on_loop": row.built_on == threading.current_thread().name}
+
+    with TestClient(app) as client:
+        assert client.get("/distance").json() == 0
+        assert client.get("/next-read").json() == {"on_loop": True}
+
+
+def test_aget_uses_the_database_that_filter_selects(postgis_db, monkeypatch):
+    """The filtered clone can select a different connection from the original QuerySet."""
+    archive = f"{ALIAS}_archive"
+    options = {**connections.settings[ALIAS]["OPTIONS"], "application_name": archive}
+    monkeypatch.setitem(connections.settings, archive, {**connections.settings[ALIAS], "OPTIONS": options})
+
+    class Routed(QuerySet):
+        def filter(self, *args: Any, **kwargs: Any) -> QuerySet:
+            return super().filter(*args, **kwargs).using(archive)
+
+    def api() -> BoltAPI:
+        app = BoltAPI()
+
+        @app.get("/routed")
+        async def routed():
+            authors = Routed(model=Author, using=ALIAS).annotate(
+                source=RawSQL("current_setting('application_name')", [])
+            )
+            author = await authors.aget(name="Ada")
+            return {"connection": author.source, "alias": author._state.db}
+
+        return app
+
+    expected = _with_the_setting_off(api, "/routed")
+    assert expected == {"connection": archive, "alias": archive}
+    with TestClient(api()) as client:
+        assert client.get("/routed").json() == expected
+
+
+def test_aaggregate_uses_a_thread_when_a_converter_queries(postgis_db):
+    class AuthorName(models.IntegerField):
+        def from_db_value(self, value, expression, connection):
+            return Author.objects.using(connection.alias).get(pk=value).name
+
+    def api() -> BoltAPI:
+        app = BoltAPI()
+
+        @app.get("/aggregate-name")
+        async def aggregate_name():
+            return await Author.objects.using(ALIAS).aaggregate(last=Max("pk", output_field=AuthorName()))
+
+        return app
+
+    expected = _with_the_setting_off(api, "/aggregate-name")
+    assert expected == {"last": "Cy"}
+    with TestClient(api()) as client:
+        assert client.get("/aggregate-name").json() == expected
+
+
 def test_a_database_with_a_custom_backend_reads_on_the_orm_pool(on_loop, monkeypatch):
     """A custom backend can change how a connection opens. A loop connection would not have that change."""
     custom = {**connections.settings[ALIAS], "ENGINE": "tests.integration.custom_postgresql_backend"}

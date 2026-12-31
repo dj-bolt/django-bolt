@@ -232,6 +232,10 @@ Bolt supports Django's PostgreSQL engine (`django.db.backends.postgresql`) and P
 Django registers the spatial types on each PostGIS connection that Bolt opens.
 The setting has no effect on Windows.
 
+The first PostGIS distance calculation can read the units of the spatial reference system from the database.
+If a field converter needs this read, Bolt uses a thread.
+Django caches the units, so later reads can use the event loop.
+
 For each worker thread and database, the `django_bolt.async_orm` logger tells where the reads run, at the `INFO` level.
 
 ### Reads that stay on the ORM thread pool

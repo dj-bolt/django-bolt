@@ -88,7 +88,8 @@ _CANCEL_SECONDS = 30.0
 
 # Django opens each loop connection and registers the PostGIS adapters.
 # Other backends can change how a cursor runs a query.
-_BACKEND_MODULES = ("django.db.backends.postgresql.base", "django.contrib.gis.db.backends.postgis.base")
+_POSTGIS_MODULE = "django.contrib.gis.db.backends.postgis.base"
+_BACKEND_MODULES = ("django.db.backends.postgresql.base", _POSTGIS_MODULE)
 
 # The order of ``DatabaseErrorWrapper``: the first match gives the Django class.
 _DJANGO_ERRORS = (
@@ -1414,10 +1415,23 @@ def _build(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: 
         del query.get_compiler
 
 
+def _remember_thread_model(queryset: QuerySet, compiler: Any) -> None:
+    # The first conversion of a spatial annotation can read the units of the SRID.
+    # The thread fills Django's cache. The next read can use the loop.
+    if type(compiler.connection).__module__ == _POSTGIS_MODULE and compiler.query.annotation_select:
+        return
+    _models_on_threads.add(queryset.model)
+
+
 async def _fetch_all(queryset: QuerySet, pool: _Pool) -> None:
     """Fill the result cache of ``queryset``: ``QuerySet._fetch_all`` with the query on the event loop."""
     # A router can give another database for each call of ``queryset.db``. The read uses the database of its pool.
     alias = pool.alias
+    # A custom filter() or order_by() can select another database on the clone.
+    # Let Django read that clone on its own connection without running the router again here.
+    if queryset._db is not None and queryset._db != alias:
+        await SyncToAsync(queryset._fetch_all)()
+        return
     compiler = queryset.query.get_compiler(using=alias)
     rows = await _rows(pool, compiler)
     if rows is None:
@@ -1429,9 +1443,8 @@ async def _fetch_all(queryset: QuerySet, pool: _Pool) -> None:
     except SynchronousOnlyOperation:
         # The code that builds a row queried: a ``from_db`` method, a field
         # converter or a signal receiver. Only a thread can run it. The
-        # thread reads the rows again, and each later read of this model
-        # starts on a thread.
-        _models_on_threads.add(queryset.model)
+        # thread reads the rows again.
+        _remember_thread_model(queryset, compiler)
     await SyncToAsync(queryset._fetch_all)()
 
 
@@ -1523,7 +1536,7 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
                 except SynchronousOnlyOperation:
                     # The code that builds a row queried: see ``_fetch_all``. A thread builds
                     # this chunk again, and each later chunk.
-                    _models_on_threads.add(self.model)
+                    _remember_thread_model(self, compiler)
                     on_thread = True
             if on_thread:
                 items = await SyncToAsync(_build)(self, compiler, chunk, alias, **options)
@@ -1737,11 +1750,15 @@ async def _aggregation(queryset: QuerySet, pool: _Pool, method: Any, args: Any, 
     annotations = compiler.query.annotation_select
     if rows:
         # ``execute_sql`` gives the first row, with the columns that the query asked for.
-        cols = annotations.values()
-        converted = compiler.apply_converters((rows[0][: compiler.col_count],), compiler.get_converters(cols))
-        if compiler.has_composite_fields(cols):
-            converted = compiler.composite_fields_to_tuples(converted, cols)
-        result = next(converted)
+        try:
+            cols = annotations.values()
+            converted = compiler.apply_converters((rows[0][: compiler.col_count],), compiler.get_converters(cols))
+            if compiler.has_composite_fields(cols):
+                converted = compiler.composite_fields_to_tuples(converted, cols)
+            result = next(converted)
+        except SynchronousOnlyOperation:
+            # A field converter can query. Let Django run the aggregate on a thread.
+            return _MISSING
     else:
         # Django sends no statement for a query that can match nothing.
         result = [expression.empty_result_set_value for expression in annotations.values()]
