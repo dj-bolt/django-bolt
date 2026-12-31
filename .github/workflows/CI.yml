@@ -363,13 +363,15 @@ jobs:
         run: uv run --no-sync pytest python/tests/integration -m platform_smoke -v
 
   server_integration_linux:
-    name: Server Integration Linux Python ${{ matrix.python-version }}
+    name: Integration Linux Python ${{ matrix.python-version }} (${{ matrix.suite }})
     runs-on: ubuntu-latest
     needs: [python-versions, linux-amd64]
     strategy:
       fail-fast: false
       matrix:
         python-version: ${{ fromJSON(needs.python-versions.outputs.integration-versions-json) }}
+        # Run the in-process service tests and bolt-mcp alongside the server suite.
+        suite: [server, services]
     # The PostgreSQL tests (`-m postgres`: dead-connection recovery and the
     # django-tenants request lanes) skip without a DSN, so the service is what
     # keeps those fixes from regressing in silence. The Redis tests (`-m redis`:
@@ -377,7 +379,7 @@ jobs:
     services:
       postgres:
         # Exercise GeoDjango on one interpreter. Keep the other jobs on stock PostgreSQL.
-        image: ${{ matrix.python-version == needs.python-versions.outputs.newest-version && 'postgis/postgis:18-3.7' || 'postgres:18' }}
+        image: ${{ matrix.suite == 'services' && matrix.python-version == needs.python-versions.outputs.newest-version && 'postgis/postgis:18-3.7' || 'postgres:18' }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -430,22 +432,27 @@ jobs:
       # Each test starts its own server on a free port, and each PostgreSQL
       # test makes its own database, so the tests run in parallel.
       - name: Run server integration tests
+        if: matrix.suite == 'server'
         run: uv run --no-sync pytest python/tests/integration -m "server_integration and not artifact_smoke" -n auto --dist loadfile -v
 
       - name: Install the GIS libraries for the PostGIS tests
-        if: matrix.python-version == needs.python-versions.outputs.newest-version
+        if: matrix.suite == 'services' && matrix.python-version == needs.python-versions.outputs.newest-version
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gdal-bin
           echo "DJANGO_BOLT_TEST_POSTGIS=1" >> "$GITHUB_ENV"
 
-      # The in-process tests that need a service (`-m redis`, `-m postgres`
-      # without `server_integration`) skip in the `test` job, which has no
-      # service. They run here.
+      # Limit collection to modules that mention the service markers.
+      # Let pytest select the tests in each module, including files with both kinds of tests.
       - name: Run in-process service tests
-        run: uv run --no-sync pytest python/tests -m "(redis or postgres) and not server_integration and not artifact_smoke" -v
+        if: matrix.suite == 'services'
+        shell: bash
+        run: |
+          git grep -lzE 'redis|postgres' -- ':(glob)python/tests/**/test_*.py' ':(glob)python/tests/**/*_test.py' |
+            xargs -0 -r uv run --no-sync pytest -m "(redis or postgres) and not server_integration and not artifact_smoke" -v
 
       - name: Run bolt-mcp server integration tests
+        if: matrix.suite == 'services'
         run: uv run --no-sync pytest python/bolt-mcp/tests/integration -m "server_integration and not artifact_smoke" -v
 
   platform_smoke:
@@ -596,10 +603,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Free disk space
+      - &free-disk-space
+        name: Free disk space if less than 10 GiB remains
+        shell: bash
         run: |
-          docker system prune -af
-          docker volume prune -f
+          available_kib=$(df -Pk . / | awk 'NR > 1 {print $4}' | sort -n | head -1)
+          echo "Available space: $available_kib KiB"
+          if (( available_kib < 10 * 1024 * 1024 )); then
+            docker system prune -af
+            docker volume prune -f
+          fi
 
       # Cache dependencies in one archive per job and ABI. Each job still builds the workspace and packages a new wheel.
       - &wheel-cache
@@ -639,10 +652,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Free disk space
-        run: |
-          docker system prune -af
-          docker volume prune -f
+      - *free-disk-space
 
       - *wheel-cache
 
@@ -753,10 +763,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Free disk space
-        run: |
-          docker system prune -af
-          docker volume prune -f
+      - *free-disk-space
 
       - name: Build sdist
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
