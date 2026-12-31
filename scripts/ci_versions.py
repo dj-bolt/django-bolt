@@ -25,12 +25,12 @@ free_threaded = (
     else []
 )
 print(f"versions-json={json.dumps(versions)}")
-print(f"test-versions-json={json.dumps(versions + free_threaded)}")
 # abi3 needs only the oldest GIL interpreter: one wheel covers the rest.
 wheel_builds = [{"name": "abi3", "interpreter": versions[0]}]
 wheel_builds += [{"name": "cp" + v.replace(".", ""), "interpreter": v} for v in free_threaded]
 print(f"wheel-builds-json={json.dumps(wheel_builds)}")
-print(f"integration-versions-json={json.dumps([versions[0], versions[-1], *free_threaded[-1:]])}")
+integration_versions = [versions[0], versions[-1], *free_threaded[-1:]]
+print(f"integration-versions-json={json.dumps(integration_versions)}")
 print(f"rust-versions-json={json.dumps([versions[-1], *free_threaded[-1:]])}")
 print(f"oldest-version={versions[0]}")
 print(f"newest-version={versions[-1]}")
@@ -78,5 +78,10 @@ django = sorted(
     key=lambda v: tuple(map(int, v.split("."))),
 )
 assert django, "no 'Framework :: Django :: X.Y' classifiers in pyproject.toml"
-print(f"django-newest-json={json.dumps(django[-1:])}")
-print("django-include-json=" + json.dumps([{"python-version": versions[0], "django-version": d} for d in django[:-1]]))
+# Run service tests with the newest Django on each integration interpreter.
+test_matrix = [
+    {"python-version": v, "django-version": django[-1], "services": v in integration_versions}
+    for v in versions + free_threaded
+]
+test_matrix.extend({"python-version": versions[0], "django-version": d, "services": False} for d in django[:-1])
+print(f"test-matrix-json={json.dumps(test_matrix)}")
