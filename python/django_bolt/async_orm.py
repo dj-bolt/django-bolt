@@ -1419,11 +1419,12 @@ def _remember_thread_model(queryset: QuerySet, compiler: Any, error: Synchronous
     if type(compiler.connection).__module__ == _POSTGIS_MODULE:
         # Only a failed lookup of the SRID itself is transient. A signal or a
         # model hook can query even when the read has spatial annotations.
-        from django.contrib.gis.db.models.fields import get_srid_info  # noqa: PLC0415
-
+        fields = sys.modules.get("django.contrib.gis.db.models.fields")
+        lookup = getattr(fields, "get_srid_info", None)
+        code = getattr(lookup, "__code__", None)
         trace = error.__traceback__
         while trace is not None:
-            if trace.tb_frame.f_code is get_srid_info.__code__:
+            if trace.tb_frame.f_code is code:
                 return
             trace = trace.tb_next
     _models_on_threads.add(queryset.model)

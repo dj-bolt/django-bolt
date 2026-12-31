@@ -61,6 +61,14 @@ from tests.thread_pools import shutdown_closing_connections
 
 from .test_dead_connection_recovery_server_integration import backend_pids, terminate_backends
 
+POSTGIS = os.environ.get("DJANGO_BOLT_TEST_POSTGIS") == "1"
+if POSTGIS:
+    # Only the PostGIS tests need the GDAL and GEOS libraries.
+    from django.contrib.gis.db.models import PointField
+    from django.contrib.gis.db.models.functions import Distance
+    from django.contrib.gis.geos import Point
+    from django.contrib.gis.measure import D
+
 pytestmark = pytest.mark.postgres
 
 # The alias of the PostgreSQL database of the running test. ``loop_db`` sets it.
@@ -1470,7 +1478,7 @@ def test_a_route_with_django_middleware_reads_on_its_lane(on_loop):
 @pytest.fixture
 def postgis_db(on_loop, monkeypatch):
     """Use the PostGIS wrapper for all new connections to this database."""
-    if os.environ.get("DJANGO_BOLT_TEST_POSTGIS") != "1":
+    if not POSTGIS:
         pytest.skip("Set DJANGO_BOLT_TEST_POSTGIS=1 to run the PostGIS tests.")
     with connections[ALIAS].cursor() as cursor:
         cursor.execute("CREATE EXTENSION IF NOT EXISTS postgis")
@@ -1482,12 +1490,6 @@ def postgis_db(on_loop, monkeypatch):
 
 
 def test_postgis_converts_spatial_rows_on_the_loop_after_a_reconnect(postgis_db):
-    # Only the PostGIS tests need the GDAL and GEOS libraries.
-    from django.contrib.gis.db.models import PointField  # noqa: PLC0415
-    from django.contrib.gis.db.models.functions import Distance  # noqa: PLC0415
-    from django.contrib.gis.geos import Point  # noqa: PLC0415
-    from django.contrib.gis.measure import D  # noqa: PLC0415
-
     class Place(models.Model):
         point = PointField(srid=4326, null=True)
         location = PointField(srid=4326, geography=True, null=True)
@@ -1551,10 +1553,6 @@ def test_postgis_keeps_the_transaction_and_reuses_the_connection_after_cancellat
 @pytest.mark.parametrize("method", ["aget", "aiterator", "aaggregate"])
 def test_postgis_distance_with_a_cold_srid_cache(postgis_db, method):
     # Each test has a new database alias. Django has no SRID metadata for it yet.
-    from django.contrib.gis.db.models import PointField  # noqa: PLC0415
-    from django.contrib.gis.db.models.functions import Distance  # noqa: PLC0415
-    from django.contrib.gis.geos import Point  # noqa: PLC0415
-
     app = BoltAPI()
 
     @app.get("/distance")
