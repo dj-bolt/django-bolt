@@ -41,6 +41,7 @@ from django.db import InterfaceError, OperationalError
 
 from .. import async_orm
 from ..concurrency import run_in_orm_executor
+from ._jwt import warn_for_key
 from .pk_loader import load_user_by_pk, load_user_by_pk_sync
 from .revocation import create_revocation_handler
 
@@ -565,6 +566,8 @@ class JWTAuthentication(BaseAuthentication):
         # JWKS (fetched from jwks_url or supplied directly) takes precedence
         # over a static secret; Rust builds a kid -> key map from it.
         jwks = self._resolve_jwks()
+        for algorithm in self.algorithms:
+            warn_for_key(algorithm, metadata["secret"] if jwks is None else None)
         if jwks is not None:
             metadata["jwks"] = jwks
             if self.jwks_url is not None:

@@ -63,6 +63,16 @@ Verifies a JSON Web Token in Rust.
 
 Supported algorithms: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA`.
 
+!!! warning "JWT keys"
+    Bolt emits `django_bolt.auth.JWTKeyWarning` at route registration, OAuth verifier setup, token signing and token inspection.
+    The warning does not change which tokens Bolt accepts.
+
+    - [NIST](https://csrc.nist.gov/projects/crypto-transitions/timelines) deprecated P-256 (`ES256`) and Ed25519 (`EdDSA`).
+      Migrate signing keys before January 1, 2028. NIST still permits verification of old signatures after that date.
+      For JWKS, Bolt checks the configured algorithms.
+    - For a shared secret, use at least 32 random bytes for `HS256`, 48 for `HS384` and 64 for `HS512`.
+      Bolt checks the length in bytes per [RFC 7518, section 3.2](https://www.rfc-editor.org/rfc/rfc7518.html#section-3.2).
+
 Checks on each token:
 
 - The `alg` header is in `algorithms`, and the signature is valid. A `jwks` key is selected by the `kid` header.
@@ -421,7 +431,7 @@ A dataclass for a token with typed claims. The datetimes become UTC with no micr
 | `to_dict() -> dict` | The claims, with times in seconds since the epoch |
 
 Use a shared secret for HMAC. For asymmetric algorithms, sign with a PEM private key and verify with a PEM public key.
-`Token.decode()` also accepts an EC private key for ES256 and ES384. It derives the public key for verification.
+`Token.decode()` also accepts an EC private key for ES256 or ES384 and an Ed25519 private key for EdDSA. It derives the public key for verification.
 The `alg` header must match `algorithm`. Bolt does not support critical extensions or unencoded payloads.
 `Token.decode()` verifies the signature and checks the times with zero leeway. `JWTAuthentication` allows 60 seconds by default.
 Inspection preserves custom claims and reads refresh tokens. For example, it returns the string `"false"` for `"is_staff": "false"`.

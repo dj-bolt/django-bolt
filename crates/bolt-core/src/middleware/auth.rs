@@ -3997,6 +3997,41 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn inspection_and_access_claims(
+            name in prop_oneof![
+                prop::sample::select(vec!["typ", "token_type", "token_use"]).prop_map(str::to_owned),
+                "custom_.{0,12}",
+            ],
+            value in prop_oneof![
+                prop::sample::select(vec!["access", "Refresh", "ID", "offline"]).prop_map(serde_json::Value::from),
+                ".{0,16}".prop_map(serde_json::Value::from),
+                any::<i64>().prop_map(serde_json::Value::from),
+                Just(serde_json::Value::Null),
+                Just(serde_json::json!(["access"])),
+            ],
+        ) {
+            let kind = matches!(name.as_str(), "typ" | "token_type" | "token_use");
+            let access = !kind || value.as_str().is_some_and(|s| {
+                !matches!(s.to_ascii_lowercase().as_str(), "refresh" | "id" | "offline")
+            });
+            let key = serde_json::to_string(&name).unwrap();
+            let claims = format!(r#"{{"exp":4102444800,{key}:{value}"#);
+            let unique = format!("{claims}}}");
+            let duplicate = format!(r#"{claims},{key}:"access"}}"#);
+            for (text, repeated) in [(unique, false), (duplicate, true)] {
+                let bytes = text.as_bytes();
+                prop_assert_eq!(parse_claims(bytes, ClaimMode::Inspection).is_ok(), !repeated);
+                if repeated {
+                    prop_assert!(parse_claims(bytes, ClaimMode::Access).is_err());
+                }
+                prop_assert_eq!(
+                    validate_route_claims(bytes, ClaimMode::Access, None, None, 0, None).is_some(),
+                    access && !repeated,
+                );
+            }
+        }
+
         /// The scheme has no case, and one or more spaces end it. Any other
         /// character there, a tab too, leaves the value as it is.
         #[test]

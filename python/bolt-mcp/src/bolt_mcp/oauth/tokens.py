@@ -17,6 +17,7 @@ from django.conf import settings
 
 from django_bolt._core import JwtAccessVerifier
 from django_bolt.auth import create_jwt_for_user
+from django_bolt.auth._jwt import key_bytes
 
 from .config import AuthorizationServer
 
@@ -60,9 +61,8 @@ def make_token_verifier(server: AuthorizationServer):
     Returns the claims dict on success or ``None`` (the transport then issues the 401
     challenge). Pure JWT validation — no DB hit, so ``/mcp`` stays fast.
     """
-    secret = _secret(server)
     verifier = JwtAccessVerifier(
-        secret.encode() if isinstance(secret, str) else secret,
+        key_bytes(_secret(server), server.jwt_algorithm),
         server.jwt_algorithm,
         server.effective_resource_url(),
         server.effective_issuer(),

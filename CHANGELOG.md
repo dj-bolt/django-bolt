@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - Django-Bolt and bolt-mcp no longer require PyJWT. Rust signs and verifies JWTs. Install PyJWT separately if your application imports it.
+  - Bolt emits `JWTKeyWarning` for P-256, Ed25519 and short HMAC secrets. See [JWT authentication](docs/src/ref/auth.md).
   - `Token.decode()` now rejects duplicate claims and malformed timestamps, as route authentication does.
   - The built-in MCP OAuth server requires Django-Bolt 0.14.2 or later. It checks the issuer, audience, subject, expiration and token type.
   - The OAuth server derives the verification key from the signing key at startup. It returns only the claims in the signed token.

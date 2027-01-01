@@ -233,9 +233,9 @@ pub fn decode_jwt<'py>(
     let bytes = py
         .detach(|| {
             let alg = parse_jwt_algorithm(algorithm)?;
-            // Token inspection accepts EC private keys. Routes still require a public key.
+            // Token inspection accepts EC and Ed25519 private keys. Routes still require a public key.
             let key = match decoding_key(secret, alg.family()) {
-                Err(_) if alg.family() == AlgorithmFamily::Ec => {
+                Err(_) if matches!(alg.family(), AlgorithmFamily::Ec | AlgorithmFamily::Ed) => {
                     verification_key_from_private(secret, alg)?
                 }
                 other => other?,

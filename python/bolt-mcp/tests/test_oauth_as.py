@@ -30,7 +30,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 
 from django_bolt import BoltAPI, Requires
-from django_bolt.auth import IsAuthenticated, JWTAuthentication
+from django_bolt.auth import IsAuthenticated, JWTAuthentication, JWTKeyWarning
 from django_bolt.responses import Redirect
 from django_bolt.testing import TestClient
 
@@ -729,6 +729,11 @@ def test_oauth_routes_are_public_under_global_default_guards(settings):
         ):
             assert response.status_code not in (401, 403), response.text
             assert response.status_code < 500, response.text
+
+
+def test_bearer_verifier_warns_at_setup_for_a_short_key():
+    with pytest.warns(JWTKeyWarning, match="HS256.*32 bytes"):
+        make_token_verifier(_DemoAuth(jwt_secret="short"))
 
 
 def test_bearer_verifier_checks_expiry_issuer_and_resource():

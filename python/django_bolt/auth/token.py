@@ -201,6 +201,8 @@ class Token:
         """
         try:
             return _jwt.Signer(secret, algorithm, headers).encode(self.to_dict())
+        except _jwt.JWTKeyWarning:
+            raise
         except Exception as e:
             raise ValueError(f"Failed to encode token: {e}") from e
 
@@ -265,6 +267,8 @@ class Token:
                 extras=extras,
                 _skip_validation=True,  # Skip validation when decoding
             )
+        except _jwt.JWTKeyWarning:
+            raise
         except Exception as e:
             raise ValueError(f"Failed to decode token: {e}") from e
 

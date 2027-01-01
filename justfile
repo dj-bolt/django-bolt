@@ -57,13 +57,7 @@ ft +args: _require-ft
 # (the GIL benchmark uses `p` processes with one thread each). Results go to
 # python/benchmark/BENCHMARK-FT.md so the GIL numbers stay untouched.
 save-bench-ft host=host port=port c=c n=n p="1" workers=`nproc`: _require-ft
-    #!/usr/bin/env bash
-    mkdir -p python/benchmark
-    UV_PROJECT_ENVIRONMENT={{ft_env}} P={{p}} WORKERS={{workers}} C={{c}} N={{n}} HOST={{host}} PORT={{port}} ./scripts/benchmark.sh > python/benchmark/BENCHMARK-FT.md
-    echo "✅ Results saved to python/benchmark/BENCHMARK-FT.md"
-    echo ""
-    echo "=== ROOT RPS ==="
-    grep "Reqs/sec" python/benchmark/BENCHMARK-FT.md | head -2
+    @UV_PROJECT_ENVIRONMENT={{ft_env}} P={{p}} WORKERS={{workers}} C={{c}} N={{n}} HOST={{host}} PORT={{port}} bash scripts/save-benchmark.sh python/benchmark/BENCHMARK-FT.md
 
 
 # Kill any servers on PORT
@@ -211,13 +205,7 @@ seed-data host=host port=port:
 
 # Run the full benchmark suite; overwrites python/benchmark/BENCHMARK.md (git diff shows the change vs the committed run)
 save-bench host=host port=port c=c n=n p=p workers=workers:
-    #!/usr/bin/env bash
-    mkdir -p python/benchmark
-    P={{p}} WORKERS={{workers}} C={{c}} N={{n}} HOST={{host}} PORT={{port}} ./scripts/benchmark.sh > python/benchmark/BENCHMARK.md
-    echo "✅ Results saved to python/benchmark/BENCHMARK.md"
-    echo ""
-    echo "=== ROOT RPS ==="
-    grep "Reqs/sec" python/benchmark/BENCHMARK.md | head -2
+    @P={{p}} WORKERS={{workers}} C={{c}} N={{n}} HOST={{host}} PORT={{port}} bash scripts/save-benchmark.sh python/benchmark/BENCHMARK.md
 
 # CodSpeed benchmarks of the production request path. This runs each case one
 # time as a check. The codspeed job of CI.yml measures them.
