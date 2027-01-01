@@ -446,6 +446,7 @@ async def t_worker_server():
 
 
 _stream_tasks = weakref.WeakSet()
+_idle_cleanup = []
 
 
 @api.get("/t-stream-read")
@@ -458,10 +459,42 @@ async def t_stream_read():
     return chunks()
 
 
+@api.get("/t-stream-idle")
+async def t_stream_idle():
+    async def chunks():
+        _stream_tasks.add(asyncio.current_task())
+        try:
+            yield b"first\n"
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            _idle_cleanup.append(await _worker_echo())
+            raise
+
+    return chunks()
+
+
+@api.get("/t-stream-factory")
+async def t_stream_factory():
+    class UnhashableFuture(asyncio.Future):
+        __hash__ = None
+
+    def factory(loop, coro, **kwargs):
+        loop.set_task_factory(previous)
+        future = UnhashableFuture(loop=loop)
+        future.task = asyncio.Task(coro, loop=loop, **kwargs)
+        asyncio.futures._chain_future(future.task, future)
+        return future
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(factory)
+    return await t_stream_read()
+
+
 @api.get("/t-stream-tasks")
 async def t_stream_tasks():
     gc.collect()
-    return {"live": len(_stream_tasks)}
+    return {"live": len(_stream_tasks), "cleaned": _idle_cleanup == [b"worker-server\n"]}
 
 
 @api.get("/t-datagram")

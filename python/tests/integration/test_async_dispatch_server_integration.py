@@ -68,6 +68,26 @@ def test_stream_survives_collection_during_a_read_and_releases_its_task(make_ser
         server.wait_for_json("/t-stream-tasks", lambda state: state["live"] == 0, timeout=5)
 
 
+@pytest.mark.server_integration
+def test_idle_stream_finishes_async_cleanup_after_disconnect(make_server_project):
+    project = make_server_project(api_module=app_module("dispatch_probes"))
+    with project.start(extra_args=["--workers", "1"]) as server:
+        with server.client.stream("GET", f"{server.base_url}/t-stream-idle") as response:
+            assert next(response.iter_lines()) == "first"
+        server.wait_for_json("/t-stream-tasks", lambda state: state["cleaned"] and state["live"] == 0, timeout=5)
+
+
+@pytest.mark.server_integration
+def test_stream_retains_unhashable_factory_result(make_server_project):
+    project = make_server_project(api_module=app_module("dispatch_probes"))
+    with project.start(extra_args=["--workers", "1"]) as server:
+        response = server.get("/t-stream-factory")
+        assert response.content == b"first\nworker-server\n"
+        server.wait_for_json("/t-stream-tasks", lambda state: state["live"] == 0, timeout=5)
+    _, stderr = server.stop()
+    assert "unhashable type" not in stderr
+
+
 class _EchoHandler(socketserver.StreamRequestHandler):
     # Lines received from the probes; asserted on the main thread because an
     # AssertionError raised here is swallowed by socketserver.handle_error.
