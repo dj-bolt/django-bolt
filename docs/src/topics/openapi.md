@@ -66,6 +66,8 @@ python manage.py runbolt
 | `/docs/openapi.json` | The schema as JSON, with the media type `application/vnd.oai.openapi+json` |
 | `/docs/openapi.yaml`, `/docs/openapi.yml` | The schema as YAML |
 
+Install `django-bolt[yaml]` to get YAML in block style. Without PyYAML, the YAML routes return a comment followed by JSON. YAML parsers can read this format.
+
 The schema has the routes, the parameters, the request bodies and the responses:
 
 ```bash

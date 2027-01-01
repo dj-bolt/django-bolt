@@ -508,9 +508,7 @@ dependencies = [
     { name = "django" },
     { name = "msgspec" },
     { name = "pyjwt" },
-    { name = "pyyaml" },
     { name = "truststore" },
-    { name = "typing-extensions" },
     { name = "uvloop", marker = "sys_platform != 'win32'" },
 ]
 
@@ -584,10 +582,8 @@ requires-dist = [
     { name = "psycopg", extras = ["pool"], marker = "extra == 'pool'", specifier = ">=3.3" },
     { name = "psycopg-pool", marker = "extra == 'pool'", specifier = ">=3.3" },
     { name = "pyjwt", specifier = ">=2.10.1" },
-    { name = "pyyaml", specifier = ">=6.0" },
     { name = "pyyaml", marker = "extra == 'yaml'", specifier = ">=6.0" },
     { name = "truststore", specifier = ">=0.10.5" },
-    { name = "typing-extensions", specifier = ">=4.5.0" },
     { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.22.1" },
 ]
 provides-extras = ["yaml", "nanodjango", "testing", "mcp", "bolt-mcp", "pool"]
@@ -618,7 +614,7 @@ dev = [
     { name = "pytest-cov", specifier = ">=6.0" },
     { name = "pytest-django", specifier = ">=4.9.0" },
     { name = "pytest-xdist", specifier = ">=3.6" },
-    { name = "pyyaml", specifier = ">=5.2" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "redis", specifier = ">=5.0" },
     { name = "ruff", specifier = ">=0.8" },
     { name = "sentry-sdk", specifier = ">=3.0.1" },
