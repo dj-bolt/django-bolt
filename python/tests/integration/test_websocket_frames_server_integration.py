@@ -7,6 +7,7 @@ need a raw socket. The case numbers are those of the Autobahn|Testsuite.
 from __future__ import annotations
 
 import secrets
+import socket
 import time
 from contextlib import closing, suppress
 
@@ -28,7 +29,7 @@ def server(tmp_path_factory):
         yield running
 
 
-# The close grace time of the server (`CLOSE_GRACE` in crates/bolt-websocket/src/actor.rs).
+# The close grace time of the server (`CLOSE_GRACE` in crates/bolt-websocket/src/connection.rs).
 CLOSE_GRACE = 1.0
 
 encode = SimpleWebSocketClient.encode_frame
@@ -116,6 +117,23 @@ def test_ping_between_fragments_gets_a_pong(server):
         assert next_frame(websocket) == (PONG, b"ping")
         websocket._send_frame(CONTINUATION, b"ment")
         assert next_frame(websocket) == (TEXT, b"fragment")
+
+
+@pytest.mark.server_integration
+def test_buffered_pings_preserve_fragments_and_the_close(server):
+    websocket, conn = connect(server)
+    payloads = [bytes([i]) for i in range(33)]
+    send_in_one_write(
+        websocket,
+        encode(TEXT, b"frag", fin=False),
+        *(encode(PING, data) for data in payloads),
+        encode(CONTINUATION, b"ment"),
+        encode(CLOSE, (4000).to_bytes(2, "big")),
+    )
+    for data in payloads:
+        assert next_frame(websocket) == (PONG, data)
+    assert next_frame(websocket) == (TEXT, b"fragment")
+    assert_closed(server, websocket, conn, 4000)
 
 
 @pytest.mark.server_integration
@@ -334,3 +352,24 @@ def test_the_close_does_not_wait_for_the_work_of_the_handler_after_its_disconnec
         assert next_frame(websocket) == (CLOSE, (1000).to_bytes(2, "big"))
         assert time.monotonic() - start < CLOSE_GRACE / 2
         assert_connection_ends(websocket)
+
+
+@pytest.mark.server_integration
+def test_heartbeat_timeout_sends_the_same_close_code_to_both_sides(make_server_project):
+    """An idle client and its handler both get the going-away code."""
+    project = make_server_project(api_module=app_module("ws_frames"))
+    with project.start(env={"DJANGO_BOLT_WS_HEARTBEAT_INTERVAL": "1", "DJANGO_BOLT_WS_CLIENT_TIMEOUT": "0"}) as server:
+        websocket, conn = connect(server)
+        assert_closed(server, websocket, conn, 1001)
+
+
+@pytest.mark.server_integration
+@pytest.mark.parametrize("partial", [False, True])
+def test_transport_eof_reports_abnormal_close_only_to_handler(server, partial):
+    websocket, conn = connect(server)
+    with closing(websocket._require_socket()) as sock:
+        if partial:
+            sock.sendall(encode(TEXT, b"cut short")[:-1])
+        sock.shutdown(socket.SHUT_WR)
+        assert_connection_ends(websocket)
+    assert server.wait_for_json(f"/closes/{conn}", lambda _body: True) == {"code": 1006}

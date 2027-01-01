@@ -22,8 +22,6 @@ pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 actix-web = { version = "4.20.0", default-features = false, features = ["macros", "compress-gzip", "compress-brotli", "compress-zstd", "http2", "unicode", "compat", "ws"] }
 cookie = "0.18.3"
 actix-http = "3.23.3"
-actix-web-actors = "4"  # WebSocket support
-actix = "0.13"  # Actor framework for WebSocket
 actix-files = "0.7.4"
 mime_guess = "2.0.5"  # dev: walk every extension that actix-files can serve
 tokio = { version = "1", features = ["full"] }

@@ -1,13 +1,13 @@
 //! WebSocket upgrade handler with full Python integration
 
-use actix::Addr;
+use actix_http::ws;
+use actix_web::body::{BodyStream, MessageBody};
 use actix_web::http::StatusCode;
 use actix_web::http::header::{
     CONNECTION, HeaderMap, HeaderName, HeaderValue, ORIGIN, SEC_WEBSOCKET_ACCEPT,
     SEC_WEBSOCKET_EXTENSIONS, SEC_WEBSOCKET_PROTOCOL, UPGRADE,
 };
 use actix_web::{HttpRequest, HttpResponse, web};
-use actix_web_actors::ws;
 use ahash::AHashMap;
 use bolt_core::cookies::last_cookie_pairs;
 use futures_util::FutureExt;
@@ -32,12 +32,12 @@ use bolt_core::state::AppState;
 use bolt_core::type_coercion::TypeHints;
 use bolt_core::validation::{AuthGuardResult, validate_auth_and_guards};
 
-use super::actor::WebSocketActor;
+use super::ConnectionSlot;
 use super::config::WsConfig;
-use super::frame_limit::FrameLimit;
-use super::messages::{DisconnectRead, SendToClient, WsMessage};
+use super::connection;
+use super::messages::WsMessage;
 use super::origin;
-use super::{ACTIVE_WS_CONNECTIONS, ConnectionSlot};
+use super::replies::ReplySender;
 
 /// Cached Python imports - loaded once at first WebSocket connection
 static WS_CLASS: OnceCell<Py<PyAny>> = OnceCell::new();
@@ -298,7 +298,7 @@ fn build_scope(
 
 /// The handshake decision of the handler.
 enum Handshake {
-    /// Send the 101 response. Bolt signals `ready` when the actor runs.
+    /// Send the 101 response. Bolt signals `ready` when the channels are ready.
     Accept {
         subprotocol: Option<String>,
         headers: Vec<(HeaderName, HeaderValue)>,
@@ -417,12 +417,35 @@ fn build_asgi_scope(
     )
 }
 
+enum Incoming {
+    Live(mpsc::Receiver<WsMessage>),
+    Disconnected(u16),
+}
+
+impl Incoming {
+    async fn recv(&mut self) -> WsMessage {
+        let rx = match self {
+            Self::Disconnected(code) => return WsMessage::Disconnect { code: *code },
+            Self::Live(rx) => rx,
+        };
+        // Only a transport loss without a close frame gets 1006.
+        let message = rx
+            .recv()
+            .await
+            .unwrap_or(WsMessage::Disconnect { code: 1006 });
+        if let WsMessage::Disconnect { code } = message {
+            *self = Self::Disconnected(code);
+        }
+        message
+    }
+}
+
 /// Shared state for WebSocket connection - passed to Python receive/send functions
 struct WsConnectionState {
-    /// Channel to receive messages from Actix actor
-    from_actor_rx: tokio::sync::Mutex<mpsc::Receiver<WsMessage>>,
-    /// Actor address to send messages to client, set on accept
-    actor_addr: OnceLock<Addr<WebSocketActor>>,
+    /// Messages from the client
+    incoming: tokio::sync::Mutex<Incoming>,
+    /// Channel for replies, set on accept
+    outgoing: OnceLock<Arc<ReplySender>>,
     /// Sender of the handshake decision, taken by the first decision
     handshake: Mutex<Option<oneshot::Sender<Handshake>>>,
     /// Subprotocols that the client requested
@@ -453,13 +476,10 @@ impl WsConnectionState {
             .is_some()
     }
 
-    /// The actor of an accepted connection.
-    ///
-    /// Before accept, a send is an error of the handler. After accept, no
-    /// actor means that the client left during the handshake.
-    fn actor(&self) -> PyResult<Addr<WebSocketActor>> {
-        if let Some(addr) = self.actor_addr.get() {
-            return Ok(addr.clone());
+    /// A missing sender after accept means that the client left during the handshake.
+    fn sender(&self) -> PyResult<Arc<ReplySender>> {
+        if let Some(sender) = self.outgoing.get() {
+            return Ok(sender.clone());
         }
         if self.handshake_pending() {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -520,7 +540,7 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
         fn __call__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
             let state = self.state.clone();
             // ASGI: the first receive before accept gives `websocket.connect`.
-            let connect = state.actor_addr.get().is_none()
+            let connect = state.outgoing.get().is_none()
                 && state.handshake_pending()
                 && !state.connect_sent.swap(true, Ordering::Relaxed);
             let future = pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -531,42 +551,37 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                         Ok(dict.unbind())
                     });
                 }
-                let mut rx = state.from_actor_rx.lock().await;
-                match rx.recv().await {
-                    Some(WsMessage::Text(text)) => Python::attach(|py| {
-                        let dict = PyDict::new(py);
-                        dict.set_item("type", "websocket.receive")?;
-                        dict.set_item("text", text)?;
-                        Ok(dict.unbind())
-                    }),
-                    Some(WsMessage::Binary(data)) => Python::attach(|py| {
-                        let dict = PyDict::new(py);
-                        dict.set_item("type", "websocket.receive")?;
-                        dict.set_item("bytes", pyo3::types::PyBytes::new(py, &data))?;
-                        Ok(dict.unbind())
-                    }),
-                    Some(WsMessage::Disconnect { code }) => Python::attach(|py| {
-                        // The handler can send no more, so a closing actor does not wait for it.
-                        if let Some(addr) = state.actor_addr.get() {
-                            addr.do_send(DisconnectRead);
+                let mut rx = state.incoming.lock().await;
+                let code = match rx.recv().await {
+                    WsMessage::Text(text) => {
+                        return Python::attach(|py| {
+                            let dict = PyDict::new(py);
+                            dict.set_item("type", "websocket.receive")?;
+                            dict.set_item("text", text)?;
+                            Ok(dict.unbind())
+                        });
+                    }
+                    WsMessage::Binary(data) => {
+                        return Python::attach(|py| {
+                            let dict = PyDict::new(py);
+                            dict.set_item("type", "websocket.receive")?;
+                            dict.set_item("bytes", pyo3::types::PyBytes::new(py, &data))?;
+                            Ok(dict.unbind())
+                        });
+                    }
+                    WsMessage::Disconnect { code } => {
+                        if let Some(sender) = state.outgoing.get() {
+                            sender.disconnect_read();
                         }
-                        let dict = PyDict::new(py);
-                        dict.set_item("type", "websocket.disconnect")?;
-                        dict.set_item("code", code)?;
-                        Ok(dict.unbind())
-                    }),
-                    None => Python::attach(|py| {
-                        let dict = PyDict::new(py);
-                        dict.set_item("type", "websocket.disconnect")?;
-                        dict.set_item("code", 1000)?;
-                        Ok(dict.unbind())
-                    }),
-                    _ => Python::attach(|py| {
-                        let dict = PyDict::new(py);
-                        dict.set_item("type", "websocket.receive")?;
-                        Ok(dict.unbind())
-                    }),
-                }
+                        code
+                    }
+                };
+                Python::attach(|py| {
+                    let dict = PyDict::new(py);
+                    dict.set_item("type", "websocket.disconnect")?;
+                    dict.set_item("code", code)?;
+                    Ok(dict.unbind())
+                })
             })?;
             Ok(future.into())
         }
@@ -591,7 +606,7 @@ fn is_close_frame_code(code: u16) -> bool {
     matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
 }
 
-/// Create Python send function that sends to actor
+/// Create the Python send function.
 fn create_send_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<Py<PyAny>> {
     #[pyclass]
     struct SendFn {
@@ -651,37 +666,21 @@ fn create_send_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<Py<
                     Ok(future.into())
                 }
                 "websocket.send" => {
-                    if let Some(text) = message.get_item("text")? {
-                        let text: String = text.extract()?;
-                        let actor = state.actor()?;
-                        let future = pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                            actor
-                                .send(SendToClient(WsMessage::SendText(text)))
-                                .await
-                                .map_err(|_| client_gone())?;
-                            Ok(Python::attach(|py| {
-                                py.None().into_pyobject(py).unwrap().unbind()
-                            }))
-                        })?;
-                        Ok(future.into())
+                    let reply = if let Some(text) = message.get_item("text")? {
+                        ws::Message::Text(text.extract::<String>()?.into())
                     } else if let Some(bytes) = message.get_item("bytes")? {
-                        let data: Vec<u8> = bytes.extract()?;
-                        let actor = state.actor()?;
-                        let future = pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                            actor
-                                .send(SendToClient(WsMessage::SendBinary(data)))
-                                .await
-                                .map_err(|_| client_gone())?;
-                            Ok(Python::attach(|py| {
-                                py.None().into_pyobject(py).unwrap().unbind()
-                            }))
-                        })?;
-                        Ok(future.into())
+                        ws::Message::Binary(bytes.extract::<Vec<u8>>()?.into())
                     } else {
-                        Err(pyo3::exceptions::PyValueError::new_err(
+                        return Err(pyo3::exceptions::PyValueError::new_err(
                             "websocket.send requires 'text' or 'bytes'",
-                        ))
-                    }
+                        ));
+                    };
+                    let sender = state.sender()?;
+                    let future = pyo3_async_runtimes::tokio::future_into_py(py, async move {
+                        sender.send(reply).await.map_err(|_| client_gone())?;
+                        Ok(Python::attach(|py| py.None()))
+                    })?;
+                    Ok(future.into())
                 }
                 "websocket.close" => {
                     // Refuse a close that makes an invalid close frame (RFC 6455).
@@ -712,21 +711,18 @@ fn create_send_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<Py<
                             MAX_CLOSE_REASON_BYTES
                         )));
                     }
-                    let actor = state.actor_addr.get().cloned();
-                    if actor.is_none() {
-                        // Close before accept refuses the upgrade with 403, as in uvicorn.
+                    let sender = state.outgoing.get().cloned();
+                    if sender.is_none() {
                         state.refuse(StatusCode::FORBIDDEN);
                     }
                     let future = pyo3_async_runtimes::tokio::future_into_py(py, async move {
-                        if let Some(actor) = actor {
-                            actor
-                                .send(SendToClient(WsMessage::Close { code, reason }))
+                        if let Some(sender) = sender {
+                            sender
+                                .send(close_message(code, reason))
                                 .await
                                 .map_err(|_| client_gone())?;
                         }
-                        Ok(Python::attach(|py| {
-                            py.None().into_pyobject(py).unwrap().unbind()
-                        }))
+                        Ok(Python::attach(|py| py.None()))
                     })?;
                     Ok(future.into())
                 }
@@ -780,7 +776,7 @@ async fn token_revoked(check: &Py<PyAny>, auth_ctx: &AuthContext) -> PyResult<bo
 /// - Rate limiting (reuses HTTP rate limit infrastructure)
 /// - Origin validation (CORS-like protection)
 /// - Authentication and guards
-/// - WebSocket upgrade and actor setup
+/// - WebSocket upgrade and stream setup
 ///
 /// Routes run the full middleware chain. ASGI mounts skip the steps that need
 /// route metadata, exactly as HTTP mounts do.
@@ -804,9 +800,7 @@ pub async fn handle_websocket_upgrade(
         return Ok(HttpResponse::BadRequest().body("Expected WebSocket upgrade request"));
     }
     // Check the key and version before the handler runs, as the 101 comes later.
-    if let Err(e) = ws::handshake(&req) {
-        return Err(e.into());
-    }
+    ws::verify_handshake(req.head())?;
 
     // Refuse new connections while draining for shutdown/recycle; clients
     // that retry will land on a healthy worker via SO_REUSEPORT.
@@ -820,17 +814,19 @@ pub async fn handle_websocket_upgrade(
             .body(r#"{"detail":"Server is shutting down"}"#));
     }
 
-    // Check connection limit FIRST (before any processing)
-    let current_connections = ACTIVE_WS_CONNECTIONS.load(Ordering::Relaxed);
-    if current_connections >= config.max_connections {
-        eprintln!(
-            "[django-bolt] WebSocket: Connection limit reached ({}/{})",
-            current_connections, config.max_connections
-        );
-        return Ok(HttpResponse::ServiceUnavailable()
-            .content_type("application/json")
-            .body(r#"{"detail":"Too many WebSocket connections"}"#));
-    }
+    // Reserve the slot before authentication can suspend the upgrade.
+    let slot = match ConnectionSlot::try_acquire(config.max_connections) {
+        Ok(slot) => slot,
+        Err(current_connections) => {
+            eprintln!(
+                "[django-bolt] WebSocket: Connection limit reached ({}/{})",
+                current_connections, config.max_connections
+            );
+            return Ok(HttpResponse::ServiceUnavailable()
+                .content_type("application/json")
+                .body(r#"{"detail":"Too many WebSocket connections"}"#));
+        }
+    };
 
     // Extract headers for rate limiting, auth and the scope
     // OPTIMIZATION: HeaderName::as_str() already returns lowercase (http crate canonical form)
@@ -931,11 +927,8 @@ pub async fn handle_websocket_upgrade(
         }
     }
 
-    // The slot counts this connection until the handshake fails or the actor stops.
-    let slot = ConnectionSlot::acquire();
-
     // Create channels for bidirectional communication (configurable size)
-    let (to_python_tx, to_python_rx) = mpsc::channel::<WsMessage>(config.channel_buffer_size);
+    let (to_python_tx, to_python_rx) = connection::python_channel(config.channel_buffer_size);
 
     let subprotocols = requested_subprotocols(
         req.headers()
@@ -974,8 +967,8 @@ pub async fn handle_websocket_upgrade(
     // The handler decides the handshake: accept sends the 101, close refuses it.
     let (handshake_tx, handshake_rx) = oneshot::channel::<Handshake>();
     let ws_state = Arc::new(WsConnectionState {
-        from_actor_rx: tokio::sync::Mutex::new(to_python_rx),
-        actor_addr: OnceLock::new(),
+        incoming: tokio::sync::Mutex::new(Incoming::Live(to_python_rx)),
+        outgoing: OnceLock::new(),
         handshake: Mutex::new(Some(handshake_tx)),
         subprotocols,
         connect_sent: AtomicBool::new(false),
@@ -989,7 +982,6 @@ pub async fn handle_websocket_upgrade(
             headers,
             ready,
         }) => {
-            let actor = WebSocketActor::new(to_python_tx, slot, &config);
             // Set the header here: actix reads only the first header line of the client.
             let protocol = subprotocol
                 .map(|selected| {
@@ -1001,19 +993,18 @@ pub async fn handle_websocket_upgrade(
                     })
                 })
                 .transpose()?;
-            // The codec buffers a whole frame before it checks the size. `FrameLimit` checks the header.
-            let stream = FrameLimit::new(stream, config.max_message_size);
-            let (addr, mut resp) = ws::WsResponseBuilder::new(actor, &req, stream)
-                .frame_size(config.max_message_size)
-                .start_with_addr()
-                .map_err(|e| {
-                    actix_web::error::ErrorInternalServerError(format!("WebSocket error: {}", e))
-                })?;
+            let (sender, body) = connection::connect(stream, to_python_tx, slot, &config);
+            let mut resp: HttpResponse = ws::handshake_response(req.head())
+                .message_body(BodyStream::new(body).boxed())?
+                .into();
             if let Some(protocol) = protocol {
                 resp.headers_mut().insert(SEC_WEBSOCKET_PROTOCOL, protocol);
             }
             append_headers(resp.headers_mut(), headers);
-            let _ = ws_state.actor_addr.set(addr);
+            ws_state
+                .outgoing
+                .set(sender)
+                .expect("only one handshake can accept");
             let _ = ready.send(());
             Ok(resp)
         }
@@ -1169,18 +1160,17 @@ fn spawn_handler(ws_state: Arc<WsConnectionState>, scope: Py<PyAny>, target: WsT
     });
 }
 
-/// Close an accepted connection when the handler ends. The actor stop releases the slot.
-///
-/// The actor of a connection that the handler or the client closed has
-/// stopped. The send then fails, and the client gets no second close frame.
+fn close_message(code: u16, reason: String) -> ws::Message {
+    ws::Message::Close(Some(ws::CloseReason {
+        code: code.into(),
+        description: (!reason.is_empty()).then_some(reason),
+    }))
+}
+
+/// A closed channel means that the client or the handler already closed the connection.
 async fn close_accepted(ws_state: &WsConnectionState, code: u16, reason: &str) {
-    if let Some(addr) = ws_state.actor_addr.get() {
-        let _ = addr
-            .send(SendToClient(WsMessage::Close {
-                code,
-                reason: reason.to_string(),
-            }))
-            .await;
+    if let Some(sender) = ws_state.outgoing.get() {
+        let _ = sender.send(close_message(code, reason.to_owned())).await;
     }
 }
 
@@ -1189,6 +1179,21 @@ mod tests {
     use super::{is_close_frame_code, is_websocket_upgrade, requested_subprotocols};
     use actix_web::http::Version;
     use actix_web::test::TestRequest;
+
+    #[test]
+    fn repeated_disconnect_does_not_wait_for_the_output_stream_to_drop() {
+        use super::{Incoming, WsMessage};
+        use futures_util::FutureExt;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut incoming = Incoming::Live(rx);
+        tx.try_send(WsMessage::Disconnect { code: 4000 }).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                incoming.recv().now_or_never(),
+                Some(WsMessage::Disconnect { code: 4000 })
+            ));
+        }
+    }
 
     #[test]
     fn an_upgrade_needs_http_1_1_and_both_upgrade_headers() {

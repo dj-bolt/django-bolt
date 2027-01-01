@@ -28,6 +28,7 @@ All notable changes to this project will be documented in this file.
   - Bolt checks `HTTPS_PROXY`, then `ALL_PROXY`, and respects `NO_PROXY`. Use an `http://` proxy URL without credentials. Bolt rejects other proxy schemes and credentials before it connects.
   - Use absolute HTTPS URLs without credentials or encoded host names. The `oidc_issuer` URL cannot contain a query or fragment.
   - Bolt rejects redirects and limits each discovery document and remote key set to 1 MiB. Refresh warnings omit queries and exception details.
+- WebSockets now use the Actix HTTP codec directly. On a heartbeat timeout, the client and the handler both get close code 1001.
 
 ## [0.14.1]
 
