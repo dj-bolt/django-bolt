@@ -55,7 +55,7 @@ use bolt_core::validation::{
 use std::future::Future;
 use std::pin::Pin;
 
-use crate::error_formatter::{Formatted, format_error_response, format_without_await, render_args};
+use crate::error_formatter::{Formatted, format_error_response, render_args};
 use crate::response_body::AttachedBytes;
 
 /// Result of the unified dispatch block.
@@ -67,6 +67,31 @@ enum DispatchOutcome {
     /// Carries the already-parsed wire to avoid re-acquiring GIL and re-parsing.
     SyncResult(ParsedResponseWire),
     Pending(Pin<Box<dyn Future<Output = PyResult<Py<PyAny>>> + Send>>),
+    PendingLane(
+        Pin<Box<dyn Future<Output = Result<Py<PyAny>, bolt_core::lane::LaneError>> + Send>>,
+    ),
+}
+
+fn lane_unavailable_response(err: bolt_core::lane::LaneError) -> HttpResponse {
+    let detail = match err {
+        bolt_core::lane::LaneError::QueueFull => {
+            "Service temporarily unavailable: request lane queue is full"
+        }
+        bolt_core::lane::LaneError::Stopped => {
+            "Service temporarily unavailable: request lanes stopped"
+        }
+        bolt_core::lane::LaneError::SpawnFailed(message) => {
+            log::error!("could not start a request lane: {message}");
+            "Service temporarily unavailable: could not start request lane"
+        }
+        bolt_core::lane::LaneError::Python(_) => {
+            unreachable!("Python errors go through handle_python_error")
+        }
+    };
+    HttpResponse::ServiceUnavailable()
+        .content_type("application/json")
+        .insert_header(("Retry-After", "1"))
+        .body(format!(r#"{{"detail":"{detail}"}}"#))
 }
 
 static STREAMING_RESPONSE_CLASS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
@@ -1007,13 +1032,14 @@ enum RustAnswer {
 }
 
 impl RustAnswer {
-    /// Read the parts of `answer`. With an error formatter, the middleware gets
-    /// the formatted response, as the client would without middleware.
+    /// Read the parts of `answer`. This runs only for an answer that a
+    /// middleware chain delivers.
     ///
-    /// An async formatter that can suspend does not run here: this function
-    /// cannot wait for it. The innermost layer of the middleware chain awaits
-    /// that formatter. For that layer, the answer is the wire and the
-    /// arguments of the error renderer.
+    /// With an error formatter, the innermost layer of the chain formats the
+    /// answer, so that the formatter gets the request of the chain: the answer
+    /// is the wire and the arguments of the error renderer. An async formatter
+    /// that can suspend must run there anyway, because this function cannot
+    /// wait for it.
     #[expect(
         clippy::result_large_err,
         reason = "the error is the response to send; the path is cold"
@@ -1024,14 +1050,10 @@ impl RustAnswer {
         state: &Arc<AppState>,
     ) -> Result<Self, HttpResponse> {
         let mut unformatted = None;
-        let answer = if state.error_renderer_awaits {
+        if state.error_renderer.is_some() {
+            // Keep the error info for the renderer, which the chain calls.
             unformatted = answer.extensions_mut().remove::<error::ErrorInfo>();
-            answer
-        } else if state.error_renderer.is_some() {
-            format_without_await(answer, req, state)
-        } else {
-            answer
-        };
+        }
         let status = answer.status().as_u16();
         let (content_type, headers) = answer_headers(answer.headers());
         // The body of a response that Rust builds is in memory.
@@ -1053,7 +1075,7 @@ impl RustAnswer {
             });
         };
         Python::attach(|py| {
-            let arguments = render_args(py, status, &headers, &info, req, state)?;
+            let arguments = render_args(py, status, &headers, &info)?;
             let wire = answer_wire(py, status, content_type, headers, &body)?;
             let answer = (wire, arguments).into_pyobject(py)?;
             Ok(Self::Unformatted(answer.into_any().unbind()))
@@ -1941,7 +1963,7 @@ async fn route_request(
                 route.dispatch_sync.clone_ref(py),
                 request_obj.into_any(),
             );
-            Ok(DispatchOutcome::Pending(Box::pin(fut)))
+            Ok(DispatchOutcome::PendingLane(Box::pin(fut)))
         } else {
             // ASYNC PATH: submit to this worker thread's WorkerLoop, whose
             // ready queue is serviced by a persistent Tokio pump on this thread.
@@ -1997,6 +2019,38 @@ async fn route_request(
                 // Cold path: reconstruct from HttpRequest (strings were moved into PyRequest)
                 handle_python_error(py, e, req.path(), req.method().as_str(), state.debug)
             }),
+        },
+        Ok(DispatchOutcome::PendingLane(fut)) => match fut.await {
+            Ok(result_obj) => {
+                match response_from_wire_result(
+                    result_obj,
+                    skip_compression,
+                    skip_cors,
+                    is_head_request,
+                    &req,
+                    state.stream_config,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(e) => {
+                        log_invalid_response(&req, &e);
+                        Python::attach(|py| {
+                            handle_python_error(
+                                py,
+                                e,
+                                req.path(),
+                                req.method().as_str(),
+                                state.debug,
+                            )
+                        })
+                    }
+                }
+            }
+            Err(bolt_core::lane::LaneError::Python(e)) => Python::attach(|py| {
+                handle_python_error(py, e, req.path(), req.method().as_str(), state.debug)
+            }),
+            Err(e) => lane_unavailable_response(e),
         },
         Err(e) => Python::attach(|py| {
             handle_python_error(py, e, req.path(), req.method().as_str(), state.debug)

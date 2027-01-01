@@ -403,6 +403,8 @@ See [runbolt](runbolt.md) for the options.
 | `DJANGO_BOLT_ORM_THREADS` | int, 1 or more | `1` when each database is SQLite, else `4` | Threads of the ORM pool of one process. It runs the QuerySets that async handlers return, `await request.auser()`, and the async ORM calls of a route with no Django middleware. |
 | `DJANGO_BOLT_EXECUTOR_THREADS` | int, 1 or more | CPU count + 4, at most `32` | Threads of the shared pool of one process. Blocking sync handlers and `sync_to_thread` calls run on it. |
 | `DJANGO_BOLT_LANE_IDLE_SECONDS` | number, more than 0 | `10` | Idle seconds after which a request lane closes its database connections and stops. |
+| `DJANGO_BOLT_MAX_LANES` | int, more than 0 | 32 to 256, usually `4` times the CPU count | Largest number of request lanes that run at once. A request beyond this waits in a queue. The queue gives `503` when it is full. |
+| `DJANGO_BOLT_MAX_LANE_WAITERS` | int, more than 0 | `4` times `DJANGO_BOLT_MAX_LANES`, at least `128` | Largest number of requests that can wait for a lane before the queue gives `503`. It counts the requests that are waiting, including the requests that are claimed but not delivered. |
 | `DJANGO_BOLT_LOOP_CONNECTIONS` | int, 1 or more | `10` | Largest number of connections of one worker thread to one PostgreSQL database, for [`BOLT_ASYNC_ORM_ON_LOOP`](#bolt_async_orm_on_loop). |
 | `DJANGO_BOLT_LOOP_PIPELINE_DEPTH` | int, 1 or more | `16` | Largest number of statements in flight on one loop connection. With `1`, a connection runs one statement at a time. See [Statements in flight on one connection](../topics/async-orm.md#statements-in-flight-on-one-connection). |
 

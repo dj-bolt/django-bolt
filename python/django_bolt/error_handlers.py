@@ -438,8 +438,13 @@ _STATUS_TITLES: dict[int, str] = {
 _VALIDATION_DETAIL = "Request validation failed"
 
 # RFC 9110 token characters for a header name, and the characters that a header value must not have.
+# A lone surrogate has no UTF-8 encoding, so Rust cannot read it as a header value.
 _HEADER_NAME = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
-_HEADER_VALUE_FORBIDDEN = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_HEADER_VALUE_FORBIDDEN = re.compile(r"[\x00-\x08\x0a-\x1f\x7f\ud800-\udfff]")
+
+# Headers that Bolt does not send from a formatted error. Rust drops them too:
+# the body is sent as it is, so a length of the formatter cannot match it.
+_UNSENT_HEADERS = frozenset(("content-length",))
 
 
 class BoltError(msgspec.Struct, frozen=True, kw_only=True):
@@ -642,13 +647,15 @@ def _response_parts(response: Any, error: BoltError) -> tuple[int, list[tuple[st
     headers = [("content-type", content_type)]
     names = {"content-type"}
     for name, value in response.headers.items():
-        if name.lower() == "content-type":
+        lowered = name.lower()
+        if lowered == "content-type":
             headers[0] = ("content-type", value)
-        else:
+        elif lowered not in _UNSENT_HEADERS:
             headers.append((name, value))
-            names.add(name.lower())
+            names.add(lowered)
     for name, value in error.headers.items():
-        if name.lower() not in names:
+        lowered_name = name.lower()
+        if lowered_name not in names and lowered_name not in _UNSENT_HEADERS:
             headers.append((name, value))
     for name, value in headers:
         _check_header(name, value)

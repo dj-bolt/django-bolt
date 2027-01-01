@@ -400,7 +400,7 @@ These threads can hold a connection:
 - the worker threads (`--workers`),
 - the ORM pool (`DJANGO_BOLT_ORM_THREADS`, 4 by default for PostgreSQL),
 - the executor pool for blocking sync handlers (`DJANGO_BOLT_EXECUTOR_THREADS`, CPU count + 4, at most 32),
-- one request lane for each request in flight on a route with Django middleware.
+- up to `DJANGO_BOLT_MAX_LANES` request lanes (4 times the CPU count by default, from 32 to 256) for requests in flight on a route with Django middleware. A request beyond that waits in the lane queue, which gives `503` when `DJANGO_BOLT_MAX_LANE_WAITERS` requests are already waiting.
 
 With `BOLT_ASYNC_ORM_ON_LOOP`, each worker thread also holds up to `DJANGO_BOLT_LOOP_CONNECTIONS` connections (10 by default) to each PostgreSQL database.
 A pool of `OPTIONS["pool"]` does not limit these connections. Add them to the connections of the pool.

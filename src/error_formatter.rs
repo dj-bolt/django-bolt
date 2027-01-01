@@ -83,7 +83,7 @@ pub fn format_error_response(
 /// `format_error_response` for a renderer that is not a coroutine function.
 #[cold]
 #[inline(never)]
-pub fn format_without_await(
+fn format_without_await(
     mut response: HttpResponse,
     req: &HttpRequest,
     state: &Arc<AppState>,
@@ -157,22 +157,33 @@ fn response_render_args<'py>(
         })
         .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
         .collect();
-    render_args(py, response.status().as_u16(), headers, info, req, state)
+    let arguments = render_args(py, response.status().as_u16(), headers, info)?;
+    let request = Py::new(py, error_request(py, req, state)?)?
+        .into_bound(py)
+        .into_any();
+    // Insert the request at the position used by the Python renderer.
+    PyTuple::new(
+        py,
+        arguments
+            .iter()
+            .take(6)
+            .chain(std::iter::once(request))
+            .chain(arguments.iter().skip(6))
+            .collect::<Vec<_>>(),
+    )
 }
 
-/// The arguments of `error_handlers.render_core_error`, after the formatter.
+/// Error arguments without a request. The caller supplies the request for
+/// response rendering or passes the arguments to the middleware chain.
 pub fn render_args<'py, H>(
     py: Python<'py>,
     status: u16,
     headers: H,
     info: &ErrorInfo,
-    req: &HttpRequest,
-    state: &AppState,
 ) -> PyResult<Bound<'py, PyTuple>>
 where
     H: IntoPyObject<'py>,
 {
-    let request = Py::new(py, error_request(py, req, state)?)?;
     match info {
         ErrorInfo::Core {
             kind,
@@ -187,7 +198,6 @@ where
             json_bytes(py, errors.as_ref()),
             json_bytes(py, extra.as_ref()),
             headers,
-            request,
             py.None(),
             reason.as_deref(),
         )
@@ -199,7 +209,6 @@ where
             py.None(),
             py.None(),
             headers,
-            request,
             exc.clone_ref(py),
             py.None(),
         )
@@ -224,6 +233,8 @@ fn json_bytes<'py>(
 /// The Rust core can reject a request before the request object exists, so
 /// this builds one.
 fn error_request(py: Python<'_>, req: &HttpRequest, state: &AppState) -> PyResult<PyRequest> {
+    #[cfg(test)]
+    ERROR_REQUEST_COUNT.with(|count| count.set(count.get() + 1));
     let mut headers: AHashMap<String, String> = AHashMap::with_capacity(16);
     for (name, value) in req.headers().iter() {
         if let Ok(value) = value.to_str() {
@@ -270,9 +281,26 @@ fn error_request(py: Python<'_>, req: &HttpRequest, state: &AppState) -> PyResul
 }
 
 #[cfg(test)]
+thread_local! {
+    static ERROR_REQUEST_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use actix_web::body::MessageBody;
+
+    #[test]
+    fn chained_error_arguments_do_not_construct_a_request() {
+        Python::initialize();
+        let before = ERROR_REQUEST_COUNT.with(std::cell::Cell::get);
+        Python::attach(|py| {
+            let info = ErrorInfo::core("not_found", "Not Found");
+            let args = render_args(py, 404, Vec::<(&str, &str)>::new(), &info).unwrap();
+            assert_eq!(args.len(), 8);
+        });
+        assert_eq!(ERROR_REQUEST_COUNT.with(std::cell::Cell::get), before);
+    }
 
     fn formatted(source: &std::ffi::CStr) -> PyResult<Option<HttpResponse>> {
         Python::initialize();

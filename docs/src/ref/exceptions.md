@@ -231,7 +231,7 @@ def formatter(error: BoltError, request) -> Response | JSON | PlainText | HTML: 
 - A sync function that returns a coroutine gives the default response, and Bolt logs the problem.
 - The response must have a status from 400 to 599. It cannot set cookies. Each header name and value must be a `str`.
 - When the formatter raises or returns a response that is not valid, Bolt logs the problem and sends the default response.
-- For an error of the Rust layer, `request.method`, `request.path`, `request.headers` and `request.get_full_path()` work. `request.query` is empty.
+- For an error of the Rust layer, the formatter gets a Bolt request. When a Python middleware chain delivers the answer, it is that chain's request. The query and the cookies work. Otherwise `request.method`, `request.path`, `request.headers` and `request.get_full_path()` work, and `request.query` is empty. Middleware-populated attributes are available on the chain's request. The session and user may be available when their middleware has set them. See [Session access in a formatter](../topics/error-handling.md#session-access-in-a-formatter) for session mutation and persistence limits.
 
 ### problem_details()
 

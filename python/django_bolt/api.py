@@ -3463,16 +3463,45 @@ class BoltAPI:
                 with suppress(Exception):  # pragma: no mutate
                     upload.close_sync()
 
-    async def _format_rust_answer(self, wire: Response, arguments: tuple[Any, ...]) -> Response:
+    async def _format_rust_answer(self, wire: Response, arguments: tuple[Any, ...], request: Any) -> Response:
         """Return the formatted form of an answer of Rust, or ``wire`` when the formatter gives none.
 
         Rust does not wait for an async formatter that can suspend before the
         dispatch. Thus the innermost layer of the middleware chain calls this.
+        It formats the answer for a formatter that never suspends too, so that
+        formatter also gets the request of the chain.
+
+        Insert the Bolt request of the chain into the renderer arguments.
+        Rust does not construct a request for a chained answer.
         """
-        if in_lane_mode():
-            parts = run_on_worker_loop(render_core_error_async, self._await_formatter, arguments)
-        else:
-            parts = await render_core_error_async(self._await_formatter, arguments)
+        arguments = (*arguments[:6], request, *arguments[6:])
+        try:
+            if self._await_formatter is None:
+                # Sync formatters run inline, as the handler-error path does,
+                # so they do not queue on the shared pool behind sync handlers.
+                # On a lane this runs on the lane thread; otherwise it runs on
+                # the event loop, as it did at the base.
+                parts = render_core_error(self._format_error, *arguments)
+            elif in_lane_mode():
+                parts = run_on_worker_loop(render_core_error_async, self._await_formatter, arguments)
+            else:
+                parts = await render_core_error_async(self._await_formatter, arguments)
+        except BaseException as exc:
+            # The formatter raised something that is not an Exception, for
+            # example SystemExit. Before the chain formatted the answer, Rust
+            # caught it and sent the default answer. Keep that: a 404 must not
+            # become a 500.
+            #
+            # A cancelled task stays cancelled. A CancelledError that the
+            # formatter raised itself is a failure like any other.
+            if isinstance(exc, asyncio.CancelledError):
+                task = None
+                with suppress(RuntimeError):
+                    task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+            logger.exception("error_formatter failed for a Rust answer. Bolt sends the default response.")
+            return wire
         return wire if parts is None else _wire_from_error_parts(*parts)
 
     def _log_error_response_failure(self, request: Any, error: Exception) -> None:
@@ -3818,8 +3847,8 @@ class BoltAPI:
                 rust_answer = req._rust_answer
                 if rust_answer is not None:
                     if len(rust_answer) == 2:
-                        # An answer that an async formatter must format: (wire, arguments).
-                        rust_answer = await self._format_rust_answer(*rust_answer)
+                        # An answer that the formatter must format: (wire, arguments).
+                        rust_answer = await self._format_rust_answer(*rust_answer, req)
                     return MiddlewareResponse.from_tuple(rust_answer)
                 return await execute_route(req)
 
@@ -4045,6 +4074,15 @@ class BoltAPI:
         except _ErrorResponseFailure as failure:
             raise failure.error from None
         except Exception as e:
+            if isinstance(e, _core.LaneQueueFullError):
+                # An async request that submitted its first sync operation found
+                # the lane queue full. Answer 503 with Retry-After, like the sync
+                # path, instead of a generic 500.
+                return _JSONResponse(
+                    {"detail": "request lane queue is full"},
+                    status_code=503,
+                    headers={"Retry-After": "1"},
+                )
             if isinstance(e, LaneAffinityError):
                 self._describe_lane_affinity_error(e, handler, handler_id)
             # A handler that ran the ORM inline on this thread may have left

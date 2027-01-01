@@ -48,7 +48,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 // or a `Mutex`. Every `#[pyclass]` is `frozen` or belongs to one request,
 // stream, or connection.
 #[pymodule(gil_used = false)]
-fn _core(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(response_helpers::format_cookie_date, m)?)?;
     m.add_function(wrap_pyfunction!(
         response_helpers::resolve_response_file,
@@ -76,10 +76,15 @@ fn _core(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(bolt_loop::worker_fd_watcher_count, m)?)?;
     m.add_function(wrap_pyfunction!(bolt_loop::thread_worker_loop, m)?)?;
     m.add_class::<bolt_core::lane::RequestLane>()?;
+    m.add(
+        "LaneQueueFullError",
+        py.get_type::<bolt_core::lane::LaneQueueFullError>(),
+    )?;
     #[cfg(unix)]
     m.add_class::<crate::pg::LibpqConnection>()?;
     m.add_class::<bolt_core::metadata::GuardCheck>()?;
     m.add_function(wrap_pyfunction!(bolt_core::lane::stop_idle_lanes, m)?)?;
+    m.add_function(wrap_pyfunction!(bolt_core::lane::lane_stats, m)?)?;
     m.add_function(wrap_pyfunction!(
         bolt_core::type_coercion::parse_text_items,
         m

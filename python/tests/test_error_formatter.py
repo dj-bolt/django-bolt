@@ -8,6 +8,7 @@ exceptions). Each test checks the HTTP response that a client gets.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextvars
 import functools
 import inspect
@@ -15,27 +16,31 @@ import logging
 import threading
 from dataclasses import dataclass
 from http import HTTPStatus
+from types import SimpleNamespace
 from typing import Annotated
 from uuid import UUID
 
 import msgspec
 import pytest
 from bolt_mcp import MCP, mount_mcp
+from django.contrib.sessions.middleware import SessionMiddleware
 from django.core.exceptions import DisallowedHost, PermissionDenied
 from django.core.management.base import CommandError
 from django.db.models import QuerySet
+from django.http import HttpRequest
+from django.middleware.csrf import CsrfViewMiddleware
 from django.urls import get_script_prefix
 from django.utils.deprecation import MiddlewareMixin
 from django.utils.safestring import SafeString
 from msgspec import Meta
 
-from django_bolt import BoltAPI, UploadFile
+from django_bolt import BoltAPI, UploadFile, concurrency
 from django_bolt.auth import AllowAny, APIKeyAuthentication, IsAuthenticated, JWTAuthentication
 from django_bolt.concurrency import in_lane_mode
-from django_bolt.error_handlers import BoltError, problem_details
+from django_bolt.error_handlers import BoltError, problem_details, render_core_error, render_core_error_async
 from django_bolt.exceptions import HTTPException, RequestValidationError, ResponseValidationError
 from django_bolt.management.commands.runbolt import Command
-from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack, rate_limit, skip_middleware
+from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack, Middleware, rate_limit, skip_middleware
 from django_bolt.param_functions import File, Form
 from django_bolt.responses import HTML, JSON, FileResponse, PlainText, Response
 from django_bolt.serializers import Serializer
@@ -43,6 +48,7 @@ from django_bolt.testing import TestClient
 
 from .test_exception_log_policy import _allow_file_paths
 from .test_models import Article
+from .thread_pools import shutdown_closing_connections
 
 
 class Body(Serializer):
@@ -1751,3 +1757,723 @@ def test_a_formatter_reads_the_upload_of_the_request(formatter, path):
     assert response.status_code == (500 if path == "/sync-crash" else 409)
     assert response.json() == {"upload": "12345678"}
     assert [upload.raw_file.closed for upload in _read_uploads] == [True]
+
+
+def test_a_rust_404_formatter_gets_the_request_of_the_chain(settings):
+    """The formatter of an answer of Rust gets the Bolt request that the middleware processed."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    seen = []
+
+    async def formatter(error, request):
+        seen.append(request)
+        return JSON({"session": dict(request.session)}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    with TestClient(api) as client:
+        response = client.get("/nope")
+
+    assert response.status_code == 404
+    # The Bolt request of the chain, not a Django request: the contract of a
+    # formatter does not change. Its state has what the middleware synced.
+    assert not isinstance(seen[0], HttpRequest)
+    assert seen[0].state.get("session") is not None
+    assert response.json() == {"session": {}}
+
+
+def test_a_rust_404_formatter_gets_the_request_of_a_wrapper_chain(settings):
+    """The same for a single DjangoMiddleware wrapper."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    seen = []
+
+    async def formatter(error, request):
+        seen.append(request)
+        return JSON({"session": dict(request.session)}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddleware(SessionMiddleware)],
+        error_formatter=formatter,
+    )
+
+    with TestClient(api) as client:
+        response = client.get("/nope")
+
+    assert response.status_code == 404
+    assert not isinstance(seen[0], HttpRequest)
+    assert seen[0].state.get("session") is not None
+
+
+def test_a_guard_rejection_formatter_gets_the_request_of_the_chain(settings):
+    """A 401 of a guard runs the route chain: the formatter gets its request."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    seen = []
+
+    async def formatter(error, request):
+        seen.append(request)
+        return JSON({"has_session": request.state.get("session") is not None}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+    key_auth = [APIKeyAuthentication(api_keys={"secret"}, header="x-api-key")]
+
+    @api.get("/private", auth=key_auth, guards=[IsAuthenticated()])
+    async def private():
+        return {}
+
+    with TestClient(api) as client:
+        response = client.get("/private")
+
+    assert response.status_code == 401
+    assert response.json() == {"has_session": True}
+
+
+def test_a_suspending_rust_404_formatter_gets_the_request_of_the_chain(settings):
+    """A formatter that suspends gets the same processed request."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    seen = []
+
+    async def formatter(error, request):
+        await asyncio.sleep(0)
+        seen.append(request)
+        return JSON({"session": dict(request.session)}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    with TestClient(api) as client:
+        response = client.get("/nope")
+
+    assert response.status_code == 404
+    assert not isinstance(seen[0], HttpRequest)
+    assert seen[0].state.get("session") is not None
+    assert response.json() == {"session": {}}
+
+
+def test_each_rust_404_formatter_gets_the_request_of_its_own_chain(settings):
+    """The request of one chain does not leak into the format of the next request."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    seen = []
+
+    async def formatter(error, request):
+        seen.append(request.state.get("tag"))
+        return JSON({"tag": request.state.get("tag")}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[_TagStateMiddleware, DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    with TestClient(api) as client:
+        first = client.get("/nope", headers={"x-tag": "one"})
+        second = client.get("/nope", headers={"x-tag": "two"})
+
+    assert first.json() == {"tag": "one"}
+    assert second.json() == {"tag": "two"}
+    assert seen == ["one", "two"]
+
+
+def test_a_failing_rust_404_formatter_sends_the_default_answer(settings):
+    """A formatter that raises keeps the default answer, and the next request is unaffected."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    calls = []
+
+    async def formatter(error, request):
+        calls.append(request.state.get("session") is not None)
+        if len(calls) == 1:
+            raise RuntimeError("broken formatter")
+        return JSON({"ok": True}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        first = client.get("/nope")
+        second = client.get("/nope")
+
+    assert first.status_code == 404
+    assert second.status_code == 404
+    assert second.json() == {"ok": True}
+    assert calls == [True, True]
+
+
+def test_a_sync_guard_rejection_formatter_runs_on_the_event_loop(settings):
+    """A formatter that never suspends is sync code: it runs inline, as the
+    handler-error path does, so it must not wait on the shared pool."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    seen = []
+
+    def formatter(error, request):
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        seen.append((request, on_loop))
+        return JSON({"has_session": request.state.get("session") is not None}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+    key_auth = [APIKeyAuthentication(api_keys={"secret"}, header="x-api-key")]
+
+    @api.get("/private", auth=key_auth, guards=[IsAuthenticated()])
+    async def private():
+        return {}
+
+    with TestClient(api) as client:
+        response = client.get("/private")
+
+    assert response.status_code == 401
+    assert response.json() == {"has_session": True}
+    assert not isinstance(seen[0][0], HttpRequest)
+    # An async route runs on the event loop. The sync formatter runs inline there.
+    assert seen[0][1] is True
+
+
+def test_a_formatter_cannot_set_the_content_length(settings):
+    """Bolt drops a length that the formatter sets: it would not match the body."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+
+    def formatter(error, request):
+        return JSON({"hello": "world"}, status_code=error.status, headers={"content-length": "0"})
+
+    api = BoltAPI(error_formatter=formatter)
+
+    with TestClient(api) as client:
+        response = client.get("/nope")
+
+    assert response.status_code == 404
+    assert response.json() == {"hello": "world"}
+    assert int(response.headers["content-length"]) == len(response.content)
+
+
+def test_an_exception_content_length_is_not_sent(settings):
+    """The error headers cannot bring back a length that the body does not match."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+
+    def formatter(error, request):
+        return Response(b"new", status_code=404, headers={"content-length": "3"}, media_type="text/plain")
+
+    api = BoltAPI(error_formatter=formatter)
+
+    @api.get("/x")
+    def x():
+        raise HTTPException(404, headers={"content-length": "99", "www-authenticate": "Bearer"})
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.get("/x")
+
+    assert response.status_code == 404
+    assert response.content == b"new"
+    assert int(response.headers["content-length"]) == 3
+    # An ordinary error header still goes out.
+    assert response.headers["www-authenticate"] == "Bearer"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_formatter_header_that_is_not_utf8_sends_the_default_answer(settings, is_async):
+    """A lone surrogate cannot become a header value: the answer is the default 404, not a 500."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+
+    def answer(error):
+        return JSON({"hello": "world"}, status_code=error.status, headers={"x-bad": "\ud800"})
+
+    if is_async:
+
+        async def formatter(error, request):
+            return answer(error)
+
+    else:
+
+        def formatter(error, request):
+            return answer(error)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.get("/nope")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+
+
+class _TagStateMiddleware(Middleware):
+    """Set a state key on the request from its header, as a normal Bolt middleware does."""
+
+    async def process_request(self, request):
+        request.state["tag"] = request.headers.get("x-tag")
+        return await self.get_response(request)
+
+
+def test_a_rust_404_formatter_gets_the_request_of_a_bolt_middleware_chain(settings):
+    """A chain without Django middleware gives the formatter the same request too."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+
+    def formatter(error, request):
+        return JSON({"tag": request.state.get("tag")}, status_code=error.status)
+
+    api = BoltAPI(middleware=[_TagStateMiddleware], error_formatter=formatter)
+
+    with TestClient(api) as client:
+        response = client.get("/nope", headers={"x-tag": "one"})
+
+    assert response.status_code == 404
+    assert response.json() == {"tag": "one"}
+
+
+def test_a_rust_404_formatter_that_raises_base_exception_sends_the_default_answer(settings):
+    """A formatter that raises SystemExit cannot turn the 404 into a 500."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    seen = []
+
+    def formatter(error, request):
+        seen.append(request.state.get("session") is not None)
+        raise SystemExit(1)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.get("/nope")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+    assert seen == [True]
+
+
+def test_a_rust_404_formatter_that_raises_cancelled_error_sends_the_default_answer(settings):
+    """A CancelledError that the formatter raises itself is a failure, not a cancellation."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+
+    async def formatter(error, request):
+        raise asyncio.CancelledError()
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        response = client.get("/nope")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not Found"}
+
+
+@pytest.mark.parametrize("formatter_kind", ["sync", "async"])
+def test_rust_answer_uses_middleware_created_state(settings, formatter_kind):
+    """The formatter reads values created by Django middleware."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    marker = object()
+    seen = []
+    chain_requests = []
+    chain_arguments = []
+
+    class Capture(Middleware):
+        async def process_request(self, request):
+            chain_requests.append(request)
+            if request._rust_answer is not None:
+                chain_arguments.append(request._rust_answer[1])
+            return await self.get_response(request)
+
+    class Populate(MiddlewareMixin):
+        def process_request(self, request):
+            request.tenant_marker = marker
+            request.display_label = "created by middleware"
+            request.user = SimpleNamespace(is_authenticated=True, username="middleware-user")
+            request.session["locale"] = "middleware-locale"
+
+    def record(request):
+        seen.append((request is chain_requests[0], request.state["tenant_marker"] is marker))
+        return {
+            "label": request.state["display_label"],
+            "user": request.user.username,
+            "authenticated": request.user.is_authenticated,
+            "locale": request.session["locale"],
+        }
+
+    if formatter_kind == "async":
+
+        async def formatter(error, request):
+            await asyncio.sleep(0)
+            return JSON(record(request), status_code=error.status)
+    else:
+
+        def formatter(error, request):
+            return JSON(record(request), status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[Capture, DjangoMiddlewareStack([SessionMiddleware, Populate])],
+        error_formatter=formatter,
+    )
+
+    @api.get("/ok")
+    def ok():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/missing")
+        success = client.get("/ok")
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "label": "created by middleware",
+        "user": "middleware-user",
+        "authenticated": True,
+        "locale": "middleware-locale",
+    }
+    assert seen == [(True, True)]
+    assert len(chain_arguments) == 1
+    assert len(chain_arguments[0]) == 8
+    assert all(value is not chain_requests[0] for value in chain_arguments[0])
+    assert success.json() == {"ok": True}
+
+
+def test_a_rust_404_formatter_writes_the_session_and_it_persists(settings):
+    """A formatter that writes the session on a route miss persists it to the response."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+
+    async def formatter(error, request):
+        request.session["written"] = "by-formatter"
+        return JSON({"session": dict(request.session)}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    @api.get("/echo")
+    async def echo(request):
+        return JSON({"session": dict(request.session)})
+
+    with TestClient(api) as client:
+        missing = client.get("/nope")
+        assert missing.status_code == 404
+        assert missing.json()["session"]["written"] == "by-formatter"
+        echoed = client.get("/echo")
+        assert echoed.json()["session"]["written"] == "by-formatter"
+
+
+def test_a_csrf_rejection_of_an_unsafe_route_miss_does_not_reach_the_formatter(settings):
+    """An unsafe route miss is a 404: CSRF's process_view does not run for an unmatched route.
+
+    Limitation: because the formatter runs on this 404, a formatter that writes
+    the session is not CSRF-protected on an unmatched unsafe route. This matches
+    Django, and the default formatter writes no session.
+    """
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    calls = []
+
+    async def formatter(error, request):
+        calls.append(error.status)
+        request.session["written"] = "by-formatter"
+        return JSON({"session": dict(request.session)}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware, CsrfViewMiddleware])],
+        error_formatter=formatter,
+    )
+
+    @api.get("/echo")
+    async def echo(request):
+        return JSON({"session": dict(request.session)})
+
+    with TestClient(api) as client:
+        # No CSRF token and an unsafe method: Django does not run CSRF for a route
+        # that does not match, so the answer is the 404 and the formatter runs.
+        response = client.post("/nope", data={"a": "1"})
+        assert response.status_code == 404
+        assert calls == [404]
+        assert response.json()["session"]["written"] == "by-formatter"
+        # The formatter's write is not protected by CSRF on this path; it persists.
+        assert client.get("/echo").json()["session"]["written"] == "by-formatter"
+
+
+def test_a_rust_404_formatter_writes_the_session_when_csrf_passes(settings):
+    """With a valid CSRF token the formatter runs and its session write persists."""
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    secret = "abcdefghijklmnopqrstuvwxyz012345"
+    calls = []
+
+    async def formatter(error, request):
+        calls.append(error.status)
+        request.session["written"] = "by-formatter"
+        return JSON({"session": dict(request.session)}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware, CsrfViewMiddleware])],
+        error_formatter=formatter,
+    )
+
+    @api.get("/echo")
+    async def echo(request):
+        return JSON({"session": dict(request.session)})
+
+    with TestClient(api) as client:
+        response = client.post(
+            "/nope",
+            data={"csrfmiddlewaretoken": secret, "a": "1"},
+            headers={"Cookie": f"csrftoken={secret}"},
+        )
+        assert response.status_code == 404
+        assert calls == [404]
+        assert response.json()["session"]["written"] == "by-formatter"
+        echoed = client.get("/echo")
+        assert echoed.json()["session"]["written"] == "by-formatter"
+
+
+def test_cancelling_a_rust_answer_formatter_propagates():
+    async def scenario():
+        started = asyncio.Event()
+
+        async def formatter(error, request):
+            started.set()
+            await asyncio.Event().wait()
+
+        api = BoltAPI(error_formatter=formatter)
+        arguments = (404, "not_found", "Not Found", None, None, [], None, None)
+        task = asyncio.create_task(api._format_rust_answer(None, arguments, object()))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_core_formatter_keeps_positional_request_without_override(is_async):
+    request = object()
+    seen = []
+
+    def formatter(error, actual):
+        seen.append(actual)
+        return JSON({"ok": True}, status_code=error.status)
+
+    async def async_formatter(error, actual):
+        await asyncio.sleep(0)
+        return formatter(error, actual)
+
+    arguments = (404, "not_found", "Not Found", None, None, [], request, None, None)
+    if is_async:
+        parts = asyncio.run(render_core_error_async(async_formatter, arguments))
+    else:
+        parts = render_core_error(formatter, *arguments)
+
+    assert parts[0] == 404
+    assert seen == [request]
+
+
+@pytest.mark.parametrize("route_kind", ["sync", "async"])
+def test_rust_answer_sync_formatter_does_not_wait_for_default_pool(monkeypatch, route_kind):
+    occupied = threading.Event()
+    release = threading.Event()
+    seen = []
+    pool_thread = []
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(concurrency, "_default_executor", pool)
+
+    def occupy():
+        pool_thread.append(threading.get_ident())
+        occupied.set()
+        release.wait(20)
+
+    def formatter(error, request):
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        seen.append((threading.get_ident(), on_loop))
+        return JSON({"formatted": True}, status_code=error.status)
+
+    api = BoltAPI(middleware=[_TagStateMiddleware], error_formatter=formatter)
+    if route_kind == "sync":
+
+        @api.get("/ok")
+        def ok():
+            return {}
+    else:
+
+        @api.get("/ok")
+        async def ok():
+            return {}
+
+    try:
+        pool.submit(occupy)
+        assert occupied.wait(5)
+        with TestClient(api) as client, concurrent.futures.ThreadPoolExecutor(max_workers=1) as callers:
+            future = callers.submit(client.get, "/missing")
+            try:
+                response = future.result(timeout=5)
+                assert response.json() == {"formatted": True}
+                # The formatter must not run on the occupied default-pool worker,
+                # which is what would block it behind a slow sync handler.
+                assert seen[0][0] != pool_thread[0]
+                assert seen[0][1] in (True, False)
+            finally:
+                release.set()
+    finally:
+        release.set()
+        shutdown_closing_connections(pool)
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_non_chained_rust_answer_keeps_connection_fields(is_async):
+    def result(request):
+        return {
+            "method": request.method,
+            "path": request.path,
+            "full_path": request.get_full_path(),
+            "header": request.headers["x-example"],
+            "host": request.META["SERVER_NAME"],
+            "remote": request.META["REMOTE_ADDR"],
+            "scheme": request.scheme,
+        }
+
+    if is_async:
+
+        async def formatter(error, request):
+            await asyncio.sleep(0)
+            return JSON(result(request), status_code=error.status)
+    else:
+
+        def formatter(error, request):
+            return JSON(result(request), status_code=error.status)
+
+    with TestClient(BoltAPI(error_formatter=formatter)) as client:
+        response = client.get("/missing?x=one", headers={"host": "example.test:8443", "x-example": "value"})
+
+    assert response.status_code == 404
+    data = response.json()
+    assert data == {
+        "method": "GET",
+        "path": "/missing",
+        "full_path": "/missing?x=one",
+        "header": "value",
+        "host": "example.test",
+        "remote": data["remote"],
+        "scheme": "http",
+    }
+    assert data["remote"]
+
+
+@pytest.mark.parametrize("route_kind", ["sync", "async"])
+def test_rust_answer_sync_formatter_stays_on_django_lane(settings, route_kind):
+    settings.SESSION_ENGINE = "django.contrib.sessions.backends.signed_cookies"
+    local = threading.local()
+
+    class MarkLane(MiddlewareMixin):
+        def process_request(self, request):
+            local.thread = threading.get_ident()
+
+    def formatter(error, request):
+        return JSON(
+            {
+                "lane": in_lane_mode(),
+                "same_thread": getattr(local, "thread", None) == threading.get_ident(),
+            },
+            status_code=error.status,
+        )
+
+    api = BoltAPI(middleware=[DjangoMiddlewareStack([MarkLane])], error_formatter=formatter, include_in_schema=False)
+
+    if route_kind == "sync":
+
+        @api.get("/private", auth=_KEY_AUTH, guards=[IsAuthenticated()])
+        def private():
+            return {}
+    else:
+
+        @api.get("/private", auth=_KEY_AUTH, guards=[IsAuthenticated()])
+        async def private():
+            return {}
+
+    with TestClient(api) as client:
+        response = client.get("/private")
+
+    assert response.status_code == 401
+    data = response.json()
+    # A sync route runs the inline formatter on its request lane. An async route
+    # runs it on the event loop, not on a lane, because it never suspends.
+    assert data["lane"] is (route_kind == "sync")
+    if route_kind == "sync":
+        assert data["same_thread"] is True
+
+
+def test_cancelling_async_rust_formatter_propagates():
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+
+        async def formatter(error, request):
+            started.set()
+            try:
+                await release.wait()
+                return JSON({}, status_code=error.status)
+            finally:
+                finished.set()
+
+        api = BoltAPI(error_formatter=formatter)
+        arguments = (404, "not_found", "Not Found", None, None, [], None, None)
+        task = asyncio.create_task(api._format_rust_answer(None, arguments, object()))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+        await asyncio.wait_for(finished.wait(), 5)
+
+    asyncio.run(scenario())
+
+
+def test_sync_rust_formatter_runs_inline_on_the_loop():
+    """Option A: a sync formatter for a chained rust answer on an async route
+    runs inline on the event loop, not on a lane and not on the shared pool."""
+    seen = {}
+
+    def formatter(error, request):
+        try:
+            asyncio.get_running_loop()
+            seen["on_loop"] = True
+        except RuntimeError:
+            seen["on_loop"] = False
+        seen["in_lane"] = in_lane_mode()
+        return JSON({"ok": True}, status_code=error.status)
+
+    api = BoltAPI(
+        middleware=[DjangoMiddlewareStack([SessionMiddleware])],
+        error_formatter=formatter,
+    )
+
+    @api.get(
+        "/private",
+        auth=[APIKeyAuthentication(api_keys={"secret"}, header="x-api-key")],
+        guards=[IsAuthenticated()],
+    )
+    async def private():
+        return {}
+
+    with TestClient(api) as client:
+        response = client.get("/private")
+
+    assert response.status_code == 401
+    assert seen == {"on_loop": True, "in_lane": False}

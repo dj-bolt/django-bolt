@@ -1081,6 +1081,38 @@ async def run_in_orm_executor[**P, T](fn: Callable[P, T], *args: P.args) -> T:
     return await loop.run_in_executor(executor, ctx.run, call, fn, *args)
 
 
+async def _run_on_error_lane[T](fn: Callable[..., T], *args: object) -> T:
+    """Run a sync error formatter on the request lane or a separate lane.
+
+    Existing Django request lanes own thread-local state. Other requests take
+    a lane for this call so they do not wait for the shared sync-handler pool.
+    """
+    if in_lane_mode() or SyncToAsync.thread_sensitive_context.get(None) is not None:
+        return await sync_to_thread(fn, *args)
+
+    lane = _core.RequestLane()
+    try:
+        ctx = _script_prefix.copy_context()
+        future = lane.submit(ctx.run, _call_guarded, fn, *args)
+    except BaseException:
+        lane.release()
+        raise
+    # A running concurrent future cannot be cancelled. Its callback retains
+    # the lane until the callable finishes, even if the awaiter is cancelled.
+    future.add_done_callback(lambda _future: lane.release())
+    wrapped = asyncio.wrap_future(future)
+    # Retrieve failures even if the caller stopped waiting.
+    wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    try:
+        return await asyncio.shield(wrapped)
+    except asyncio.CancelledError:
+        # Cancel only when execution has not started yet; if cancelled while
+        # still waiting for a lane, release the FIFO waiter slot immediately.
+        if future.cancel():
+            lane.cancel_waiting()
+        raise
+
+
 async def sync_to_thread[**P, T](fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """Run the synchronous callable ``fn`` asynchronously in a worker thread.
 
