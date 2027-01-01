@@ -31,11 +31,12 @@ matchit = { workspace = true }
 memchr = { workspace = true }
 once_cell = { workspace = true }
 parking_lot = { workspace = true }
+pem = { workspace = true }
 pyo3 = { workspace = true }
 pyo3-async-runtimes = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json = { workspace = true }
 serde_urlencoded = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

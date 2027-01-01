@@ -448,6 +448,7 @@ dependencies = [
  "mime_guess",
  "once_cell",
  "parking_lot",
+ "pem",
  "proptest",
  "pyo3",
  "pyo3-async-runtimes",

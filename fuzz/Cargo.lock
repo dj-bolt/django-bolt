@@ -398,6 +398,7 @@ dependencies = [
  "memchr",
  "once_cell",
  "parking_lot",
+ "pem",
  "pyo3",
  "pyo3-async-runtimes",
  "regex",

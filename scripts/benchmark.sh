@@ -214,8 +214,10 @@ fi
 echo ""
 echo "## Authentication & Authorization Performance"
 
-# Create a Django user and JWT token for testing
-TOKEN=$(uv run python << 'PYTHON_TOKEN_SCRIPT'
+# Sign a fresh token for each run, including the final latency test.
+benchmark_authenticated() {
+    local token result
+    token=$(uv run python <<'PYTHON_TOKEN_SCRIPT'
 import os
 import sys
 
@@ -239,20 +241,22 @@ except Exception as e:
     print(f"Error: {e}", file=sys.stderr)
     sys.exit(1)
 PYTHON_TOKEN_SCRIPT
-2>/dev/null)
+    ) || return 1
 
-# Only run auth tests if we have a valid token
-if [ -n "$TOKEN" ] && [ ${#TOKEN} -gt 50 ]; then
-    AUTH_HEADER="Authorization: Bearer $TOKEN"
+    result=$("$BOMBARDIER_BIN" -p result -c "$C" -n "$N" -l -H "Authorization: Bearer $token" "http://$HOST:$PORT$1") || return 1
+    if ! grep -q "2xx - $N," <<< "$result"; then
+        echo "Rejected benchmark for $1. Expected $N successful requests." >&2
+        grep -E '1xx -|others -' <<< "$result" >&2
+        return 1
+    fi
+    grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)" <<< "$result"
+}
 
-    printf "### Get Authenticated User (/auth/me) - accesses request.user, triggers DB query\n"
-    $BOMBARDIER_BIN -c $C -n $N -l -H "$AUTH_HEADER" http://$HOST:$PORT/auth/me 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+printf "### Get Authenticated User (/auth/me) - accesses request.user, triggers DB query\n"
+benchmark_authenticated /auth/me || exit 1
 
-    printf "### Get Auth Context (/auth/context) validated jwt no db\n"
-    $BOMBARDIER_BIN -c $C -n $N -l -H "$AUTH_HEADER" http://$HOST:$PORT/auth/context 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
-else
-    echo "Skipped auth benchmarks: Could not generate JWT token"
-fi
+printf "### Get Auth Context (/auth/context) validated jwt no db\n"
+benchmark_authenticated /auth/context || exit 1
 
 # Additional endpoint: GET /items/{item_id}
 echo ""
@@ -505,10 +509,6 @@ $BOMBARDIER_BIN -c $C -n $N -l -H "Cookie: session=abc123" http://$HOST:$PORT/co
 
 echo ""
 echo "### Auth Context - JWT validated, no DB (/auth/context)"
-if [ -n "$TOKEN" ] && [ ${#TOKEN} -gt 50 ]; then
-    $BOMBARDIER_BIN -c $C -n $N -l -H "Authorization: Bearer $TOKEN" http://$HOST:$PORT/auth/context 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
-else
-    echo "Skipped: No valid JWT token"
-fi
+benchmark_authenticated /auth/context || exit 1
 
 stop_server

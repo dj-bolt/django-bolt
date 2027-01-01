@@ -775,3 +775,37 @@ def test_inspect_refresh_with_nested_claims():
     assert pyjwt.get_unverified_header(encoded)["custom"] == {"enabled": True}
     assert pyjwt.decode(encoded, SECRET, algorithms=["HS256"]) == token.to_dict()
     assert Token.decode(encoded, SECRET).extras == claims
+
+
+def test_signed_custom_header_keeps_integers():
+    value = 2**65 + 1
+    encoded = Token.create("alice").encode(SECRET, headers={"custom": value})
+    assert pyjwt.get_unverified_header(encoded)["custom"] == value
+
+
+@pytest.mark.parametrize("claims", [{"counter": 10**350}, {"typ": 7}])
+def test_inspection_keeps_private_claims(claims):
+    encoded = Token.create("alice", **claims).encode(SECRET)
+    assert Token.decode(encoded, SECRET).extras == claims
+
+
+def test_inspection_rejects_duplicate_private_claims():
+    encoded = make_token({"alg": "HS256"}, '{"sub":"alice","exp":4102444800,"a":1,"a":2}')
+    with pytest.raises(ValueError, match="Failed to decode token"):
+        Token.decode(encoded, SECRET)
+
+
+@pytest.mark.parametrize("secret", [SECRET, "ssh-service-" + SECRET])
+def test_object_claim_does_not_grant_boolean_permission(secret):
+    api = BoltAPI()
+
+    @api.get("/guarded", auth=[JWTAuthentication(secret=secret)], guards=[Requires("flag", True)])
+    async def guarded():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        for flag, expected in ((True, 200), ({"$serde_json::private::RawValue": "true"}, 403)):
+            encoded = pyjwt.encode({"sub": "alice", "exp": 4102444800, "flag": flag}, secret, algorithm="HS256")
+            response = client.get("/guarded", headers={"Authorization": f"Bearer {encoded}"})
+            assert response.status_code == expected
+            assert Token.decode(encoded, secret).extras["flag"] == flag

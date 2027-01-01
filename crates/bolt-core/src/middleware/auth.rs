@@ -384,15 +384,22 @@ fn duplicate_name<E: de::Error>(name: &str) -> E {
     E::custom(format_args!("duplicate name `{name}`"))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ClaimMode {
+    Principal,
+    Route,
+    Inspection,
+}
+
 /// Reads a JSON object of claims in one pass.
 ///
 /// A name that occurs two times is an error (RFC 7519, section 4 allows it).
 /// A typed claim in another JSON type, also `null`, is malformed. With
-/// `strict`, a malformed claim that Bolt checks on each token is an error:
+/// route checks, a malformed claim that Bolt checks on each token is an error:
 /// `sub` and `jti` (strings, as PyJWT requires), `typ` (a string), and `exp`,
 /// `nbf` and `iat` (numbers).
 struct ClaimsVisitor {
-    strict: bool,
+    mode: ClaimMode,
 }
 
 /// Read the next value into `field`. False when the value is malformed.
@@ -416,7 +423,13 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
         let mut seen = ClaimSet::default();
         while let Some(Key(name)) = map.next_key()? {
             let Some(claim) = TypedClaim::from_name(&name) else {
-                let value = map.next_value()?;
+                // Inspection returns the original JSON. Keep only the names to detect duplicates.
+                let value = if self.mode == ClaimMode::Inspection {
+                    map.next_value::<IgnoredAny>()?;
+                    serde_json::Value::Null
+                } else {
+                    map.next_value()?
+                };
                 match claims.extra.entry(name.into_owned()) {
                     Entry::Occupied(entry) => return Err(duplicate_name(entry.key())),
                     Entry::Vacant(entry) => entry.insert(value),
@@ -425,6 +438,21 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
             };
             if !seen.insert(claim) {
                 return Err(duplicate_name(&name));
+            }
+            if self.mode == ClaimMode::Inspection
+                && !matches!(
+                    claim,
+                    TypedClaim::Sub
+                        | TypedClaim::Jti
+                        | TypedClaim::Exp
+                        | TypedClaim::Nbf
+                        | TypedClaim::Iat
+                        | TypedClaim::Iss
+                        | TypedClaim::Aud
+                )
+            {
+                map.next_value::<IgnoredAny>()?;
+                continue;
             }
             let valid = match claim {
                 TypedClaim::Sub => read_typed(&mut map, &mut claims.sub)?,
@@ -445,7 +473,7 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
                 TypedClaim::Permissions => read_typed(&mut map, &mut claims.permissions)?,
             };
             if !valid {
-                if self.strict && claim.checked_on_each_token() {
+                if self.mode != ClaimMode::Principal && claim.checked_on_each_token() {
                     return Err(de::Error::custom(format_args!(
                         "claim `{name}` has the wrong JSON type"
                     )));
@@ -461,7 +489,9 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
 /// error. The MCP bridge reads the claims of a verified principal this way.
 impl<'de> Deserialize<'de> for Claims {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(ClaimsVisitor { strict: false })
+        deserializer.deserialize_map(ClaimsVisitor {
+            mode: ClaimMode::Principal,
+        })
     }
 }
 
@@ -474,8 +504,12 @@ fn token_text(bytes: &[u8]) -> serde_json::Result<&str> {
 /// Parse the claims of a token. A claim that Bolt checks on each token must
 /// have its JSON type, see [`ClaimsVisitor`].
 fn parse_token_claims(bytes: &[u8]) -> serde_json::Result<Claims> {
+    parse_claims(bytes, ClaimMode::Route)
+}
+
+fn parse_claims(bytes: &[u8], mode: ClaimMode) -> serde_json::Result<Claims> {
     let mut deserializer = serde_json::Deserializer::from_str(token_text(bytes)?);
-    let claims = deserializer.deserialize_map(ClaimsVisitor { strict: true })?;
+    let claims = deserializer.deserialize_map(ClaimsVisitor { mode })?;
     deserializer.end()?;
     Ok(claims)
 }
@@ -1451,7 +1485,17 @@ fn decode_and_validate(
     token_type: Option<&str>,
 ) -> Option<Claims> {
     let claims_bytes = verify_compact_jws(token, keys, algorithms)?;
-    let claims = match parse_token_claims(&claims_bytes) {
+    validate_route_claims(&claims_bytes, audience, issuer, leeway, token_type)
+}
+
+fn validate_route_claims(
+    bytes: &[u8],
+    audience: Option<&str>,
+    issuer: Option<&str>,
+    leeway: i64,
+    token_type: Option<&str>,
+) -> Option<Claims> {
+    let claims = match parse_token_claims(bytes) {
         Ok(claims) => claims,
         Err(e) => {
             log::debug!("JWT rejected: claims failed to parse: {}", e);

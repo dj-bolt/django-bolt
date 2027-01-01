@@ -328,3 +328,21 @@ def test_asymmetric_token_interop(algorithm, private, public):
 def test_signing_rejects_public_key_as_hmac_secret():
     with pytest.raises(ValueError, match="Failed to encode token"):
         Token.create("alice").encode(RSA_PUBLIC_PEM)
+
+
+@pytest.mark.parametrize("curve, algorithm", [(ec.SECP256R1(), "ES256"), (ec.SECP384R1(), "ES384")])
+def test_traditional_ec_signing(curve, algorithm):
+    key = ec.generate_private_key(curve)
+    private = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+    ).decode()
+    _, public = _pem_pair(key)
+    signed = Token.create("alice").encode(private, algorithm)
+    assert jwt.decode(signed, public, algorithms=[algorithm])["sub"] == "alice"
+
+
+def test_ssh_public_key_cannot_sign_hmac():
+    public = ed25519.Ed25519PrivateKey.generate().public_key()
+    ssh = public.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    with pytest.raises(ValueError, match="HMAC"):
+        Token.create("alice").encode(ssh)

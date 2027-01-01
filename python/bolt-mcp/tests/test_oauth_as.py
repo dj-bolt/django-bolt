@@ -12,6 +12,7 @@ import html as html_mod
 import json
 import re
 import secrets
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
@@ -22,7 +23,9 @@ from bolt_mcp.oauth import consent as oauth_consent
 from bolt_mcp.oauth import sessions as oauth_sessions
 from bolt_mcp.oauth.models import RefreshToken
 from bolt_mcp.oauth.pkce import compute_s256, verify_s256
-from bolt_mcp.oauth.tokens import make_token_verifier, sha256_hex
+from bolt_mcp.oauth.tokens import make_token_verifier, mint_access_token, sha256_hex
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from django.conf import settings
 from django.contrib.auth import get_user_model
 
@@ -737,4 +740,38 @@ def test_bearer_verifier_checks_expiry_issuer_and_resource():
     claims["exp"] = 4102444800
     assert verify(jwt.encode(claims, key, algorithm="HS256"))["scope"] == "mcp"
     for invalid in ({"exp": 1}, {"iss": "other"}, {"aud": "other"}):
+        assert verify(jwt.encode({**claims, **invalid}, key, algorithm="HS256")) is None
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "key"),
+    [
+        ("RS256", rsa.generate_private_key(public_exponent=65537, key_size=2048)),
+        ("ES256", ec.generate_private_key(ec.SECP256R1())),
+        ("EdDSA", ed25519.Ed25519PrivateKey.generate()),
+    ],
+)
+def test_bearer_verifier_accepts_own_asymmetric_tokens(algorithm, key):
+    secret = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
+    server = _DemoAuth(jwt_secret=secret, jwt_algorithm=algorithm)
+    verify = make_token_verifier(server)
+    user = SimpleNamespace(id=1, username="alice", is_staff=False, is_superuser=False)
+    token = mint_access_token(server, user, scope="mcp", client_id="client")
+    assert verify(token)["sub"] == "1"
+
+
+@pytest.mark.parametrize("config", [{"issuer": "/"}, {"resource_url": "/"}])
+def test_bearer_verifier_requires_issuer_and_resource(config):
+    with pytest.raises(ValueError, match="issuer|audience"):
+        make_token_verifier(_DemoAuth(**config))
+
+
+def test_bearer_verifier_preserves_signed_claims_and_rejects_non_access_tokens():
+    key = "test-secret-with-at-least-32-bytes"
+    verify = make_token_verifier(_DemoAuth(jwt_secret=key))
+    claims = {"sub": "alice", "iss": ISSUER, "aud": ISSUER, "exp": 4102444800, "scope": "mcp", "tenant": {"id": 2}}
+    assert verify(jwt.encode(claims, key, algorithm="HS256")) == claims
+    for invalid in ({"typ": "refresh"}, {"token_use": "id"}, {"token_type": "Offline"}, {"sub": ""}):
         assert verify(jwt.encode({**claims, **invalid}, key, algorithm="HS256")) is None
