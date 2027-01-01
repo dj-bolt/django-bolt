@@ -149,7 +149,9 @@ def _stop_server(thread: threading.Thread) -> None:
 @pytest.fixture(scope="session")
 def bench_server() -> Iterator[Connection]:
     """Prepare the example project like `just save-bench`, then start runbolt."""
-    with tempfile.TemporaryDirectory(prefix="bolt_bench_") as bench_dir:
+    with tempfile.TemporaryDirectory(prefix="bolt_bench_") as bench_dir, pytest.MonkeyPatch.context() as env:
+        # Keep the server heartbeat out of the timed rounds, even under Valgrind.
+        env.setenv("DJANGO_BOLT_WS_HEARTBEAT_INTERVAL", "3600")
         sys.path.insert(0, str(EXAMPLE_DIR))
         os.environ["BOLT_BENCH_DIR"] = bench_dir
         os.environ["DJANGO_SETTINGS_MODULE"] = "bench_settings"

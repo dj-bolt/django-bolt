@@ -1,6 +1,7 @@
 //! One pending reply per connection. A bounded Tokio queue allocates a block
 //! of 32 replies on 64-bit systems, even when its capacity is one.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use actix_http::ws::Message;
@@ -17,6 +18,7 @@ struct Slot {
     pending: Mutex<Option<Reply>>,
     space: Semaphore,
     ready: Notify,
+    draining: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -28,6 +30,7 @@ pub(crate) fn channel() -> (Arc<ReplySender>, Replies) {
         pending: Mutex::new(None),
         space: Semaphore::new(1),
         ready: Notify::new(),
+        draining: AtomicBool::new(false),
     });
     (Arc::new(ReplySender(slot.clone())), Replies(slot))
 }
@@ -36,6 +39,9 @@ impl ReplySender {
     /// The stream confirms a reply when it takes it for output.
     pub(crate) async fn send(&self, message: Message) -> Result<(), ()> {
         let slot = &self.0;
+        if slot.draining.load(Ordering::Acquire) {
+            return Err(());
+        }
         let permit = slot.space.acquire().await.map_err(|_| ())?;
         let (taken, confirmed) = oneshot::channel();
         {
@@ -53,7 +59,7 @@ impl ReplySender {
 
     /// Keep the queued reply, but refuse later sends once Python sees the disconnect.
     pub(crate) fn disconnect_read(&self) {
-        self.0.space.close();
+        self.0.draining.store(true, Ordering::Release);
         self.0.ready.notify_one();
     }
 }
@@ -68,10 +74,22 @@ impl Replies {
     pub(crate) async fn recv(&self) -> Option<Message> {
         let slot = &self.0;
         loop {
-            if !slot.space.is_closed() {
+            if slot.draining.load(Ordering::Acquire) {
+                // The semaphore grants permits in order. Wait behind earlier sends, even
+                // if a caller cancels while it waits for the slot.
+                tokio::select! {
+                    _ = slot.space.acquire() => return None,
+                    _ = slot.ready.notified() => {}
+                }
+            } else if slot.space.is_closed() {
+                return None;
+            } else {
                 slot.ready.notified().await;
             }
-            let reply = slot.pending.lock().unwrap().take()?;
+            let Some(reply) = slot.pending.lock().unwrap().take() else {
+                // The disconnect woke us without a reply.
+                continue;
+            };
             // Skip a cancelled send. The handler can retry it without sending two copies.
             let confirmed = reply.taken.send(()).is_ok();
             if confirmed && matches!(reply.message, Message::Close(_)) {
@@ -124,6 +142,29 @@ mod tests {
             assert!(futures_util::poll!(&mut retry).is_pending());
             assert!(matches!(replies.recv().await, Some(Message::Text(t)) if t == "retry"));
             retry.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn disconnect_drains_waiters_but_rejects_new_sends() {
+        actix_web::rt::System::new().block_on(async {
+            let (sender, replies) = channel();
+            let mut first = Box::pin(sender.send(Message::Text("a".into())));
+            let mut second = Box::pin(sender.send(Message::Text("b".into())));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            sender.disconnect_read();
+            assert_eq!(
+                sender.send(Message::Close(None)).now_or_never(),
+                Some(Err(()))
+            );
+            assert!(matches!(replies.recv().await, Some(Message::Text(t)) if t == "a"));
+            first.await.unwrap();
+            assert!(replies.recv().now_or_never().is_none());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            assert!(matches!(replies.recv().await, Some(Message::Text(t)) if t == "b"));
+            second.await.unwrap();
+            assert!(matches!(replies.recv().now_or_never(), Some(None)));
         });
     }
 

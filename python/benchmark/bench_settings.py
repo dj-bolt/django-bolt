@@ -15,6 +15,3 @@ _BENCH_DIR = Path(os.environ["BOLT_BENCH_DIR"])
 
 DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": _BENCH_DIR / "db.sqlite3"}}
 STATIC_ROOT = _BENCH_DIR / "staticfiles"
-
-# Keep heartbeat frames out of timed rounds, including slow runs under Valgrind.
-BOLT_WS_HEARTBEAT_INTERVAL = 3600

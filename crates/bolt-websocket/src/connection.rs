@@ -158,6 +158,13 @@ where
                 }
                 return Some(Message::Close(reason));
             }
+            // A batch already decoded this frame before the handler could reply.
+            if let Some(frame) = self.pending_frame.take() {
+                if let Some(reply) = self.handle_frame(frame) {
+                    return Some(reply);
+                }
+                continue;
+            }
             tokio::select! {
                 _ = self.drain.tick() => {
                     if super::is_draining() {
@@ -176,12 +183,7 @@ where
                     }
                     return reply;
                 }
-                frame = async {
-                    if let Some(frame) = self.pending_frame.take() {
-                        return Some(frame);
-                    }
-                    read_frame(&mut self.input, &mut self.buffer, &mut self.codec).await
-                } => {
+                frame = read_frame(&mut self.input, &mut self.buffer, &mut self.codec) => {
                     self.last_frame = Instant::now();
                     if let Some(reply) = self.handle_frame(frame?) {
                         return Some(reply);
@@ -375,6 +377,34 @@ mod tests {
                 ]
             );
             assert!(output.next().now_or_never().is_none());
+        });
+    }
+
+    #[test]
+    fn a_decoded_close_wins_over_a_later_handler_close() {
+        actix_web::rt::System::new().block_on(async {
+            for _ in 0..32 {
+                let mut input = client_frame(OpCode::Ping, b"one", 0);
+                let close = close_payload(4000, "bye");
+                input.extend_from_slice(&client_frame(OpCode::Close, &close, 0));
+                let (tx, _rx) = python_channel(1);
+                let (sender, output) = connect(
+                    stream::iter([Ok(input.freeze())]),
+                    tx,
+                    ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+                    &test_config(),
+                );
+                let mut output = std::pin::pin!(output);
+                let pong = output.next().await.unwrap().unwrap();
+                assert_eq!(
+                    server_frames(pong.into()),
+                    [(OpCode::Pong, b"one".to_vec())]
+                );
+                let mut send = std::pin::pin!(sender.send(Message::Close(None)));
+                assert!(futures_util::poll!(&mut send).is_pending());
+                let end = output.next().await.unwrap().unwrap();
+                assert_eq!(server_frames(end.into()), [(OpCode::Close, close)]);
+            }
         });
     }
 

@@ -417,12 +417,33 @@ fn build_asgi_scope(
     )
 }
 
+enum Incoming {
+    Live(mpsc::Receiver<WsMessage>),
+    Disconnected(u16),
+}
+
+impl Incoming {
+    async fn recv(&mut self) -> WsMessage {
+        let rx = match self {
+            Self::Disconnected(code) => return WsMessage::Disconnect { code: *code },
+            Self::Live(rx) => rx,
+        };
+        // Only a transport loss without a close frame gets 1006.
+        let message = rx
+            .recv()
+            .await
+            .unwrap_or(WsMessage::Disconnect { code: 1006 });
+        if let WsMessage::Disconnect { code } = message {
+            *self = Self::Disconnected(code);
+        }
+        message
+    }
+}
+
 /// Shared state for WebSocket connection - passed to Python receive/send functions
 struct WsConnectionState {
     /// Messages from the client
-    incoming: tokio::sync::Mutex<mpsc::Receiver<WsMessage>>,
-    /// Subsequent ASGI receives must report the same close code.
-    disconnect_code: OnceLock<u16>,
+    incoming: tokio::sync::Mutex<Incoming>,
     /// Channel for replies, set on accept
     outgoing: OnceLock<Arc<ReplySender>>,
     /// Sender of the handshake decision, taken by the first decision
@@ -532,7 +553,7 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                 }
                 let mut rx = state.incoming.lock().await;
                 let code = match rx.recv().await {
-                    Some(WsMessage::Text(text)) => {
+                    WsMessage::Text(text) => {
                         return Python::attach(|py| {
                             let dict = PyDict::new(py);
                             dict.set_item("type", "websocket.receive")?;
@@ -540,7 +561,7 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                             Ok(dict.unbind())
                         });
                     }
-                    Some(WsMessage::Binary(data)) => {
+                    WsMessage::Binary(data) => {
                         return Python::attach(|py| {
                             let dict = PyDict::new(py);
                             dict.set_item("type", "websocket.receive")?;
@@ -548,14 +569,12 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                             Ok(dict.unbind())
                         });
                     }
-                    Some(WsMessage::Disconnect { code }) => {
+                    WsMessage::Disconnect { code } => {
                         if let Some(sender) = state.outgoing.get() {
                             sender.disconnect_read();
                         }
-                        *state.disconnect_code.get_or_init(|| code)
+                        code
                     }
-                    // Only a transport loss without a close frame gets 1006.
-                    None => state.disconnect_code.get().copied().unwrap_or(1006),
                 };
                 Python::attach(|py| {
                     let dict = PyDict::new(py);
@@ -948,8 +967,7 @@ pub async fn handle_websocket_upgrade(
     // The handler decides the handshake: accept sends the 101, close refuses it.
     let (handshake_tx, handshake_rx) = oneshot::channel::<Handshake>();
     let ws_state = Arc::new(WsConnectionState {
-        incoming: tokio::sync::Mutex::new(to_python_rx),
-        disconnect_code: OnceLock::new(),
+        incoming: tokio::sync::Mutex::new(Incoming::Live(to_python_rx)),
         outgoing: OnceLock::new(),
         handshake: Mutex::new(Some(handshake_tx)),
         subprotocols,
@@ -1161,6 +1179,21 @@ mod tests {
     use super::{is_close_frame_code, is_websocket_upgrade, requested_subprotocols};
     use actix_web::http::Version;
     use actix_web::test::TestRequest;
+
+    #[test]
+    fn repeated_disconnect_does_not_wait_for_the_output_stream_to_drop() {
+        use super::{Incoming, WsMessage};
+        use futures_util::FutureExt;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut incoming = Incoming::Live(rx);
+        tx.try_send(WsMessage::Disconnect { code: 4000 }).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                incoming.recv().now_or_never(),
+                Some(WsMessage::Disconnect { code: 4000 })
+            ));
+        }
+    }
 
     #[test]
     fn an_upgrade_needs_http_1_1_and_both_upgrade_headers() {
