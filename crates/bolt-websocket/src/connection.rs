@@ -21,6 +21,8 @@ use super::frame_limit::FrameLimit;
 use super::messages::WsMessage;
 use super::replies::{self, Replies, ReplySender};
 
+/// Check replies and timers after at most this many frames, including the first frame.
+const MAX_BATCH: usize = 16;
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Give the handler time to reply to messages that preceded a close.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
@@ -37,6 +39,7 @@ struct Connection<S> {
     fragments: FragmentJoiner,
     to_python: mpsc::Sender<WsMessage>,
     replies: Replies,
+    remaining: usize,
     pending_frame: Option<Result<Frame, ProtocolError>>,
     _slot: ConnectionSlot,
     heartbeat: Interval,
@@ -69,6 +72,7 @@ where
         fragments: FragmentJoiner::new(config.max_message_size),
         to_python,
         replies,
+        remaining: 0,
         pending_frame: None,
         _slot: slot,
         heartbeat: interval_at(now + config.heartbeat_interval, config.heartbeat_interval),
@@ -121,7 +125,6 @@ where
     S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
 {
     fn encode(&mut self, message: Message) -> Result<Bytes, ProtocolError> {
-        const MAX_PONGS: usize = 16;
         let mut bytes = BytesMut::new();
         let Message::Pong(first) = message else {
             self.codec.encode(message, &mut bytes)?;
@@ -129,10 +132,11 @@ where
         };
 
         // A pong has a two-byte header and at most 125 bytes of payload.
-        bytes.reserve(2 + first.len() + self.buffer.len().min((MAX_PONGS - 1) * 127));
+        bytes.reserve(2 + first.len() + self.buffer.len().min(self.remaining * 127));
         self.codec.encode(Message::Pong(first), &mut bytes)?;
         // Batch only buffered pings. Never wait for another read or pass a data frame.
-        for _ in 1..MAX_PONGS {
+        while self.remaining > 0 {
+            self.remaining -= 1;
             match self.codec.decode(&mut self.buffer) {
                 Ok(Some(Frame::Ping(data))) => {
                     self.codec.encode(Message::Pong(data), &mut bytes)?
@@ -184,6 +188,8 @@ where
                     return reply;
                 }
                 frame = read_frame(&mut self.input, &mut self.buffer, &mut self.codec) => {
+                    // A pending frame already used one place in this batch.
+                    self.remaining = MAX_BATCH - 1;
                     self.last_frame = Instant::now();
                     if let Some(reply) = self.handle_frame(frame?) {
                         return Some(reply);
@@ -203,21 +209,23 @@ where
                 Err(_) => return self.refuse(1007),
             },
             Ok(Frame::Binary(data)) => WsMessage::Binary(data.into()),
-            Ok(Frame::Continuation(item)) => match self.fragments.push_buffered(item, || {
-                match self.codec.decode(&mut self.buffer) {
-                    Ok(Some(Frame::Continuation(next))) => Some(next),
-                    other => {
-                        // Process an interleaved control frame or error in the main loop.
-                        self.pending_frame = other.transpose();
-                        None
+            Ok(Frame::Continuation(item)) => {
+                match self.fragments.push_buffered(item, &mut self.remaining, || {
+                    match self.codec.decode(&mut self.buffer) {
+                        Ok(Some(Frame::Continuation(next))) => Some(next),
+                        other => {
+                            // Process an interleaved control frame or error in the main loop.
+                            self.pending_frame = other.transpose();
+                            None
+                        }
                     }
+                }) {
+                    Ok(None) => return None,
+                    Ok(Some(Joined::Text(text))) => WsMessage::Text(text),
+                    Ok(Some(Joined::Binary(data))) => WsMessage::Binary(data),
+                    Err(error) => return self.refuse(error.close_code()),
                 }
-            }) {
-                Ok(None) => return None,
-                Ok(Some(Joined::Text(text))) => WsMessage::Text(text),
-                Ok(Some(Joined::Binary(data))) => WsMessage::Binary(data),
-                Err(error) => return self.refuse(error.close_code()),
-            },
+            }
             Err(error) => {
                 log::debug!("WebSocket protocol error: {error}");
                 return self.refuse(protocol_error_close_code(&error));
@@ -435,6 +443,45 @@ mod tests {
             let mut expected: Vec<_> = (0..40).map(|i| (OpCode::Pong, vec![i])).collect();
             expected.push((OpCode::Close, close_payload(1002, "Protocol error")));
             assert_eq!(frames, expected);
+        });
+    }
+
+    #[test]
+    fn mixed_fragments_and_pings_share_one_batch_limit() {
+        actix_web::rt::System::new().block_on(async {
+            let mut input = BytesMut::new();
+            for i in 0..7 {
+                let opcode = if i == 0 {
+                    OpCode::Text
+                } else {
+                    OpCode::Continue
+                };
+                Parser::write_message(&mut input, b"a", opcode, false, true);
+                input.extend_from_slice(&client_frame(OpCode::Ping, &[i], 0));
+            }
+            for i in 7..20 {
+                input.extend_from_slice(&client_frame(OpCode::Ping, &[i], 0));
+            }
+            input.extend_from_slice(&client_frame(OpCode::Continue, b"b", 0));
+            let (tx, mut rx) = python_channel(1);
+            let (_sender, output) = connect(
+                stream::iter([Ok(input.freeze())]).chain(stream::pending()),
+                tx,
+                ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+                &test_config(),
+            );
+            let mut output = std::pin::pin!(output);
+            let mut pongs = Vec::new();
+            for count in [1, 1, 1, 1, 1, 1, 3, 11] {
+                let chunk = output.next().await.unwrap().unwrap();
+                let frames = server_frames(chunk.into());
+                assert_eq!(frames.len(), count);
+                pongs.extend(frames);
+            }
+            let expected: Vec<_> = (0..20).map(|i| (OpCode::Pong, vec![i])).collect();
+            assert_eq!(pongs, expected);
+            assert!(output.next().now_or_never().is_none());
+            assert!(matches!(rx.try_recv(), Ok(WsMessage::Text(t)) if t == "aaaaaaab"));
         });
     }
 

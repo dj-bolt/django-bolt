@@ -68,17 +68,16 @@ impl FragmentJoiner {
         }
     }
 
-    /// Join up to 16 buffered fragments before the stream checks timers and replies again.
+    /// Each lookahead uses one place in the batch, even if it finds a control frame.
     pub(crate) fn push_buffered(
         &mut self,
         first: Item,
+        remaining: &mut usize,
         mut next: impl FnMut() -> Option<Item>,
     ) -> Result<Option<Joined>, JoinError> {
         let mut joined = self.push(first)?;
-        for _ in 1..16 {
-            if joined.is_some() {
-                break;
-            }
+        while joined.is_none() && *remaining > 0 {
+            *remaining -= 1;
             let Some(item) = next() else {
                 break;
             };
@@ -183,12 +182,12 @@ mod tests {
             .map(|_| cont(b"a"))
             .chain([last(b"b"), first_text(b"next")]);
         assert_eq!(
-            joiner.push_buffered(first_text(b"x"), || remaining.next()),
+            joiner.push_buffered(first_text(b"x"), &mut 15, || remaining.next()),
             Ok(None)
         );
         assert_eq!(remaining.size_hint().0, 3);
         assert_eq!(
-            joiner.push_buffered(remaining.next().unwrap(), || remaining.next()),
+            joiner.push_buffered(remaining.next().unwrap(), &mut 15, || remaining.next()),
             Ok(Some(Joined::Text(format!("x{}b", "a".repeat(16)))))
         );
         assert_eq!(remaining.size_hint().0, 1);
@@ -199,7 +198,7 @@ mod tests {
         let mut joiner = FragmentJoiner::new(1);
         let mut remaining = [cont(b"b"), last(b"c")].into_iter();
         assert_eq!(
-            joiner.push_buffered(first_binary(b"a"), || remaining.next()),
+            joiner.push_buffered(first_binary(b"a"), &mut 15, || remaining.next()),
             Err(JoinError::TooLarge)
         );
         assert_eq!(remaining.size_hint().0, 1);
