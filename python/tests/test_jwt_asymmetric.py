@@ -22,16 +22,22 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import subprocess
+import sys
+import textwrap
 import time
+import warnings
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from django.core.exceptions import ImproperlyConfigured
 
 from django_bolt import BoltAPI
-from django_bolt.auth import IsAuthenticated, JWTAuthentication
+from django_bolt.auth import IsAuthenticated, JWTAuthentication, JWTKeyWarning, Token
+from django_bolt.auth._jwt import _reset_key_warnings
 from django_bolt.testing import TestClient
 
 HS_SECRET = "asymmetric-test-secret"
@@ -283,6 +289,12 @@ class TestStartupValidation:
 
         return api
 
+    def test_ed25519_route_requires_a_public_key(self):
+        private, _ = _pem_pair(ed25519.Ed25519PrivateKey.generate())
+        api = self._make_api(JWTAuthentication(public_key=private, algorithms=["EdDSA"]))
+        with pytest.raises(Exception, match="Invalid Ed25519 public key PEM"), TestClient(api):
+            pass
+
     def test_invalid_pem_for_rs256_fails_startup(self):
         api = self._make_api(JWTAuthentication(secret="not-a-pem", algorithms=["RS256"]))
         with pytest.raises(Exception, match="Invalid RSA public key PEM"), TestClient(api):
@@ -305,3 +317,167 @@ class TestStartupValidation:
 
         with pytest.raises(Exception, match="Unknown guard type"), TestClient(api):
             pass
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "private", "public"),
+    [
+        *((alg, RSA_PRIVATE_PEM, RSA_PUBLIC_PEM) for alg in ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512")),
+        ("ES256", EC_PRIVATE_PEM, EC_PUBLIC_PEM),
+        ("ES384", *_pem_pair(ec.generate_private_key(ec.SECP384R1()))),
+        ("EdDSA", *_pem_pair(ed25519.Ed25519PrivateKey.generate())),
+    ],
+    ids=["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA"],
+)
+def test_asymmetric_token_interop(algorithm, private, public):
+    token = Token.create("alice")
+    encoded = token.encode(private, algorithm, headers={"kid": "key1"})
+    assert jwt.decode(encoded, public, algorithms=[algorithm]) == token.to_dict()
+    assert Token.decode(make_token(algorithm, private), public, algorithm).sub == "user123"
+    assert Token.decode(encoded, public, algorithm).sub == "alice"
+
+
+def test_signing_rejects_public_key_as_hmac_secret():
+    with pytest.raises(ValueError, match="Failed to encode token"):
+        Token.create("alice").encode(RSA_PUBLIC_PEM)
+
+
+@pytest.mark.parametrize("curve, algorithm", [(ec.SECP256R1(), "ES256"), (ec.SECP384R1(), "ES384")])
+def test_traditional_ec_signing(curve, algorithm):
+    key = ec.generate_private_key(curve)
+    private = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+    ).decode()
+    _, public = _pem_pair(key)
+    signed = Token.create("alice").encode(private, algorithm)
+    assert jwt.decode(signed, public, algorithms=[algorithm])["sub"] == "alice"
+
+
+def test_ssh_public_key_cannot_sign_hmac():
+    public = ed25519.Ed25519PrivateKey.generate().public_key()
+    ssh = public.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
+    with pytest.raises(ValueError, match="HMAC"):
+        Token.create("alice").encode(ssh)
+
+
+@pytest.mark.parametrize("curve, algorithm", [(ec.SECP256R1(), "ES256"), (ec.SECP384R1(), "ES384")])
+@pytest.mark.parametrize(
+    "key_format", [serialization.PrivateFormat.PKCS8, serialization.PrivateFormat.TraditionalOpenSSL]
+)
+def test_token_inspection_with_ec_private_key(curve, algorithm, key_format):
+    key = ec.generate_private_key(curve)
+    private = key.private_bytes(serialization.Encoding.PEM, key_format, serialization.NoEncryption()).decode()
+    encoded = make_token(algorithm, private)
+    assert Token.decode(encoded, private, algorithm).sub == "user123"
+    other, _ = _pem_pair(ec.generate_private_key(curve))
+    with pytest.raises(ValueError, match="signature"):
+        Token.decode(encoded, other, algorithm)
+
+
+def test_token_inspection_with_ed25519_private_key():
+    private, _ = _pem_pair(ed25519.Ed25519PrivateKey.generate())
+    encoded = make_token("EdDSA", private)
+    assert Token.decode(encoded, private, "EdDSA").sub == "user123"
+    other, _ = _pem_pair(ed25519.Ed25519PrivateKey.generate())
+    with pytest.raises(ValueError, match="signature"):
+        Token.decode(encoded, other, "EdDSA")
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "curve", "private", "public"),
+    [
+        ("ES256", "P-256", EC_PRIVATE_PEM, EC_PUBLIC_PEM),
+        ("EdDSA", "Ed25519", *_pem_pair(ed25519.Ed25519PrivateKey.generate())),
+    ],
+    ids=["ES256", "EdDSA"],
+)
+def test_deprecated_curve_warns_once_across_configuration_signing_and_inspection(algorithm, curve, private, public):
+    _reset_key_warnings()
+    with pytest.warns(JWTKeyWarning, match=f"{algorithm}.*{curve}.*NIST") as caught:
+        JWTAuthentication(public_key=public, algorithms=[algorithm]).to_metadata()
+        assert len(caught) == 1
+        encoded = Token.create("alice").encode(private, algorithm)
+        assert Token.decode(encoded, public, algorithm).sub == "alice"
+    assert len(caught) == 1
+
+
+@pytest.mark.parametrize(("algorithm", "minimum"), [("HS256", 32), ("HS384", 48), ("HS512", 64)])
+def test_hmac_key_warning_counts_bytes(algorithm, minimum):
+    _reset_key_warnings()
+    key = "é" * (minimum // 2)
+    short = key[:-1] + "x"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", JWTKeyWarning)
+        JWTAuthentication(secret=key, algorithms=[algorithm]).to_metadata()
+        assert Token.decode(Token.create("alice").encode(key, algorithm), key, algorithm).sub == "alice"
+
+    with pytest.warns(JWTKeyWarning, match=f"{algorithm}.*{minimum} bytes") as caught:
+        encoded = Token.create("alice").encode(short, algorithm)
+        assert len(caught) == 1
+        assert Token.decode(encoded, short, algorithm).sub == "alice"
+        JWTAuthentication(secret="another-short-key", algorithms=[algorithm]).to_metadata()
+    assert len(caught) == 1
+    assert short not in str(caught[0].message)
+
+
+def test_short_key_warns_once_for_each_algorithm():
+    _reset_key_warnings()
+    with pytest.warns(JWTKeyWarning) as caught:
+        for _ in range(2):
+            JWTAuthentication(secret="short", algorithms=["HS256", "HS384", "HS512"]).to_metadata()
+    assert len(caught) == 3
+    for algorithm, item in zip(("HS256", "HS384", "HS512"), caught, strict=True):
+        assert algorithm in str(item.message)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_forked_worker_warns_once_with_the_default_filter():
+    script = textwrap.dedent(
+        """
+        import os
+        import warnings
+
+        from django_bolt.auth import JWTKeyWarning, Token
+
+        warnings.simplefilter("default", JWTKeyWarning)
+        token = Token.create("alice")
+        token.encode("short")
+        token.encode("short")
+        pid = os.fork()
+        if pid == 0:
+            token.encode("short")
+            token.encode("short")
+            os._exit(0)
+        assert os.waitpid(pid, 0)[1] == 0
+        token.encode("short")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("JWTKeyWarning: JWT HS256") == 2, result.stderr
+
+
+def test_key_warning_as_error_keeps_its_category():
+    _reset_key_warnings()
+    encoded = make_token("ES256", EC_PRIVATE_PEM)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", JWTKeyWarning)
+        with pytest.raises(JWTKeyWarning):
+            Token.create("alice").encode(EC_PRIVATE_PEM, "ES256")
+        with pytest.raises(JWTKeyWarning):
+            Token.decode(encoded, EC_PUBLIC_PEM, "ES256")
+
+
+def test_es384_does_not_warn():
+    private, public = _pem_pair(ec.generate_private_key(ec.SECP384R1()))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", JWTKeyWarning)
+        JWTAuthentication(public_key=public, algorithms=["ES384"]).to_metadata()
+        encoded = Token.create("alice").encode(private, "ES384")
+        assert Token.decode(encoded, public, "ES384").sub == "alice"

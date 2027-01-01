@@ -12,6 +12,8 @@ import html as html_mod
 import json
 import re
 import secrets
+import warnings
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
@@ -22,12 +24,16 @@ from bolt_mcp.oauth import consent as oauth_consent
 from bolt_mcp.oauth import sessions as oauth_sessions
 from bolt_mcp.oauth.models import RefreshToken
 from bolt_mcp.oauth.pkce import compute_s256, verify_s256
-from bolt_mcp.oauth.tokens import sha256_hex
+from bolt_mcp.oauth.tokens import make_token_verifier, mint_access_token, sha256_hex
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from django.conf import settings
 from django.contrib.auth import get_user_model
 
 from django_bolt import BoltAPI, Requires
-from django_bolt.auth import IsAuthenticated, JWTAuthentication
+from django_bolt.auth import IsAuthenticated, JWTAuthentication, JWTKeyWarning
+from django_bolt.auth._jwt import _reset_key_warnings
+from django_bolt.middleware import Middleware
 from django_bolt.responses import Redirect
 from django_bolt.testing import TestClient
 
@@ -113,21 +119,23 @@ def _get_code(client, params, username="alice"):
     return parse_qs(urlsplit(r.headers["location"]).query)
 
 
-def _obtain_tokens(client, *, username="alice", is_staff=False, scope="mcp"):
+def _authorization_grant(client, *, username="alice", is_staff=False, scope="mcp"):
     _make_user(username, is_staff=is_staff)
     client_id = _register_client(client)
     verifier, challenge = _pkce()
     q = _get_code(client, _authorize_params(client_id, challenge, scope=scope), username=username)
-    tok = client.post(
-        "/oauth/token",
-        data={
-            "grant_type": "authorization_code",
-            "code": q["code"][0],
-            "redirect_uri": REDIRECT_URI,
-            "client_id": client_id,
-            "code_verifier": verifier,
-        },
-    )
+    return {
+        "grant_type": "authorization_code",
+        "code": q["code"][0],
+        "redirect_uri": REDIRECT_URI,
+        "client_id": client_id,
+        "code_verifier": verifier,
+    }
+
+
+def _obtain_tokens(client, *, username="alice", is_staff=False, scope="mcp"):
+    grant = _authorization_grant(client, username=username, is_staff=is_staff, scope=scope)
+    tok = client.post("/oauth/token", data=grant)
     assert tok.status_code == 200, tok.text
     return tok.json()
 
@@ -352,6 +360,34 @@ def test_authorization_code_is_single_use():
         second = client.post("/oauth/token", data=data)
     assert first.status_code == 200
     assert second.status_code == 400 and second.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize("grant", ["authorization_code", "refresh_token"])
+def test_signing_warning_preserves_the_oauth_grant(grant):
+    # Set the filter in the worker. Free-threaded Python keeps filters in the current context.
+    class KeyWarnings(Middleware):
+        async def process_request(self, request):
+            with warnings.catch_warnings():
+                if request.headers.get("x-strict-keys"):
+                    warnings.simplefilter("error", JWTKeyWarning)
+                return await self.get_response(request)
+
+    api = BoltAPI(middleware=[KeyWarnings])
+    mount_mcp(api, MCP("oauth-grants"), oauth=_DemoAuth(auto_consent=True, jwt_secret="short"))
+    with TestClient(api) as client:
+        if grant == "refresh_token":
+            form = {"grant_type": grant, "refresh_token": _obtain_tokens(client)["refresh_token"]}
+        else:
+            form = _authorization_grant(client)
+
+        # The worker has not yet checked the key after a fork.
+        _reset_key_warnings()
+        with pytest.raises(JWTKeyWarning):
+            client.post("/oauth/token", data=form, headers={"x-strict-keys": "1"})
+
+        retry = client.post("/oauth/token", data=form)
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["refresh_token"]
 
 
 def test_refresh_token_rotation_and_reuse_detection():
@@ -726,3 +762,92 @@ def test_oauth_routes_are_public_under_global_default_guards(settings):
         ):
             assert response.status_code not in (401, 403), response.text
             assert response.status_code < 500, response.text
+
+
+def test_bearer_verifier_warns_at_setup_for_a_short_key():
+    _reset_key_warnings()
+    with pytest.warns(JWTKeyWarning, match="HS256.*32 bytes"):
+        make_token_verifier(_DemoAuth(jwt_secret="short"))
+
+
+def test_bearer_verifier_checks_expiry_issuer_and_resource():
+    key = "test-secret-with-at-least-32-bytes"
+    server = _DemoAuth(jwt_secret=key, resource_url=f"{ISSUER}/mcp")
+    verify = make_token_verifier(server)
+    claims = {"sub": "alice", "iss": ISSUER, "aud": server.resource_url, "scope": "mcp"}
+    assert verify(jwt.encode(claims, key, algorithm="HS256")) is None
+    claims["exp"] = 4102444800
+    assert verify(jwt.encode(claims, key, algorithm="HS256"))["scope"] == "mcp"
+    for invalid in ({"exp": 1}, {"iss": "other"}, {"aud": "other"}):
+        assert verify(jwt.encode({**claims, **invalid}, key, algorithm="HS256")) is None
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "key"),
+    [
+        ("RS256", rsa.generate_private_key(public_exponent=65537, key_size=2048)),
+        ("ES256", ec.generate_private_key(ec.SECP256R1())),
+        ("EdDSA", ed25519.Ed25519PrivateKey.generate()),
+    ],
+)
+def test_bearer_verifier_accepts_own_asymmetric_tokens(algorithm, key):
+    secret = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    ).decode()
+    server = _DemoAuth(jwt_secret=secret, jwt_algorithm=algorithm)
+    verify = make_token_verifier(server)
+    user = SimpleNamespace(id=1, username="alice", is_staff=False, is_superuser=False)
+    token = mint_access_token(server, user, scope="mcp", client_id="client")
+    assert verify(token)["sub"] == "1"
+
+
+@pytest.mark.parametrize("config", [{"issuer": "/"}, {"resource_url": "/"}])
+def test_bearer_verifier_requires_issuer_and_resource(config):
+    with pytest.raises(ValueError, match="issuer|audience"):
+        make_token_verifier(_DemoAuth(**config))
+
+
+def test_bearer_verifier_preserves_signed_claims_and_rejects_non_access_tokens():
+    key = "test-secret-with-at-least-32-bytes"
+    verify = make_token_verifier(_DemoAuth(jwt_secret=key))
+    claims = {"sub": "alice", "iss": ISSUER, "aud": ISSUER, "exp": 4102444800, "scope": "mcp", "tenant": {"id": 2}}
+    assert verify(jwt.encode(claims, key, algorithm="HS256")) == claims
+    for invalid in ({"typ": "refresh"}, {"token_use": "id"}, {"token_type": "Offline"}, {"sub": ""}):
+        assert verify(jwt.encode({**claims, **invalid}, key, algorithm="HS256")) is None
+
+
+def test_large_private_claim_reaches_mcp():
+    class LargeClaimAuth(_DemoAuth):
+        auto_consent = True
+
+        def get_extra_claims(self, user, *, scopes, client_id):
+            return {"counter": 10**350, "tenant": "acme"}
+
+    server = LargeClaimAuth()
+    api = BoltAPI()
+    mcp = MCP("large-claims")
+
+    @mcp.tool(guards=[Requires("tenant", "acme")])
+    async def allowed() -> dict:
+        return {"ok": True}
+
+    @mcp.tool(guards=[Requires("counter")])
+    async def unsupported() -> dict:
+        return {"ok": True}
+
+    @mcp.tool(guards=[Requires("tenant", "other")])
+    async def denied() -> dict:
+        return {"ok": True}
+
+    mount_mcp(api, mcp, oauth=server)
+    with TestClient(api) as client:
+        token = _obtain_tokens(client)["access_token"]
+        assert make_token_verifier(server)(token)["counter"] == 10**350
+        bearer = f"Bearer {token}"
+        resp, session_id = initialize(client, authorization=bearer)
+        assert resp.status_code == 200
+        listed = post_rpc(client, "tools/list", {}, session_id=session_id, authorization=bearer)
+        names = {t["name"] for t in parse_rpc(listed)["result"]["tools"]}
+        assert "allowed" in names
+        assert "denied" not in names
+        assert "unsupported" not in names

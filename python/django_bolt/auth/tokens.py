@@ -38,9 +38,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-import jwt
 from django.conf import settings
 
+from . import _jwt
 from .revocation import ReservedJtiError
 
 DEFAULT_ACCESS_TTL = 900  # 15 minutes
@@ -127,7 +127,6 @@ def create_token_pair(
     _check_reserved(claims)
     now = int(time.time())
     user_id = _resolve_user_id(user)
-    fam = str(uuid.uuid4())
     base: dict[str, Any] = {
         "sub": user_id,
         "iat": now,
@@ -139,6 +138,21 @@ def create_token_pair(
     if method is not None:
         base["amr"] = [method] if not isinstance(method, list) else method
 
+    return _mint_pair(base, _signer(secret, algorithm, kid), access_ttl, refresh_ttl)
+
+
+def _signer(secret: str | None, algorithm: str, kid: str | None) -> _jwt.Signer:
+    return _jwt.Signer(_secret(secret), algorithm, {"kid": kid} if kid is not None else None)
+
+
+def _mint_pair(
+    base: dict[str, Any],
+    signer: _jwt.Signer,
+    access_ttl: int,
+    refresh_ttl: int,
+    family: str | None = None,
+) -> TokenPair:
+    now = base["iat"]
     # Both tokens get a jti. A revocation store sets ``require_jti`` on the
     # backend, and it rejects access tokens without one (issue #304).
     access_claims = {**base, "typ": "access", "exp": now + access_ttl, "jti": str(uuid.uuid4())}
@@ -147,14 +161,12 @@ def create_token_pair(
         "typ": "refresh",
         "exp": now + refresh_ttl,
         "jti": str(uuid.uuid4()),
-        "fam": fam,
+        "fam": family if family is not None else str(uuid.uuid4()),
     }
 
-    key = _secret(secret)
-    headers = {"kid": kid} if kid is not None else None
     return TokenPair(
-        access_token=jwt.encode(access_claims, key, algorithm=algorithm, headers=headers),
-        refresh_token=jwt.encode(refresh_claims, key, algorithm=algorithm, headers=headers),
+        access_token=signer.encode(access_claims),
+        refresh_token=signer.encode(refresh_claims),
         access_claims=access_claims,
         refresh_claims=refresh_claims,
     )
@@ -309,6 +321,8 @@ async def rotate_refresh_token(
     # `exp + leeway`, or a used token could be replayed after its marker
     # disappeared but while signature validation still accepts it.
     consume_exp = None if token_exp is None else max(token_exp, now) + leeway
+    # A key error or a warning can stop rotation. Check the signer before consuming the token.
+    signer = _signer(secret, algorithm, kid)
     if rotate and not await _consume(store, jti, exp=consume_exp):
         # A revoked-but-presented token under rotation is a replay: burn the
         # family so the legitimate holder's chain dies too (reuse detection).
@@ -329,9 +343,6 @@ async def rotate_refresh_token(
     if claims:
         carried.update(claims)
 
-    key = _secret(secret)
-    headers = {"kid": kid} if kid is not None else None
-
     if not rotate:
         # Mode B: new access token only; refresh token stays valid.
         # Reserved claims come after `carried` so they always win.
@@ -347,7 +358,7 @@ async def rotate_refresh_token(
         if parsed_oat is not None:
             access_claims["oat"] = parsed_oat
         return TokenPair(
-            access_token=jwt.encode(access_claims, key, algorithm=algorithm, headers=headers),
+            access_token=signer.encode(access_claims),
             refresh_token="",
             access_claims=access_claims,
             refresh_claims=refresh_claims,
@@ -355,21 +366,8 @@ async def rotate_refresh_token(
 
     # Mode A: the old JTI has already been consumed atomically. Mint a new
     # pair that remains in the same rotation family.
-    pair = create_token_pair(
-        user_id,
-        secret=secret,
-        algorithm=algorithm,
-        kid=kid,
-        access_ttl=effective_access_ttl,
-        refresh_ttl=refresh_ttl,
-        claims=carried or None,
-        version=version,
-        oat=parsed_oat,
-    )
-    if fam is not None:
-        pair.refresh_claims["fam"] = fam
-        pair.refresh_token = jwt.encode(pair.refresh_claims, key, algorithm=algorithm, headers=headers)
-    return pair
+    base = {**carried, "sub": user_id, "iat": now, "ver": version, "oat": now if parsed_oat is None else parsed_oat}
+    return _mint_pair(base, signer, effective_access_ttl, refresh_ttl, fam)
 
 
 def set_token_cookies(

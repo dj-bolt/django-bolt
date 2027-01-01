@@ -2,7 +2,7 @@
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.14.1"
+version = "0.14.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/dj-bolt/django-bolt"
@@ -29,6 +29,7 @@ socket2 = { version = "0.6", features = ["all"] }
 matchit = "0.9"
 # Middleware dependencies
 governor = "0.10"  # Rate limiting
+pem = "3"  # Also used by jsonwebtoken. Read traditional EC keys.
 jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }  # JWT authentication
 aws-lc-rs = "1"  # HMAC keys built once per JWT secret; jsonwebtoken uses the same crate
 base64 = "0.23"  # base64url token-segment decoding for the JWT validation loop

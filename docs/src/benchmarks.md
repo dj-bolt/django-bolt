@@ -146,6 +146,9 @@ just save-bench
 ```
 
 `just save-bench` writes `python/benchmark/BENCHMARK.md`.
+Both `save-bench` and `save-bench-ft` use a temporary SQLite database and a temporary directory for static files.
+Each run creates 1,000 users for the ORM benchmarks. If seeding fails, the previous report stays in place.
+
 To change the load, give the host, the port, the connections, the requests and the processes:
 
 ```bash

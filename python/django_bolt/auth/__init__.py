@@ -6,6 +6,7 @@ Python classes define configuration that gets compiled to Rust types.
 """
 
 # Authentication backends
+from ._jwt import JWTKeyWarning
 from .backends import (
     APIKeyAuthentication,
     AuthContext,
@@ -73,6 +74,7 @@ __all__ = [
     "Requires",
     "get_default_permission_classes",
     # JWT
+    "JWTKeyWarning",
     "Token",
     "create_jwt_for_user",
     "get_current_user",
