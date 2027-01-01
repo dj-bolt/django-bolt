@@ -191,6 +191,13 @@ def _seed() -> None:
     LoopProbe.objects.using(ALIAS).create(label="b")
 
 
+def _close_test_orm_pool() -> None:
+    pool = concurrency._orm_executor
+    if pool is not None:
+        concurrency._orm_executor = None
+        shutdown_closing_connections(pool)
+
+
 def _add_database(postgres_database, monkeypatch, django_db_blocker, options: dict[str, Any]) -> Any:
     """Add a PostgreSQL database to Django, with the tables and the rows of the tests.
 
@@ -227,9 +234,7 @@ def _add_database(postgres_database, monkeypatch, django_db_blocker, options: di
             yield LoopDb(postgres_database, application_name)
         finally:
             try:
-                orm_pool = concurrency._orm_executor
-                if orm_pool is not None:
-                    shutdown_closing_connections(orm_pool)
+                _close_test_orm_pool()
             finally:
                 connections[ALIAS].close()
                 # With ``OPTIONS["pool"]``, Django keeps a connection pool for the alias.
@@ -1792,7 +1797,9 @@ def test_a_wrapper_that_a_connection_created_receiver_installs_gets_the_query_an
             seen.clear()
             error = client.get("/division-by-zero").json()
             connections[ALIAS].close()
-            # The loop connection that showed the wrapper is closed.
+            # The failed query can run on a different thread from the successful reads.
+            # Close all thread connections before checking that the loop closed its own connection.
+            _close_test_orm_pool()
             on_loop.wait_for_backends(0)
     finally:
         connection_created.disconnect(install)
@@ -3262,7 +3269,9 @@ def sentry_spans():
                 if item.headers["type"] == "span":
                     spans.extend(item.payload.json["items"])
 
-    sentry_sdk.init(
+    scope = sentry_sdk.get_global_scope()
+    previous = scope.client
+    with sentry_sdk.Client(
         dsn="http://key@localhost/1",
         traces_sample_rate=1.0,
         transport=Recorder,
@@ -3270,12 +3279,13 @@ def sentry_spans():
         integrations=[DjangoIntegration()],
         # In this repository, Bolt is in the project root. In a project, it is an installed package.
         in_app_exclude=["django_bolt"],
-    )
-    try:
-        yield spans
-    finally:
-        # Sentry keeps its replacement of ``CursorWrapper.execute``. Without the integration, it calls Django's method.
-        sentry_sdk.init(default_integrations=False)
+    ) as client:
+        # Close the client after the test. Its span thread uses the random state that Hypothesis checks.
+        scope.set_client(client)
+        try:
+            yield spans
+        finally:
+            scope.set_client(previous)
 
 
 def _sentry_api() -> BoltAPI:
