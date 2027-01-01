@@ -7,7 +7,7 @@ mkdir -p "$(dirname "$report")"
 temp=$(mktemp "$report.XXXXXX")
 trap 'rm -f "$temp"' EXIT
 ./scripts/benchmark.sh > "$temp"
-summary=$(grep -m 2 "Reqs/sec" "$temp")
+summary=$(grep -m 1 "Reqs/sec" "$temp")
 chmod 644 "$temp"
 mv "$temp" "$report"
 

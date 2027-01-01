@@ -113,19 +113,43 @@ stop_server() {
 
 # Every abnormal exit — a failed readiness check, a `set -e` trip, Ctrl-C —
 # would otherwise leave the current section's server group running.
+SERVER_PGID=
 trap stop_server EXIT INT TERM
 
 start_server() {
   ${SETSID_BIN:+"$SETSID_BIN"} uv run python manage.py runbolt --host "$HOST" --port "$PORT" --processes "$P" --workers "$WORKERS" >/dev/null 2>&1 &
   SERVER_PID=$!
-  SERVER_PGID=$(ps -o pgid= -p "$SERVER_PID" | tr -d ' ')
-  if [ -z "$SERVER_PGID" ] || [ "$SERVER_PGID" != "$SERVER_PID" ]; then
-    echo "ERROR: benchmark server did not start in an isolated process group." >&2
-    kill "$SERVER_PID" 2>/dev/null || true
-    wait "$SERVER_PID" 2>/dev/null || true
+  # The launcher can still share our process group before setsid runs.
+  # Give the exit trap a group only after we confirm that it belongs to the server.
+  local pgid attempt
+  for ((attempt=0; attempt<20; attempt++)); do
+    pgid=$(ps -o pgid= -p "$SERVER_PID" | tr -d ' ')
+    if [ "$pgid" = "$SERVER_PID" ]; then
+      SERVER_PGID=$pgid
+      wait_for_server
+      return
+    fi
+    [ -n "$pgid" ] || break
+    sleep 0.05
+  done
+  echo "ERROR: benchmark server did not start in an isolated process group." >&2
+  kill "$SERVER_PID" 2>/dev/null || true
+  wait "$SERVER_PID" 2>/dev/null || true
+  exit 1
+}
+
+# Check the command and the status counts before printing any timings.
+# Bombardier reports redirects as 3xx responses by default.
+benchmark() {
+  local path=$1 expected=$2 result
+  shift 2
+  result=$("$BOMBARDIER_BIN" -p result -c "$C" -n "$N" -l "$@" "http://$HOST:$PORT$path") || exit 1
+  if [[ "$result" != *"$expected - $N,"* || "$result" != *"Reqs/sec"* ]]; then
+    echo "Rejected benchmark for $path. Expected $N $expected responses and a throughput result." >&2
+    grep -E '1xx -|others -' <<< "$result" >&2
     exit 1
   fi
-  wait_for_server
+  grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)" <<< "$result" || exit 1
 }
 
 echo "# Django-Bolt Benchmark"
@@ -146,37 +170,37 @@ uv run python manage.py migrate --noinput >/dev/null 2>&1 || true
 uv run python manage.py collectstatic --noinput >/dev/null 2>&1 || echo "Warning: collectstatic failed; native static benchmarks may be skipped" >&2
 start_server
 
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/ 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/" 2xx
 
 echo ""
 echo "## 10kb JSON Response Performance"
 
 printf "### 10kb JSON (Async) (/10k-json)\n"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/10k-json 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/10k-json" 2xx
 
 printf "### 10kb JSON (Sync) (/sync-10k-json)\n"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/sync-10k-json 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/sync-10k-json" 2xx
 
 echo ""
 echo "## Response Type Endpoints"
 
 printf "### Header Endpoint (/header)\n"
-$BOMBARDIER_BIN -c $C -n $N -l -H 'x-test: val' http://$HOST:$PORT/header 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/header" 2xx -H 'x-test: val'
 
 printf "### Cookie Endpoint (/cookie)\n"
-$BOMBARDIER_BIN -c $C -n $N -l -H 'Cookie: session=abc' http://$HOST:$PORT/cookie 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/cookie" 2xx -H 'Cookie: session=abc'
 
 printf "### Exception Endpoint (/exc)\n"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/exc 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/exc" 4xx
 
 printf "### HTML Response (/html)\n"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/html 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/html" 2xx
 
 printf "### Redirect Response (/redirect)\n"
-$BOMBARDIER_BIN -c $C -n $N -l --no-redirect http://$HOST:$PORT/redirect 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/redirect" 3xx
 
 printf "### File Static via FileResponse (/file-static)\n"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/file-static 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/file-static" 2xx
 
 echo ""
 echo "## Native Static & Media File Serving"
@@ -192,16 +216,16 @@ echo "## Native Static & Media File Serving"
 SCODE=$(curl -s -o /dev/null -w '%{http_code}' http://$HOST:$PORT/static/bench/asset_1k.css)
 if [ "$SCODE" = "200" ]; then
   printf "### Static 1KB CSS (GET /static/bench/asset_1k.css)\n"
-  $BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/static/bench/asset_1k.css 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/static/bench/asset_1k.css" 2xx
 
   printf "### Static 1KB CSS (HEAD /static/bench/asset_1k.css)\n"
-  $BOMBARDIER_BIN -c $C -n $N -l -m HEAD http://$HOST:$PORT/static/bench/asset_1k.css 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/static/bench/asset_1k.css" 2xx -m HEAD
 
   printf "### Static 100KB JS (GET /static/bench/asset_100k.js)\n"
-  $BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/static/bench/asset_100k.js 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/static/bench/asset_100k.js" 2xx
 
   printf "### Static 404 miss (GET /static/bench/missing.css)\n"
-  $BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/static/bench/missing.css 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/static/bench/missing.css" 4xx
 else
   echo "Skipped static file benchmarks: /static/bench/asset_1k.css returned $SCODE" >&2
 fi
@@ -209,10 +233,10 @@ fi
 MCODE=$(curl -s -o /dev/null -w '%{http_code}' http://$HOST:$PORT/media/bench/upload_1k.bin)
 if [ "$MCODE" = "200" ]; then
   printf "### Media 1KB (GET /media/bench/upload_1k.bin)\n"
-  $BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/media/bench/upload_1k.bin 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/media/bench/upload_1k.bin" 2xx
 
   printf "### Media 100KB (GET /media/bench/upload_100k.bin)\n"
-  $BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/media/bench/upload_100k.bin 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/media/bench/upload_100k.bin" 2xx
 else
   echo "Skipped media file benchmarks: /media/bench/upload_1k.bin returned $MCODE" >&2
 fi
@@ -222,7 +246,7 @@ echo "## Authentication & Authorization Performance"
 
 # Sign a fresh token for each run, including the final latency test.
 benchmark_authenticated() {
-    local token result
+    local token
     token=$(uv run python <<'PYTHON_TOKEN_SCRIPT'
 import os
 import sys
@@ -249,13 +273,7 @@ except Exception as e:
 PYTHON_TOKEN_SCRIPT
     ) || return 1
 
-    result=$("$BOMBARDIER_BIN" -p result -c "$C" -n "$N" -l -H "Authorization: Bearer $token" "http://$HOST:$PORT$1") || return 1
-    if ! grep -q "2xx - $N," <<< "$result"; then
-        echo "Rejected benchmark for $1. Expected $N successful requests." >&2
-        grep -E '1xx -|others -' <<< "$result" >&2
-        return 1
-    fi
-    grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)" <<< "$result"
+    benchmark "$1" 2xx -H "Authorization: Bearer $token"
 }
 
 printf "### Get Authenticated User (/auth/me) - accesses request.user, triggers DB query\n"
@@ -267,7 +285,7 @@ benchmark_authenticated /auth/context || exit 1
 # Additional endpoint: GET /items/{item_id}
 echo ""
 echo "## Items GET Performance (/items/1?q=hello)"
-$BOMBARDIER_BIN -c $C -n $N -l "http://$HOST:$PORT/items/1?q=hello" 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/items/1?q=hello" 2xx
 
 # Additional endpoint: PUT /items/{item_id} with JSON body
 echo ""
@@ -280,7 +298,7 @@ PCODE=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: applicat
 if [ "$PCODE" != "200" ]; then
   echo "Expected 200 from PUT /items/1 but got $PCODE; skipping Items PUT benchmark." >&2
 else
-  $BOMBARDIER_BIN -c $C -n $N -l -m PUT -H 'Content-Type: application/json' -f "$BODY_FILE" http://$HOST:$PORT/items/1 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/items/1" 2xx -m PUT -H 'Content-Type: application/json' -f "$BODY_FILE"
 fi
 rm -f "$BODY_FILE"
 
@@ -319,13 +337,13 @@ else
 fi
 
 echo "### Users Full10 (Async) (/users/full10)"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/users/full10 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/users/full10" 2xx
 
 echo "### Users Full10 (Sync) (/users/sync-full10)"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/users/sync-full10 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/users/sync-full10" 2xx
 
 echo "### Users Mini10 (Async) (/users/mini10)"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/users/mini10 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/users/mini10" 2xx
 
 # Clean up: delete all users
 echo "Cleaning up test users..."
@@ -339,12 +357,12 @@ echo "## Class-Based Views (CBV) Performance"
 start_server
 
 echo "### Simple APIView GET (/cbv-simple)"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/cbv-simple 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/cbv-simple" 2xx
 
 echo "### Simple APIView POST (/cbv-simple)"
 BODY_FILE=$(mktemp)
 echo '{"name":"bench","price":1.23,"is_offer":true}' > "$BODY_FILE"
-$BOMBARDIER_BIN -c $C -n $N -l -m POST -H 'Content-Type: application/json' -f "$BODY_FILE" http://$HOST:$PORT/cbv-simple 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/cbv-simple" 2xx -m POST -H 'Content-Type: application/json' -f "$BODY_FILE"
 rm -f "$BODY_FILE"
 echo ""
 echo "## CBV Items - Basic Operations"
@@ -352,7 +370,7 @@ echo "## CBV Items - Basic Operations"
 echo "### CBV Items GET (Retrieve) (/cbv-items/1)"
 GCODE=$(curl -s -o /dev/null -w '%{http_code}' "http://$HOST:$PORT/cbv-items/1?q=test")
 if [ "$GCODE" = "200" ]; then
-  $BOMBARDIER_BIN -c $C -n $N -l "http://$HOST:$PORT/cbv-items/1?q=test" 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/cbv-items/1?q=test" 2xx
 else
   echo "Skipped: CBV Items GET returned $GCODE" >&2
 fi
@@ -362,7 +380,7 @@ BODY_FILE=$(mktemp)
 echo '{"name":"updated-item","price":79.99,"is_offer":true}' > "$BODY_FILE"
 PCODE=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' --data-binary @"$BODY_FILE" http://$HOST:$PORT/cbv-items/1)
 if [ "$PCODE" = "200" ]; then
-  $BOMBARDIER_BIN -c $C -n $N -l -m PUT -H 'Content-Type: application/json' -f "$BODY_FILE" http://$HOST:$PORT/cbv-items/1 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/cbv-items/1" 2xx -m PUT -H 'Content-Type: application/json' -f "$BODY_FILE"
 else
   echo "Skipped: CBV Items PUT returned $PCODE" >&2
 fi
@@ -380,7 +398,7 @@ echo "### Form Data (POST /form)"
 # Create form data
 FORM_FILE=$(mktemp)
 printf '%s' "name=TestUser&age=25&email=test%40example.com" > "$FORM_FILE"
-$BOMBARDIER_BIN -c $C -n $N -l -m POST -H 'Content-Type: application/x-www-form-urlencoded' -f "$FORM_FILE" http://$HOST:$PORT/form 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/form" 2xx -m POST -H 'Content-Type: application/x-www-form-urlencoded' -f "$FORM_FILE"
 rm -f "$FORM_FILE"
 
 echo "### File Upload (POST /upload)"
@@ -399,12 +417,12 @@ printf "Content-Type: text/plain\r\n" >> "$UPLOAD_FILE"
 printf "\r\n" >> "$UPLOAD_FILE"
 printf "This is test file content 2\r\n" >> "$UPLOAD_FILE"
 printf -- "--%s--\r\n" "$BOUNDARY" >> "$UPLOAD_FILE"
-$BOMBARDIER_BIN -c $C -n $N -l -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$UPLOAD_FILE" http://$HOST:$PORT/upload 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/upload" 2xx -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$UPLOAD_FILE"
 rm -f "$UPLOAD_FILE"
 echo "### Form Repeated Keys urlencoded (POST /form-list)"
 FORM_LIST_FILE=$(mktemp)
 printf '%s' "name=Bench&tags=red&tags=green&tags=blue&tags=yellow&counts=1&counts=2&counts=3" > "$FORM_LIST_FILE"
-$BOMBARDIER_BIN -c $C -n $N -l -m POST -H 'Content-Type: application/x-www-form-urlencoded' -f "$FORM_LIST_FILE" http://$HOST:$PORT/form-list 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/form-list" 2xx -m POST -H 'Content-Type: application/x-www-form-urlencoded' -f "$FORM_LIST_FILE"
 rm -f "$FORM_LIST_FILE"
 
 echo "### Form Repeated Keys multipart (POST /form-list)"
@@ -425,7 +443,7 @@ emit_part "counts" "1"
 emit_part "counts" "2"
 emit_part "counts" "3"
 printf -- "--%s--\r\n" "$BOUNDARY" >> "$FORM_LIST_MULTI"
-$BOMBARDIER_BIN -c $C -n $N -l -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$FORM_LIST_MULTI" http://$HOST:$PORT/form-list 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/form-list" 2xx -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$FORM_LIST_MULTI"
 rm -f "$FORM_LIST_MULTI"
 
 stop_server
@@ -443,7 +461,7 @@ if [ "$MCODE" != "200" ]; then
 else
   echo "### Django Middleware + Messages Framework (/middleware/demo)"
   echo "Tests: SessionMiddleware, AuthenticationMiddleware, MessageMiddleware, custom middleware, template rendering"
-  $BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/middleware/demo 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/middleware/demo" 2xx
 fi
 
 stop_server
@@ -473,7 +491,7 @@ PCODE=$(curl -s -o /dev/null -w '%{http_code}' http://$HOST:$PORT/)
 if [ "$PCODE" != "200" ]; then
   echo "Expected 200 from / before parse test but got $PCODE; skipping." >&2
 else
-  $BOMBARDIER_BIN -c $C -n $N -l -m POST -H 'Content-Type: application/json' -f "$BODY_FILE" http://$HOST:$PORT/bench/parse 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+  benchmark "/bench/parse" 2xx -m POST -H 'Content-Type: application/json' -f "$BODY_FILE"
 fi
 rm -f "$BODY_FILE"
 
@@ -482,7 +500,7 @@ echo "Polymorphic feed with tagged msgspec Struct union (PostActivity | CommentA
 
 echo ""
 echo "### Feed of 100 mixed union items (/feed)"
-$BOMBARDIER_BIN -c $C -n $N -l "http://$HOST:$PORT/feed" 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/feed" 2xx
 
 stop_server
 
@@ -495,23 +513,23 @@ start_server
 
 echo ""
 echo "### Baseline - No Parameters (/)"
-$BOMBARDIER_BIN -c $C -n $N -l http://$HOST:$PORT/ 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/" 2xx
 
 echo ""
 echo "### Path Parameter - int (/items/12345)"
-$BOMBARDIER_BIN -c $C -n $N -l "http://$HOST:$PORT/items/12345" 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/items/12345" 2xx
 
 echo ""
 echo "### Path + Query Parameters (/items/12345?q=hello)"
-$BOMBARDIER_BIN -c $C -n $N -l "http://$HOST:$PORT/items/12345?q=hello" 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/items/12345?q=hello" 2xx
 
 echo ""
 echo "### Header Parameter (/header)"
-$BOMBARDIER_BIN -c $C -n $N -l -H "x-test: testvalue" http://$HOST:$PORT/header 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/header" 2xx -H "x-test: testvalue"
 
 echo ""
 echo "### Cookie Parameter (/cookie)"
-$BOMBARDIER_BIN -c $C -n $N -l -H "Cookie: session=abc123" http://$HOST:$PORT/cookie 2>&1 | tr '\r' '\n' | grep -E "(Reqs/sec|Latency|50%|75%|90%|99%)"
+benchmark "/cookie" 2xx -H "Cookie: session=abc123"
 
 echo ""
 echo "### Auth Context - JWT validated, no DB (/auth/context)"
