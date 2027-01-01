@@ -344,6 +344,8 @@ The table shows the change in throughput when the benchmark enabled loop reads.
 Use psycopg 3 with libpq 14 or later.
 Bolt supports Django's PostgreSQL engine (`django.db.backends.postgresql`) and PostGIS engine (`django.contrib.gis.db.backends.postgis`).
 Django registers the spatial types on each PostGIS connection that Bolt opens.
+On PostGIS, Bolt can compile eligible nonspatial reads in Rust.
+Django still compiles spatial queries and writes on this backend.
 The setting has no effect on Windows.
 
 The first PostGIS distance calculation can read the units of the spatial reference system from the database.

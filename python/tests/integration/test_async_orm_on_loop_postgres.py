@@ -44,13 +44,24 @@ from django.db.models import Avg, Count, Func, IntegerField, Max, Min, QuerySet,
 from django.db.models.expressions import RawSQL
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init
+from django.db.models.sql import UpdateQuery
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext, isolate_apps
 from django.utils.deprecation import MiddlewareMixin
 from sentry_sdk.integrations.django import DjangoIntegration
 from sentry_sdk.transport import Transport
 
-from django_bolt import BoltAPI, LimitOffsetPagination, Request, async_orm, concurrency, paginate
+from django_bolt import (
+    BoltAPI,
+    LimitOffsetPagination,
+    Request,
+    _orm_native,
+    _orm_resolved,
+    _orm_writes,
+    async_orm,
+    concurrency,
+    paginate,
+)
 from django_bolt._orm_eligibility import can_bind
 from django_bolt.auth import IsAuthenticated, JWTAuthentication
 from django_bolt.auth.jwt_utils import create_jwt_for_user
@@ -1527,6 +1538,55 @@ def postgis_db(on_loop, monkeypatch):
     return on_loop
 
 
+@pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True}], indirect=True)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_postgis_compiles_nonspatial_selects(postgis_db, loop_selects, monkeypatch, mixed):
+    if mixed:
+        plain = {**connections.settings[ALIAS], "ENGINE": "django.db.backends.postgresql"}
+        monkeypatch.setitem(connections.settings, "plain_postgres", plain)
+    api = BoltAPI()
+
+    @api.get("/titles")
+    async def titles():
+        db = connections[ALIAS]
+        query = _posts().filter(pk__gte=2).order_by("pk").values_list("title", flat=True)
+        # PostGIS alone does not need to replace Django's query builder.
+        assert (_orm_native.compile_select(query, db, "all") is not None) is mixed
+        compiler = query.query.get_compiler(using=ALIAS)
+        assert _orm_resolved.compile_statement(compiler) is not None
+        assert not _orm_writes._safe_backend(db)
+        update = _posts().filter(pk=2).query.chain(UpdateQuery)
+        update.add_update_values({"title": "New title"})
+        assert _orm_resolved.compile_statement(update.get_compiler(using=ALIAS)) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(type(db.ops), "quote_name", lambda *_: "invalid")
+            assert _orm_resolved.compile_statement(query.query.get_compiler(using=ALIAS)) is None
+        with monkeypatch.context() as patch:
+            patch.setattr(type(db), "pattern_ops", {})
+            assert _orm_resolved.compile_statement(query.query.get_compiler(using=ALIAS)) is None
+        return {"titles": [title async for title in query]}
+
+    with TestClient(api) as client:
+        assert client.get("/titles").json() == {"titles": ["Lanes", "Pools"]}
+    assert len(loop_selects) == 1
+
+
+@pytest.mark.parametrize("on_loop", [{}], indirect=True)
+@override_settings(BOLT_ASYNC_ORM_NATIVE=False)
+def test_postgis_can_disable_native_reads(postgis_db, loop_selects):
+    api = BoltAPI()
+
+    @api.get("/titles")
+    async def titles():
+        query = _posts().order_by("pk").values_list("title", flat=True)
+        assert _orm_resolved.compile_statement(query.query.get_compiler(using=ALIAS)) is None
+        return {"titles": [title async for title in query]}
+
+    with TestClient(api) as client:
+        assert client.get("/titles").json() == {"titles": ["Loops", "Lanes", "Pools"]}
+    assert len(loop_selects) == 1
+
+
 def test_postgis_binding_only_accepts_djangos_serialized_adapter(postgis_db):
     class CustomAdapter(PostGISAdapter):
         pass
@@ -1571,6 +1631,8 @@ def test_postgis_converts_spatial_rows_on_the_loop_after_a_reconnect(postgis_db,
         @app.get("/places")
         async def nearby():
             query = places.filter(location__dwithin=(origin, D(m=100))).annotate(distance=Distance("location", origin))
+            assert _orm_native.compile_select(query, connections[ALIAS], "all") is None
+            assert _orm_resolved.compile_statement(query.query.get_compiler(using=ALIAS)) is None
             place = await query.aget()
             empty = await places.aget(location__isnull=True)
             return {

@@ -51,6 +51,7 @@ from ._worker_loop import WorkerLoop
 
 SETTING = "BOLT_ASYNC_ORM_NATIVE"
 enabled = False
+resolved_only = False
 
 _init = QuerySet.__init__
 _clone = QuerySet._clone
@@ -1516,7 +1517,7 @@ def _adapters(state, plan, wrapper, checked=None, summary=None):
         if needs and (zone := _orm_temporal.zone_lookups(needs, wrapper.ops)) is None:
             return None
         checks += zone if needs else ()
-    adapters = _orm_postgres.integer_adapters(wrapper, checks)
+    adapters = _orm_postgres.integer_adapters(wrapper, checks, read=True)
     # A different plan or a pending QuerySet needs the full schema check.
     if adapters is None or (plan is not checked and not schema.accepts(lookups)):
         return None
@@ -1712,7 +1713,7 @@ _active = _core._OrmGuard((*_ACTIVE, *_orm_root.QUERY_HOOKS))
 
 def configure(reads: bool) -> None:
     """Keep third-party QuerySet methods in control."""
-    global enabled
+    global enabled, resolved_only
     setting = getattr(settings, SETTING, True)
     if type(setting) is not bool:
         raise ImproperlyConfigured(f"{SETTING} must be a bool, got {type(setting).__name__} {setting!r}.")
@@ -1721,10 +1722,10 @@ def configure(reads: bool) -> None:
     _orm_relations.clear()
     _orm_postgres.clear()
     _orm_reuse.clear()
-    enabled = (
+    supported = (
         reads
         and setting
-        and any(db.get("ENGINE") == "django.db.backends.postgresql" for db in connections.settings.values())
+        and any(db.get("ENGINE") in _orm_postgres.READ_ENGINES for db in connections.settings.values())
         and _originals.unchanged()
         and _resolve is not None
         and stock("query", _query.fget)
@@ -1738,6 +1739,12 @@ def configure(reads: bool) -> None:
             for name, original, native in _HOOKS
         )
     )
+    # PostGIS can compile resolved reads. Keep Django's QuerySet methods
+    # for query construction when there are no plain PostgreSQL aliases.
+    enabled = supported and any(
+        db.get("ENGINE") == "django.db.backends.postgresql" for db in connections.settings.values()
+    )
+    resolved_only = supported and not enabled
     if enabled:
         # Leave the passive getter in place for queries built before a setting change.
         QuerySet.query = _resolve

@@ -131,6 +131,9 @@ LOOKUP_GUARDS.update(
 @lru_cache(maxsize=1)
 def _backend(wrapper, operations):
     checks = list(django_hooks((operations,), _BACKEND_METHODS).values())
+    if "operators" not in vars(wrapper):
+        # integer_adapters() already rejected PostGIS operator overrides.
+        wrapper = wrapper.__base__
     attrs = vars(wrapper)
     escape = attrs.get("pattern_esc")
     if type(escape) is not str or escape != _ESCAPE:
@@ -145,9 +148,9 @@ def _backend(wrapper, operations):
     return _core._OrmGuard(checks)
 
 
-def ordinary(connection, *, worker_in=False):
+def ordinary(connection, *, worker_in=False, read=True):
     """Validate the active operator tables and parameter adapters without calling lookup hooks."""
-    if _orm_postgres.integer_adapters(connection, (), worker_in=worker_in) is None:
+    if _orm_postgres.integer_adapters(connection, (), worker_in=worker_in, read=read) is None:
         return False
     wrapper = vars(connection)
     ops = wrapper["ops"]

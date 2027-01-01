@@ -287,7 +287,7 @@ def _worker_kinds():
 
 def enabled():
     """Custom compiler hooks keep Django's compilation and cache semantics."""
-    return _orm_native.enabled and standard_compiler()
+    return (_orm_native.enabled or _orm_native.resolved_only) and standard_compiler()
 
 
 def compile_statement(compiler, *, checked=False, leased=False, extensions=False, in_transaction=False, owner=False):
@@ -316,7 +316,7 @@ def compile_statement(compiler, *, checked=False, leased=False, extensions=False
             return None
     # Validate the backend first. Even reading a replacement feature
     # object's instance dictionary can run application code.
-    if not ordinary(connection, worker_in=custom_in):
+    if not ordinary(connection, worker_in=custom_in, read=not write):
         return None
     # Only a compiler on its owning thread may call a custom grouping hook.
     if (extensions or _get_running_loop() is not None) and worker_grouping(connection):

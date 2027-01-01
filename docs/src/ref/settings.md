@@ -341,7 +341,9 @@ See [Async ORM](../topics/async-orm.md#run-async-reads-on-the-event-loop).
 
 ### BOLT_ASYNC_ORM_NATIVE
 
-This boolean defaults to `True`. It applies only when you enable loop reads on PostgreSQL.
+This boolean defaults to `True`. It applies when you enable loop reads on PostgreSQL or PostGIS.
+On PostGIS, Bolt can compile nonspatial reads from Django queries. Django compiles spatial queries and writes.
+With only PostGIS aliases, Django also builds the queries.
 On Django 5.2, 6.0 and 6.1, Bolt can build and compile supported queries in Rust.
 This applies to both QuerySets built on the loop and Django queries built earlier.
 The compiler covers joins, subqueries, compound queries, grouped aggregates, window expressions and PostgreSQL lookups.

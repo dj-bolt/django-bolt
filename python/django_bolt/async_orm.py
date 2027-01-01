@@ -3394,7 +3394,7 @@ def configure() -> None:
     writes = getattr(settings, _orm_writes.SETTING, False)
     _orm_runtime.configure_transactions(enabled and writes)
     _orm_intercept.configure(enabled, writes=writes)
-    if _orm_native.enabled:
+    if _orm_native.enabled or _orm_native.resolved_only:
         _orm_watch.enable()
 
 

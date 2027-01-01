@@ -114,9 +114,10 @@ def _safe_backend(wrapper):
     backend = _orm_postgres._backend(type(wrapper))
     if backend is None:
         return False
-    guard, operations, _, _, _ = backend
+    guard, operations, _, _, _, spatial = backend
     return (
-        type(wrapper.ops) is operations
+        not spatial
+        and type(wrapper.ops) is operations
         and guard.unchanged()
         and _orm_native_writes._operations(operations).unchanged()
         and _orm_native_writes._RESOLVED_FIELD_HOOKS.unchanged()

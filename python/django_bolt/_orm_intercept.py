@@ -239,7 +239,7 @@ def _compile(compiler, pool, wrapper, recheck_files):
         native = _orm_resolved.compile_statement(compiler, checked=True)
         # A changed adapter or field hook can invalidate a statement after
         # the caller's query walk. It must not run on the borrowed wrapper.
-        if native is not None or _orm_native.enabled:
+        if native is not None or _orm_native.enabled or _orm_native.resolved_only:
             return native
         if type(compiler) is SQLCompiler:
             return pool.select_cache.compile(compiler)

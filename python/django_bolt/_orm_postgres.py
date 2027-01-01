@@ -134,6 +134,56 @@ _PG_FEATURES = {"has_native_duration_field": True, "has_native_uuid_field": True
 _FEATURE_OVERRIDES = frozenset(_FEATURES) | frozenset(_PG_FEATURES)
 
 
+READ_ENGINES = ("django.db.backends.postgresql", "django.contrib.gis.db.backends.postgis")
+_POSTGIS = "django.contrib.gis.db.backends.postgis.base"
+
+
+def _spatial_classes(cls, postgres, ops, features):
+    """Check the exact Django PostGIS classes without importing optional GIS libraries."""
+    module = sys.modules.get(_POSTGIS)
+    if type(module) is not ModuleType or cls is not vars(module).get("DatabaseWrapper"):
+        return None
+    geo_ops = vars(module).get("PostGISOperations")
+    geo_features = vars(module).get("DatabaseFeatures")
+    spatial = sys.modules.get("django.contrib.gis.db.backends.base.operations")
+    flags = sys.modules.get("django.contrib.gis.db.backends.base.features")
+    if (
+        type(geo_ops) is not type
+        or type(geo_features) is not type
+        or type(spatial) is not ModuleType
+        or type(flags) is not ModuleType
+        or cls.__bases__ != (postgres,)
+        or geo_ops.__bases__ != (spatial.BaseSpatialOperations, ops)
+        or geo_features.__bases__ != (flags.BaseSpatialFeatures, features)
+    ):
+        return None
+    # These methods add spatial checks and converters. Native plans must
+    # still reject geometry fields and spatial expressions.
+    methods = {}
+    for name in ("check_expression_support", "get_db_converters"):
+        method = vars(spatial.BaseSpatialOperations).get(name)
+        if (
+            type(method) is not FunctionType
+            or method.__globals__ is not vars(spatial)
+            or method.__qualname__ != f"BaseSpatialOperations.{name}"
+        ):
+            return None
+        methods[name] = method
+    ops_keys = _OPS_OVERRIDES | {"__getattribute__", "prepare_join_on_clause"}
+    feature_keys = _FEATURE_OVERRIDES | {"__getattribute__"}
+    checks = (
+        constants(
+            cls,
+            ("__getattribute__", "ops", "features", "Database", "vendor", "operators", "pattern_esc", "pattern_ops"),
+        ),
+        constants(geo_ops, ops_keys | {"disallowed_aggregates"}),
+        constants(spatial.BaseSpatialOperations, ops_keys - methods.keys(), disallowed_aggregates=(), **methods),
+        constants(geo_features, feature_keys),
+        constants(flags.BaseSpatialFeatures, feature_keys),
+    )
+    return geo_ops, geo_features, checks
+
+
 _validated_backend = None
 
 
@@ -144,11 +194,18 @@ def _backend(cls):
     if cached is not None and cached[0] is cls:
         return cached[1]
     module = sys.modules.get("django.db.backends.postgresql.base")
-    if type(module) is not ModuleType or vars(module).get("DatabaseWrapper") is not cls:
+    if type(module) is not ModuleType or type(postgres := vars(module).get("DatabaseWrapper")) is not type:
         return None
     ops = vars(module)["DatabaseOperations"]
     features = vars(module)["DatabaseFeatures"]
-    database = vars(cls).get("Database")
+    checks = ()
+    concrete_ops, concrete_features = ops, features
+    if cls is not postgres:
+        spatial = _spatial_classes(cls, postgres, ops, features)
+        if spatial is None:
+            return None
+        concrete_ops, concrete_features, checks = spatial
+    database = vars(postgres).get("Database")
     if (
         type(ops) is not type
         or type(features) is not type
@@ -156,12 +213,12 @@ def _backend(cls):
         or database is not sys.modules.get("psycopg")
         or type(types := vars(database).get("types")) is not ModuleType
         or type(numeric := vars(types).get("numeric")) is not ModuleType
-        or type(operators := vars(cls).get("operators")) is not dict
+        or type(operators := vars(postgres).get("operators")) is not dict
         or type(mapping := vars(ops).get("integerfield_type_map")) is not dict
         or type(ranges := vars(ops.__base__).get("integer_field_ranges")) is not dict
         or type(compiler := vars(ops).get("compiler_module")) is not str
         or compiler != pg.__name__
-        or type(vendor := vars(cls).get("vendor")) is not str
+        or type(vendor := vars(postgres).get("vendor")) is not str
         or vendor != "postgresql"
     ):
         return None
@@ -203,8 +260,9 @@ def _backend(cls):
     guard = _core._OrmGuard(
         (
             *django_hooks((ops,), _OPERATIONS).values(),
-            *django_hooks((cls, ops, features), ("__getattribute__",)).values(),
-            constants(cls, ("ops", "features"), Database=database, operators=operators, vendor=vendor),
+            *checks,
+            *django_hooks((postgres, ops, features), ("__getattribute__",)).values(),
+            constants(postgres, ("ops", "features"), Database=database, operators=operators, vendor=vendor),
             constants(ops, ("integer_field_ranges",), compiler_module=compiler, integerfield_type_map=mapping),
             constants(ops.__base__, integer_field_ranges=ranges),
             constants(features, _FEATURES, **_PG_FEATURES),
@@ -221,18 +279,20 @@ def _backend(cls):
     # Django's methods are restored, a later call can build a valid guard.
     if not guard.unchanged():
         return None
-    backend = guard, ops, features, operators, tuple(adapters.values())
+    backend = guard, concrete_ops, concrete_features, operators, tuple(adapters.values()), cls is not postgres
     _validated_backend = cls, backend
     return backend
 
 
-def integer_adapters(wrapper, lookups: tuple[tuple[int, str], ...], *, worker_in=False) -> tuple | None:
+def integer_adapters(wrapper, lookups: tuple[tuple[int, str], ...], *, worker_in=False, read=False) -> tuple | None:
     """Return psycopg integer types, a session-local zone for temporal extracts, and the bounds of a year."""
     cls = type(wrapper)
     if type(cls) is not type or (backend := _backend(cls)) is None:
         return None
-    guard, operations, features, operators, adapters = backend
+    guard, operations, features, operators, adapters, spatial = backend
     if not guard.unchanged():
+        return None
+    if spatial and not read:
         return None
     data = vars(wrapper)
     overrides = _WORKER_OPS_OVERRIDES if worker_in else _OPS_OVERRIDES
@@ -243,6 +303,7 @@ def integer_adapters(wrapper, lookups: tuple[tuple[int, str], ...], *, worker_in
         or type(ops := data.get("ops")) is not operations
         or type(flags := data.get("features")) is not features
         or not overrides.isdisjoint(state := vars(ops))
+        or "disallowed_aggregates" in state
         or not _FEATURE_OVERRIDES.isdisjoint(vars(flags))
         or ((cache := state.get("_cache")) is not None and cache is not pg)
     ):
@@ -289,7 +350,11 @@ def supports_joins(wrapper) -> bool:
     """The native join graph emits column equality without calling the backend."""
     # integer_adapters() already validated the wrapper and operations types.
     ops = vars(wrapper)["ops"]
-    return "prepare_join_on_clause" not in vars(ops) and check_cached(_join_guard, type(ops))
+    operations = type(ops)
+    if len(operations.__bases__) == 2:
+        # The PostGIS guard checks both classes before PostgreSQL in the MRO.
+        operations = operations.__bases__[1]
+    return "prepare_join_on_clause" not in vars(ops) and check_cached(_join_guard, operations)
 
 
 _SET_FEATURES = (
