@@ -349,6 +349,30 @@ With a local database and a limit of `10`, a depth of `16` gave 8 to 24% more re
 A string with two statements is an error in the pipeline mode. The reads of the ORM have one statement.
 A connection pooler between Bolt and the database must support the pipeline mode of libpq.
 
+### Measure the pool on one worker
+
+Set `BOLT_ORM_POOL_STATS = True` before you start the server. The default is off.
+Call `pool_stats(using="default")` inside the async handler. Pass a database alias to select another pool.
+
+```python
+from django_bolt.async_orm import pool_stats
+
+
+async def read_pool():
+    return pool_stats()
+```
+
+The function returns a new dictionary. It returns `None` outside a worker loop, before the first pool exists or when counters are off.
+A sample never opens a connection.
+
+- `connections`, `idle`, `in_flight` and `waiting` give the current counts of open connections, idle connections, occupied slots and pending waiters.
+- `immediate`, `pipelined` and `queued` count how each acquisition starts. The first includes attempts to open a connection.
+- `wait_seconds` sums the time until each queued task resumes, including timeouts and cancellations.
+- `timeouts` and `cancelled` count expired waits and cancellations during a wait.
+
+Counters start at zero with each pool. They include pool preparation. A pipelined query can still wait for PostgreSQL after acquisition.
+Compare snapshots from the same worker. Record query duration separately.
+
 ### Set the number of loop connections
 
 The server runs the statements of one connection one after the other. Thus the limit sets how many statements the database runs at the same time for one worker thread.

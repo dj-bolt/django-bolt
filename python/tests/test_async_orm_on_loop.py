@@ -131,6 +131,15 @@ def test_a_sqlite_read_uses_the_orm_pool(on_loop, probe_table):
     assert threads["async_for"][0].startswith("bolt_orm"), threads
 
 
+def test_bolt_orm_pool_stats_requires_a_bool():
+    with (
+        override_settings(BOLT_ORM_POOL_STATS="false"),
+        pytest.raises(ImproperlyConfigured, match="BOLT_ORM_POOL_STATS must be a bool"),
+    ):
+        TestClient(_api())
+    concurrency.check_pool_environment()
+
+
 @pytest.mark.parametrize("value", ["0", "many"])
 @pytest.mark.parametrize("name", ["DJANGO_BOLT_LOOP_CONNECTIONS", "DJANGO_BOLT_LOOP_PIPELINE_DEPTH"])
 def test_an_invalid_count_stops_the_server_at_startup(monkeypatch, name, value):
@@ -217,6 +226,40 @@ def test_close_cursor_releases_both_slots_when_execute_raises():
     pool.close_cursor(link, "_bolt_curs_1")
     assert link.in_flight == 0
     assert len(finished_calls) == 2
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_pool_stats_cancel_after_the_queue_decides(monkeypatch, expired):
+    async def run():
+        loop = asyncio.get_running_loop()
+        pool = async_orm._Pool("default", None, {}, object, {})
+        # Reserve all the places without opening a real connection.
+        limit = async_orm._connection_limit
+        pool.opened = limit
+        with monkeypatch.context() as clock:
+            # Charge five seconds for returning the slot if timing includes cleanup.
+            clock.setattr(loop, "time", lambda: 10.0 if pool.opened == limit else 15.0)
+            task = asyncio.create_task(pool.acquire())
+            await asyncio.sleep(0)
+            assert pool.counters.queued == 1
+            if expired:
+                pool.expirer.cancel()
+                pool.waiting_since[0] -= async_orm._acquire_seconds + 1
+                pool._expire_waiters(loop)
+            else:
+                pool._closed_one()
+            # Cancel before the task can consume the exception or the slot.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            pool.close()
+            assert pool.opened == (limit if expired else limit - 1)
+            assert pool.counters.timeouts == int(expired)
+            assert pool.counters.cancelled == int(not expired)
+            assert pool.counters.wait_seconds == 0
+
+    with override_settings(BOLT_ORM_POOL_STATS=True):
+        asyncio.run(run())
 
 
 def test_pool_shutdown_and_cursor_completion_close_each_connection_once():
