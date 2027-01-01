@@ -21,7 +21,9 @@ except ImportError:
 
 
 # Import local modules
+import django
 import msgspec
+from asgiref.sync import sync_to_async
 from django.conf import settings as django_settings
 from django.core.asgi import get_asgi_application
 from django.core.exceptions import ImproperlyConfigured
@@ -135,6 +137,45 @@ from .views import (
 from .websocket import mark_websocket_handler
 
 logger = logging.getLogger(__name__)
+
+
+@sync_to_async
+def _start_sync_receivers(receivers, sender, scope):
+    for receiver in receivers:
+        receiver(signal=request_started, sender=sender, scope=scope)
+
+
+async def _start_before_django_61(*, sender, scope):
+    """Finish or cancel all start receivers before cleanup, as Django 6.1 does.
+
+    Earlier Signal.asend() uses gather(), which returns on the first error
+    while other receivers can still write. Keep Django's receiver selection
+    and run the synchronous group on its thread before the async group.
+    """
+    sync_receivers, async_receivers = request_started._live_receivers(sender)
+    if sync_receivers:
+        await _start_sync_receivers(sync_receivers, sender, scope)
+    if not async_receivers:
+        return
+
+    async def run(receiver):
+        # A marked receiver can return a Task. Call it inside the group.
+        await receiver(signal=request_started, sender=sender, scope=scope)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(run(receiver)) for receiver in async_receivers]
+    except ExceptionGroup as errors:
+        if len(errors.exceptions) != 1:
+            raise
+        error = errors.exceptions[0]
+    else:
+        # A task group treats a cancelled child as a normal exit.
+        for task in tasks:
+            task.result()
+        return
+    # Raising outside the group handler preserves the receiver's exception chain.
+    raise error
 
 
 def _middleware_names(middleware: Any) -> frozenset[str]:
@@ -965,24 +1006,33 @@ class BoltAPI:
         # This is done at init time (not per-request) for zero overhead when disabled
         if self._emit_signals:
             _original_dispatch = self._dispatch
+            send_start = request_started.asend if django.VERSION >= (6, 1) else _start_before_django_61
 
             async def _dispatch_with_signals(handler, request, handler_id=None):
                 """Dispatch wrapper that emits Django signals."""
-                await request_started.asend(
-                    sender=BoltAPI,
-                    scope={
-                        "type": "http",
-                        "method": request.get("method", "GET"),
-                        "path": request.get("path", "/"),
-                        # Rust keeps both for each route when signals are on.
-                        "query_string": request.get_full_path().partition("?")[2].encode(),
-                        "headers": request.headers,
-                    },
-                )
                 try:
-                    return await _original_dispatch(handler, request, handler_id)
-                finally:
-                    await request_finished.asend(sender=BoltAPI)
+                    await send_start(
+                        sender=BoltAPI,
+                        scope={
+                            "type": "http",
+                            "method": request.method,
+                            "path": request.path,
+                            # Rust keeps the query and headers on every route when signals are on.
+                            "query_string": request._signal_query_string,
+                            "headers": request._signal_headers,
+                        },
+                    )
+                    result = await _original_dispatch(handler, request, handler_id)
+                except BaseException as error:
+                    try:
+                        await request_finished.asend(sender=BoltAPI)
+                    except Exception as cleanup_error:
+                        if error.__cause__ is None and error.__context__ is None:
+                            raise error from cleanup_error
+                        logger.exception("request_finished failed while handling an earlier error")
+                    raise
+                await request_finished.asend(sender=BoltAPI)
+                return result
 
             self._dispatch = _dispatch_with_signals
 
@@ -4390,10 +4440,20 @@ class BoltAPI:
                     "mount_namespaces": (app.namespace or "", *meta.get("mount_namespaces", ())),
                 }
 
+                if self._emit_signals:
+                    self._handler_meta[new_handler_id]["can_lane_dispatch"] = False
+
             # Copy middleware metadata (with path updated)
             if handler_id in app._handler_middleware:
                 middleware_meta = app._handler_middleware[handler_id].copy()
                 middleware_meta["path"] = new_path
+                if self._emit_signals:
+                    # The parent dispatches the route. Its signals need the async path and both request maps.
+                    middleware_meta["can_sync_dispatch"] = False
+                    middleware_meta["can_lane_dispatch"] = False
+                    middleware_meta["needs_query"] = True
+                    middleware_meta["needs_headers"] = True
+                    middleware_meta.pop("prebind_only", None)
                 self._handler_middleware[new_handler_id] = middleware_meta
 
             # A route that ``app`` mounted from another API keeps that API.

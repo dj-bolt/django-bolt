@@ -75,7 +75,9 @@ A receiver of `request_started` gets a `scope` dict:
 | `method` | The HTTP method, for example `"GET"`. |
 | `path` | The request path, for example `"/articles/3"`. |
 | `query_string` | The query string as `bytes`, still encoded, for example `b"a=1&b=x%20y"`. It is `b""` for a request with no query. |
-| `headers` | A `dict` of the request headers. Each name is in lower case. |
+| `headers` | A `dict` with lower-case names and the original string values, even when the handler takes typed headers. |
+
+The scope has its own header dictionary. Changes to it do not affect the headers that the handler reads.
 
 `request_finished` has no `scope`.
 
@@ -106,7 +108,13 @@ Bolt never sends `got_request_exception`.
 
 ## Know when the signals run
 
-Bolt sends the two signals with `Signal.asend()`. A sync receiver runs in a thread of the Bolt ORM pool, not in the thread of the handler. Thus `threading.local` data of the handler is not visible in a receiver.
+Bolt runs synchronous start receivers on a thread, then runs asynchronous start receivers together.
+Django 6.1 and later provide this behavior in `Signal.asend()`. Bolt supplies it on earlier versions.
+Do not use the handler's `threading.local` data in a receiver.
+
+If a start receiver fails, Bolt skips the handler and waits for the other start receivers to finish or cancel.
+Bolt then sends `request_finished` once. If cleanup also fails, Bolt raises the original error.
+Bolt chains the cleanup error or logs it if the original error already has a chain.
 
 `request_started` runs before the handler. `request_finished` runs when the handler returns. For a streaming response, `request_finished` runs before Bolt sends the body. The generator of the body runs after the signal.
 
