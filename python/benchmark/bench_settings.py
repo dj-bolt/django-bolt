@@ -1,7 +1,7 @@
 """Settings of the example project, with the database and static root in a temporary directory.
 
-The benchmarks seed and read users. They must not change the database of the
-example project. conftest.py sets BOLT_BENCH_DIR before Django reads this module.
+The benchmark script and the CodSpeed fixture set BOLT_BENCH_DIR before Django starts.
+Each run leaves the database of the example project intact.
 """
 
 from __future__ import annotations

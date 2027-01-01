@@ -62,7 +62,6 @@ wait_for_server() {
     elapsed=$((elapsed + 1))
   done
   echo "Server not ready after ${max_wait}s (last status: $CODE); aborting." >&2
-  stop_server
   exit 1
 }
 
@@ -74,17 +73,6 @@ wait_for_server() {
 stop_server() {
   if [ -z "${SERVER_PGID:-}" ]; then
     return
-  fi
-
-  local cleanup_failed=0 code
-  if [ "$USERS_SEEDED" = 1 ]; then
-    USERS_SEEDED=0
-    echo "Cleaning up test users..."
-    code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X POST "http://$HOST:$PORT/users/delete")
-    if [ "$code" != 200 ]; then
-      echo "Failed to delete benchmark users. POST /users/delete returned $code." >&2
-      cleanup_failed=1
-    fi
   fi
 
   kill -TERM -- "-$SERVER_PGID" 2>/dev/null || true
@@ -115,26 +103,21 @@ stop_server() {
     if [ $waited -ge 40 ]; then
       echo "ERROR: a listener still holds port $PORT 10s after server shutdown;" \
            "aborting instead of benchmarking a foreign server." >&2
-      exit 1
+      return 1
     fi
     sleep 0.25
     waited=$((waited + 1))
   done
-  if [ "$cleanup_failed" = 1 ]; then
-    exit 1
-  fi
 }
 
-# The benchmarks run in sequence. Reuse one request file and remove it on every exit.
 cleanup() {
   local status=$?
-  rm -f -- "$BODY_FILE" || status=1
-  stop_server
+  stop_server || status=1
+  rm -rf -- "${BOLT_BENCH_DIR:?}" || status=1
   exit "$status"
 }
 
 SERVER_PGID=
-USERS_SEEDED=0
 
 start_server() {
   ${SETSID_BIN:+"$SETSID_BIN"} uv run python manage.py runbolt --host "$HOST" --port "$PORT" --processes "$P" --workers "$WORKERS" >/dev/null 2>&1 &
@@ -188,14 +171,17 @@ echo ""
 
 echo "## Root Endpoint Performance"
 cd python/example || exit 1
-BODY_FILE=$(mktemp) || exit 1
+# Share one private database and static directory across all processes of this run.
+BOLT_BENCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/bolt-benchmark.XXXXXXXX") || exit 1
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# Migrate before the first server start. The auth benchmarks create a user and
-# a JWT for it, so a new checkout needs the auth tables before that section.
-uv run python manage.py makemigrations users --noinput >/dev/null 2>&1 || true
-uv run python manage.py migrate --noinput >/dev/null 2>&1 || true
+export BOLT_BENCH_DIR
+export PYTHONPATH="$PWD/../benchmark${PYTHONPATH:+:$PYTHONPATH}"
+export DJANGO_SETTINGS_MODULE=bench_settings
+BODY_FILE="$BOLT_BENCH_DIR/request-body"
+
+uv run python manage.py migrate --noinput >/dev/null || exit 1
 # Collect static into STATIC_ROOT so the native Rust static scope serves admin
 # AND the benchmark fixtures (static/bench/*) from one canonical directory —
 # the production flow. Without this, STATIC_ROOT is empty and the static
@@ -281,10 +267,7 @@ echo "## Authentication & Authorization Performance"
 benchmark_authenticated() {
     local token
     token=$(uv run python <<'PYTHON_TOKEN_SCRIPT'
-import os
 import sys
-
-os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'testproject.settings')
 
 try:
     import django
@@ -333,40 +316,46 @@ else
   benchmark "/items/1" 2xx -m PUT -H 'Content-Type: application/json' -f "$BODY_FILE"
 fi
 
-stop_server
+stop_server || exit 1
 sleep 1
 
 echo ""
 echo "## ORM Performance"
 
+# Seed locally so a lost HTTP response cannot hide the outcome.
+echo "Seeding 1000 users for benchmark..."
+uv run python - <<'PYTHON_SEED' || exit 1
+import asyncio
+
+import django
+
+django.setup()
+
+from users.api import seed_users
+from users.models import User
+
+asyncio.run(seed_users(1000))
+count = User.objects.count()
+if count != 1000:
+    raise SystemExit(f"Expected 1000 benchmark users, found {count}.")
+PYTHON_SEED
+
 start_server
 
-# Sanity check
-UCODE=$(curl -s -o /dev/null -w '%{http_code}' http://$HOST:$PORT/users/full10)
-if [ "$UCODE" != "200" ]; then
-  echo "Expected 200 from /users/full10 but got $UCODE; aborting ORM benchmark." >&2
-  stop_server
+# Check that the server reads the seeded database before measuring the ORM.
+UCODE=$(curl -sS --max-time 10 -o "$BODY_FILE" -w '%{http_code}' "http://$HOST:$PORT/users/full10") || exit 1
+if [ "$UCODE" != 200 ]; then
+  echo "Expected 200 from /users/full10 but got $UCODE." >&2
   exit 1
 fi
+uv run python -c '
+import json
+import sys
 
-# Seed users for benchmarking (create 1000 test users)
-echo "Seeding 1000 users for benchmark..."
-SEED_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X GET http://$HOST:$PORT/users/seed?count=1000)
-if [ "$SEED_CODE" != "200" ]; then
-  echo "Warning: Failed to seed users (got $SEED_CODE), benchmarking with empty database" >&2
-else
-  USERS_SEEDED=1
-  echo "Successfully seeded users"
-
-  # Validate users exist by checking /users/full10
-  USERS_RESPONSE=$(curl -s http://$HOST:$PORT/users/full10)
-  USER_COUNT=$(echo "$USERS_RESPONSE" | grep -o '"id"' | wc -l)
-  if [ "$USER_COUNT" -eq 0 ]; then
-    echo "Warning: No users found after seeding, benchmarking with empty database" >&2
-  else
-    echo "Validated: $USER_COUNT users exist in database"
-  fi
-fi
+rows = json.load(sys.stdin)
+if len(rows) != 10 or not all(row["username"].startswith("user") for row in rows):
+    raise SystemExit("Expected ten seeded users from /users/full10.")
+' < "$BODY_FILE" || exit 1
 
 echo "### Users Full10 (Async) (/users/full10)"
 benchmark "/users/full10" 2xx
@@ -377,7 +366,7 @@ benchmark "/users/sync-full10" 2xx
 echo "### Users Mini10 (Async) (/users/mini10)"
 benchmark "/users/mini10" 2xx
 
-stop_server
+stop_server || exit 1
 
 echo ""
 echo "## Class-Based Views (CBV) Performance"
@@ -410,7 +399,7 @@ else
   echo "Skipped: CBV Items PUT returned $PCODE" >&2
 fi
 
-stop_server
+stop_server || exit 1
 
 echo ""
 echo "## Form and File Upload Performance"
@@ -462,7 +451,7 @@ emit_part "counts" "3"
 printf -- "--%s--\r\n" "$BOUNDARY" >> "$BODY_FILE"
 benchmark "/form-list" 2xx -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$BODY_FILE"
 
-stop_server
+stop_server || exit 1
 
 echo ""
 echo "## Django Middleware Performance"
@@ -480,7 +469,7 @@ else
   benchmark "/middleware/demo" 2xx
 fi
 
-stop_server
+stop_server || exit 1
 
 echo ""
 echo "## Django Ninja-style Benchmarks"
@@ -516,7 +505,7 @@ echo ""
 echo "### Feed of 100 mixed union items (/feed)"
 benchmark "/feed" 2xx
 
-stop_server
+stop_server || exit 1
 
 echo ""
 echo "## Latency Percentile Benchmarks"
@@ -549,4 +538,4 @@ echo ""
 echo "### Auth Context - JWT validated, no DB (/auth/context)"
 benchmark_authenticated /auth/context || exit 1
 
-stop_server
+stop_server || exit 1
