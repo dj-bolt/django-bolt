@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - `BOLT_ASYNC_ORM_ON_LOOP` now supports Django's PostGIS backend with psycopg 3. The setting stays off by default.
+- Set `BOLT_ORM_POOL_STATS = True` to inspect queue waits and pipeline use on the current worker.
 
 ## [0.14.1]
 

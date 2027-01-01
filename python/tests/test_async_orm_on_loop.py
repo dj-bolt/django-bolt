@@ -88,6 +88,15 @@ def test_a_sqlite_read_uses_the_orm_pool(on_loop, probe_table):
     assert threads["async_for"][0].startswith("bolt_orm"), threads
 
 
+def test_bolt_orm_pool_stats_requires_a_bool():
+    with (
+        override_settings(BOLT_ORM_POOL_STATS="false"),
+        pytest.raises(ImproperlyConfigured, match="BOLT_ORM_POOL_STATS must be a bool"),
+    ):
+        TestClient(_api())
+    concurrency.check_pool_environment()
+
+
 @pytest.mark.parametrize("value", ["0", "many"])
 @pytest.mark.parametrize("name", ["DJANGO_BOLT_LOOP_CONNECTIONS", "DJANGO_BOLT_LOOP_PIPELINE_DEPTH"])
 def test_an_invalid_count_stops_the_server_at_startup(monkeypatch, name, value):

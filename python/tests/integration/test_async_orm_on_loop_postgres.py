@@ -43,6 +43,7 @@ from django.db.models import Avg, Count, Func, IntegerField, Max, Min, QuerySet,
 from django.db.models.expressions import RawSQL
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init
+from django.db.utils import OperationalError
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils.deprecation import MiddlewareMixin
@@ -2471,6 +2472,71 @@ def test_a_connection_older_than_the_lifetime_closes(on_loop, monkeypatch):
 
     assert again == first
     assert later != first
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_loop_pool_stats_distinguish_the_queue_from_the_pipeline(on_loop, monkeypatch, depth):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", str(depth))
+    api = BoltAPI()
+
+    @api.get("/stats")
+    async def stats():
+        before = async_orm.pool_stats(ALIAS)
+        await asyncio.gather(_backend_pid(nap=0.1), _backend_pid())
+        first = async_orm.pool_stats(ALIAS)
+        await _backend_pid(nap=0)
+        return [before, first, async_orm.pool_stats(ALIAS), async_orm.pool_stats("unused")]
+
+    with override_settings(BOLT_ORM_POOL_STATS=True), TestClient(api) as client:
+        before, first, last, unused = client.get("/stats").json()
+    assert before is unused is None
+    assert first["connections"] == first["idle"] == 1
+    assert first["in_flight"] == first["waiting"] == 0
+    assert first["queued"] == (depth == 1)
+    assert first["pipelined"] == (depth == 2)
+    assert (first["wait_seconds"] > 0) == (depth == 1)
+    assert last["immediate"] == first["immediate"] + 1
+
+
+def test_loop_pool_stats_count_timeouts_and_cancelled_waiters(on_loop, monkeypatch, one_statement_for_each_connection):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 0.1)
+    api = BoltAPI()
+
+    @api.get("/stats")
+    async def stats():
+        await _backend_pid(nap=0)
+        busy = asyncio.create_task(_backend_pid(nap=0.5))
+        cancelled = asyncio.create_task(_backend_pid())
+        async with asyncio.timeout(3):
+            while not async_orm.pool_stats(ALIAS)["waiting"]:
+                await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            with pytest.raises(OperationalError):
+                await _backend_pid()
+            await busy
+        return async_orm.pool_stats(ALIAS)
+
+    with override_settings(BOLT_ORM_POOL_STATS=True), TestClient(api) as client:
+        result = client.get("/stats").json()
+    assert result["timeouts"] == result["cancelled"] == 1
+    assert result["queued"] == 2
+    assert result["waiting"] == 0
+
+
+def test_loop_pool_stats_are_off_by_default(on_loop):
+    api = BoltAPI()
+
+    @api.get("/stats")
+    async def stats():
+        await _backend_pid(nap=0)
+        return {"pool": async_orm.pool_stats(ALIAS)}
+
+    with TestClient(api) as client:
+        assert client.get("/stats").json() == {"pool": None}
 
 
 def test_a_query_waits_when_each_connection_is_in_use(on_loop, monkeypatch, one_statement_for_each_connection):
