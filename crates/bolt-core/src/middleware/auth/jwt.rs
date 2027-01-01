@@ -51,18 +51,20 @@ fn signing_key(secret: &[u8], alg: Algorithm) -> Result<EncodingKey, String> {
             Ok(EncodingKey::from_secret(secret))
         }
         AlgorithmFamily::Rsa => EncodingKey::from_rsa_pem(secret),
-        AlgorithmFamily::Ec
-            if secret
-                .trim_ascii_start()
-                .starts_with(b"-----BEGIN EC PRIVATE KEY-----") =>
-        {
+        AlgorithmFamily::Ec => {
+            if let Ok(key) = EncodingKey::from_ec_pem(secret) {
+                return Ok(key);
+            }
+            let pem = pem::parse(secret).map_err(|_| "Invalid EC private key PEM")?;
+            if pem.tag() != "EC PRIVATE KEY" {
+                return Err("Expected a PKCS#8 or SEC1 EC private key".into());
+            }
             // jsonwebtoken expects PKCS#8. Let AWS-LC read the traditional SEC1 key.
             let signing = match alg {
                 Algorithm::ES256 => &ECDSA_P256_SHA256_FIXED_SIGNING,
                 Algorithm::ES384 => &ECDSA_P384_SHA384_FIXED_SIGNING,
                 _ => return Err("Unsupported EC algorithm".into()),
             };
-            let pem = pem::parse(secret).map_err(|_| "Invalid EC private key PEM")?;
             let pair = EcdsaKeyPair::from_private_key_der(signing, pem.contents())
                 .map_err(|_| "Invalid EC private key for this algorithm")?;
             let pkcs8 = pair
@@ -70,7 +72,6 @@ fn signing_key(secret: &[u8], alg: Algorithm) -> Result<EncodingKey, String> {
                 .map_err(|_| "Cannot convert EC private key to PKCS#8")?;
             Ok(EncodingKey::from_ec_der(pkcs8.as_ref()))
         }
-        AlgorithmFamily::Ec => EncodingKey::from_ec_pem(secret),
         AlgorithmFamily::Ed => EncodingKey::from_ed_pem(secret),
     }
     .map_err(|e| format!("Invalid JWT signing key: {e}"))
