@@ -26,7 +26,7 @@ def _render(plugin):
 def test_docs_use_bolt_favicon_when_setting_is_missing():
     html = _render(SwaggerRenderPlugin())
 
-    assert "FarhanAliRaza/django-bolt" in html
+    assert "dj-bolt/django-bolt" in html
 
 
 def test_docs_use_absolute_favicon_url():
