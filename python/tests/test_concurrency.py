@@ -14,7 +14,6 @@ import logging
 import os
 import sys
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -178,11 +177,6 @@ def test_a_sync_read_in_a_loop_callback_runs():
     assert asyncio.run(main()) == 1
 
 
-def _slow_thread_name() -> str:
-    time.sleep(0.05)
-    return threading.current_thread().name
-
-
 def _documented_pool_size(pool: str) -> int:
     """The thread count that the settings reference gives for a pool of this process."""
     variable = {"orm": "DJANGO_BOLT_ORM_THREADS", "default": "DJANGO_BOLT_EXECUTOR_THREADS"}[pool]
@@ -200,9 +194,21 @@ def _documented_pool_size(pool: str) -> int:
 def test_each_pool_has_its_documented_thread_count(pool, helper, thread_prefix):
     """More blocking calls than threads at the same time use each thread of the pool, and no more."""
     size = _documented_pool_size(pool)
+    all_started = threading.Barrier(size, timeout=10)
+    submitted = threading.Event()
+
+    def thread_name(index: int) -> str:
+        # Hold the first batch until each worker has one call. The extra calls must reuse those threads.
+        if index < size:
+            all_started.wait()
+            assert submitted.wait(timeout=10)
+        return threading.current_thread().name
 
     async def main():
-        return await asyncio.gather(*(helper(_slow_thread_name) for _ in range(size + 4)))
+        calls = asyncio.gather(*(helper(thread_name, index) for index in range(size + 4)))
+        # The loop submits every call before this callback releases the first batch.
+        asyncio.get_running_loop().call_soon(submitted.set)
+        return await calls
 
     names = set(asyncio.run(main()))
 
