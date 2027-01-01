@@ -523,6 +523,12 @@ impl PyRequest {
         Ok(())
     }
 
+    /// Supply the encoded bytes for request_started without building a full path.
+    #[getter]
+    fn _signal_query_string<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.query_string.as_bytes())
+    }
+
     /// Get the full path with query string (Django-compatible).
     ///
     /// Example:

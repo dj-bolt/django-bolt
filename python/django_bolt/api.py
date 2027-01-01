@@ -972,10 +972,10 @@ class BoltAPI:
                     sender=BoltAPI,
                     scope={
                         "type": "http",
-                        "method": request.get("method", "GET"),
-                        "path": request.get("path", "/"),
-                        # Rust keeps both for each route when signals are on.
-                        "query_string": request.get_full_path().partition("?")[2].encode(),
+                        "method": request.method,
+                        "path": request.path,
+                        # Rust keeps the query and headers on every route when signals are on.
+                        "query_string": request._signal_query_string,
                         "headers": request.headers,
                     },
                 )

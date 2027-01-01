@@ -10,7 +10,7 @@ from django.core.signals import request_finished, request_started
 from django.db import close_old_connections
 from django.test import override_settings
 
-from django_bolt import BoltAPI
+from django_bolt import BoltAPI, Request
 from django_bolt.exceptions import HTTPException
 from django_bolt.params import Header
 from django_bolt.testing import TestClient
@@ -130,6 +130,20 @@ def test_request_started_gets_the_query_string_and_the_headers(started_scopes, r
     assert first["headers"]["x-test"] == "one"
     assert second["query_string"] == b""
     assert "x-test" not in second["headers"]
+
+
+def test_signal_query_bytes_keep_the_original_encoding(started_scopes):
+    with override_settings(BOLT_EMIT_SIGNALS=True):
+        api = BoltAPI()
+
+    @api.get("/raw")
+    async def raw(request: Request):
+        return request._signal_query_string.decode("ascii")
+
+    query = "q=one+two&q=%3F?&empty=&v=%E2%82%AC"
+    with TestClient(api) as client:
+        assert client.get(f"/raw?{query}").text == query
+    assert started_scopes[0]["query_string"] == query.encode("ascii")
 
 
 def test_no_signal_without_the_setting(started_scopes) -> None:
