@@ -397,7 +397,7 @@ Bolt fetches the key set at startup and selects a key by the `kid` header of the
 It fetches the set again each `jwks_refresh_interval` seconds (default 300) in the background.
 A token with an unknown `kid` starts a fetch at once. After that fetch, an unknown `kid` starts the next fetch after 30 seconds or more.
 When a fetch fails, or gives a document that is not a key set, Bolt keeps the last keys.
-Bolt does not follow a redirect, so give the final URL. It trusts the default CA certificates of Python. A minimal container image can have none: install its `ca-certificates` package, or set `SSL_CERT_FILE`. For Python from python.org on macOS, run `Install Certificates.command`.
+Give the final HTTPS URL. Bolt refuses redirects and URLs with credentials.
 Bolt skips a key that it cannot use, as RFC 7517, section 5 asks. Examples are a key type that Bolt does not support and a key with a missing member.
 Bolt also skips a key with no `kid`, and a key whose `use` is not `sig`. Thus an encryption key never verifies a token.
 Bolt also skips a key whose `key_ops` does not contain `verify`, as RFC 7517, section 4.3 asks. An empty `key_ops` allows no operation, so Bolt skips that key too.
@@ -410,6 +410,25 @@ Each route has its own copy of the key set, also when routes share one `JWTAuthe
 
 `oidc_issuer="https://auth.example.com"` reads the issuer, the key set URL and the algorithms from the OpenID Connect discovery document. It needs `audience`.
 `jwks={...}` gives the key set directly, for tests or for a server with no network access.
+
+#### Certificates and proxies for remote keys
+
+Bolt verifies the provider certificate for OIDC discovery and each key fetch.
+By default, Bolt uses `truststore` and the system CA certificates.
+Keep the system certificates up to date. Install the `ca-certificates` package in minimal Linux images.
+Set `SSL_CERT_FILE` to use a different bundle, or `SSL_CERT_DIR` to use an OpenSSL certificate directory.
+If you set both, Bolt uses only the file.
+
+Bolt reads `HTTPS_PROXY` first and uses `ALL_PROXY` as a fallback.
+Set `NO_PROXY` to bypass the proxy for specific hosts.
+Bolt uses only proxy settings from the environment.
+
+Use an HTTP proxy without credentials, for example `HTTPS_PROXY=http://proxy.example.com:8080`.
+The proxy sees the provider host and port in the CONNECT request.
+Bolt then starts TLS with the provider inside the tunnel.
+The initial CONNECT request has no encryption.
+Bolt rejects proxy credentials, HTTPS proxies and SOCKS proxies before it connects.
+If the proxy refuses the tunnel, Bolt does not retry the request directly.
 
 ### Read the token from a cookie
 

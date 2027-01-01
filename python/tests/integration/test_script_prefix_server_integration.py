@@ -14,7 +14,7 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -39,7 +39,7 @@ def _project(make_server_project, tmp_path, script_name: str | None):
     return project
 
 
-def _prefixes(response: httpx.Response) -> set[str]:
+def _prefixes(response: httpx2.Response) -> set[str]:
     """Every script prefix in a response: the values of the body, and the header of the Django middleware."""
     found = {value for value in response.json().values() if value.endswith("/")}
     if "x-django-prefix" in response.headers:
@@ -85,12 +85,12 @@ def _hammer(base_url: str, requests: int, concurrency: int) -> set[str]:
     # Each thread has its own client. The connection pool of one client is not
     # safe to share between threads on free-threaded Python.
     local = threading.local()
-    clients: list[httpx.Client] = []
+    clients: list[httpx2.Client] = []
 
-    def thread_client() -> httpx.Client:
+    def thread_client() -> httpx2.Client:
         client = getattr(local, "client", None)
         if client is None:
-            client = local.client = httpx.Client(base_url=base_url, timeout=30)
+            client = local.client = httpx2.Client(base_url=base_url, timeout=30, trust_env=False)
             with lock:
                 clients.append(client)
         return client

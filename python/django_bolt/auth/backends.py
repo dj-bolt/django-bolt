@@ -30,8 +30,17 @@ from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies, proxy_bypass
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+    getproxies_environment,
+    proxy_bypass_environment,
+)
 
+import truststore
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
@@ -58,23 +67,55 @@ class _NoRedirect(HTTPRedirectHandler):
         return None  # urllib then raises HTTPError with the 3xx status
 
 
+def _configure_proxy(request: Request) -> None:
+    """Use one snapshot of the environment for proxy selection and bypass."""
+    proxies = getproxies_environment()
+    url = proxies.get("https") or proxies.get("all")
+    if not url or proxy_bypass_environment(request.host, proxies):
+        return
+
+    # urllib sends CONNECT before TLS. Never send credentials on that connection.
+    error = "The proxy for HTTPS must be an http:// URL without credentials, a path, a query or a fragment."
+    try:
+        proxy = urlsplit(url)
+        port = proxy.port
+    except ValueError:
+        raise URLError(error) from None
+    if (
+        proxy.scheme != "http"
+        or not proxy.hostname
+        or proxy.username is not None
+        or port == 0
+        or proxy.netloc.endswith(":")
+        or proxy.path not in ("", "/")
+        or proxy.query
+        or proxy.fragment
+        or "%" in proxy.netloc
+    ):
+        raise URLError(error)
+    # set_proxy changes request.host. The HTTPS request inside the tunnel still addresses the provider.
+    request.add_unredirected_header("Host", request.host)
+    # HTTPSConnection defaults to 443, but the first connection is to an HTTP proxy.
+    request.set_proxy(proxy.netloc if port else f"{proxy.netloc}:80", "http")
+
+
 def _fetch(url: str) -> str:
     """GET a JSON document as text. Raises for a status that is not 2xx.
 
     The callers check that ``url`` is HTTPS, because urllib also opens ``file:`` URLs.
     """
-    # Pass a context: the default one of urllib is process-wide, and a package can turn off its verification.
-    # With SSL_CERT_FILE, trust only the certificates of that file, also when SSL_CERT_DIR is set.
+    # Keep trust local to this fetch. An explicit CA file or directory replaces the system roots.
     cafile = os.environ.get("SSL_CERT_FILE") or None
     capath = None if cafile else os.environ.get("SSL_CERT_DIR") or None
-    context = ssl.create_default_context(cafile=cafile, capath=capath)
-    opener = build_opener(_NoRedirect, HTTPSHandler(context=context))
+    if cafile or capath:
+        context = ssl.create_default_context(cafile=cafile, capath=capath)
+    else:
+        context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    # Disable automatic discovery. Only use the proxy that passed validation.
+    opener = build_opener(ProxyHandler({}), _NoRedirect, HTTPSHandler(context=context))
     # Some firewalls refuse the default User-Agent of urllib.
     request = Request(url, headers={"User-Agent": "django-bolt"})
-    # urllib talks plain HTTP to each proxy. Another type of proxy fails, but only after it got the password.
-    scheme, separator, _ = getproxies().get("https", "").partition("://")
-    if separator and scheme.lower() != "http" and not proxy_bypass(request.host):
-        raise URLError("the proxy for HTTPS must have an http:// URL")
+    _configure_proxy(request)
     try:
         with opener.open(request, timeout=_FETCH_TIMEOUT) as response:
             return response.read().decode("utf-8-sig")
@@ -440,7 +481,8 @@ class JWTAuthentication(BaseAuthentication):
             return self._jwks
         except (OSError, HTTPException, ValueError):
             # Bolt keeps the last keys. A token from a new key gets a 401 until a refresh works.
-            logger.warning("JWKS refresh from %s failed. Bolt keeps the last keys.", self.jwks_url, exc_info=True)
+            endpoint = urlsplit(self.jwks_url)._replace(query="", fragment="").geturl()
+            logger.warning("JWKS refresh from %s failed. Bolt keeps the last keys.", endpoint, exc_info=True)
             return None
         finally:
             self._jwks_refresh_lock.release()

@@ -6,7 +6,7 @@ description: Reference for django_bolt.testing - TestClient, AsyncTestClient, We
 
 The `django_bolt.testing` module has the test clients of Django-Bolt. For a task-based guide, see [Testing](../topics/testing.md).
 
-The module needs httpx. Install it with `pip install "django-bolt[testing]"`.
+The module needs httpx2. Install it with `pip install "django-bolt[testing]"`.
 
 <!-- fragment -->
 ```python
@@ -38,7 +38,7 @@ TestClient(
 )
 ```
 
-A synchronous HTTP client for one `BoltAPI`. It is a subclass of `httpx.Client`. Each request runs on a Bolt test worker thread, through the request pipeline of `runbolt`. The calling thread waits for the response.
+A synchronous HTTP client for one `BoltAPI`. It is a subclass of `httpx2.Client`. Each request runs on a Bolt test worker thread, through the request pipeline of `runbolt`. The calling thread waits for the response.
 
 The constructor registers the HTTP routes, WebSocket routes, ASGI mounts, MCP mounts and middleware of `api`. It also registers the OpenAPI docs routes, with the code of `runbolt`. The `auth`, `guards` and `enabled` values of the `OpenAPIConfig` of `api` apply. A route of `api` with the path of a docs route raises `ValueError`, as `runbolt` refuses to start with it. The client does not add the docs routes to `api`, so a later `mount()` of `api` does not copy them. A new client generates the schema again, so the schema has each route of `api` that was added before the client.
 
@@ -55,7 +55,7 @@ The constructor registers the HTTP routes, WebSocket routes, ASGI mounts, MCP mo
 | `static_files_config` | `dict \| None` | `None` | Replaces the static files settings. The keys are `url_prefix` (default `"/static"`), `directories` (a list of paths), `csp_header` and `cache_control`. |
 | `share_db_connection` | `bool` | `True` | If `True`, the handler threads use the database connection of the test while the client is open, when that connection is in a transaction. See [Test routes that use the database](../topics/testing.md#test-routes-that-use-the-database). |
 | `follow_redirects` | `bool` | `True` | If `True`, follow redirects. If `False`, give the redirect response. A request can also set it. |
-| `**kwargs` | | | Passed to `httpx.Client`. |
+| `**kwargs` | | | Passed to `httpx2.Client`. |
 
 Bolt reads the other settings when you create the client, with the code of `runbolt`. Examples are `BOLT_MAX_UPLOAD_SIZE`, `BOLT_TRUSTED_PROXIES` and `BOLT_COMPRESSION`.
 
@@ -74,17 +74,17 @@ The lifespan runs on an event loop of the client. That loop runs only during sta
 
 ### Methods
 
-`get`, `post`, `put`, `patch`, `delete`, `head` and `options` take the arguments of the `httpx.Client` method with the same name, and one more keyword argument:
+`get`, `post`, `put`, `patch`, `delete`, `head` and `options` take the arguments of the `httpx2.Client` method with the same name, and one more keyword argument:
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `stream` | `bool` | `False` | If `True`, add `iter_content()` and `iter_lines()` to the response. |
 
-`query(url, *, stream=False, **kwargs)` sends a request with the `QUERY` method. It takes the arguments of `httpx.Client.request()`.
+`query(url, *, stream=False, **kwargs)` sends a request with the `QUERY` method. It takes the arguments of `httpx2.Client.request()`.
 
-`request()`, `send()` and `stream()` are the methods of `httpx.Client`.
+`request()`, `send()` and `stream()` are the methods of `httpx2.Client`.
 
-Each method returns an `httpx.Response`. By default, the client follows redirects. Pass `follow_redirects=False` to the client or to a request to get the redirect response.
+Each method returns an `httpx2.Response`. By default, the client follows redirects. Pass `follow_redirects=False` to the client or to a request to get the redirect response.
 
 ### Streaming responses
 
@@ -151,11 +151,11 @@ AsyncTestClient(
 )
 ```
 
-An async HTTP client for one `BoltAPI`. It is a subclass of `httpx.AsyncClient`. The parameters are the same as for [`TestClient`](#testclient), with these differences:
+An async HTTP client for one `BoltAPI`. It is a subclass of `httpx2.AsyncClient`. The parameters are the same as for [`TestClient`](#testclient), with these differences:
 
 - It has no `share_db_connection` parameter. It never lends the database connection of the test. Code in an event loop gets its own connection from Django, so a test that uses the database needs committed rows.
 - It has no `use_http_layer` parameter.
-- Its methods are the methods of `httpx.AsyncClient`. They have no `stream` argument, and the client has no `query()` method. Use `request("QUERY", url)`.
+- Its methods are the methods of `httpx2.AsyncClient`. They have no `stream` argument, and the client has no `query()` method. Use `request("QUERY", url)`.
 
 Use it with `async with`. The lifespan of the API runs on the event loop of the test, so tasks that the lifespan starts run during the test.
 

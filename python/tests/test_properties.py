@@ -24,7 +24,7 @@ from http.cookies import SimpleCookie
 from typing import Annotated, Any
 from urllib.parse import quote
 
-import httpx
+import httpx2
 import jwt
 import msgspec
 import pytest
@@ -315,10 +315,10 @@ raw_queries = st.lists(st.sampled_from(QUERY_PIECES), max_size=40).map("".join)
 def _sent_query(raw: str) -> str:
     """Give the query string that the client sends for `raw`.
 
-    httpx escapes some characters, for example `é`. The server gets that
+    httpx2 escapes some characters, for example `é`. The server gets that
     string, so Django must parse that string too.
     """
-    return httpx.URL(f"http://testserver/?{raw}").query.decode("ascii")
+    return httpx2.URL(f"http://testserver/?{raw}").query.decode("ascii")
 
 
 @given(raw=raw_queries)
@@ -459,7 +459,7 @@ def test_a_json_body_of_any_bytes_answers_200_or_422(client, path, body):
         assert response.status_code == 422
 
 
-# httpx removes the dot segments "." and "..", as a browser does.
+# httpx2 removes the dot segments "." and "..", as a browser does.
 @given(value=st.text(min_size=1).filter(lambda text: text not in {".", ".."}))
 def test_a_path_param_round_trips(client, value):
     response = client.get(f"/path/{quote(value, safe='')}")

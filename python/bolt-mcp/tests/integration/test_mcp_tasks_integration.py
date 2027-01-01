@@ -11,7 +11,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 from _helpers import mcp_app_source, parse_rpc, post_rpc_modern
 
@@ -27,7 +27,7 @@ class _NewConnectionClient:
         self._server = server
 
     def post(self, path, **kwargs):
-        with httpx.Client(timeout=10) as client:
+        with httpx2.Client(timeout=10, trust_env=False) as client:
             return client.post(self._server.url(path), **kwargs)
 
 

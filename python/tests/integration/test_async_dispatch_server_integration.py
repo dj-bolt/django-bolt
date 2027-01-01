@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar
 
-import httpx
+import httpx2
 import pytest
 
 from django_bolt.testing import TestClient
@@ -78,14 +78,14 @@ class _EchoHandler(socketserver.StreamRequestHandler):
             return list(cls.received)
 
 
-def _get_concurrently(server, path: str, count: int, workers: int) -> list[httpx.Response]:
-    # One client for each thread: a shared httpx.Client races on a free-threaded build.
+def _get_concurrently(server, path: str, count: int, workers: int) -> list[httpx2.Response]:
+    # One client for each thread: a shared httpx2.Client races on a free-threaded build.
     clients = threading.local()
-    created: list[httpx.Client] = []
+    created: list[httpx2.Client] = []
 
-    def fetch(_: int) -> httpx.Response:
+    def fetch(_: int) -> httpx2.Response:
         if not hasattr(clients, "client"):
-            clients.client = httpx.Client(timeout=server.timeout)
+            clients.client = httpx2.Client(timeout=server.timeout, trust_env=False)
             created.append(clients.client)
         return clients.client.get(server.url(path))
 
@@ -115,6 +115,8 @@ def test_dispatch_probes_worker_loop_default(make_server_project):
             "1",
             "-subj",
             "/CN=localhost",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
             "-keyout",
             str(private_key),
             "-out",
@@ -215,6 +217,7 @@ def test_dispatch_probes_worker_loop_default(make_server_project):
                 "BOLT_PROBE_STARTTLS_PORT": str(starttls_server.server_address[1]),
                 "BOLT_PROBE_SLOW_SINK_PORT": str(slow_sink_server.server_address[1]),
                 "BOLT_PROBE_HTTP_URL": f"https://127.0.0.1:{http_server.server_address[1]}/",
+                "BOLT_PROBE_CERT": str(certificate),
             },
         ) as server:
             _assert_probes(server)

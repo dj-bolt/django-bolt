@@ -85,7 +85,7 @@ def test_explicit_q0_overrides_star(api):
 def test_empty_accept_encoding_header(api):
     """An empty `Accept-Encoding` value names no codings → no compression.
 
-    (httpx auto-injects a default `Accept-Encoding` when none is given, so
+    (httpx2 auto-injects a default `Accept-Encoding` when none is given, so
     we can't test "no header" through TestClient; the empty-string case is
     the real edge.)
     """

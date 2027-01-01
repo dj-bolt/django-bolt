@@ -9,7 +9,7 @@ This part starts where [part 3](part-3.md) stops.
 
 ## Write the tests
 
-The test client needs httpx. Install it with the `testing` extra:
+The test client needs httpx2. Install it with the `testing` extra:
 
 ```bash
 python -m pip install "django-bolt[testing]"

@@ -10,10 +10,10 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
-- **httpx is no longer a required dependency** - Bolt used httpx for its test clients, and to get the keys of `JWTAuthentication(jwks_url=...)` and `oidc_issuer`. Now the standard library gets the keys, and httpx is in the new `testing` extra. A server process does not load httpx. (#1041) **Behavior change:**
-  - A project that uses `django_bolt.testing` must install `django-bolt[testing]`. Without httpx, the import raises an error that names the extra.
-  - The fetch of the keys trusts the default CA certificates of Python, not those of certifi. A minimal container image can have none: install its `ca-certificates` package, or set `SSL_CERT_FILE`. For Python from python.org on macOS, run `Install Certificates.command`.
-  - The fetch uses `HTTPS_PROXY` only with an `http://` proxy URL. With an `https://` or SOCKS proxy URL, the fetch fails before it connects. The fetch does not use `ALL_PROXY`.
+- **Bolt no longer requires httpx** (#1041). The standard library fetches OIDC discovery documents and remote JWT keys. Bolt uses `truststore` and the system CA certificates by default.
+  - Keep the system CA certificates up to date. To use your own certificates, set `SSL_CERT_FILE` or `SSL_CERT_DIR`. The file takes priority.
+  - Install `django-bolt[testing]` to use `django_bolt.testing`. The clients now extend `httpx2.Client` and `httpx2.AsyncClient`. Use `httpx2` for response types and exceptions.
+  - Bolt checks `HTTPS_PROXY`, then `ALL_PROXY`, and respects `NO_PROXY`. Use an `http://` proxy URL without credentials. Bolt rejects other proxy schemes and credentials before it connects.
   - A `jwks_url` or `oidc_issuer` that contains a user name or password raises `ImproperlyConfigured`.
 
 ## [0.14.1]

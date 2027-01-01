@@ -9,7 +9,7 @@ Each test verifies the default-on path: a plain `EventSourceResponse(gen())`
 or `StreamingResponse(gen())` with no `compress=` kwarg and no `@no_compress`,
 relying entirely on the default `BoltAPI().compression = CompressionConfig()`.
 
-httpx auto-decodes `Content-Encoding: br`/`gzip` when the corresponding
+httpx2 auto-decodes `Content-Encoding: br`/`gzip` when the corresponding
 decoder package is installed, so `resp.content` is the *decoded* bytes. We
 assert on the `Content-Encoding` header for wire compression and inspect the
 decoded body for payload integrity.

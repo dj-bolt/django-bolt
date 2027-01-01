@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 
 from .apps import PACKAGE_ROOT
 
@@ -92,7 +92,7 @@ def generate_load(
     """Bombard *url* with concurrent keep-alive requests for *duration_s*.
 
     A dependency-free stand-in for an external load tool (bombardier/wrk): each
-    worker thread drives its own connection-pooled ``httpx.Client`` so requests
+    worker thread drives its own connection-pooled ``httpx2.Client`` so requests
     reuse connections the way a real client does.
 
     Only idempotent GETs are issued, so — like any real HTTP client or load
@@ -119,7 +119,7 @@ def generate_load(
         failed = 0
         retried = 0
         local_errors: collections.Counter[str] = collections.Counter()
-        with httpx.Client(timeout=timeout_s) as client:
+        with httpx2.Client(timeout=timeout_s, trust_env=False) as client:
             while not stop.is_set() and time.monotonic() < deadline:
                 succeeded = False
                 had_retry = False
@@ -133,7 +133,7 @@ def generate_load(
                         if succeeded:
                             break
                         local_errors[f"status={response.status_code}"] += 1
-                    except httpx.HTTPError as exc:
+                    except httpx2.HTTPError as exc:
                         local_errors[type(exc).__name__] += 1
                     had_retry = True
                     time.sleep(0.02 * (attempt + 1))
@@ -411,12 +411,12 @@ class RunningServer:
     port: int
     startup_path: str
     timeout: float = DEFAULT_TIMEOUT
-    client: httpx.Client = field(init=False)
+    client: httpx2.Client = field(init=False)
     _stdout: str | None = field(default=None, init=False)
     _stderr: str | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
-        self.client = httpx.Client(timeout=self.timeout, follow_redirects=True)
+        self.client = httpx2.Client(timeout=self.timeout, follow_redirects=True, trust_env=False)
         self.wait_until_ready()
 
     @property
@@ -441,7 +441,7 @@ class RunningServer:
             try:
                 response = self.client.get(self.url(self.startup_path))
                 probe_ok = response.status_code < 500
-            except httpx.HTTPError:
+            except httpx2.HTTPError:
                 probe_ok = False
             if probe_ok:
                 # A 200 alone is not proof of readiness: a stale server from a
@@ -488,7 +488,7 @@ class RunningServer:
             pids.add(pid)
         return pids
 
-    def request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
+    def request(self, method: str, path: str, **kwargs: Any) -> httpx2.Response:
         if self.process.poll() is not None:
             # Refuse to send the request: with our process dead, whatever
             # answers on this port is a different server, and asserting against
@@ -502,18 +502,18 @@ class RunningServer:
             )
         return self.client.request(method, self.url(path), **kwargs)
 
-    def get(self, path: str, **kwargs: Any) -> httpx.Response:
+    def get(self, path: str, **kwargs: Any) -> httpx2.Response:
         return self.request("GET", path, **kwargs)
 
     def wait_for_response(
         self,
         path: str,
-        predicate: Callable[[httpx.Response], bool],
+        predicate: Callable[[httpx2.Response], bool],
         *,
         timeout: float = DEFAULT_TIMEOUT,
         interval: float = 0.2,
         **kwargs: Any,
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         deadline = time.time() + timeout
         last_error: Exception | None = None
         while time.time() < deadline:
@@ -523,7 +523,7 @@ class RunningServer:
                 response = self.get(path, **kwargs)
                 if predicate(response):
                     return response
-            except httpx.HTTPError as exc:
+            except httpx2.HTTPError as exc:
                 last_error = exc
             time.sleep(interval)
         if last_error is not None:

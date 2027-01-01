@@ -41,7 +41,7 @@ def test_a_static_prefix_of_slash_does_not_shadow_the_routes(tmp_path):
 def test_a_header_value_loses_its_outer_spaces_and_tabs():
     """An HTTP server removes the spaces and tabs around a header value (RFC 9110 section 5.5).
 
-    httpx refuses to send such a value to a real server, so this case is not in ``parity_cases``.
+    httpx2 refuses to send such a value to a real server, so this case is not in ``parity_cases``.
     """
     local_api = BoltAPI()
 

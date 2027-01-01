@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_bytes, app_source
@@ -275,7 +275,7 @@ def test_runbolt_dev_keeps_watching_when_a_reloaded_worker_crashes(make_server_p
         while time.time() < deadline:
             try:
                 server.get("/version")
-            except httpx.HTTPError:
+            except httpx2.HTTPError:
                 break
             time.sleep(0.2)
         else:

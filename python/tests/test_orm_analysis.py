@@ -16,6 +16,7 @@ import threading
 import urllib.parse
 from time import sleep
 
+import httpx2
 import pytest
 from django.contrib.auth.models import User
 from django.db import connection, connections
@@ -302,6 +303,14 @@ class TestHandlerAnalysis:
 
         assert analysis.has_blocking_io is True
         assert analysis.blocking_operations == {"requests.get"}
+
+    def test_httpx2_get_blocks(self):
+        def fetch():
+            return httpx2.get("https://example.com")
+
+        analysis = analyze_handler(fetch)
+        assert analysis.has_blocking_io is True
+        assert analysis.blocking_operations == {"httpx2.get"}
 
 
 class TestRequestComponentAnalysis:

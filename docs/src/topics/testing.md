@@ -6,11 +6,13 @@ description: Test Django-Bolt routes with TestClient. It sends each request thro
 
 `TestClient` sends requests to a `BoltAPI` in the test process. Each request goes through the same Rust pipeline as under `runbolt`: routing, validation, authentication, guards, middleware, CORS and compression. You start no server and open no port.
 
-`TestClient` is an [`httpx.Client`](https://www.python-httpx.org/api/#client). Install httpx with the `testing` extra:
+`TestClient` extends `httpx2.Client`. Install the `testing` extra with this command.
 
 ```bash
 pip install "django-bolt[testing]"
 ```
+
+If you migrate from `httpx`, update your imports for client types, responses and exceptions to `httpx2`.
 
 ```python title="tests/test_hello.py"
 from django_bolt import BoltAPI
@@ -164,7 +166,7 @@ def test_ping(client):
 
 ## Send requests
 
-`TestClient` has one method for each HTTP method: `get`, `post`, `put`, `patch`, `delete`, `head`, `options` and `query`. The arguments are the arguments of httpx:
+`TestClient` has one method for each HTTP method: `get`, `post`, `put`, `patch`, `delete`, `head`, `options` and `query`. The arguments are the arguments of httpx2:
 
 <!-- fragment -->
 ```python
@@ -177,7 +179,7 @@ client.post("/import", content=b"raw bytes")
 client.query("/articles/search", json={"title": "Hello", "body": "..."})
 ```
 
-The response is an `httpx.Response`. Read `response.status_code`, `response.headers`, `response.json()`, `response.text` and `response.content`.
+The response is an `httpx2.Response`. Read `response.status_code`, `response.headers`, `response.json()`, `response.text` and `response.content`.
 
 `TestClient` follows redirects. To check the redirect itself, pass `follow_redirects=False` to the request, or to `TestClient` for all requests:
 
@@ -579,7 +581,7 @@ Use `TransactionTestCase` only for a test that passes `share_db_connection=False
 
 ## Test against a live server
 
-Use a live server only for behavior that needs a real socket. For example, a client SDK that needs a URL, or an SSE consumer that must get events while the handler still sends them. Start `runbolt` in a subprocess and send requests with httpx:
+Use a live server only for behavior that needs a real socket. For example, a client SDK that needs a URL, or an SSE consumer that must get events while the handler still sends them. Start `runbolt` in a subprocess and send requests with httpx2:
 
 ```python title="tests/conftest.py"
 import socket
@@ -587,7 +589,7 @@ import subprocess
 import sys
 import time
 
-import httpx
+import httpx2
 import pytest
 
 
@@ -601,7 +603,7 @@ def free_port() -> int:
 def bolt_server():
     port = free_port()
     process = subprocess.Popen([sys.executable, "manage.py", "runbolt", "--host", "127.0.0.1", "--port", str(port)])
-    client = httpx.Client(base_url=f"http://127.0.0.1:{port}")
+    client = httpx2.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False)
     try:
         deadline = time.time() + 15
         while True:
@@ -611,7 +613,7 @@ def bolt_server():
                 # Each response, also a 404, shows that the server is up. Read only the headers.
                 with client.stream("GET", "/"):
                     break
-            except httpx.TransportError as err:
+            except httpx2.TransportError as err:
                 if time.time() > deadline:
                     raise TimeoutError("server did not become ready in 15s") from err
                 time.sleep(0.2)

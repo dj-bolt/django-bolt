@@ -22,7 +22,7 @@ import sys
 import sysconfig
 from concurrent.futures import ThreadPoolExecutor
 
-import httpx
+import httpx2
 import pytest
 
 from django_bolt.management.commands.runbolt import default_worker_threads
@@ -154,7 +154,7 @@ def test_async_handlers_stay_on_their_worker_thread(make_server_project):
 
         def worker(worker_id: int) -> list[dict]:
             bodies = []
-            with httpx.Client(timeout=30) as client:
+            with httpx2.Client(timeout=30, trust_env=False) as client:
                 for i in range(requests_per_thread):
                     n = worker_id * 100 + i
                     response = client.get(server.url(f"/thread/{n}"))
@@ -210,7 +210,7 @@ def test_streams_on_different_worker_threads_do_not_share_a_context(make_server_
     with project.start(extra_args=["--workers", "4"]) as server:
 
         def worker(worker_id: int) -> list[str]:
-            with httpx.Client(timeout=30) as client:
+            with httpx2.Client(timeout=30, trust_env=False) as client:
                 return [client.get(server.url(f"/stream/{worker_id * 100 + i}")).text for i in range(40)]
 
         with ThreadPoolExecutor(max_workers=16) as pool:

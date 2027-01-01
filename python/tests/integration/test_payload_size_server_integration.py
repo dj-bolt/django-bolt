@@ -5,7 +5,7 @@ always sets Content-Length, so they only exercise the early Content-Length 413
 fast-reject. They never hit the streaming ``total_read > max_payload_size`` branch
 in src/handler.rs that protects chunked uploads that omit Content-Length.
 
-These tests send a real chunked request (httpx streams a generator body with
+These tests send a real chunked request (httpx2 streams a generator body with
 Transfer-Encoding: chunked, no Content-Length) to a live runbolt server and
 assert the streaming overflow branch returns 413.
 """

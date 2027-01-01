@@ -15,10 +15,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError, URLError
 
 import pytest
+import truststore
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from django_bolt.auth import JWTAuthentication
 from django_bolt.auth import backends as auth_backends
@@ -28,7 +29,7 @@ KEYS = {"keys": []}
 
 @pytest.fixture(autouse=True)
 def no_proxy(monkeypatch):
-    for name in ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"):
+    for name in ("https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY", "SSL_CERT_DIR"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -47,6 +48,7 @@ def certificate(tmp_path_factory):
         .not_valid_before(now - datetime.timedelta(days=1))
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
     )
@@ -65,7 +67,8 @@ def provider(certificate, monkeypatch):
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             self.server.seen.append((self.path, self.headers["User-Agent"]))
-            status = {"/keys": 200, "/cut": 200, "/moved": 302}.get(self.path, 503)
+            self.server.hosts.append(self.headers["Host"])
+            status = {"/keys": 200, "/cut": 200, "/moved": 302}.get(self.path.partition("?")[0], 503)
             body = json.dumps(KEYS).encode()
             self.send_response(status)
             if status == 302:
@@ -86,6 +89,7 @@ def provider(certificate, monkeypatch):
     server = Server(("127.0.0.1", 0), Handler)
     server.socket = context.wrap_socket(server.socket, server_side=True)
     server.seen = []
+    server.hosts = []
     server.url = f"https://127.0.0.1:{server.server_port}"
     monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
     thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
@@ -123,16 +127,18 @@ def test_an_error_status_or_a_cut_response_is_not_a_key_set(provider, path, erro
 
 def test_a_certificate_that_is_not_trusted_is_refused(provider, monkeypatch):
     monkeypatch.delenv("SSL_CERT_FILE")
-    with pytest.raises(URLError, match="CERTIFICATE_VERIFY_FAILED"):
+    with pytest.raises(URLError) as error:
         _auth(f"{provider.url}/keys")._resolve_jwks()
+    assert isinstance(error.value.reason, ssl.SSLCertVerificationError)
     assert provider.seen == []
 
 
 def test_the_certificate_is_checked_when_a_package_turns_off_the_default_check(provider, monkeypatch):
     monkeypatch.delenv("SSL_CERT_FILE")
     monkeypatch.setattr(ssl, "_create_default_https_context", ssl._create_unverified_context)
-    with pytest.raises(URLError, match="CERTIFICATE_VERIFY_FAILED"):
+    with pytest.raises(URLError) as error:
         _auth(f"{provider.url}/keys")._resolve_jwks()
+    assert isinstance(error.value.reason, ssl.SSLCertVerificationError)
 
 
 def test_ssl_cert_file_has_priority_over_ssl_cert_dir(provider, tmp_path, monkeypatch):
@@ -148,12 +154,36 @@ def test_ssl_cert_file_has_priority_over_ssl_cert_dir(provider, tmp_path, monkey
     assert [context.get("capath") for context in contexts] == [None, str(tmp_path)]
 
 
-@pytest.mark.parametrize("scheme", ["https", "socks5"])
-def test_a_proxy_that_urllib_cannot_use_does_not_get_the_password(provider, monkeypatch, scheme):
-    """urllib sends the password without encryption to each proxy, also to an ``https://`` one."""
+def test_the_default_fetch_uses_the_system_trust_store(provider, certificate, monkeypatch):
+    monkeypatch.delenv("SSL_CERT_FILE")
+    original = truststore.SSLContext
+
+    def trust_test_provider(protocol):
+        context = original(protocol)
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname
+        context.load_verify_locations(cafile=str(certificate))
+        return context
+
+    monkeypatch.setattr(truststore, "SSLContext", trust_test_provider)
+    assert json.loads(_auth(f"{provider.url}/keys")._resolve_jwks()) == KEYS
+
+
+@pytest.mark.parametrize("proxy_url", ["https://127.0.0.1:1", "socks5://127.0.0.1:1", "127.0.0.1:1", "http://"])
+def test_an_unsupported_proxy_does_not_fall_back_to_a_direct_request(provider, monkeypatch, proxy_url):
+    monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+    with pytest.raises(URLError, match="http://"):
+        _auth(f"{provider.url}/keys")._resolve_jwks()
+    assert provider.seen == []
+
+
+@pytest.mark.parametrize("variable", ["HTTPS_PROXY", "all_proxy"])
+@pytest.mark.parametrize("scheme", ["https://", "socks5://", "http://", ""])
+def test_a_proxy_cannot_receive_credentials(provider, monkeypatch, scheme, variable):
+    """Reject credentials before opening a connection to the proxy."""
     with socket.create_server(("127.0.0.1", 0)) as proxy:
         proxy.setblocking(False)
-        monkeypatch.setenv("HTTPS_PROXY", f"{scheme}://user:secret@127.0.0.1:{proxy.getsockname()[1]}")
+        monkeypatch.setenv(variable, f"{scheme}user:secret@127.0.0.1:{proxy.getsockname()[1]}")
         monkeypatch.setattr(auth_backends, "_FETCH_TIMEOUT", 0.2)
         auth = _auth(f"{provider.url}/keys")
         with pytest.raises(URLError, match="http://") as error:
@@ -163,6 +193,66 @@ def test_a_proxy_that_urllib_cannot_use_does_not_get_the_password(provider, monk
             proxy.accept()
         monkeypatch.setenv("NO_PROXY", "127.0.0.1")
         assert json.loads(auth._resolve_jwks()) == KEYS
+
+
+@pytest.mark.parametrize("variable", ["HTTPS_PROXY", "ALL_PROXY"])
+@pytest.mark.parametrize("allow", [True, False])
+def test_a_plain_proxy_gets_only_the_connect_target(provider, monkeypatch, variable, allow):
+    seen = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self):
+            seen.append((self.path, self.headers.get("Proxy-Authorization")))
+            if not allow:
+                self.send_error(403)
+                return
+            self.send_response(200)
+            self.end_headers()
+            # Serve the provider on the same socket after the client starts TLS.
+            with provider.socket.context.wrap_socket(self.connection, server_side=True) as tunnel:
+                provider.RequestHandlerClass(tunnel, self.client_address, provider)
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+        monkeypatch.setenv(variable, f"http://127.0.0.1:{proxy.server_port}")
+        thread = threading.Thread(target=proxy.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            auth = _auth(f"{provider.url}/keys?token=private")
+            if allow:
+                assert json.loads(auth._resolve_jwks()) == KEYS
+            else:
+                with pytest.raises(URLError, match="403"):
+                    auth._resolve_jwks()
+        finally:
+            proxy.shutdown()
+            thread.join()
+    assert seen == [(f"127.0.0.1:{provider.server_port}", None)]
+    assert provider.seen == ([("/keys?token=private", "django-bolt")] if allow else [])
+    assert provider.hosts == ([f"127.0.0.1:{provider.server_port}"] if allow else [])
+
+
+def test_an_http_proxy_without_a_port_uses_port_80(provider, monkeypatch):
+    addresses = []
+
+    def refuse(address, *args, **kwargs):
+        addresses.append(address)
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example")
+    monkeypatch.setenv("ALL_PROXY", "http://fallback.example:8080")
+    with pytest.raises(URLError):
+        _auth(f"{provider.url}/keys")._resolve_jwks()
+    assert addresses == [("proxy.example", 80)]
+
+
+def test_a_failed_refresh_does_not_log_the_query_string(provider, caplog):
+    assert _auth(f"{provider.url}/down?token=secret-query-value")._refresh_jwks() is None
+    assert f"{provider.url}/down" in caplog.text
+    assert "secret-query-value" not in caplog.text
 
 
 def test_a_missing_ssl_cert_file_is_an_error(monkeypatch):
@@ -183,18 +273,20 @@ def test_a_provider_that_does_not_answer_times_out(monkeypatch):
         assert auth._refresh_jwks() is None
 
 
-def _run_without_httpx(code: str) -> subprocess.CompletedProcess:
-    # None in sys.modules makes the import fail, as if httpx is not installed.
+def _run_without_http_clients(code: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-c", f"import sys; sys.modules['httpx'] = None\n{code}"], capture_output=True, text=True
+        [sys.executable, "-c", f"import sys; sys.modules['httpx'] = sys.modules['httpx2'] = None\n{code}"],
+        capture_output=True,
+        text=True,
     )
 
 
-def test_the_server_modules_import_without_httpx():
-    result = _run_without_httpx("import django_bolt, django_bolt.auth.backends")
+def test_the_server_modules_import_without_http_clients():
+    result = _run_without_http_clients("import django_bolt, django_bolt.auth.backends")
     assert result.returncode == 0, result.stderr
 
 
-def test_the_test_client_names_the_extra_when_httpx_is_missing():
-    result = _run_without_httpx("import django_bolt.testing")
+def test_the_test_client_names_the_extra_when_httpx2_is_missing():
+    result = _run_without_http_clients("import django_bolt.testing")
+    assert "needs httpx2" in result.stderr
     assert 'pip install "django-bolt[testing]"' in result.stderr

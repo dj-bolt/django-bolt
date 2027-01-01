@@ -248,6 +248,7 @@ BLOCKING_IO_MODULES = frozenset(
         "urllib.request",
         "urllib3",
         "httpx",  # sync client
+        "httpx2",
         "socket",
         "subprocess",
         "os",

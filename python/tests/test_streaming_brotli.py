@@ -4,7 +4,7 @@ The framework auto-compresses streaming responses based on the
 ``CompressionConfig`` attached to the ``BoltAPI`` (same model as buffered
 responses). Per-route opt-out: ``@no_compress``.
 
-httpx auto-decodes ``Content-Encoding: br`` / ``gzip`` / ``zstd`` when the
+httpx2 auto-decodes ``Content-Encoding: br`` / ``gzip`` / ``zstd`` when the
 corresponding decoder package is installed, so ``resp.content`` is the
 *decoded* plain bytes. Tests:
   1. Assert ``Content-Encoding`` to confirm wire compression was applied.
@@ -54,7 +54,7 @@ def test_streaming_default_brotli_when_config_default():
         assert resp.status_code == 200
         assert resp.headers.get("content-encoding", "").lower() == "br"
         assert "accept-encoding" in resp.headers.get("vary", "").lower()
-        # httpx auto-decodes brotli → content equals joined chunks.
+        # httpx2 auto-decodes brotli → content equals joined chunks.
         assert resp.content == "".join(chunks).encode()
 
 
@@ -76,7 +76,7 @@ def test_streaming_default_sse_when_config_default():
         resp = client.get("/feed", headers={"Accept-Encoding": "br"})
         assert resp.status_code == 200
         assert resp.headers.get("content-encoding", "").lower() == "br"
-        # httpx decoded the brotli stream; verify SSE wire format.
+        # httpx2 decoded the brotli stream; verify SSE wire format.
         decoded = resp.content
         for i in range(5):
             assert f'data: {{"i": {i}}}\n\n'.encode() in decoded or f'data: {{"i":{i}}}\n\n'.encode() in decoded
@@ -135,13 +135,13 @@ def test_streaming_no_compression_when_disabled():
 
 def test_streaming_gzip_fallback():
     """Backend brotli, but client only accepts gzip and `gzip_fallback=True`:
-    the stream is gzip-encoded per chunk and httpx auto-decodes.
+    the stream is gzip-encoded per chunk and httpx2 auto-decodes.
     """
     api = _make_text_api(["abc", "def", "ghi"], compression=CompressionConfig(backend="brotli"))
     with TestClient(api) as client:
         resp = client.get("/stream", headers={"Accept-Encoding": "gzip"})
         assert resp.headers.get("content-encoding", "").lower() == "gzip"
-        # httpx decoded the gzip stream.
+        # httpx2 decoded the gzip stream.
         assert resp.content == b"abcdefghi"
 
 
@@ -192,7 +192,7 @@ def test_event_source_response_rejects_removed_compress_kwarg():
 
 def test_streaming_brotli_skips_global_compression():
     """Streaming compression runs inside the handler; the global compression
-    middleware must bypass any pre-set `Content-Encoding`. httpx's auto-decode
+    middleware must bypass any pre-set `Content-Encoding`. httpx2's auto-decode
     would produce garbage bytes if the middleware re-wrapped the body.
     """
     api = BoltAPI(compression=CompressionConfig(backend="brotli", minimum_size=1))
@@ -283,7 +283,7 @@ def test_streaming_preserves_caller_content_encoding_skip_codec():
         resp = client.get("/cached", headers={"Accept-Encoding": "br"})
         assert resp.status_code == 200
         assert resp.headers.get("content-encoding", "").lower() == "br"
-        # httpx auto-decodes brotli once → original payload.
+        # httpx2 auto-decodes brotli once → original payload.
         assert resp.content == b"already-brotli'd-payload"
 
 
