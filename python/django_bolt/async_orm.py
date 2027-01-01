@@ -716,21 +716,26 @@ class _Pool:
         if self.expirer is None:
             self.expirer = loop.call_later(_acquire_seconds, self._expire_waiters, loop)
         try:
-            link = await waiter
+            try:
+                link = await waiter
+            finally:
+                if counters is not None:
+                    counters.wait_seconds += loop.time() - started
         except asyncio.CancelledError:
+            received = waiter.done() and not waiter.cancelled()
+            if received and waiter.exception() is not None:
+                # The queue already counted the timeout before the task resumed.
+                raise
             if counters is not None:
                 counters.cancelled += 1
             # A read that got its turn and then stops gives the turn to the next read.
-            if waiter.done() and not waiter.cancelled() and waiter.exception() is None:
+            if received:
                 taken = waiter.result()
                 if taken is None:
                     self._closed_one()
                 else:
                     self.finished(taken)
             raise
-        finally:
-            if counters is not None:
-                counters.wait_seconds += loop.time() - started
         if link is None:
             return await self._open(loop)
         return link

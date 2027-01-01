@@ -185,6 +185,40 @@ def test_close_cursor_releases_both_slots_when_execute_raises():
     assert len(finished_calls) == 2
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_pool_stats_cancel_after_the_queue_decides(monkeypatch, expired):
+    async def run():
+        loop = asyncio.get_running_loop()
+        pool = async_orm._Pool("default", None, {}, object, {})
+        # Reserve all the places without opening a real connection.
+        limit = async_orm._connection_limit
+        pool.opened = limit
+        with monkeypatch.context() as clock:
+            # Charge five seconds for returning the slot if timing includes cleanup.
+            clock.setattr(loop, "time", lambda: 10.0 if pool.opened == limit else 15.0)
+            task = asyncio.create_task(pool.acquire())
+            await asyncio.sleep(0)
+            assert pool.counters.queued == 1
+            if expired:
+                pool.expirer.cancel()
+                pool.waiting_since[0] -= async_orm._acquire_seconds + 1
+                pool._expire_waiters(loop)
+            else:
+                pool._closed_one()
+            # Cancel before the task can consume the exception or the slot.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            pool.close()
+            assert pool.opened == (limit if expired else limit - 1)
+            assert pool.counters.timeouts == int(expired)
+            assert pool.counters.cancelled == int(not expired)
+            assert pool.counters.wait_seconds == 0
+
+    with override_settings(BOLT_ORM_POOL_STATS=True):
+        asyncio.run(run())
+
+
 def test_pool_shutdown_and_cursor_completion_close_each_connection_once():
     """Closing the first connection gives the loop time to finish a cursor on the second."""
     pool = async_orm._Pool("default", None, {}, object, {})
