@@ -968,18 +968,18 @@ class BoltAPI:
 
             async def _dispatch_with_signals(handler, request, handler_id=None):
                 """Dispatch wrapper that emits Django signals."""
-                await request_started.asend(
-                    sender=BoltAPI,
-                    scope={
-                        "type": "http",
-                        "method": request.method,
-                        "path": request.path,
-                        # Rust keeps the query and headers on every route when signals are on.
-                        "query_string": request._signal_query_string,
-                        "headers": request.headers,
-                    },
-                )
                 try:
+                    await request_started.asend(
+                        sender=BoltAPI,
+                        scope={
+                            "type": "http",
+                            "method": request.method,
+                            "path": request.path,
+                            # Rust keeps the query and headers on every route when signals are on.
+                            "query_string": request._signal_query_string,
+                            "headers": request.headers,
+                        },
+                    )
                     return await _original_dispatch(handler, request, handler_id)
                 finally:
                     await request_finished.asend(sender=BoltAPI)
@@ -4390,10 +4390,20 @@ class BoltAPI:
                     "mount_namespaces": (app.namespace or "", *meta.get("mount_namespaces", ())),
                 }
 
+                if self._emit_signals:
+                    self._handler_meta[new_handler_id]["can_lane_dispatch"] = False
+
             # Copy middleware metadata (with path updated)
             if handler_id in app._handler_middleware:
                 middleware_meta = app._handler_middleware[handler_id].copy()
                 middleware_meta["path"] = new_path
+                if self._emit_signals:
+                    # The parent dispatches the route. Its signals need the async path and both request maps.
+                    middleware_meta["can_sync_dispatch"] = False
+                    middleware_meta["can_lane_dispatch"] = False
+                    middleware_meta["needs_query"] = True
+                    middleware_meta["needs_headers"] = True
+                    middleware_meta.pop("prebind_only", None)
                 self._handler_middleware[new_handler_id] = middleware_meta
 
             # A route that ``app`` mounted from another API keeps that API.

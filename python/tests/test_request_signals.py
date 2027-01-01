@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from typing import Annotated, Any
 
@@ -130,6 +131,45 @@ def test_request_started_gets_the_query_string_and_the_headers(started_scopes, r
     assert first["headers"]["x-test"] == "one"
     assert second["query_string"] == b""
     assert "x-test" not in second["headers"]
+
+
+def _awaiting(api: BoltAPI) -> None:
+    @api.get("/route")
+    async def handler():
+        await asyncio.sleep(0)
+        return {"ok": True}
+
+
+@pytest.mark.parametrize("register", [_awaiting, _plain, _sync, _reads_one_header])
+def test_mounted_routes_use_the_parent_signal_scope(started_scopes, register):
+    with override_settings(BOLT_EMIT_SIGNALS=False):
+        child = BoltAPI()
+        register(child)
+    with override_settings(BOLT_EMIT_SIGNALS=True):
+        parent = BoltAPI()
+        parent.mount("/sub", child)
+    with TestClient(parent) as client:
+        assert client.get("/sub/route?a=1", headers={"X-Test": "one"}).status_code == 200
+    (scope,) = started_scopes
+    assert scope["path"] == "/sub/route"
+    assert scope["query_string"] == b"a=1"
+    assert scope["headers"]["x-test"] == "one"
+
+
+@pytest.mark.django_db
+def test_request_finished_runs_when_a_start_receiver_fails(events, settings):
+    settings.BOLT_EMIT_SIGNALS = True
+
+    def fail(sender, **kwargs):
+        raise RuntimeError("start failed")
+
+    request_started.connect(fail, sender=BoltAPI)
+    try:
+        with TestClient(_api(events), raise_server_exceptions=False) as client:
+            assert client.post("/items").status_code == 500
+        assert events == [("started", BoltAPI, "http", "POST", "/items"), ("finished", BoltAPI)]
+    finally:
+        request_started.disconnect(fail, sender=BoltAPI)
 
 
 def test_signal_query_bytes_keep_the_original_encoding(started_scopes):
