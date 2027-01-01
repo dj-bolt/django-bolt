@@ -279,25 +279,23 @@ def stream_body(content: Any, is_async: bool, script_prefix: str) -> Any:
     iterates ``content`` as Rust does.
     """
     if is_async:
-        return _async_body(content, script_prefix)
+        return _AsyncBody(content, script_prefix)
     return _sync_body(content, script_prefix)
 
 
-async def _async_body(content: Any, script_prefix: str) -> Any:
-    # The task of the body has a context of its own.
-    set_script_prefix(script_prefix)
-    iterator = content.__aiter__() if hasattr(content, "__aiter__") else content
-    try:
-        while True:
-            try:
-                item = await iterator.__anext__()
-            except StopAsyncIteration:
-                return
-            yield item
-    finally:
-        aclose = getattr(iterator, "aclose", None)
-        if aclose is not None:
-            await aclose()
+class _AsyncBody:
+    """Set the prefix in the stream task and let the forwarder close the iterator after it stops accepting cancellation."""
+
+    __slots__ = ("content", "script_prefix")
+
+    def __init__(self, content: Any, script_prefix: str) -> None:
+        self.content = content
+        self.script_prefix = script_prefix
+
+    def __aiter__(self) -> Any:
+        set_script_prefix(self.script_prefix)
+        content = self.content
+        return content.__aiter__() if hasattr(content, "__aiter__") else content
 
 
 def _sync_body(content: Any, script_prefix: str) -> Any:

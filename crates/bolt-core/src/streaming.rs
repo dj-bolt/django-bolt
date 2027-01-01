@@ -114,11 +114,11 @@ async def forward(gen, sender, disconnect):
     logger = logging.getLogger("django_bolt.streaming")
     iterator = None
     try:
+        # Resolve the iterator even on an early disconnect so finally can close it.
+        iterator = gen.__aiter__() if hasattr(gen, "__aiter__") else gen
         if disconnect.disconnected:
             return
         disconnect.task = asyncio.current_task()
-        # Inside the try: an error here must also end the body, or the response waits forever.
-        iterator = gen.__aiter__() if hasattr(gen, "__aiter__") else gen
         while True:
             item = await iterator.__anext__()
             should_continue = sender.send(item)
@@ -592,5 +592,52 @@ fn create_python_stream_with_config(
             rx.recv().await.map(|item| (item, rx))
         });
         Box::pin(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_before_first_read_closes_iterator() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("stream", get_async_stream_forwarder(py)?)?;
+            let event_loop = py.import("asyncio")?.call_method0("new_event_loop")?;
+            globals.set_item("loop", &event_loop)?;
+            let (tx, rx) = mpsc::channel(1);
+            let sender = AsyncStreamSender {
+                locals: TaskLocals::new(event_loop),
+                tx: Arc::new(Mutex::new(Some(tx))),
+            };
+            globals.set_item("sender", Py::new(py, sender)?)?;
+            py.run(
+                c"
+events = []
+class Body:
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        events.append('read')
+        raise StopAsyncIteration
+    async def aclose(self):
+        events.append('close')
+
+disconnect = stream.Disconnect()
+disconnect.cancel()
+try:
+    loop.run_until_complete(stream.forward(Body(), sender, disconnect))
+finally:
+    loop.close()
+assert events == ['close'], events
+",
+                Some(&globals),
+                None,
+            )?;
+            assert!(rx.is_closed());
+            Ok(())
+        })
     }
 }

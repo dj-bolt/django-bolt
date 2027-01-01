@@ -43,11 +43,13 @@ import weakref
 from typing import Annotated
 
 import httpx2
+from django.urls import get_script_prefix
 
 from django_bolt import BoltAPI, _core
 from django_bolt.concurrency import sync_to_thread
 from django_bolt.exceptions import HTTPException
 from django_bolt.params import Depends
+from django_bolt.responses import StreamingResponse
 
 api = BoltAPI()
 PAYLOAD = {"message": "hello", "n": 1}
@@ -447,6 +449,8 @@ async def t_worker_server():
 
 _stream_tasks = weakref.WeakSet()
 _idle_cleanup = []
+_close_events = []
+_finish_close = asyncio.Event()
 
 
 @api.get("/t-stream-read")
@@ -489,6 +493,34 @@ async def t_stream_factory():
     previous = loop.get_task_factory()
     loop.set_task_factory(factory)
     return await t_stream_read()
+
+
+@api.get("/t-stream-closing")
+async def t_stream_closing():
+    class Body:
+        first = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self.first:
+                raise StopAsyncIteration
+            self.first = False
+            return b"first\n"
+
+        async def aclose(self):
+            _close_events.append(get_script_prefix())
+            await _finish_close.wait()
+            _close_events.append((await _worker_echo()).decode().strip())
+
+    return StreamingResponse(Body())
+
+
+@api.get("/t-stream-finish-close")
+async def t_stream_finish_close():
+    _finish_close.set()
+    return {"events": _close_events}
 
 
 @api.get("/t-stream-tasks")

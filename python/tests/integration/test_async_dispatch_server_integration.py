@@ -78,6 +78,19 @@ def test_idle_stream_finishes_async_cleanup_after_disconnect(make_server_project
 
 
 @pytest.mark.server_integration
+def test_disconnect_during_prefixed_stream_close_finishes_cleanup(make_server_project):
+    project = make_server_project(
+        api_module=app_module("dispatch_probes"), settings_extra="FORCE_SCRIPT_NAME = '/app'\n"
+    )
+    with project.start(extra_args=["--workers", "1"]) as server:
+        with server.client.stream("GET", f"{server.base_url}/t-stream-closing") as response:
+            assert next(response.iter_lines()) == "first"
+        server.wait_for_json(
+            "/t-stream-finish-close", lambda state: state["events"] == ["/app/", "worker-server"], timeout=5
+        )
+
+
+@pytest.mark.server_integration
 def test_stream_retains_unhashable_factory_result(make_server_project):
     project = make_server_project(api_module=app_module("dispatch_probes"))
     with project.start(extra_args=["--workers", "1"]) as server:
