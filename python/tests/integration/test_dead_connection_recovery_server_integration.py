@@ -247,10 +247,14 @@ class FreezableProxy:
     def __init__(self, host: str, port: int) -> None:
         self._target = (host, port)
         self._frozen = threading.Event()
+        self._closed = threading.Event()
         self._sockets: list[socket.socket] = []
         self._listener = socket.create_server(("127.0.0.1", 0))
+        self._listener.settimeout(0.05)
         self.port = self._listener.getsockname()[1]
-        threading.Thread(target=self._accept, daemon=True).start()
+        self._forwarders: list[threading.Thread] = []
+        self._acceptor = threading.Thread(target=self._accept, daemon=True)
+        self._acceptor.start()
 
     def freeze(self) -> None:
         self._frozen.set()
@@ -259,20 +263,34 @@ class FreezableProxy:
         self._frozen.clear()
 
     def close(self) -> None:
+        # Stop the acceptor before we walk the sockets. Only the acceptor adds sockets and threads.
+        self._closed.set()
         self.thaw()
-        for sock in [self._listener, *self._sockets]:
+        self._acceptor.join()
+        self._listener.close()
+        # On Linux, close alone leaves a socket open while a thread waits in recv.
+        for sock in self._sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        for thread in self._forwarders:
+            thread.join()
+        for sock in self._sockets:
             sock.close()
 
     def _accept(self) -> None:
-        while True:
+        while not self._closed.is_set():
             try:
                 client, _ = self._listener.accept()
-            except OSError:
-                return
-            upstream = socket.create_connection(self._target)
-            self._sockets += [client, upstream]
+            except TimeoutError:
+                continue
+            self._sockets.append(client)
+            upstream = socket.create_connection(self._target, timeout=5)
+            upstream.settimeout(None)
+            self._sockets.append(upstream)
             for source, target in ((client, upstream), (upstream, client)):
-                threading.Thread(target=self._forward, args=(source, target), daemon=True).start()
+                thread = threading.Thread(target=self._forward, args=(source, target), daemon=True)
+                thread.start()
+                self._forwarders.append(thread)
 
     def _forward(self, source: socket.socket, target: socket.socket) -> None:
         try:
@@ -287,6 +305,21 @@ class FreezableProxy:
             target.shutdown(socket.SHUT_WR)
 
 
+def test_proxy_close_ends_an_idle_connection():
+    """PostgreSQL must see EOF even when the client has not finished authentication."""
+    with socket.create_server(("127.0.0.1", 0)) as listener, contextlib.ExitStack() as peers:
+        listener.settimeout(5)
+        with contextlib.closing(FreezableProxy(*listener.getsockname())) as proxy:
+            client = peers.enter_context(socket.create_connection(("127.0.0.1", proxy.port), timeout=5))
+            upstream, _ = listener.accept()
+            peers.enter_context(upstream)
+            upstream.settimeout(5)
+            upstream.sendall(b"?")
+            assert client.recv(1) == b"?"
+        assert upstream.recv(1) == b""
+        assert client.recv(1) == b""
+
+
 def test_a_dead_connection_does_not_wait_for_the_idle_connections_of_its_pool(make_server_project, postgres_database):
     """A partition can leave the idle connections of the pool unable to answer.
 
@@ -295,8 +328,8 @@ def test_a_dead_connection_does_not_wait_for_the_idle_connections_of_its_pool(ma
     """
     proxy = FreezableProxy(postgres_database["host"], int(postgres_database["port"]))
     params = {**postgres_database, "host": "127.0.0.1", "port": proxy.port}
-    server, _ = start_server(make_server_project, params, settings_extra=POOL)
     try:
+        server, _ = start_server(make_server_project, params, settings_extra=POOL)
         with server:
             assert query_each_orm_thread(server, 1) == ["ok"]
             proxy.freeze()
