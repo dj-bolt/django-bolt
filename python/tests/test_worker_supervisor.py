@@ -8,13 +8,16 @@ processes are forked. Real-server behavior is covered by
 
 from __future__ import annotations
 
+import gc
 import os
 import signal
 import subprocess
 import sys
+import weakref
 
 import pytest
 
+from django_bolt._gc import freeze_before_fork
 from django_bolt.workers import WorkerSupervisor, get_rss_bytes
 
 MIB = 1024 * 1024
@@ -463,3 +466,23 @@ def test_a_failed_spawn_of_a_replacement_stops_the_old_worker():
 
     assert env.signals() == [(100, signal.SIGTERM)]
     assert not env.alive
+
+
+@pytest.mark.parametrize("processes", [1, 2])
+def test_supervisor_restores_the_collector_after_a_startup_error(processes, settings):
+    class Client:
+        pass
+
+    settings.BOLT_GC_FREEZE = True
+    live = Client()
+    cycle = Client()
+    cycle.ref = cycle
+    unreachable = weakref.ref(cycle)
+    del cycle
+    can_freeze = processes > 1 and gc.isenabled() and not gc.get_freeze_count()
+    with pytest.raises(RuntimeError, match="startup error"), freeze_before_fork(processes):
+        assert any(obj is live for obj in gc.get_objects()) is not can_freeze
+        if can_freeze:
+            assert unreachable() is None
+        raise RuntimeError("startup error")
+    assert any(obj is live for obj in gc.get_objects())

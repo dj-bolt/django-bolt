@@ -49,13 +49,13 @@ def primary_key_reader(
         if supported and async_orm.enabled and type(key) is key_type and pk.get_lookup("exact") is lookup:
             if sql is None and async_orm.can_run_on_loop():
                 query = projection()
-                pool = async_orm._pool_for(query)
-                if pool is not None:
+                database = async_orm._row_database(query)
+                if database is not None:
                     # Retain only SQL. Inherited tables can have duplicate keys.
                     sample = UUID(int=1) if key_type is UUID else 1
                     template = query.filter(pk=sample).order_by()[:2]
                     compiler = template.query.get_compiler(using)
-                    statement = await async_orm._compiled(pool, compiler)
+                    statement = await async_orm._compiled(database.pool, compiler)
                     if (
                         statement
                         and statement[1] == (sample,)

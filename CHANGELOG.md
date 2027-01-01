@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Add `"django_bolt.orm"` to `INSTALLED_APPS` to run eligible PostgreSQL reads on the event loop in an ordinary Django project. Bolt can compile joins, annotations and grouped aggregates in Rust. It can also build plain models and populate related objects. Enable supported writes separately with `BOLT_ASYNC_ORM_WRITES_ON_LOOP = True`. Set `BOLT_ASYNC_ORM_NATIVE = False` to keep Django's compiler with loop execution. See [Async ORM](docs/src/topics/async-orm.md#use-the-orm-in-a-standard-django-project). (#1025)
 - `django_bolt.db.fetch_all()` runs a parameterized SQL read on a loop connection or a Django cursor.
 - `BOLT_ASYNC_ORM_ON_LOOP` now supports Django's PostGIS backend with psycopg 3. The setting stays off by default.
 - Set `BOLT_ORM_POOL_STATS = True` to inspect queue waits and pipeline use on the current worker.

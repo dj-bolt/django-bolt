@@ -89,3 +89,38 @@ def test_the_check_reads_utf8_in_any_locale():
     env = {**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONUTF8": "0"}
     result = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    ["__all__ = ['Lazy']", "__all__: tuple[str, ...] = ('Lazy',)", "__all__ = ['Regular']\n__all__ += ['Lazy']"],
+)
+def test_lazy_exports_and_regular_imports_are_checked_without_importing_the_package(tmp_path, monkeypatch, declaration):
+    package = tmp_path / "docs_lazy_pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text(
+        "from typing import TYPE_CHECKING as checking\n"
+        "if checking:\n"
+        "    from decimal import Decimal\n"
+        "Regular = 1\n"
+        "def __getattr__(name):\n"
+        "    if name == 'Lazy': return 2\n"
+        "    raise AttributeError(name)\n"
+        f"{declaration}\n"
+        "raise RuntimeError('The checker must only read source')\n",
+        encoding="utf-8",
+    )
+    (package / "child.py").touch()
+    monkeypatch.setitem(check_doc_snippets.SOURCE_ROOTS, package.name, tmp_path)
+    check_doc_snippets.module_names.cache_clear()
+    tree = check_doc_snippets.ast.parse(f"from {package.name} import Lazy, Regular, child, Decimal, Missing")
+    assert check_doc_snippets.missing_imports(tree) == [(1, f"{package.name}.Decimal"), (1, f"{package.name}.Missing")]
+
+
+@pytest.mark.parametrize("declaration", ["", "__all__ = ['Lazy']\n__all__ += names()\n", "__all__ += ['Lazy']\n"])
+def test_dynamic_exports_without_a_static_list_stay_unchecked(tmp_path, monkeypatch, declaration):
+    module = tmp_path / "docs_dynamic.py"
+    module.write_text(f"def __getattr__(name): return name\n{declaration}", encoding="utf-8")
+    monkeypatch.setitem(check_doc_snippets.SOURCE_ROOTS, module.stem, tmp_path)
+    check_doc_snippets.module_names.cache_clear()
+    assert check_doc_snippets.module_names(module.stem) is check_doc_snippets.ANY_NAME

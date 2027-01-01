@@ -28,7 +28,7 @@ from typing import Any
 from django.core.exceptions import SynchronousOnlyOperation, ValidationError
 from django.db import DEFAULT_DB_ALIAS, connections, models, router
 
-from .. import async_orm
+from .. import _orm_resolved, async_orm
 from ..concurrency import run_in_orm_executor
 
 # (column position, converters, expression) for each column that the database
@@ -56,7 +56,7 @@ def _compiled_pk_query(model: type, alias: str) -> tuple[str, list[str], _Conver
         # Meta order — what from_db expects), single %s param for the pk.
         query = manager.using(alias).filter(pk=1).query
         compiler = query.get_compiler(alias)
-        sql, _params = compiler.as_sql()
+        sql, _params = _orm_resolved.render(compiler)
         fields = [f.attname for f in model._meta.concrete_fields]
         # The converters that a QuerySet applies to each row, such as str to
         # UUID on SQLite. Find them once, with the SELECT.

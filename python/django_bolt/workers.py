@@ -30,6 +30,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import select
 import signal
 import subprocess
 import threading
@@ -82,6 +83,37 @@ class _Worker:
     slot: int
     pid: int
     started_at: float
+
+
+class WorkerStartup:
+    """Bring the first group of Linux SO_REUSEPORT listeners up together.
+
+    A connection stays with the worker that accepted it. If one worker starts
+    first, it can get a whole pool of persistent connections. Let each worker
+    finish startup and bind its socket before any of them calls listen().
+    """
+
+    def __init__(self) -> None:
+        self._reader, self._writer = os.pipe()
+
+    def close_parent(self) -> None:
+        """Release the supervisor's copies after it forks the last worker."""
+        os.close(self._reader)
+        os.close(self._writer)
+
+    def wait(self) -> None:
+        """Called in each initial worker, after bind and before listen."""
+        # Each worker inherits a writer. The pipe reaches EOF when each
+        # worker has closed its writer here or exited during startup.
+        os.close(self._writer)
+        try:
+            poll = select.poll()
+            poll.register(self._reader, select.POLLIN)
+            # A worker can stall in user startup code. After one second
+            # the workers that can serve must start without it.
+            poll.poll(1000)
+        finally:
+            os.close(self._reader)
 
 
 class WorkerSupervisor:

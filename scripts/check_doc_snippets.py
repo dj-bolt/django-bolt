@@ -43,7 +43,7 @@ FENCE = re.compile(
     r"(?P<body>.*?)^(?P=indent)(?P=fence)(?P=char)*[ \t]*$",
     re.MULTILINE | re.DOTALL,
 )
-# A module that defines __getattr__ can give any name.
+# Dynamic exports without a literal __all__ cannot be checked statically.
 ANY_NAME = frozenset({"*"})
 
 
@@ -77,28 +77,30 @@ def _module_file(module: str) -> Path | None:
     return None
 
 
-def _is_type_checking(test: ast.expr) -> bool:
-    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+def _is_type_checking(test: ast.expr, flags: set[str]) -> bool:
+    return (isinstance(test, ast.Name) and test.id in flags) or (
         isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
     )
 
 
-def _top_level_statements(body: list[ast.stmt]):
+def _top_level_statements(body: list[ast.stmt], flags: set[str]):
     """Give each statement that runs at import, also in if, try and with blocks.
 
     The body of `if TYPE_CHECKING:` does not run, so its statements are not given.
     """
     for node in body:
         yield node
-        if isinstance(node, ast.If):
-            if not _is_type_checking(node.test):
-                yield from _top_level_statements(node.body)
-            yield from _top_level_statements(node.orelse)
+        if isinstance(node, ast.ImportFrom) and node.module in ("typing", "typing_extensions"):
+            flags.update(alias.asname or alias.name for alias in node.names if alias.name == "TYPE_CHECKING")
+        elif isinstance(node, ast.If):
+            if not _is_type_checking(node.test, flags):
+                yield from _top_level_statements(node.body, flags)
+            yield from _top_level_statements(node.orelse, flags)
         elif isinstance(node, ast.Try):
             for block in (node.body, node.orelse, node.finalbody, *(h.body for h in node.handlers)):
-                yield from _top_level_statements(block)
+                yield from _top_level_statements(block, flags)
         elif isinstance(node, ast.With):
-            yield from _top_level_statements(node.body)
+            yield from _top_level_statements(node.body, flags)
 
 
 def _target_names(target: ast.expr):
@@ -117,16 +119,25 @@ def module_names(module: str) -> frozenset[str] | None:
         return None
     names: set[str] = set()
     package = module if path.name == "__init__.py" else module.rpartition(".")[0]
-    for node in _top_level_statements(ast.parse(path.read_text(encoding="utf-8"), str(path)).body):
+    tree = ast.parse(path.read_text(encoding="utf-8"), str(path))
+    exports = None
+    for node in _top_level_statements(tree.body, {"TYPE_CHECKING"}):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if node.name == "__getattr__":
-                return ANY_NAME
             names.add(node.name)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
                 names.update(_target_names(target))
+                if isinstance(target, ast.Name) and target.id == "__all__":
+                    exports = node.value
         elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
             names.update(_target_names(node.target))
+            if isinstance(node.target, ast.Name) and node.target.id == "__all__":
+                if isinstance(node, ast.AnnAssign):
+                    exports = node.value
+                elif all(isinstance(value, (ast.List, ast.Tuple)) for value in (exports, node.value)):
+                    exports = ast.List(elts=[*exports.elts, *node.value.elts])
+                else:
+                    exports = None
         elif isinstance(node, ast.Import):
             names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
@@ -142,6 +153,15 @@ def module_names(module: str) -> frozenset[str] | None:
                 if star is None or star is ANY_NAME:
                     return ANY_NAME
                 names.update(star)
+    # Lazy packages can declare their public API after defining __getattr__.
+    # Keep ordinary bindings too, since explicit imports can use them.
+    if "__getattr__" in names:
+        if not isinstance(exports, (ast.List, ast.Tuple)):
+            return ANY_NAME
+        for item in exports.elts:
+            if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
+                return ANY_NAME
+            names.add(item.value)
     return frozenset(names)
 
 

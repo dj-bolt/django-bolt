@@ -43,135 +43,264 @@ Middleware:
     )
 """
 
-# Status codes module
+from importlib import import_module as _import_module
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+
+# Keep ORM hooks and the connection_created receiver available during Django
+# app discovery, before any AppConfig.ready() can open a connection.
+from . import async_orm as async_orm
 from . import status_codes as status
-from .api import BoltAPI
 
-# Auth module
-from .auth import (
-    # Guards/Permissions
-    AllowAny,
-    APIKeyAuthentication,
-    AuthContext,
-    # JWT Token & Utilities
-    CurrentUser,
-    IsAuthenticated,
-    # Authentication backends
-    JWTAuthentication,
-    OptionalCurrentUser,
-    Requires,
-    SessionAuthentication,
-    Token,
-    create_jwt_for_user,
-    extract_user_id_from_context,
-    get_auth_context,
-    get_current_user,
-)
+# Importing a submodule automatically assigns it to the package. Bind the
+# decorator after that assignment so either import order yields the function.
+from .middleware import middleware as middleware
 
-# Cookies module
-from .cookies import Cookie
+if _TYPE_CHECKING:
+    from .api import BoltAPI
 
-# Datastructures
-from .datastructures import UploadFile
+    # Auth module
+    from .auth import (
+        # Guards/Permissions
+        AllowAny,
+        APIKeyAuthentication,
+        AuthContext,
+        # JWT Token & Utilities
+        CurrentUser,
+        IsAuthenticated,
+        # Authentication backends
+        JWTAuthentication,
+        OptionalCurrentUser,
+        Requires,
+        SessionAuthentication,
+        Token,
+        create_jwt_for_user,
+        extract_user_id_from_context,
+        get_auth_context,
+        get_current_user,
+    )
 
-# Decorators module
-from .decorators import action
+    # Cookies module
+    from .cookies import Cookie
 
-# Enums module
-from .enums import FileSize, MediaType
+    # Datastructures
+    from .datastructures import UploadFile
 
-# Middleware module
-from .middleware import (
-    BaseMiddleware,
-    CompressionConfig,
-    # Django compatibility
-    DjangoMiddleware,
-    ErrorHandlerMiddleware,
-    LoggingMiddleware,
-    Middleware,
-    # Protocols and base classes
-    MiddlewareProtocol,
-    # Built-in middleware (Python)
-    TimingMiddleware,
-    cors,
-    # Decorators
-    middleware,
-    no_compress,
-    rate_limit,
-    skip_middleware,
-)
+    # Decorators module
+    from .decorators import action
 
-# OpenAPI module
-from .openapi import (
-    JsonRenderPlugin,
-    OpenAPIConfig,
-    RapidocRenderPlugin,
-    RedocRenderPlugin,
-    ScalarRenderPlugin,
-    StoplightRenderPlugin,
-    SwaggerRenderPlugin,
-    YamlRenderPlugin,
-)
+    # Enums module
+    from .enums import FileSize, MediaType
 
-# Pagination module
-from .pagination import (
-    CursorPagination,
-    LimitOffsetPagination,
-    PageNumberPagination,
-    PaginatedResponse,
-    PaginationBase,
-    paginate,
-)
-from .params import Depends
+    # Middleware module
+    from .middleware import (
+        BaseMiddleware,
+        CompressionConfig,
+        # Django compatibility
+        DjangoMiddleware,
+        ErrorHandlerMiddleware,
+        LoggingMiddleware,
+        Middleware,
+        # Protocols and base classes
+        MiddlewareProtocol,
+        # Built-in middleware (Python)
+        TimingMiddleware,
+        cors,
+        # Decorators
+        no_compress,
+        rate_limit,
+        skip_middleware,
+    )
 
-# Type-safe Request object
-from .request import Request
-from .responses import (
-    JSON,
-    EventSourceResponse,
-    Response,
-    ServerSentEvent,
-    StreamingResponse,
-    format_sse_event,
-)
-from .router import Router
-from .types import (
-    APIKeyAuth,
-    DjangoModel,
-    JWTClaims,
-    TimingState,
-    TracingState,
-    UserType,
-)
+    # OpenAPI module
+    from .openapi import (
+        JsonRenderPlugin,
+        OpenAPIConfig,
+        RapidocRenderPlugin,
+        RedocRenderPlugin,
+        ScalarRenderPlugin,
+        StoplightRenderPlugin,
+        SwaggerRenderPlugin,
+        YamlRenderPlugin,
+    )
 
-# Types and protocols
-from .types import (
-    Request as RequestProtocol,  # Protocol for type checking
-)
+    # Pagination module
+    from .pagination import (
+        CursorPagination,
+        LimitOffsetPagination,
+        PageNumberPagination,
+        PaginatedResponse,
+        PaginationBase,
+        paginate,
+    )
+    from .params import Depends
 
-# Views module
-from .views import (
-    APIView,
-    CreateMixin,
-    DestroyMixin,
-    ListMixin,
-    ModelViewSet,
-    PartialUpdateMixin,
-    ReadOnlyModelViewSet,
-    RetrieveMixin,
-    UpdateMixin,
-    ViewSet,
-)
+    # Type-safe Request object
+    from .request import Request
+    from .responses import (
+        JSON,
+        EventSourceResponse,
+        Response,
+        ServerSentEvent,
+        StreamingResponse,
+        format_sse_event,
+    )
+    from .router import Router
+    from .types import (
+        APIKeyAuth,
+        DjangoModel,
+        JWTClaims,
+        TimingState,
+        TracingState,
+        UserType,
+    )
 
-# WebSocket module
-from .websocket import (
-    CloseCode,
-    WebSocket,
-    WebSocketClose,
-    WebSocketDisconnect,
-    WebSocketException,
-    WebSocketState,
-)
+    # Types and protocols
+    from .types import (
+        Request as RequestProtocol,  # Protocol for type checking
+    )
+
+    # Views module
+    from .views import (
+        APIView,
+        CreateMixin,
+        DestroyMixin,
+        ListMixin,
+        ModelViewSet,
+        PartialUpdateMixin,
+        ReadOnlyModelViewSet,
+        RetrieveMixin,
+        UpdateMixin,
+        ViewSet,
+    )
+
+    # WebSocket module
+    from .websocket import (
+        CloseCode,
+        WebSocket,
+        WebSocketClose,
+        WebSocketDisconnect,
+        WebSocketException,
+        WebSocketState,
+    )
+
+# Keep Django's standalone ORM independent of HTTP, auth and OpenAPI.
+_MODULES = {
+    "api": ("BoltAPI",),
+    "auth": (
+        "AllowAny",
+        "APIKeyAuthentication",
+        "AuthContext",
+        "CurrentUser",
+        "IsAuthenticated",
+        "JWTAuthentication",
+        "OptionalCurrentUser",
+        "Requires",
+        "SessionAuthentication",
+        "Token",
+        "create_jwt_for_user",
+        "extract_user_id_from_context",
+        "get_auth_context",
+        "get_current_user",
+    ),
+    "cookies": ("Cookie",),
+    "datastructures": ("UploadFile",),
+    "decorators": ("action",),
+    "enums": ("FileSize", "MediaType"),
+    "middleware": (
+        "BaseMiddleware",
+        "CompressionConfig",
+        "DjangoMiddleware",
+        "ErrorHandlerMiddleware",
+        "LoggingMiddleware",
+        "Middleware",
+        "MiddlewareProtocol",
+        "TimingMiddleware",
+        "cors",
+        "no_compress",
+        "rate_limit",
+        "skip_middleware",
+    ),
+    "openapi": (
+        "JsonRenderPlugin",
+        "OpenAPIConfig",
+        "RapidocRenderPlugin",
+        "RedocRenderPlugin",
+        "ScalarRenderPlugin",
+        "StoplightRenderPlugin",
+        "SwaggerRenderPlugin",
+        "YamlRenderPlugin",
+    ),
+    "pagination": (
+        "CursorPagination",
+        "LimitOffsetPagination",
+        "PageNumberPagination",
+        "PaginatedResponse",
+        "PaginationBase",
+        "paginate",
+    ),
+    "params": ("Depends",),
+    "request": ("Request",),
+    "responses": (
+        "JSON",
+        "EventSourceResponse",
+        "Response",
+        "ServerSentEvent",
+        "StreamingResponse",
+        "format_sse_event",
+    ),
+    "router": ("Router",),
+    "types": ("APIKeyAuth", "DjangoModel", "JWTClaims", "TimingState", "TracingState", "UserType", "RequestProtocol"),
+    "views": (
+        "APIView",
+        "CreateMixin",
+        "DestroyMixin",
+        "ListMixin",
+        "ModelViewSet",
+        "PartialUpdateMixin",
+        "ReadOnlyModelViewSet",
+        "RetrieveMixin",
+        "UpdateMixin",
+        "ViewSet",
+    ),
+    "websocket": (
+        "CloseCode",
+        "WebSocket",
+        "WebSocketClose",
+        "WebSocketDisconnect",
+        "WebSocketException",
+        "WebSocketState",
+    ),
+}
+_EXPORTS = {name: module for module, names in _MODULES.items() for name in names}
+_SUBMODULES = set(_MODULES) | {
+    "admin",
+    "analysis",
+    "dependencies",
+    "error_handlers",
+    "exceptions",
+    "logging",
+    "middleware_response",
+    "serialization",
+    "serializers",
+    "typing",
+}
+
+
+def __getattr__(name: str):
+    if name in _SUBMODULES:
+        return _import_module(f".{name}", __name__)
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    target = "Request" if name == "RequestProtocol" else name
+    value = getattr(_import_module(f".{module}", __name__), target)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(globals().keys() | _SUBMODULES | _EXPORTS.keys())
+
 
 __all__ = [
     # Core

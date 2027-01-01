@@ -13,6 +13,8 @@ second: a full collection took 30 to 45 ms, and 1 to 4 ms after the freeze.
 from __future__ import annotations
 
 import gc
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
@@ -50,3 +52,30 @@ def freeze_startup_objects() -> None:
     if freeze_setting():
         gc.collect()
         gc.freeze()
+
+
+@contextmanager
+def freeze_before_fork(processes: int) -> Iterator[None]:
+    """Keep startup pages shared when the supervisor forks multiple workers.
+
+    A full collection in each worker writes to the inherited objects. The
+    operating system then copies those pages for that worker. Collect and
+    freeze them once here. Each worker freezes its own new objects later.
+    """
+    # unfreeze() would also unfreeze an existing generation. Leave it alone.
+    # Some Python versions, including 3.12, start with frozen objects.
+    freeze = processes > 1 and freeze_setting() and gc.isenabled() and not gc.get_freeze_count()
+    if freeze:
+        gc.collect()
+        # A finalizer or the interpreter itself can change the collector.
+        freeze = gc.isenabled() and not gc.get_freeze_count()
+    if not freeze:
+        yield
+        return
+
+    gc.freeze()
+    try:
+        yield
+    finally:
+        # A caller of call_command() can continue after the supervisor exits.
+        gc.unfreeze()

@@ -47,13 +47,10 @@ Usage:
         return {"status": "ok"}
 """
 
+from importlib import import_module as _import_module
+from typing import TYPE_CHECKING as _TYPE_CHECKING
+
 from .compression import CompressionConfig
-from .django_adapter import DjangoMiddleware, DjangoMiddlewareStack
-from .django_loader import (
-    DEFAULT_EXCLUDED_MIDDLEWARE,
-    get_django_middleware_setting,
-    load_django_middleware,
-)
 from .middleware import (
     BaseMiddleware,
     ErrorHandlerMiddleware,
@@ -72,6 +69,36 @@ from .middleware import (
     rate_limit,
     skip_middleware,
 )
+
+if _TYPE_CHECKING:
+    from .django_adapter import DjangoMiddleware, DjangoMiddlewareStack
+    from .django_loader import (
+        DEFAULT_EXCLUDED_MIDDLEWARE,
+        get_django_middleware_setting,
+        load_django_middleware,
+    )
+
+
+_SUBMODULES = {"django_adapter", "django_loader"}
+
+
+def __getattr__(name: str):
+    if name in _SUBMODULES:
+        return _import_module(f".{name}", __name__)
+    if name in ("DjangoMiddleware", "DjangoMiddlewareStack"):
+        source = ".django_adapter"
+    elif name in ("DEFAULT_EXCLUDED_MIDDLEWARE", "get_django_middleware_setting", "load_django_middleware"):
+        source = ".django_loader"
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(_import_module(source, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(globals().keys() | set(__all__) | _SUBMODULES)
+
 
 __all__ = [
     # Protocols and base classes
