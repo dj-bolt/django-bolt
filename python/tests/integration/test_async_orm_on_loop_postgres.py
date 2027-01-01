@@ -4018,6 +4018,28 @@ def test_unparameterized_statements_keep_custom_cursor_conversion(on_loop, monke
     assert response.json() == {"ok": True}
 
 
+@pytest.mark.parametrize("on_loop", [{}], indirect=True)
+def test_client_binding_observes_custom_mogrify(on_loop, monkeypatch):
+    original = psycopg.ClientCursor.mogrify
+
+    def replacement(cursor, query, params):
+        if query == "SELECT 42::int":
+            query = "SELECT 84::int"
+        return original(cursor, query, params)
+
+    monkeypatch.setattr(psycopg.ClientCursor, "mogrify", replacement)
+    api = BoltAPI()
+
+    @api.get("/custom-mogrify")
+    async def changed():
+        return {"value": (await async_orm.fetch(ALIAS, "SELECT 42::int", None))[0][0]}
+
+    with TestClient(api) as client:
+        response = client.get("/custom-mogrify")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"value": 84}
+
+
 @pytest.mark.parametrize("on_loop", [{}, {"server_side_binding": True, "prepare_threshold": 0}], indirect=True)
 def test_warm_session_observes_live_cursor_conversion(on_loop, monkeypatch):
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")

@@ -15,7 +15,7 @@ from django.db.models.sql import query as sql_query
 from django.utils import connection as connection_module
 
 from . import _core, _orm_temporal
-from ._orm_eligibility import _COLUMN_TYPE_HOOKS
+from ._orm_eligibility import _COLUMN_TYPE_HOOKS, number_owner
 from ._orm_hooks import CLASS_METADATA, check_cached, constants, django_hooks, original
 
 # DatabaseOperations.compiler() imports this module lazily. Check its
@@ -170,16 +170,22 @@ def _backend(cls):
     bounds = {}
     constructors = []
     for prefix, bits, adapter in zip(("Small", "", "Big"), (15, 31, 63), adapters.values(), strict=True):
-        if type(adapter) is not type or adapter.__base__ is not int:
+        if type(adapter) is not type or (owner := number_owner(adapter, int)) is None:
             return None
         # Rust invokes these constructors when it binds a typed parameter.
-        new = vars(adapter).get("__new__")
+        if owner is not adapter:
+            constructors.append(constants(adapter, ("__init__", "__new__")))
+        new = vars(owner).get("__new__")
         if type(new) is not staticmethod or type(new.__func__) is not FunctionType:
             return None
-        owner = new.__func__.__globals__.get("__name__")
-        if type(owner) is not str or not owner.startswith("psycopg."):
+        wrappers = sys.modules.get("psycopg._wrappers")
+        if (
+            type(wrappers) is not ModuleType
+            or new.__func__.__globals__ is not vars(wrappers)
+            or new.__func__.__qualname__ != f"{owner.__name__}.__new__"
+        ):
             return None
-        constructors.append(constants(adapter, ("__init__",), __new__=new))
+        constructors.append(constants(owner, ("__init__",), __new__=new))
         field = prefix + "IntegerField"
         expected[field] = expected["Positive" + field] = adapter
         for name in (field, "Positive" + field, prefix + "AutoField"):

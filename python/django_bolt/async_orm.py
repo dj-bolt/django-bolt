@@ -750,8 +750,26 @@ class _Connection:
         return None
 
     def merge(self, sql: Any, params: Any) -> bytes:
-        # Read the active encoding under the same libpq lock as mogrify().
-        return self.cursor.mogrify(sql, params).encode(self.connection.info.encoding)
+        # Since psycopg 3.3.11 the stock mogrify() skips _convert_query().
+        # Use the same conversion hook as execute(), but respect custom mogrify.
+        cursor = self.cursor
+        mogrify = cursor.mogrify
+        method = getattr(mogrify, "__func__", None)
+        if (
+            type(method) is FunctionType
+            and method.__globals__.get("__name__") == "psycopg.client_cursor"
+            and method.__qualname__ == "ClientCursorMixin.mogrify"
+        ):
+            previous = getattr(cursor, "_tx", _MISSING)
+            cursor._tx = self.database.adapt.Transformer(cursor)
+            try:
+                return cursor._convert_query(sql, params).query
+            finally:
+                if previous is _MISSING:
+                    del cursor._tx
+                else:
+                    cursor._tx = previous
+        return mogrify(sql, params).encode(self.connection.info.encoding)
 
     def current_encoding(self) -> str:
         return self.connection.info.encoding

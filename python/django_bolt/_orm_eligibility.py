@@ -2702,18 +2702,30 @@ def _query(query, pending, seen, sql_only, *, leased=False, worker_keys=False, o
     return _TREE_GUARD.compact(pending, start, seen, _django_converter)
 
 
+def number_owner(cls, scalar):
+    """psycopg 3.3.11 moved each numeric constructor to a shared base."""
+    wrappers = sys.modules.get("psycopg._wrappers")
+    if wrappers is None or vars(wrappers).get(cls.__name__) is not cls:
+        return None
+    base = cls.__base__
+    if base is scalar:
+        return cls
+    name = "_IntWrapper" if scalar is int else "_FloatWrapper"
+    if base is vars(wrappers).get(name) and base.__bases__ == (scalar,):
+        return base
+    return None
+
+
 def _driver_number(cls, database) -> bool:
     """Typed PostgreSQL parameters are scalars, including inside UNNEST arrays."""
-    if cls.__base__ is not int and cls.__base__ is not float:
+    if not issubclass(cls, (int, float)):
         return False
     numeric = database.types.numeric
-    return (
-        cls is numeric.Int4
-        or cls is numeric.Int8
-        or cls is numeric.Int2
-        or cls is numeric.Float4
-        or cls is numeric.Float8
-    )
+    if cls is numeric.Int4 or cls is numeric.Int8 or cls is numeric.Int2:
+        return number_owner(cls, int) is not None
+    if cls is numeric.Float4 or cls is numeric.Float8:
+        return number_owner(cls, float) is not None
+    return False
 
 
 def _prepared_array_lhs(cls, data, pending, seen):

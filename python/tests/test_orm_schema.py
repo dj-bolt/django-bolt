@@ -534,6 +534,18 @@ def test_recheck_integer_constructors(postgres, monkeypatch, name):
     assert _orm_postgres.integer_adapters(postgres, ((1, "exact"),)) is None
 
 
+@pytest.mark.parametrize("name", ["__new__", "__init__"])
+def test_recheck_integer_constructor_owner(postgres, monkeypatch, name):
+    # psycopg 3.3.11 moved __new__ onto a shared base.
+    owner = next(base for base in Int4.__mro__ if "__new__" in vars(base))
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, Hook())
+        assert _orm_postgres.integer_adapters(postgres, ()) is None
+        _orm_postgres.clear()
+        assert _orm_postgres.integer_adapters(postgres, ()) is None
+    assert _orm_postgres.integer_adapters(postgres, ()) == (Int2, Int4, Int8)
+
+
 def test_preexisting_integer_override_cannot_become_the_default(postgres, monkeypatch):
     monkeypatch.setattr(Int4, "__new__", staticmethod(Hook()))
     clear()
