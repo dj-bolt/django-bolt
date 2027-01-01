@@ -1,11 +1,12 @@
 """JWTAuthViews over a real server with two worker processes and one shared store.
 
-``TestClient`` runs one process. Here each request opens a new connection, so the
-kernel can send it to either process. A store that one process keeps in its own
-memory fails these tests.
+On macOS each process listens on a separate port. On Linux both workers
+share a port and the kernel selects a worker for each new connection.
 """
 
 from __future__ import annotations
+
+import sys
 
 import pytest
 
@@ -38,34 +39,42 @@ def _refresh(server, token):
     return response.cookies["refresh_token"]
 
 
-def _check_session_lifecycle(server):
-    # Each worker must answer before the checks. Then a store in the memory of one process fails them.
-    server.wait_for_workers(2)
+def _check_session_lifecycle(project):
+    if sys.platform == "darwin":
+        # Both servers use the same project and store. macOS can send every request on a shared port to one process.
+        with project.start() as first, project.start() as second:
+            assert first.get("/pid").json()["pid"] != second.get("/pid").json()["pid"]
+            _exercise_session(first, second)
+    else:
+        with project.start(processes=2) as server:
+            server.wait_for_workers(2)
+            _exercise_session(server, server)
 
+
+def _exercise_session(issuer, peer):
     # A used refresh token that comes back ends its family, also the token that replaced it.
-    first = _login(server)
-    second = _refresh(server, first)
-    assert _post(server, "/auth/refresh", first).status_code == 401
-    assert _post(server, "/auth/refresh", second).status_code == 401
+    first = _login(issuer)
+    second = _refresh(peer, first)
+    assert _post(issuer, "/auth/refresh", first).status_code == 401
+    assert _post(peer, "/auth/refresh", second).status_code == 401
 
     # Logout ends the session.
-    logged_out = _login(server)
-    assert _post(server, "/auth/logout", logged_out).status_code == 200
-    assert _post(server, "/auth/refresh", logged_out).status_code == 401
+    logged_out = _login(issuer)
+    assert _post(peer, "/auth/logout", logged_out).status_code == 200
+    assert _post(issuer, "/auth/refresh", logged_out).status_code == 401
 
     # Logout-all ends each older session. A new login works.
-    old = _login(server)
-    assert _post(server, "/auth/logout-all", old).status_code == 200
-    assert _post(server, "/auth/refresh", old).status_code == 401
-    _refresh(server, _login(server))
+    old = _login(issuer)
+    assert _post(peer, "/auth/logout-all", old).status_code == 200
+    assert _post(issuer, "/auth/refresh", old).status_code == 401
+    _refresh(peer, _login(issuer))
 
 
 @pytest.mark.redis
 def test_session_lifecycle_on_a_shared_redis_store(make_server_project, redis_cache_settings):
     project = make_server_project(api_module=app_module("jwt_auth_views"), settings_extra=redis_cache_settings)
 
-    with project.start(processes=2) as server:
-        _check_session_lifecycle(server)
+    _check_session_lifecycle(project)
 
 
 def test_session_lifecycle_on_the_database_store(make_server_project):
@@ -76,5 +85,4 @@ def test_session_lifecycle_on_the_database_store(make_server_project):
     )
     project.manage("migrate")
 
-    with project.start(processes=2) as server:
-        _check_session_lifecycle(server)
+    _check_session_lifecycle(project)

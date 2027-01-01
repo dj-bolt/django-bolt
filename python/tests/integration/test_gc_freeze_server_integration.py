@@ -11,6 +11,7 @@ makes many apps, and a frozen object stays for the life of the process.
 from __future__ import annotations
 
 import subprocess
+import sys
 
 import httpx2
 import pytest
@@ -58,14 +59,24 @@ def test_a_server_freezes_the_objects_that_its_lifespan_makes(make_server_projec
 def test_each_worker_process_freezes_its_objects(make_server_project):
     project = make_server_project(api_module=app_module("gc_freeze"))
 
-    with project.start(processes=2) as server:
-        frozen_of_each_process: dict[int, int] = {}
-        for _ in range(200):
-            # A new connection for each request: the kernel gives each connection to one of the processes.
-            state = httpx2.get(f"{server.base_url}/collector", timeout=30, trust_env=False).json()
-            frozen_of_each_process[state["pid"]] = state["frozen"]
-            if len(frozen_of_each_process) == 2:
-                break
+    frozen_of_each_process: dict[int, int] = {}
+    if sys.platform == "darwin":
+        # macOS can route every connection to one listener. Give each worker its own port.
+        # A lifetime limit makes runbolt fork even with one worker per supervisor.
+        args = ["--workers-lifetime", "3600"]
+        with project.start(extra_args=args) as first, project.start(extra_args=args) as second:
+            for worker in (first, second):
+                state = worker.get("/collector").json()
+                assert state["pid"] != worker.process.pid
+                frozen_of_each_process[state["pid"]] = state["frozen"]
+    else:
+        with project.start(processes=2) as server:
+            for _ in range(200):
+                # Give the kernel a new connection for each request.
+                state = httpx2.get(f"{server.base_url}/collector", timeout=30, trust_env=False).json()
+                frozen_of_each_process[state["pid"]] = state["frozen"]
+                if len(frozen_of_each_process) == 2:
+                    break
 
     assert len(frozen_of_each_process) == 2, frozen_of_each_process
     assert all(frozen > MANY_OBJECTS for frozen in frozen_of_each_process.values()), frozen_of_each_process
