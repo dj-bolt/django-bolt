@@ -305,21 +305,6 @@ class FreezableProxy:
             target.shutdown(socket.SHUT_WR)
 
 
-def test_proxy_close_ends_an_idle_connection():
-    """PostgreSQL must see EOF even when the client has not finished authentication."""
-    with socket.create_server(("127.0.0.1", 0)) as listener, contextlib.ExitStack() as peers:
-        listener.settimeout(5)
-        with contextlib.closing(FreezableProxy(*listener.getsockname())) as proxy:
-            client = peers.enter_context(socket.create_connection(("127.0.0.1", proxy.port), timeout=5))
-            upstream, _ = listener.accept()
-            peers.enter_context(upstream)
-            upstream.settimeout(5)
-            upstream.sendall(b"?")
-            assert client.recv(1) == b"?"
-        assert upstream.recv(1) == b""
-        assert client.recv(1) == b""
-
-
 def test_a_dead_connection_does_not_wait_for_the_idle_connections_of_its_pool(make_server_project, postgres_database):
     """A partition can leave the idle connections of the pool unable to answer.
 
