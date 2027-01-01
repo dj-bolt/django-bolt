@@ -58,6 +58,63 @@ def test_dispatch_probes_in_process():
         _assert_probes(client)
 
 
+@pytest.mark.server_integration
+def test_stream_survives_collection_during_a_read_and_releases_its_task(make_server_project):
+    project = make_server_project(api_module=app_module("dispatch_probes"))
+    with project.start(extra_args=["--workers", "1"]) as server:
+        response = server.get("/t-stream-read")
+        assert response.status_code == 200
+        assert response.content == b"first\nworker-server\n"
+        server.wait_for_json("/t-stream-tasks", lambda state: state["live"] == 0, timeout=5)
+
+
+@pytest.mark.server_integration
+def test_idle_stream_finishes_async_cleanup_after_disconnect(make_server_project):
+    project = make_server_project(api_module=app_module("dispatch_probes"))
+    with project.start(extra_args=["--workers", "1"]) as server:
+        with server.client.stream("GET", f"{server.base_url}/t-stream-idle") as response:
+            assert next(response.iter_lines()) == "first"
+        server.wait_for_json("/t-stream-tasks", lambda state: state["cleaned"] and state["live"] == 0, timeout=5)
+
+
+@pytest.mark.server_integration
+def test_disconnect_preserves_shared_future_for_other_subscriber(make_server_project):
+    project = make_server_project(api_module=app_module("dispatch_probes"))
+    with project.start(extra_args=["--workers", "1"]) as server:
+        url = f"{server.base_url}/t-stream-broadcast"
+        with server.client.stream("GET", url, timeout=5) as staying:
+            lines = staying.iter_lines()
+            assert next(lines) == "subscribed"
+            with httpx2.Client(timeout=5, trust_env=False) as client, client.stream("GET", url) as leaving:
+                assert next(leaving.iter_lines()) == "subscribed"
+            assert list(lines) == ["update"]
+
+
+@pytest.mark.server_integration
+@pytest.mark.parametrize("path", ["/t-stream-closing", "/t-stream-exhaust"])
+def test_disconnect_during_prefixed_stream_close_finishes_cleanup(make_server_project, path):
+    project = make_server_project(
+        api_module=app_module("dispatch_probes"), settings_extra="FORCE_SCRIPT_NAME = '/app'\n"
+    )
+    with project.start(extra_args=["--workers", "1"]) as server:
+        with server.client.stream("GET", f"{server.base_url}{path}") as response:
+            assert next(response.iter_lines()) == "first"
+        server.wait_for_json(
+            "/t-stream-finish-close", lambda state: state["events"] == ["/app/", "worker-server"], timeout=5
+        )
+
+
+@pytest.mark.server_integration
+def test_stream_retains_unhashable_factory_result(make_server_project):
+    project = make_server_project(api_module=app_module("dispatch_probes"))
+    with project.start(extra_args=["--workers", "1"]) as server:
+        response = server.get("/t-stream-factory")
+        assert response.content == b"first\nworker-server\n"
+        server.wait_for_json("/t-stream-tasks", lambda state: state["live"] == 0, timeout=5)
+    _, stderr = server.stop()
+    assert "unhashable type" not in stderr
+
+
 class _EchoHandler(socketserver.StreamRequestHandler):
     # Lines received from the probes; asserted on the main thread because an
     # AssertionError raised here is swallowed by socketserver.handle_error.

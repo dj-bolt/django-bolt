@@ -9,6 +9,7 @@ import time
 import pytest
 from _helpers import INITIALIZE_PARAMS, mint_jwt, parse_rpc, post_rpc, post_rpc_modern
 from bolt_mcp import MCP, Context, ToolError, mount_mcp
+from bolt_mcp.context import McpClientError
 
 from django_bolt import BoltAPI, JWTAuthentication
 from django_bolt.testing import TestClient
@@ -414,6 +415,40 @@ def test_cancel_wakes_a_task_that_waits_for_input():
         assert final["status"] == "cancelled"
         assert "inputRequests" not in final
         assert probe.cancelled["ask"].wait(5)
+
+
+def test_cancelled_task_rejects_new_input_during_cleanup():
+    api = BoltAPI()
+    mcp = MCP("cleanup")
+    started = threading.Event()
+    finished = threading.Event()
+    errors = []
+
+    @mcp.tool(task=True)
+    async def cleanup(ctx: Context) -> dict:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        finally:
+            try:
+                async with asyncio.timeout(3):
+                    await ctx.elicit("Confirm cleanup?")
+            except McpClientError as exc:
+                errors.append(exc.error["message"])
+            finally:
+                finished.set()
+        return {}
+
+    mount_mcp(api, mcp)
+    with TestClient(api) as client:
+        task_id = _create(client, "cleanup", capabilities=TASK_ELICIT_CAPS)["taskId"]
+        assert started.wait(5)
+        _rpc(client, "tasks/cancel", {"taskId": task_id}, capabilities=TASK_ELICIT_CAPS)
+        assert finished.wait(5)
+        assert errors == ["The task is no longer running."]
+        final = _get(client, task_id, capabilities=TASK_ELICIT_CAPS)
+        assert final["status"] == "cancelled"
+        assert "inputRequests" not in final
 
 
 def test_an_elicit_that_the_tool_gave_up_on_returns_the_task_to_working():

@@ -32,20 +32,24 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import gc
 import os
 import signal
 import socket
 import ssl
 import sys
 import time
+import weakref
 from typing import Annotated
 
 import httpx2
+from django.urls import get_script_prefix
 
 from django_bolt import BoltAPI, _core
 from django_bolt.concurrency import sync_to_thread
 from django_bolt.exceptions import HTTPException
 from django_bolt.params import Depends
+from django_bolt.responses import StreamingResponse
 
 api = BoltAPI()
 PAYLOAD = {"message": "hello", "n": 1}
@@ -415,8 +419,7 @@ async def t_signal():
     return {"received": received.is_set(), "removed": removed, **seen}
 
 
-@api.get("/t-worker-server")
-async def t_worker_server():
+async def _worker_echo():
     async def echo(reader, writer):
         writer.write(await reader.readline())
         await writer.drain()
@@ -428,13 +431,136 @@ async def t_worker_server():
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(b"worker-server\n")
         await writer.drain()
+        # The stream protocol holds a weak reference to the reader while the request waits.
+        asyncio.get_running_loop().call_soon(gc.collect)
         reply = await reader.readline()
         writer.close()
         await writer.wait_closed()
-        return {"reply": reply.decode().strip()}
+        return reply
     finally:
         server.close()
         await server.wait_closed()
+
+
+@api.get("/t-worker-server")
+async def t_worker_server():
+    return {"reply": (await _worker_echo()).decode().strip()}
+
+
+_stream_tasks = weakref.WeakSet()
+_broadcast = None
+_idle_cleanup = []
+_close_events = []
+_finish_close = asyncio.Event()
+
+
+@api.get("/t-stream-read")
+async def t_stream_read():
+    async def chunks():
+        _stream_tasks.add(asyncio.current_task())
+        yield b"first\n"
+        yield await _worker_echo()
+
+    return chunks()
+
+
+@api.get("/t-stream-idle")
+async def t_stream_idle():
+    async def chunks():
+        _stream_tasks.add(asyncio.current_task())
+        try:
+            yield b"first\n"
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            _idle_cleanup.append(await _worker_echo())
+            raise
+
+    return chunks()
+
+
+@api.get("/t-stream-broadcast")
+async def t_stream_broadcast():
+    async def chunks():
+        global _broadcast
+        if _broadcast is None:
+            _broadcast = asyncio.get_running_loop().create_future()
+        yield b"subscribed\n"
+        try:
+            yield await asyncio.shield(_broadcast)
+        except asyncio.CancelledError:
+            # Publish only after Bolt cancels the disconnected subscriber.
+            if not _broadcast.done():
+                _broadcast.set_result(b"update\n")
+            raise
+
+    return chunks()
+
+
+@api.get("/t-stream-factory")
+async def t_stream_factory():
+    class UnhashableFuture(asyncio.Future):
+        __hash__ = None
+
+    def factory(loop, coro, **kwargs):
+        loop.set_task_factory(previous)
+        future = UnhashableFuture(loop=loop)
+        future.task = asyncio.Task(coro, loop=loop, **kwargs)
+        asyncio.futures._chain_future(future.task, future)
+        return future
+
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(factory)
+    return await t_stream_read()
+
+
+async def _close_stream():
+    _close_events.append(get_script_prefix())
+    await _finish_close.wait()
+    _close_events.append((await _worker_echo()).decode().strip())
+
+
+@api.get("/t-stream-exhaust")
+async def t_stream_exhaust():
+    async def chunks():
+        try:
+            yield b"first\n"
+        finally:
+            await _close_stream()
+
+    return StreamingResponse(chunks())
+
+
+@api.get("/t-stream-closing")
+async def t_stream_closing():
+    class Body:
+        first = True
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self.first:
+                raise StopAsyncIteration
+            self.first = False
+            return b"first\n"
+
+        async def aclose(self):
+            await _close_stream()
+
+    return StreamingResponse(Body())
+
+
+@api.get("/t-stream-finish-close")
+async def t_stream_finish_close():
+    _finish_close.set()
+    return {"events": _close_events}
+
+
+@api.get("/t-stream-tasks")
+async def t_stream_tasks():
+    gc.collect()
+    return {"live": len(_stream_tasks), "cleaned": _idle_cleanup == [b"worker-server\n"]}
 
 
 @api.get("/t-datagram")

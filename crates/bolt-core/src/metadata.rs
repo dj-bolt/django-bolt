@@ -3105,7 +3105,7 @@ mod tests {
         );
         let signature = crypto::sign(
             message.as_bytes(),
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
             Algorithm::HS256,
         )
         .unwrap();

@@ -2,7 +2,8 @@
 name = "bolt-native-abi"
 # Versioned with the ABI, not with django-bolt. Published for handler authors.
 version = "0.1.0"
-rust-version = "1.85"
+# Edition 2024 requires Rust 1.85. Keep this crate compatible with that version.
+# An explicit rust-version here makes Cargo prefer 1.85 for the whole workspace.
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

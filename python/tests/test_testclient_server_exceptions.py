@@ -395,6 +395,48 @@ def test_a_good_stream_has_its_body_and_headers_only():
     assert not [name for name in response.headers if name.startswith("x-django-bolt")]
 
 
+@pytest.mark.parametrize("script_name", [None, "/app"])
+def test_client_raises_async_stream_close_error(settings, script_name):
+    settings.FORCE_SCRIPT_NAME = script_name
+    api = BoltAPI()
+
+    class Body:
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def aclose(self):
+            await asyncio.sleep(0)
+            raise RuntimeError("stream close failed")
+
+    @api.get("/stream")
+    def stream():
+        return StreamingResponse(Body())
+
+    with TestClient(api) as client, pytest.raises(RuntimeError, match="stream close failed"):
+        client.get("/stream")
+
+    with TestClient(api, raise_server_exceptions=False) as client:
+        assert client.get("/stream").status_code == 200
+
+
+def test_client_preserves_read_error_when_async_close_also_fails():
+    api = BoltAPI()
+
+    class Body:
+        async def __anext__(self):
+            raise Boom("read failed")
+
+        async def aclose(self):
+            raise RuntimeError("close failed")
+
+    @api.get("/stream")
+    def stream():
+        return StreamingResponse(Body())
+
+    with TestClient(api) as client, pytest.raises(Boom, match="read failed"):
+        client.get("/stream")
+
+
 def test_the_client_closes_the_stream_after_its_last_chunk():
     """The wrapper of the client closes the stream, as Bolt does without it."""
     api = BoltAPI()

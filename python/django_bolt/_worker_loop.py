@@ -71,6 +71,9 @@ class WorkerLoop(asyncio.SelectorEventLoop):
         # fd -> Handle, mirroring the stdlib selector's (reader, writer) data.
         self._readers = {}
         self._writers = {}
+        # Keep suspended handlers alive through client disconnects and asynchronous cancellation cleanup.
+        self._dispatch_tasks = {}
+        self._stream_tasks = {}
         # Database alias -> the connections of this loop to that database (see async_orm.py).
         self._query_pools = {}
 
@@ -167,6 +170,22 @@ class WorkerLoop(asyncio.SelectorEventLoop):
             return task
         return asyncio.Task(coro, loop=self, name=name, context=context, **kwargs)
 
+    def _start_stream_task(self, coro):
+        # The handler has returned. Keep the forwarder alive while its generator waits for input.
+        task = self.create_task(coro)
+        if task.done():
+            return
+        # A task factory can return an unhashable Future.
+        self._stream_tasks[id(task)] = task
+        try:
+            task.add_done_callback(self._release_stream_task)
+        except BaseException:
+            self._release_stream_task(task)
+            raise
+
+    def _release_stream_task(self, task):
+        del self._stream_tasks[id(task)]
+
     # Descriptor watching: the stdlib selector loop's transports, sock_*
     # helpers, pipes, and child watchers all reduce to these four calls. The
     # Handle bookkeeping mirrors selector_events so cancellation semantics
@@ -255,8 +274,22 @@ def _worker_dispatch_start(dispatch, request, loop, resolver, task_sink=None):
             task_sink.set_task(task)
         if task.done():
             _resolve_task(task, resolver)
-        else:
-            task.add_done_callback(lambda done: _resolve_task(done, resolver))
+            return
+
+        # asyncio can hold only weak references during a stream read.
+        # A request can stop waiting before its handler finishes.
+        pending = loop._dispatch_tasks
+
+        def finish(done):
+            del pending[resolver]
+            _resolve_task(done, resolver)
+
+        pending[resolver] = task
+        try:
+            task.add_done_callback(finish)
+        except BaseException:
+            del pending[resolver]
+            raise
 
     _with_running_loop(loop, start)
 

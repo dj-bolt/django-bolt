@@ -90,15 +90,45 @@ fn log_stream_error(py: Python<'_>, err: &PyErr) {
 }
 
 const ASYNC_STREAM_FORWARDER: &str = r#"
+import asyncio
+import functools
 import inspect
 import logging
 
-async def forward(gen, sender):
+GENERATOR_DISCONNECT_GRACE = 1.0
+
+class Disconnect:
+    task = None
+    disconnected = False
+    timer = None
+
+    def cancel(self):
+        self.disconnected = True
+        if self.task is None:
+            return
+        if self.is_generator:
+            # A generator can await cleanup inside its last __anext__ call.
+            # Give it time to finish, but still cancel a read that waits forever.
+            self.timer = asyncio.get_running_loop().call_later(GENERATOR_DISCONNECT_GRACE, self.task.cancel)
+        else:
+            self.task.cancel()
+
+def schedule(loop, context, gen, sender):
+    disconnect = Disconnect()
+    coro = forward(gen, sender, disconnect)
+    loop.call_soon_threadsafe(loop._start_stream_task, coro, context=context)
+    return functools.partial(loop.call_soon_threadsafe, disconnect.cancel)
+
+async def forward(gen, sender, disconnect):
     logger = logging.getLogger("django_bolt.streaming")
     iterator = None
     try:
-        # Inside the try: an error here must also end the body, or the response waits forever.
+        # Resolve the iterator even on an early disconnect so finally can close it.
         iterator = gen.__aiter__() if hasattr(gen, "__aiter__") else gen
+        if disconnect.disconnected:
+            return
+        disconnect.is_generator = inspect.isasyncgen(iterator)
+        disconnect.task = asyncio.current_task()
         while True:
             item = await iterator.__anext__()
             should_continue = sender.send(item)
@@ -113,6 +143,10 @@ async def forward(gen, sender):
         # The status and headers are already sent. End the body and log the error.
         logger.exception("The body of a streaming response raised an error. The response body ends here.")
     finally:
+        # A disconnect during aclose must not interrupt cleanup.
+        disconnect.task = None
+        if disconnect.timer is not None:
+            disconnect.timer.cancel()
         try:
             aclose = getattr(iterator, "aclose", None)
             if aclose is not None:
@@ -187,11 +221,26 @@ fn get_async_stream_forwarder(py: Python<'_>) -> PyResult<&Bound<'_, PyAny>> {
     Ok(module.bind(py))
 }
 
+/// Drop the callback at EOF. If the client leaves first, wake a pending Python read.
+struct StreamDisconnect(Option<Py<PyAny>>);
+
+impl Drop for StreamDisconnect {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.0.take() {
+            Python::try_attach(|py| {
+                if let Err(err) = cancel.call0(py) {
+                    err.write_unraisable(py, None);
+                }
+            });
+        }
+    }
+}
+
 fn schedule_async_stream_forwarder(
     py: Python<'_>,
     content: &Py<PyAny>,
     tx: mpsc::Sender<Result<Bytes, std::io::Error>>,
-) -> PyResult<()> {
+) -> PyResult<Py<PyAny>> {
     // The forwarder MUST run on this thread's WorkerLoop — the loop that
     // runs async HTTP dispatch — not on the selector/compat loop. A streaming
     // generator awaiting an asyncio primitive (future, queue, lock) that a
@@ -210,20 +259,17 @@ fn schedule_async_stream_forwarder(
         },
     )?;
     let forwarder = get_async_stream_forwarder(py)?;
-    let coroutine =
-        forwarder.call_method1(pyo3::intern!(py, "forward"), (content.bind(py), sender))?;
-    let event_loop = locals.event_loop(py);
-    let kwargs = PyDict::new(py);
-    kwargs.set_item(pyo3::intern!(py, "context"), locals.context(py))?;
-    event_loop.call_method(
-        pyo3::intern!(py, "call_soon_threadsafe"),
-        (
-            event_loop.getattr(pyo3::intern!(py, "create_task"))?,
-            coroutine,
-        ),
-        Some(&kwargs),
-    )?;
-    Ok(())
+    forwarder
+        .call_method1(
+            pyo3::intern!(py, "schedule"),
+            (
+                locals.event_loop(py),
+                locals.context(py),
+                content.bind(py),
+                sender,
+            ),
+        )
+        .map(Bound::unbind)
 }
 
 /// Streaming limits, read once at startup.
@@ -360,16 +406,29 @@ fn create_python_stream_with_config(
         let start_result = Python::attach(|py| {
             schedule_async_stream_forwarder(py, &resolved_target_final, tx.clone())
         });
-        if let Err(err) = start_result {
-            let _ = tx.try_send(Err(std::io::Error::other(format!(
-                "Failed to initialize async stream forwarder: {err}"
-            ))));
-        }
+        let cancel = match start_result {
+            Ok(cancel) => Some(cancel),
+            Err(err) => {
+                let _ = tx.try_send(Err(std::io::Error::other(format!(
+                    "Failed to initialize async stream forwarder: {err}"
+                ))));
+                None
+            }
+        };
         drop(tx);
 
-        let s = stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        });
+        let s = stream::unfold(
+            (rx, StreamDisconnect(cancel)),
+            |(mut rx, mut guard)| async move {
+                match rx.recv().await {
+                    Some(item) => Some((item, (rx, guard))),
+                    None => {
+                        guard.0.take();
+                        None
+                    }
+                }
+            },
+        );
         Box::pin(s)
     } else {
         let sync_batch = sync_batch_size;
@@ -545,5 +604,52 @@ fn create_python_stream_with_config(
             rx.recv().await.map(|item| (item, rx))
         });
         Box::pin(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_before_first_read_closes_iterator() -> PyResult<()> {
+        Python::initialize();
+        Python::attach(|py| {
+            let globals = PyDict::new(py);
+            globals.set_item("stream", get_async_stream_forwarder(py)?)?;
+            let event_loop = py.import("asyncio")?.call_method0("new_event_loop")?;
+            globals.set_item("loop", &event_loop)?;
+            let (tx, rx) = mpsc::channel(1);
+            let sender = AsyncStreamSender {
+                locals: TaskLocals::new(event_loop),
+                tx: Arc::new(Mutex::new(Some(tx))),
+            };
+            globals.set_item("sender", Py::new(py, sender)?)?;
+            py.run(
+                c"
+events = []
+class Body:
+    def __aiter__(self):
+        return self
+    async def __anext__(self):
+        events.append('read')
+        raise StopAsyncIteration
+    async def aclose(self):
+        events.append('close')
+
+disconnect = stream.Disconnect()
+disconnect.cancel()
+try:
+    loop.run_until_complete(stream.forward(Body(), sender, disconnect))
+finally:
+    loop.close()
+assert events == ['close'], events
+",
+                Some(&globals),
+                None,
+            )?;
+            assert!(rx.is_closed());
+            Ok(())
+        })
     }
 }

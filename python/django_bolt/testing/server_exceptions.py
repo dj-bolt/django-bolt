@@ -15,6 +15,7 @@ Only the test client uses this module, so ``runbolt`` pays nothing for it.
 
 from __future__ import annotations
 
+import inspect
 import itertools
 from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
@@ -118,9 +119,16 @@ async def _record_async(content: Any, held: dict[str, BaseException], token: str
         held[token] = error
         raise
     finally:
-        aclose = getattr(iterator, "aclose", None)
-        if aclose is not None:
-            await aclose()
+        try:
+            aclose = getattr(iterator, "aclose", None)
+            if aclose is not None:
+                result = aclose()
+                if inspect.isawaitable(result):
+                    await result
+        except Exception as error:
+            # Keep the original read error if cleanup also fails.
+            held.setdefault(token, error)
+            raise
 
 
 def bound_dispatches(

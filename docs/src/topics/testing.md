@@ -221,8 +221,11 @@ def test_boom_gives_500():
 ```
 
 The client raises each exception that the server answers with a 5xx.
-This includes an exception in the body of a streaming response, and a `ResponseValidationError`.
+This includes a `ResponseValidationError`.
 It applies to sync and async handlers, and to routes with Django middleware.
+
+The client also raises exceptions from a streaming body, including errors from an async iterator's `aclose()` method.
+If both the read and the cleanup fail, the client raises the read error.
 
 The client does not raise an exception that the API answers with a response.
 Thus you get the response for an `HTTPException`, also with status 500.

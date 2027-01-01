@@ -48,7 +48,7 @@ fn signing_key(secret: &[u8], alg: Algorithm) -> Result<EncodingKey, String> {
     match alg.family() {
         AlgorithmFamily::Hmac => {
             check_hmac_secret(secret)?;
-            Ok(EncodingKey::from_secret(secret))
+            EncodingKey::from_secret(secret)
         }
         AlgorithmFamily::Rsa => EncodingKey::from_rsa_pem(secret),
         AlgorithmFamily::Ec => {
