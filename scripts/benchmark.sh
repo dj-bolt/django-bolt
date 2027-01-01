@@ -65,25 +65,30 @@ wait_for_server() {
   exit 1
 }
 
+# Only signal a group whose ID matches the launcher PID. Before setsid, signal the launcher alone.
+signal_server() {
+  kill "-$1" -- "-$SERVER_PID" 2>/dev/null || kill "-$1" -- "$SERVER_PID" 2>/dev/null || true
+}
+
 # Stop the current server tree (uv wrapper, supervisor, workers) and WAIT for
 # it to die and release the port before returning. A fire-and-forget SIGTERM
 # here is how stale servers stacked up across runs — and with SO_REUSEPORT, a
 # draining worker from the previous section can still answer requests when the
 # next section starts, so bombardier silently benchmarks the wrong server.
 stop_server() {
-  if [ -z "${SERVER_PGID:-}" ]; then
+  if [ -z "$SERVER_PID" ]; then
     return
   fi
 
-  kill -TERM -- "-$SERVER_PGID" 2>/dev/null || true
+  signal_server TERM
   local waited=0
   local max_waits=$((SHUTDOWN_GRACE * 4))
-  while ps -eo pgid=,stat= | awk -v pgid="$SERVER_PGID" \
-    '$1 == pgid && $2 !~ /^Z/ { found=1 } END { exit !found }'
+  while ps -eo pid=,pgid=,stat= | awk -v pid="$SERVER_PID" \
+    '($1 == pid || $2 == pid) && $3 !~ /^Z/ { found=1 } END { exit !found }'
   do
     if [ $waited -ge $max_waits ]; then
       echo "Server did not exit within ${SHUTDOWN_GRACE}s of SIGTERM; sending SIGKILL" >&2
-      kill -KILL -- "-$SERVER_PGID" 2>/dev/null || true
+      signal_server KILL
       break
     fi
     sleep 0.25
@@ -92,11 +97,8 @@ stop_server() {
 
   # Reap the background launcher. Without this, Bash prints a noisy
   # "<pid> Killed" job diagnostic at an unrelated line in the benchmark.
-  if [ -n "${SERVER_PID:-}" ]; then
-    wait "$SERVER_PID" 2>/dev/null || true
-    SERVER_PID=
-  fi
-  SERVER_PGID=
+  wait "$SERVER_PID" 2>/dev/null || true
+  SERVER_PID=
 
   waited=0
   while lsof -tiTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; do
@@ -117,18 +119,25 @@ cleanup() {
   exit "$status"
 }
 
-SERVER_PGID=
+SERVER_PID=
 
 start_server() {
+  # Defer an interrupt until the exit trap can see the launcher PID.
+  local interrupted=0
+  trap 'interrupted=130' INT
+  trap 'interrupted=143' TERM
   ${SETSID_BIN:+"$SETSID_BIN"} uv run python manage.py runbolt --host "$HOST" --port "$PORT" --processes "$P" --workers "$WORKERS" >/dev/null 2>&1 &
   SERVER_PID=$!
-  # The launcher can still share our process group before setsid runs.
-  # Give the exit trap a group only after we confirm that it belongs to the server.
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [ "$interrupted" -ne 0 ]; then
+    exit "$interrupted"
+  fi
+
   local pgid attempt
   for ((attempt=0; attempt<20; attempt++)); do
     pgid=$(ps -o pgid= -p "$SERVER_PID" | tr -d ' ')
     if [ "$pgid" = "$SERVER_PID" ]; then
-      SERVER_PGID=$pgid
       wait_for_server
       return
     fi
@@ -136,8 +145,6 @@ start_server() {
     sleep 0.05
   done
   echo "ERROR: benchmark server did not start in an isolated process group." >&2
-  kill "$SERVER_PID" 2>/dev/null || true
-  wait "$SERVER_PID" 2>/dev/null || true
   exit 1
 }
 
