@@ -881,9 +881,6 @@ class BoltAPI:
         # Build middleware list: Django middleware first, then custom middleware
         self._middleware = []
 
-        # Load Django middleware if configured
-        # Store flag for optimization bypass (Django middleware needs cookies/headers)
-        self._has_django_middleware = bool(django_middleware)
         if django_middleware:
             self._middleware.extend(load_django_middleware(django_middleware))
 
@@ -2454,10 +2451,8 @@ class BoltAPI:
             )
             # The API that runs the Python middleware of this route, or None. A
             # mounted or merged API keeps this API: the route has its middleware.
-            if self._has_python_global_middleware or meta["_has_route_python_middleware"]:
-                meta["_middleware_api"] = self
-            else:
-                meta["_middleware_api"] = None
+            has_python_middleware = self._has_python_global_middleware or meta["_has_route_python_middleware"]
+            meta["_middleware_api"] = self if has_python_middleware else None
 
             self._handler_meta[handler_id] = meta
 
@@ -2497,9 +2492,7 @@ class BoltAPI:
             # Revocation handlers are awaited, so opt out when configured.
             can_sync_dispatch = (
                 "_sync_executor" in meta
-                and not meta["_has_route_python_middleware"]
-                and not self._has_python_global_middleware
-                and not self._has_django_middleware
+                and not has_python_middleware
                 and not self._emit_signals
                 and not revocation_handlers
                 and meta["_session_guard_check"] is None
@@ -2525,8 +2518,8 @@ class BoltAPI:
             # A response that Rust gives before the handler then goes through
             # the Python middleware of the route: a 401 or a 403 of auth or a
             # guard, or the 404 or 405 of the route that is not routable.
-            middleware_meta["runs_python_middleware"] = meta["_middleware_api"] is not None
-            meta["_takes_rust_answer"] = meta["_middleware_api"] is not None and (
+            middleware_meta["runs_python_middleware"] = has_python_middleware
+            meta["_takes_rust_answer"] = has_python_middleware and (
                 not _routable or bool(effective_auth_backends) or bool(middleware_meta.get("guards"))
             )
             # Rust installs WorkerLoop as the running loop while executing the
@@ -2539,11 +2532,7 @@ class BoltAPI:
             # the query (request.GET, QUERY_STRING and get_full_path() for redirects),
             # and the body (CsrfViewMiddleware reads the form token from request.POST).
             # Custom middleware may also inspect headers for routing, auth, etc.
-            if (
-                self._has_django_middleware
-                or self._has_python_global_middleware
-                or meta["_has_route_python_middleware"]
-            ):
+            if has_python_middleware:
                 middleware_meta["needs_cookies"] = True
                 middleware_meta["needs_headers"] = True
                 middleware_meta["needs_query"] = True

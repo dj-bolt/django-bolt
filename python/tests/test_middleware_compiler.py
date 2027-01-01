@@ -40,6 +40,27 @@ class _Page(msgspec.Struct):
     page: int = 1
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_only_loaded_django_middleware_requires_all_request_parts(settings, enabled):
+    path = "django.middleware.clickjacking.XFrameOptionsMiddleware"
+    settings.MIDDLEWARE = [path]
+    api = BoltAPI(django_middleware={"include": [path] if enabled else []})
+
+    @api.get("/status")
+    def status():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/status")
+
+    assert response.json() == {"ok": True}
+    assert ("x-frame-options" in response.headers) is enabled
+    # The response cannot show which unused request parts Rust must parse.
+    meta = api._handler_middleware[0]
+    for flag in ("needs_headers", "needs_cookies", "needs_query", "needs_body"):
+        assert meta[flag] is enabled
+
+
 # --- A sequence parameter gets each value of its key ---------------------------
 
 

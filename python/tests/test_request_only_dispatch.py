@@ -58,6 +58,29 @@ def test_a_sync_request_handler_runs_with_no_task():
     assert response.json() == {"in_task": False, "token": "secret"}
 
 
+@pytest.mark.parametrize(
+    ("paths", "config"),
+    [
+        ([], True),
+        (["django.middleware.common.CommonMiddleware"], {"include": []}),
+        (["django.middleware.common.CommonMiddleware"], {"exclude": ["django.middleware.common.CommonMiddleware"]}),
+    ],
+    ids=["empty-settings", "empty-include", "exclude-all"],
+)
+def test_an_empty_django_middleware_stack_keeps_sync_dispatch(settings, paths, config):
+    settings.MIDDLEWARE = paths
+    api = BoltAPI(django_middleware=config)
+
+    @api.get("/items")
+    def items(request: Request):
+        return {"in_task": in_task(), "q": request.query.get("q")}
+
+    with TestClient(api) as client:
+        response = client.get("/items?q=bolt")
+
+    assert response.json() == {"in_task": False, "q": "bolt"}
+
+
 def test_an_async_request_handler_that_awaits_runs_in_a_task():
     api = BoltAPI()
 

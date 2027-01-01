@@ -12,6 +12,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- **Breaking** (#873). OpenAPI `Schema` and `ReferenceWithKeywords` objects are mutable and no longer support `hash()`. Use a stable component name as a dictionary key or set member.
+- An empty Django middleware stack now lets eligible routes use sync dispatch. Bolt skips request parts that the route does not need.
 - **Bolt no longer requires httpx** (#1041). The standard library fetches OIDC discovery documents and remote JWT keys. Bolt uses `truststore` and the system CA certificates by default.
   - Keep the system CA certificates up to date. To use your own certificates, set `SSL_CERT_FILE` or `SSL_CERT_DIR`. The file takes priority.
   - Install `django-bolt[testing]` to use `django_bolt.testing`. The clients now extend `httpx2.Client` and `httpx2.AsyncClient`. Use `httpx2` for response types and exceptions.
