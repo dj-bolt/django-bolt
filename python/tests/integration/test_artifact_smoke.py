@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 from .apps import app_source
 
@@ -70,6 +71,49 @@ def pool_without_drain_python(tmp_path_factory, artifact_path: Path) -> Path:
         "psycopg>=3.3",
         PSYCOPG_POOL_WITHOUT_DRAIN,
     )
+
+
+@pytest.mark.parametrize("extra", ["", "[yaml]"])
+def test_installed_artifact_optional_yaml(
+    make_server_project, installed_artifact_python: Path, artifact_path: Path, tmp_path: Path, extra: str
+):
+    """The base wheel serves JSON as YAML. The yaml extra enables block style."""
+    python = installed_artifact_python
+    if extra:
+        python = _venv_with(tmp_path / "yaml_venv", _artifact_requirement(artifact_path, extra))
+
+    project = make_server_project(
+        python_executable=str(python),
+        preserve_pythonpath=False,
+        api_source=app_source("artifact"),
+    )
+    with project.start() as server:
+        response = server.get("/docs/openapi.yaml")
+        schema = server.get("/docs/openapi.json").json()
+
+    assert response.status_code == 200
+    operation = schema["paths"]["/constraint"]["get"]
+    assert operation["parameters"][0]["schema"]["minimum"] == 1e-10
+    assert operation["description"] == "Lower bound \x7f"
+    assert yaml.safe_load(response.text) == schema
+    if extra:
+        assert "openapi: " in response.text
+    else:
+        assert response.text.startswith("# PyYAML not installed.")
+
+
+def test_installed_artifact_does_not_require_typing_extensions(installed_artifact_python: Path):
+    result = subprocess.run(
+        [
+            str(installed_artifact_python),
+            "-c",
+            "from importlib.metadata import requires; print(*requires('django-bolt'), sep='\\n')",
+        ],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "typing-extensions" not in result.stdout.lower().replace("_", "-")
 
 
 def test_installed_artifact_runs_runbolt(make_server_project, installed_artifact_python: Path):

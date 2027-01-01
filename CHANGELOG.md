@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
   - Bolt checks `HTTPS_PROXY`, then `ALL_PROXY`, and respects `NO_PROXY`. Use an `http://` proxy URL without credentials. Bolt rejects other proxy schemes and credentials before it connects.
   - Use absolute HTTPS URLs without credentials or encoded host names. The `oidc_issuer` URL cannot contain a query or fragment.
   - Bolt rejects redirects and limits each discovery document and remote key set to 1 MiB. Refresh warnings omit queries and exception details.
+- Bolt no longer requires `typing-extensions` or PyYAML. Install `django-bolt[yaml]` for YAML in block style.
 
 ## [0.14.1]
 

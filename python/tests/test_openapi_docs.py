@@ -443,9 +443,16 @@ def test_scalar_page_with_no_options_loads_the_latest_bundle_and_shows_no_text()
     assert parser.text == []
 
 
-def test_yaml_plugin_without_pyyaml_gives_the_json_document_after_a_comment():
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"minimum": 1e-10, "maximum": 1e20, "default": -2.45e-31, "example": '1e-10 "2e10"'},
+        {"description": "before\x7f\x80\x85\x9f\u2028\u2029\ufffe\uffff🌊after"},
+    ],
+)
+def test_yaml_plugin_without_pyyaml_gives_the_json_document_after_a_comment(values):
     """With no PyYAML, the YAML text is the JSON document after a comment. A YAML parser reads the same document."""
-    document = {"openapi": "3.1.0", "info": {"title": "No YAML", "version": "1.0.0"}, "paths": {}}
+    document = {"openapi": "3.1.0", "info": {"title": "No YAML", "version": "1.0.0", **values}, "paths": {}}
     code = (
         "import json, sys\n"
         "sys.modules['yaml'] = None\n"
@@ -461,6 +468,19 @@ def test_yaml_plugin_without_pyyaml_gives_the_json_document_after_a_comment():
     assert comment == "# PyYAML not installed. Install with: pip install pyyaml"
     assert json.loads(body) == document
     assert yaml.safe_load(result.stdout) == document
+
+
+def test_yaml_fallback_keeps_padded_exponents():
+    code = """
+import sys
+import msgspec
+sys.modules["yaml"] = None
+from django_bolt.openapi.plugins import YamlRenderPlugin
+schema = {"minimum": msgspec.Raw(b"1e" + b"0" * 4500 + b"1")}
+sys.stdout.write(YamlRenderPlugin().render(schema, ""))
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
+    assert yaml.safe_load(result.stdout) == {"minimum": 10.0}
 
 
 def test_openapi_root_serves_the_plugin_with_the_root_path():

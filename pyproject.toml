@@ -40,8 +40,6 @@ dependencies = [
     "msgspec>=0.23.0",
     "pyjwt>=2.10.1",
     "truststore>=0.10.5",
-    "typing-extensions>=4.5.0",  # required openapi docs
-    "pyyaml>=6.0", # required openapi docs
     "uvloop>=0.22.1; sys_platform != 'win32'"
 ]
 
@@ -92,7 +90,7 @@ dev = [
     "pytest-codspeed>=5.0", # `just bench-codspeed` and the CodSpeed workflow
     "coverage>=7.10.4", # [tool.coverage.run] patch = ["fork"] needs 7.10.4
     "pydantic>=2",
-    "pyyaml>=5.2",
+    "pyyaml>=6.0",
     "maturin>=1.9.6",
     "django==6.1.4",
     "ruff>=0.8",
