@@ -23,7 +23,7 @@ from django.test import override_settings
 
 from django_bolt import BoltAPI, UploadFile
 from django_bolt.error_handlers import problem_details
-from django_bolt.middleware import CompressionConfig, no_compress
+from django_bolt.middleware import CompressionConfig, no_compress, skip_middleware
 from django_bolt.params import File, Form
 from django_bolt.testing import TestClient
 
@@ -67,6 +67,23 @@ def client():
 
 
 class TestNonMultipartPayloadLimit:
+    @pytest.mark.parametrize("formatter", [None, problem_details, _async_problem])
+    def test_a_size_rejection_respects_an_options_cors_opt_out(self, settings, formatter):
+        settings.BOLT_MAX_UPLOAD_SIZE = 4
+        api = BoltAPI(error_formatter=formatter)
+
+        @api.options("/ignore")
+        @skip_middleware("cors")
+        def ignore():
+            return {"ok": True}
+
+        origin = "https://example.com"
+        with TestClient(api, cors_allowed_origins=[origin]) as client:
+            response = client.request("OPTIONS", "/ignore", content=b"12345", headers={"Origin": origin})
+        assert response.status_code == 413
+        assert "access-control-allow-origin" not in response.headers
+        assert "x-bolt-skip-cors" not in response.headers
+
     @pytest.mark.parametrize("formatter", [None, problem_details, _async_problem])
     def test_an_oversized_head_has_no_body(self, settings, formatter):
         settings.BOLT_MAX_UPLOAD_SIZE = 4

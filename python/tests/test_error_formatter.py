@@ -35,7 +35,14 @@ from django_bolt.concurrency import in_lane_mode
 from django_bolt.error_handlers import BoltError, problem_details
 from django_bolt.exceptions import HTTPException, RequestValidationError, ResponseValidationError
 from django_bolt.management.commands.runbolt import Command
-from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack, rate_limit, skip_middleware
+from django_bolt.middleware import (
+    CompressionConfig,
+    DjangoMiddleware,
+    DjangoMiddlewareStack,
+    Middleware,
+    rate_limit,
+    skip_middleware,
+)
 from django_bolt.param_functions import File, Form
 from django_bolt.responses import HTML, JSON, FileResponse, PlainText, Response
 from django_bolt.serializers import Serializer
@@ -1355,6 +1362,37 @@ class _TenantMiddleware(MiddlewareMixin):
 _tenant = threading.local()
 
 _KEY_AUTH = [APIKeyAuthentication(api_keys={"secret"}, header="x-api-key")]
+
+
+@pytest.mark.parametrize("formatter", [_record, _suspending_record])
+def test_head_keeps_the_formatted_guard_error_until_middleware_finishes(formatter):
+    class MeasureBody(Middleware):
+        async def process_request(self, request):
+            response = await self.get_response(request)
+            response.headers["X-Body-Size"] = str(len(response.body))
+            return response
+
+    api = BoltAPI(
+        middleware=[MeasureBody],
+        error_formatter=formatter,
+        compression=CompressionConfig(backend="gzip", minimum_size=1),
+    )
+
+    @api.head("/private", auth=_KEY_AUTH, guards=[IsAuthenticated()])
+    @api.get("/private", auth=_KEY_AUTH, guards=[IsAuthenticated()])
+    def private():
+        return {"ok": True}
+
+    with TestClient(api, headers={"Accept-Encoding": "gzip"}) as client:
+        get = client.get("/private")
+        head = client.head("/private")
+
+    assert head.status_code == get.status_code == 401
+    assert head.content == b""
+    assert len(get.content) > 0
+    assert int(head.headers["x-body-size"]) > 0
+    assert head.headers["content-encoding"] == get.headers["content-encoding"] == "gzip"
+    assert head.headers["vary"] == get.headers["vary"]
 
 
 def _dispatch_api(formatter, middleware=None) -> BoltAPI:

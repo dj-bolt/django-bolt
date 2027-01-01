@@ -1037,7 +1037,8 @@ impl RustAnswer {
             unformatted = answer.extensions_mut().remove::<error::ErrorInfo>();
             answer
         } else if state.error_renderer.is_some() {
-            format_without_await(answer, req, state)
+            // Python middleware still needs the complete response, even for HEAD.
+            format_without_await(answer, req, state, false)
         } else {
             answer
         };

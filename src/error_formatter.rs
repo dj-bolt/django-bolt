@@ -54,8 +54,9 @@ pub fn format_error_response(
     req: &HttpRequest,
     state: &Arc<AppState>,
 ) -> Formatted {
+    let head = req.method() == Method::HEAD;
     if !state.error_renderer_awaits {
-        return Formatted::Ready(format_without_await(response, req, state));
+        return Formatted::Ready(format_without_await(response, req, state, head));
     }
     let Some(renderer) = state.error_renderer.as_ref() else {
         return Formatted::Ready(response);
@@ -63,7 +64,6 @@ pub fn format_error_response(
     let Some(info) = response.extensions_mut().remove::<ErrorInfo>() else {
         return Formatted::Ready(response);
     };
-    let head = req.method() == Method::HEAD;
     let started = Python::attach(|py| {
         let args = response_render_args(py, &response, &info, req, state)?;
         let mut task = bolt_loop::start(py, renderer.clone_ref(py), args.into_any().unbind())?;
@@ -84,12 +84,14 @@ pub fn format_error_response(
 }
 
 /// `format_error_response` for a renderer that is not a coroutine function.
+/// Suppress a HEAD body only when the response goes directly to the client.
 #[cold]
 #[inline(never)]
 pub fn format_without_await(
     mut response: HttpResponse,
     req: &HttpRequest,
     state: &Arc<AppState>,
+    strip_body: bool,
 ) -> HttpResponse {
     let Some(renderer) = state.error_renderer.as_ref() else {
         return response;
@@ -99,7 +101,7 @@ pub fn format_without_await(
     };
     let formatted = Python::attach(|py| {
         let args = response_render_args(py, &response, &info, req, state)?;
-        formatted_response(renderer.bind(py).call1(args)?, req.method() == Method::HEAD)
+        formatted_response(renderer.bind(py).call1(args)?, strip_body)
     });
     formatted_or_default(formatted, response)
 }
@@ -111,6 +113,11 @@ fn formatted_or_default(
 ) -> HttpResponse {
     match formatted {
         Ok(Some(mut formatted)) => {
+            if let Some(marker) = response.headers().get(SKIP_CORS_HEADER_NAME) {
+                formatted
+                    .headers_mut()
+                    .insert(SKIP_CORS_HEADER_NAME, marker.clone());
+            }
             // Keep the route's compression opt-out private and preserve an explicit coding.
             if response
                 .headers()
