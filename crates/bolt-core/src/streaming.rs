@@ -218,7 +218,7 @@ fn schedule_async_stream_forwarder(
     event_loop.call_method(
         pyo3::intern!(py, "call_soon_threadsafe"),
         (
-            event_loop.getattr(pyo3::intern!(py, "create_task"))?,
+            event_loop.getattr(pyo3::intern!(py, "_start_stream_task"))?,
             coroutine,
         ),
         Some(&kwargs),

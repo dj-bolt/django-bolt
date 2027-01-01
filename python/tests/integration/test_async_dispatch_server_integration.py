@@ -58,6 +58,16 @@ def test_dispatch_probes_in_process():
         _assert_probes(client)
 
 
+@pytest.mark.server_integration
+def test_stream_survives_collection_during_a_read_and_releases_its_task(make_server_project):
+    project = make_server_project(api_module=app_module("dispatch_probes"))
+    with project.start(extra_args=["--workers", "1"]) as server:
+        response = server.get("/t-stream-read")
+        assert response.status_code == 200
+        assert response.content == b"first\nworker-server\n"
+        server.wait_for_json("/t-stream-tasks", lambda state: state["live"] == 0, timeout=5)
+
+
 class _EchoHandler(socketserver.StreamRequestHandler):
     # Lines received from the probes; asserted on the main thread because an
     # AssertionError raised here is swallowed by socketserver.handle_error.

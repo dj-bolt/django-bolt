@@ -39,6 +39,7 @@ import socket
 import ssl
 import sys
 import time
+import weakref
 from typing import Annotated
 
 import httpx2
@@ -416,8 +417,7 @@ async def t_signal():
     return {"received": received.is_set(), "removed": removed, **seen}
 
 
-@api.get("/t-worker-server")
-async def t_worker_server():
+async def _worker_echo():
     async def echo(reader, writer):
         writer.write(await reader.readline())
         await writer.drain()
@@ -434,10 +434,34 @@ async def t_worker_server():
         reply = await reader.readline()
         writer.close()
         await writer.wait_closed()
-        return {"reply": reply.decode().strip()}
+        return reply
     finally:
         server.close()
         await server.wait_closed()
+
+
+@api.get("/t-worker-server")
+async def t_worker_server():
+    return {"reply": (await _worker_echo()).decode().strip()}
+
+
+_stream_tasks = weakref.WeakSet()
+
+
+@api.get("/t-stream-read")
+async def t_stream_read():
+    async def chunks():
+        _stream_tasks.add(asyncio.current_task())
+        yield b"first\n"
+        yield await _worker_echo()
+
+    return chunks()
+
+
+@api.get("/t-stream-tasks")
+async def t_stream_tasks():
+    gc.collect()
+    return {"live": len(_stream_tasks)}
 
 
 @api.get("/t-datagram")

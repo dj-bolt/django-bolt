@@ -73,6 +73,7 @@ class WorkerLoop(asyncio.SelectorEventLoop):
         self._writers = {}
         # Keep suspended handlers alive through client disconnects and asynchronous cancellation cleanup.
         self._dispatch_tasks = {}
+        self._stream_tasks = set()
         # Database alias -> the connections of this loop to that database (see async_orm.py).
         self._query_pools = {}
 
@@ -168,6 +169,18 @@ class WorkerLoop(asyncio.SelectorEventLoop):
                 task.set_name(name)
             return task
         return asyncio.Task(coro, loop=self, name=name, context=context, **kwargs)
+
+    def _start_stream_task(self, coro):
+        # The handler has returned. Keep the forwarder alive while its generator waits for input.
+        task = self.create_task(coro)
+        if task.done():
+            return
+        self._stream_tasks.add(task)
+        try:
+            task.add_done_callback(self._stream_tasks.discard)
+        except BaseException:
+            self._stream_tasks.discard(task)
+            raise
 
     # Descriptor watching: the stdlib selector loop's transports, sock_*
     # helpers, pipes, and child watchers all reduce to these four calls. The
