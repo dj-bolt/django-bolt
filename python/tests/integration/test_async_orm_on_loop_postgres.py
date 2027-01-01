@@ -36,7 +36,7 @@ from asgiref.sync import async_to_sync, sync_to_async
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group, Permission
 from django.contrib.contenttypes.models import ContentType
-from django.db import connections, models, transaction
+from django.db import DataError, connections, models, transaction
 from django.db.backends.signals import connection_created
 from django.db.backends.utils import CursorWrapper
 from django.db.models import Avg, Count, Func, IntegerField, Max, Min, QuerySet, Sum
@@ -52,6 +52,7 @@ from sentry_sdk.transport import Transport
 from django_bolt import BoltAPI, LimitOffsetPagination, Request, async_orm, concurrency, paginate
 from django_bolt.auth import IsAuthenticated, JWTAuthentication
 from django_bolt.auth.jwt_utils import create_jwt_for_user
+from django_bolt.db import fetch_all
 from django_bolt.middleware import DjangoMiddlewareStack
 from django_bolt.serializers import Serializer, computed_field, field_validator
 from django_bolt.testing import TestClient
@@ -2299,6 +2300,40 @@ def test_a_query_error_is_the_django_error_and_the_next_query_works(on_loop):
 
     assert error == {"module": "django.db.utils", "error": "DataError"}
     assert after.json() == ["Ada", "Bob", "Cy"]
+
+
+def test_sql_read_api_shares_the_loop_connection_and_keeps_django_errors(on_loop):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        pid = await _backend_pid(nap=0)
+        rows = await fetch_all("WITH x AS (SELECT %s AS n) SELECT pg_backend_pid(), n FROM x", [42], using=ALIAS)
+        with pytest.raises(DataError):
+            await fetch_all("SELECT 1 / %s", [0], using=ALIAS)
+        return [rows == [(pid, 42)], await fetch_all("SELECT 7", using=ALIAS)]
+
+    with TestClient(api) as client:
+        assert client.get("/read").json() == [True, [[7]]]
+
+
+def test_sql_read_api_sees_uncommitted_rows_in_the_callers_transaction(on_loop):
+    api = BoltAPI()
+
+    @sync_to_async
+    def inside():
+        with transaction.atomic(using=ALIAS):
+            with connections[ALIAS].cursor() as cursor:
+                cursor.execute("CREATE TEMP TABLE bolt_visible (n integer) ON COMMIT DROP")
+                cursor.execute("INSERT INTO bolt_visible VALUES (42)")
+            return async_to_sync(fetch_all)("SELECT n FROM bolt_visible", using=ALIAS)
+
+    @api.get("/read")
+    async def read():
+        return await inside()
+
+    with TestClient(api) as client:
+        assert client.get("/read").json() == [[42]]
 
 
 def test_two_queries_of_one_request_run_on_two_connections(on_loop):
