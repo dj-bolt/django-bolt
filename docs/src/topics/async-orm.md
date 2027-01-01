@@ -335,6 +335,32 @@ DJANGO_BOLT_LOOP_CONNECTIONS=16 python manage.py runbolt --processes 4
 
 Set `DJANGO_BOLT_LOOP_PIPELINE_DEPTH=1` when each read must have a connection of its own. A read at the limit then waits for a free connection.
 
+## Reuse a primary-key read
+
+For a frequent read of the same columns, create one reader at module level.
+
+```python
+from django_bolt.queries import primary_key_reader
+
+read_author = primary_key_reader(Author, "name", "email")
+
+@api.get("/authors/{author_id}")
+async def author(author_id: int):
+    row = await read_author(author_id)
+    return {"name": row[0]} if row is not None else None
+```
+
+The reader returns a tuple in field order, or `None` for a missing row.
+It binds the key and reads the database each time. It never caches results.
+Pass `using="reports"` to select a fixed database. The default is `"default"`.
+
+With loop reads, the reader can reuse the SQL that Django compiles.
+This needs the standard manager, an automatic integer or UUID key and simple local columns.
+Other reads use Django's `values_list().aget()`, including joins and custom field converters.
+
+Use a regular QuerySet if access depends on filters, a database router or a schema that changes per request.
+The reader does not add authorization checks.
+
 ## Avoid N+1 queries
 
 A loop that reads a relation of each row sends one query for each row. Load the relations with the first query:
