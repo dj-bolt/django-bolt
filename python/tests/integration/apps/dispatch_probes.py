@@ -448,6 +448,7 @@ async def t_worker_server():
 
 
 _stream_tasks = weakref.WeakSet()
+_broadcast = None
 _idle_cleanup = []
 _close_events = []
 _finish_close = asyncio.Event()
@@ -472,6 +473,24 @@ async def t_stream_idle():
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             _idle_cleanup.append(await _worker_echo())
+            raise
+
+    return chunks()
+
+
+@api.get("/t-stream-broadcast")
+async def t_stream_broadcast():
+    async def chunks():
+        global _broadcast
+        if _broadcast is None:
+            _broadcast = asyncio.get_running_loop().create_future()
+        yield b"subscribed\n"
+        try:
+            yield await asyncio.shield(_broadcast)
+        except asyncio.CancelledError:
+            # Publish only after Bolt cancels the disconnected subscriber.
+            if not _broadcast.done():
+                _broadcast.set_result(b"update\n")
             raise
 
     return chunks()

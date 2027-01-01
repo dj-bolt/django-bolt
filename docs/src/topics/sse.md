@@ -208,6 +208,20 @@ Bolt waits for that method to finish without a deadline.
 
 For a sync generator, Bolt detects the disconnect when the generator yields the next item.
 
+## Share an update between streams
+
+If two streams await the same `asyncio.Future` directly, a disconnect can cancel the future and end both streams.
+Call `asyncio.shield()` separately in each stream so cancellation affects only that subscriber.
+
+```python
+async def updates(shared_future: asyncio.Future[dict]) -> AsyncIterator[dict]:
+    yield await asyncio.shield(shared_future)
+```
+
+Pass the same future to each subscriber on the same event loop.
+Share the original future and keep the result of `shield()` private to each subscriber.
+The producer can still cancel the original future for all subscribers.
+
 ## Use a sync generator
 
 A `def` generator also works:
