@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- WebSockets now use the Actix HTTP codec directly. On a heartbeat timeout, the client and the handler both get close code 1001.
 - **Bolt no longer requires httpx** (#1041). The standard library fetches OIDC discovery documents and remote JWT keys. Bolt uses `truststore` and the system CA certificates by default.
   - Keep the system CA certificates up to date. To use your own certificates, set `SSL_CERT_FILE` or `SSL_CERT_DIR`. The file takes priority.
   - Install `django-bolt[testing]` to use `django_bolt.testing`. The clients now extend `httpx2.Client` and `httpx2.AsyncClient`. Use `httpx2` for response types and exceptions.

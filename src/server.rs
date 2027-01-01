@@ -1065,11 +1065,11 @@ pub fn start_server(
                             {
                                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                             }
-                            // The 1012 close is delivered by each actor's
+                            // The 1012 close is delivered by each connection's
                             // drain-watch poll tick; stopping Actix immediately
                             // races it and can tear connections down with a
                             // bare FIN before the close frame is written. Wait
-                            // (bounded) for the actors to finish closing, plus
+                            // (bounded) for the streams to finish closing, plus
                             // a small margin for the final frame flush.
                             let deadline =
                                 std::time::Instant::now() + std::time::Duration::from_secs(5);

@@ -1,22 +1,21 @@
 //! WebSocket support for Django-Bolt
 //!
 //! This module provides WebSocket support with proper Python handler integration.
-//! Uses tokio channels to bridge Actix's actor-based WebSocket with Python's
-//! ASGI-style async interface.
+//! Tokio channels connect the response stream to the Python handler.
 //!
 //! ## Module Structure
 //!
 //! - `config` - Cached configuration (read once at startup)
-//! - `messages` - Message types for actor/Python communication
-//! - `actor` - Actix WebSocket actor implementation
+//! - `messages` - Messages for the Python handler
+//! - `connection` - WebSocket response stream
 //! - `fragments` - Joins the fragments of a message
 //! - `frame_limit` - Refuses a frame over the size limit at its header
 //! - `router` - WebSocket route matching
 //! - `handler` - HTTP upgrade handler
 //! - `origin` - Origin check of the handshake
 
-pub mod actor;
 pub mod config;
+mod connection;
 mod fragments;
 mod frame_limit;
 pub mod handler;
@@ -27,14 +26,12 @@ pub mod router;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // Re-export public API
-#[allow(unused_imports)] // Re-exported for external use
-pub use actor::WebSocketActor;
 pub use config::WsConfig;
 pub use handler::{
     WsTarget, handle_websocket_upgrade, is_websocket_upgrade, requested_subprotocols,
 };
 #[allow(unused_imports)] // Re-exported for external use
-pub use messages::{SendToClient, WsMessage};
+pub use messages::WsMessage;
 #[allow(unused_imports)] // Re-exported for external use
 pub use router::WebSocketRoute;
 pub use router::WebSocketRouter;
@@ -49,7 +46,7 @@ pub static ACTIVE_WS_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 /// One count in `ACTIVE_WS_CONNECTIONS`, released on drop.
 ///
 /// The upgrade holds the slot while the handler decides the handshake.
-/// The actor takes it on accept. A refused or dropped handshake releases it.
+/// The response stream takes it on accept. A refused or dropped handshake releases it.
 pub(crate) struct ConnectionSlot(());
 
 impl ConnectionSlot {
