@@ -218,8 +218,6 @@ echo "## Authentication & Authorization Performance"
 TOKEN=$(uv run python << 'PYTHON_TOKEN_SCRIPT'
 import os
 import sys
-import jwt
-import time
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'testproject.settings')
 
@@ -227,7 +225,7 @@ try:
     import django
     django.setup()
 
-    from django.conf import settings
+    from django_bolt.auth import create_jwt_for_user
     from django.contrib.auth.models import User
 
     # Get or create a test user
@@ -236,19 +234,7 @@ try:
         defaults={'email': 'bench@example.com'}
     )
 
-    # Create JWT token with correct user ID
-    payload = {
-        'sub': str(user.id),
-        'exp': int(time.time()) + 3600,
-        'iat': int(time.time()),
-        'is_staff': user.is_staff,
-        'is_superuser': user.is_superuser,
-        'username': user.username,
-        'email': user.email
-    }
-
-    token = jwt.encode(payload, settings.SECRET_KEY, algorithm='HS256')
-    print(token)
+    print(create_jwt_for_user(user))
 except Exception as e:
     print(f"Error: {e}", file=sys.stderr)
     sys.exit(1)

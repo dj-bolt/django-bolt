@@ -27,11 +27,11 @@ import time
 import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 from django.core.exceptions import ImproperlyConfigured
 
 from django_bolt import BoltAPI
-from django_bolt.auth import IsAuthenticated, JWTAuthentication
+from django_bolt.auth import IsAuthenticated, JWTAuthentication, Token
 from django_bolt.testing import TestClient
 
 HS_SECRET = "asymmetric-test-secret"
@@ -305,3 +305,26 @@ class TestStartupValidation:
 
         with pytest.raises(Exception, match="Unknown guard type"), TestClient(api):
             pass
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "private", "public"),
+    [
+        *((alg, RSA_PRIVATE_PEM, RSA_PUBLIC_PEM) for alg in ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512")),
+        ("ES256", EC_PRIVATE_PEM, EC_PUBLIC_PEM),
+        ("ES384", *_pem_pair(ec.generate_private_key(ec.SECP384R1()))),
+        ("EdDSA", *_pem_pair(ed25519.Ed25519PrivateKey.generate())),
+    ],
+    ids=["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA"],
+)
+def test_asymmetric_token_interop(algorithm, private, public):
+    token = Token.create("alice")
+    encoded = token.encode(private, algorithm, headers={"kid": "key1"})
+    assert jwt.decode(encoded, public, algorithms=[algorithm]) == token.to_dict()
+    assert Token.decode(make_token(algorithm, private), public, algorithm).sub == "user123"
+    assert Token.decode(encoded, public, algorithm).sub == "alice"
+
+
+def test_signing_rejects_public_key_as_hmac_secret():
+    with pytest.raises(ValueError, match="Failed to encode token"):
+        Token.create("alice").encode(RSA_PUBLIC_PEM)

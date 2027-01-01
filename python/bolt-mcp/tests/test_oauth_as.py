@@ -22,7 +22,7 @@ from bolt_mcp.oauth import consent as oauth_consent
 from bolt_mcp.oauth import sessions as oauth_sessions
 from bolt_mcp.oauth.models import RefreshToken
 from bolt_mcp.oauth.pkce import compute_s256, verify_s256
-from bolt_mcp.oauth.tokens import sha256_hex
+from bolt_mcp.oauth.tokens import make_token_verifier, sha256_hex
 from django.conf import settings
 from django.contrib.auth import get_user_model
 
@@ -726,3 +726,15 @@ def test_oauth_routes_are_public_under_global_default_guards(settings):
         ):
             assert response.status_code not in (401, 403), response.text
             assert response.status_code < 500, response.text
+
+
+def test_bearer_verifier_checks_expiry_issuer_and_resource():
+    key = "test-secret-with-at-least-32-bytes"
+    server = _DemoAuth(jwt_secret=key, resource_url=f"{ISSUER}/mcp")
+    verify = make_token_verifier(server)
+    claims = {"sub": "alice", "iss": ISSUER, "aud": server.resource_url, "scope": "mcp"}
+    assert verify(jwt.encode(claims, key, algorithm="HS256")) is None
+    claims["exp"] = 4102444800
+    assert verify(jwt.encode(claims, key, algorithm="HS256"))["scope"] == "mcp"
+    for invalid in ({"exp": 1}, {"iss": "other"}, {"aud": "other"}):
+        assert verify(jwt.encode({**claims, **invalid}, key, algorithm="HS256")) is None

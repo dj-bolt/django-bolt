@@ -38,7 +38,7 @@ Or add it to a [uv](https://docs.astral.sh/uv/) project:
 uv add django-bolt
 ```
 
-The package installs Django, msgspec, PyJWT and the other dependencies that it needs.
+The package installs Django, msgspec and the other dependencies that it needs.
 On Linux and macOS, it also installs uvloop.
 
 Check the installed version:

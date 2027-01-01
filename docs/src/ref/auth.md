@@ -415,10 +415,15 @@ A dataclass for a token with typed claims. The datetimes become UTC with no micr
 
 | Method | Description |
 | --- | --- |
-| `encode(secret, algorithm="HS256", headers=None) -> str` | Signs the token with PyJWT |
-| `Token.decode(encoded_token, secret, algorithm="HS256", audience=None, issuer=None, verify_exp=True, verify_nbf=True) -> Token` | Verifies and reads a token in Python |
+| `encode(secret, algorithm="HS256", headers=None) -> str` | Signs the token in Rust |
+| `Token.decode(encoded_token, secret, algorithm="HS256", audience=None, issuer=None, verify_exp=True, verify_nbf=True) -> Token` | Verifies the token in Rust and returns a Python object |
 | `Token.create(sub, expires_delta=timedelta(hours=1), issuer=None, audience=None, is_staff=False, is_admin=False, permissions=None, **extra_claims) -> Token` | Builds a token. `is_admin=True` also sets `is_staff`. |
 | `to_dict() -> dict` | The claims, with times in seconds since the epoch |
+
+Use a shared secret for HMAC. For asymmetric algorithms, sign with a PEM private key and verify with a PEM public key.
+The `alg` header must match `algorithm`. Bolt does not support critical extensions or unencoded payloads.
+`Token.decode()` uses the same signature and claim checks as [JWT authentication](../topics/authentication.md#give-each-claim-its-json-type).
+It also reads refresh tokens. Use `JWTAuthentication` to enforce the token type on a route.
 
 **Errors.** `ValueError` for an empty `sub`, an `exp` in the past, an `iat` in the future, a field name in `extras`, or a failed `encode` or `decode`. `TypeError` for an `iat` or `nbf` that is not a `datetime`.
 

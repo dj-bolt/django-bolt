@@ -143,7 +143,6 @@ source = { editable = "python/bolt-mcp" }
 dependencies = [
     { name = "django-bolt" },
     { name = "msgspec" },
-    { name = "pyjwt" },
 ]
 
 [package.optional-dependencies]
@@ -156,7 +155,6 @@ requires-dist = [
     { name = "django-bolt", editable = "." },
     { name = "msgspec", specifier = ">=0.23.0" },
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.27" },
-    { name = "pyjwt", specifier = ">=2.8" },
 ]
 provides-extras = ["otel"]
 
@@ -507,7 +505,6 @@ dependencies = [
     { name = "click" },
     { name = "django" },
     { name = "msgspec" },
-    { name = "pyjwt" },
     { name = "pyyaml" },
     { name = "truststore" },
     { name = "typing-extensions" },
@@ -583,7 +580,6 @@ requires-dist = [
     { name = "nanodjango", marker = "extra == 'nanodjango'", specifier = ">=0.16" },
     { name = "psycopg", extras = ["pool"], marker = "extra == 'pool'", specifier = ">=3.3" },
     { name = "psycopg-pool", marker = "extra == 'pool'", specifier = ">=3.3" },
-    { name = "pyjwt", specifier = ">=2.10.1" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "pyyaml", marker = "extra == 'yaml'", specifier = ">=6.0" },
     { name = "truststore", specifier = ">=0.10.5" },

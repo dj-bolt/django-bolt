@@ -22,9 +22,6 @@ dependencies = [
     # Exposed routes use the authentication and response handling in 0.14.
     "django-bolt>=0.14.0",
     "msgspec>=0.23.0",
-    # The built-in OAuth Authorization Server (bolt_mcp.oauth) signs/validates JWTs with
-    # PyJWT. django-bolt already imports it transitively; declared here for hygiene.
-    "pyjwt>=2.8",
 ]
 
 [project.optional-dependencies]

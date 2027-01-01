@@ -1,16 +1,12 @@
-"""
-JWT Token handling for Django-Bolt.
+"""Create and inspect JWTs with the Rust signing and verification code."""
 
-Provides a Token dataclass for encoding/decoding JWTs. The actual validation
-happens in Rust for performance, but this provides Python-side utilities for
-token creation and inspection.
-"""
+from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-import jwt
+from . import _jwt
 
 
 def _normalize_datetime(value: datetime) -> datetime:
@@ -192,9 +188,6 @@ class Token:
         """
         Encode the token into a JWT string.
 
-        Note: This uses Python's jwt library for convenience. For production
-        token generation at scale, consider using Rust directly via PyO3.
-
         Args:
             secret: Secret key for signing
             algorithm: JWT algorithm (HS256, HS384, HS512, RS256, etc.)
@@ -207,12 +200,7 @@ class Token:
             ValueError: If encoding fails
         """
         try:
-            return jwt.encode(
-                payload=self.to_dict(),
-                key=secret,
-                algorithm=algorithm,
-                headers=headers,
-            )
+            return _jwt.Signer(secret, algorithm, headers).encode(self.to_dict())
         except Exception as e:
             raise ValueError(f"Failed to encode token: {e}") from e
 
@@ -226,7 +214,7 @@ class Token:
         issuer: str | None = None,
         verify_exp: bool = True,
         verify_nbf: bool = True,
-    ) -> "Token":
+    ) -> Token:
         """
         Decode and validate a JWT token.
 
@@ -251,22 +239,7 @@ class Token:
             ValueError: If token is invalid or verification fails
         """
         try:
-            options = {
-                "verify_signature": True,
-                "verify_exp": verify_exp,
-                "verify_nbf": verify_nbf,
-                "verify_aud": bool(audience),
-                "verify_iss": bool(issuer),
-            }
-
-            payload = jwt.decode(
-                jwt=encoded_token,
-                key=secret,
-                algorithms=[algorithm],
-                audience=audience if audience else None,
-                issuer=issuer if issuer else None,
-                options=options,
-            )
+            payload = _jwt.decode(encoded_token, secret, algorithm, audience, issuer, verify_exp, verify_nbf)
 
             # Convert timestamps back to datetime
             exp = datetime.fromtimestamp(payload["exp"], tz=UTC)
@@ -306,7 +279,7 @@ class Token:
         is_admin: bool = False,
         permissions: list[str] | None = None,
         **extra_claims: Any,
-    ) -> "Token":
+    ) -> Token:
         """
         Convenient factory method to create a token.
 

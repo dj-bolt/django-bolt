@@ -14,6 +14,8 @@ from django_bolt import BoltAPI
 from django_bolt.auth import JWTAuthentication, Requires, Token
 from django_bolt.testing import TestClient
 
+from .jwt_parity import SECRET, make_token
+
 
 class TestTokenCreation:
     """Test Token creation and validation"""
@@ -752,3 +754,24 @@ class TestTokenDecodeChecks:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("headers", [{"alg": "HS512"}, {"crit": ["custom"], "custom": True}, {"b64": False}])
+def test_signing_refuses_incompatible_headers(headers):
+    with pytest.raises(ValueError, match="Failed to encode token"):
+        Token.create("alice").encode("k" * 64, headers=headers)
+
+
+def test_token_inspection_rejects_duplicate_subject():
+    token = make_token({"alg": "HS256"}, '{"sub":"alice","sub":"bob","exp":4102444800}')
+    with pytest.raises(ValueError, match="Failed to decode token"):
+        Token.decode(token, SECRET)
+
+
+def test_inspect_refresh_with_nested_claims():
+    claims = {"typ": "refresh", "roles": [{"name": "café", "ids": [2**65, None]}]}
+    token = Token.create("alice", **claims)
+    encoded = token.encode(SECRET, headers={"kid": "current", "custom": {"enabled": True}})
+    assert pyjwt.get_unverified_header(encoded)["custom"] == {"enabled": True}
+    assert pyjwt.decode(encoded, SECRET, algorithms=["HS256"]) == token.to_dict()
+    assert Token.decode(encoded, SECRET).extras == claims

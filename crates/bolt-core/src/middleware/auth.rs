@@ -1,3 +1,5 @@
+pub mod jwt;
+
 use ahash::AHashMap;
 use aws_lc_rs::{constant_time, hmac};
 use base64::Engine;
@@ -956,13 +958,20 @@ pub fn build_jwt_decoding_key(
             ));
         }
     }
+    decoding_key(secret.as_bytes(), family)
+}
+
+fn decoding_key(secret: &[u8], family: AlgorithmFamily) -> Result<DecodingKey, String> {
     match family {
-        AlgorithmFamily::Hmac => Ok(DecodingKey::from_secret(secret.as_bytes())),
-        AlgorithmFamily::Rsa => DecodingKey::from_rsa_pem(secret.as_bytes())
+        AlgorithmFamily::Hmac => {
+            jwt::check_hmac_secret(secret)?;
+            Ok(DecodingKey::from_secret(secret))
+        }
+        AlgorithmFamily::Rsa => DecodingKey::from_rsa_pem(secret)
             .map_err(|e| format!("Invalid RSA public key PEM for JWT auth: {}", e)),
-        AlgorithmFamily::Ec => DecodingKey::from_ec_pem(secret.as_bytes())
+        AlgorithmFamily::Ec => DecodingKey::from_ec_pem(secret)
             .map_err(|e| format!("Invalid EC public key PEM for JWT auth: {}", e)),
-        AlgorithmFamily::Ed => DecodingKey::from_ed_pem(secret.as_bytes())
+        AlgorithmFamily::Ed => DecodingKey::from_ed_pem(secret)
             .map_err(|e| format!("Invalid Ed25519 public key PEM for JWT auth: {}", e)),
     }
 }
@@ -1316,7 +1325,13 @@ fn now_seconds() -> f64 {
 /// lives longer than PyJWT allows. `nbf` and `iat` are not rounded: a token
 /// counts only from `leeway` seconds before the time that it states (RFC
 /// 7519, section 4.1.5). Each test is the condition to accept, so a NaN refuses.
-fn check_time_claims(claims: &Claims, now: f64, leeway: f64) -> Result<(), &'static str> {
+fn check_time_claims(
+    claims: &Claims,
+    now: f64,
+    leeway: f64,
+    verify_exp: bool,
+    verify_nbf: bool,
+) -> Result<(), &'static str> {
     let live = claims
         .exp
         .as_ref()
@@ -1324,15 +1339,15 @@ fn check_time_claims(claims: &Claims, now: f64, leeway: f64) -> Result<(), &'sta
         .map(|exp| exp.trunc() > now - leeway);
     match live {
         None => return Err("missing required exp claim"),
-        Some(false) => return Err("token expired"),
-        Some(true) => {}
+        Some(false) if verify_exp => return Err("token expired"),
+        Some(_) => {}
     }
     let not_after = |claim: &Option<Number>| {
         claim
             .as_ref()
             .is_none_or(|time| time.as_f64().is_some_and(|time| time <= now + leeway))
     };
-    if !not_after(&claims.nbf) {
+    if verify_nbf && !not_after(&claims.nbf) {
         return Err("token not yet valid (nbf)");
     }
     if !not_after(&claims.iat) {
@@ -1469,34 +1484,36 @@ fn decode_and_validate(
         }
     }
 
-    if let Err(reason) = check_time_claims(&claims, now_seconds(), leeway as f64) {
+    if let Err(reason) = validate_registered_claims(&claims, audience, issuer, leeway, true, true) {
         log::debug!("JWT rejected: {}", reason);
         return None;
     }
-    // aud is only validated when an audience is configured; a token merely
-    // carrying an aud claim is not rejected (unlike jsonwebtoken's default).
-    // An aud that is not a string or an array of strings is None here.
-    if let Some(expected) = audience {
-        match &claims.aud {
-            Some(aud) if aud.contains(expected) => {}
-            _ => {
-                log::debug!("JWT rejected: audience mismatch");
-                return None;
-            }
-        }
-    }
-    // When an issuer is configured, a token without a string iss is rejected.
-    if let Some(expected) = issuer {
-        match claims.iss.as_deref() {
-            Some(iss) if iss == expected => {}
-            _ => {
-                log::debug!("JWT rejected: issuer mismatch");
-                return None;
-            }
-        }
-    }
-
     Some(claims)
+}
+
+fn validate_registered_claims(
+    claims: &Claims,
+    audience: Option<&str>,
+    issuer: Option<&str>,
+    leeway: i64,
+    verify_exp: bool,
+    verify_nbf: bool,
+) -> Result<(), &'static str> {
+    check_time_claims(claims, now_seconds(), leeway as f64, verify_exp, verify_nbf)?;
+    if let Some(expected) = audience
+        && !claims
+            .aud
+            .as_ref()
+            .is_some_and(|aud| aud.contains(expected))
+    {
+        return Err("audience mismatch");
+    }
+    if let Some(expected) = issuer
+        && claims.iss.as_deref() != Some(expected)
+    {
+        return Err("issuer mismatch");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3663,7 +3680,7 @@ mod tests {
 
     fn time_check(claims: &str, now: f64, leeway: f64) -> Result<(), &'static str> {
         let claims = parse_token_claims(claims.as_bytes()).unwrap();
-        check_time_claims(&claims, now, leeway)
+        check_time_claims(&claims, now, leeway, true, true)
     }
 
     /// PyJWT compares `int(exp) <= now - leeway` and `int(nbf) > now + leeway`

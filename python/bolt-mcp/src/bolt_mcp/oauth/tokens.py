@@ -12,10 +12,9 @@ import hashlib
 import secrets
 from typing import Any
 
-import jwt
 from django.conf import settings
 
-from django_bolt.auth.jwt_utils import create_jwt_for_user
+from django_bolt.auth import Token, create_jwt_for_user
 
 from .config import AuthorizationServer
 
@@ -60,20 +59,14 @@ def make_token_verifier(server: AuthorizationServer):
     challenge). Pure JWT validation — no DB hit, so ``/mcp`` stays fast.
     """
     secret = _secret(server)
-    algorithms = [server.jwt_algorithm]
+    algorithm = server.jwt_algorithm
     audience = server.effective_resource_url()
     issuer = server.effective_issuer()
 
     def verify(token: str) -> dict | None:
         try:
-            return jwt.decode(
-                token,
-                secret,
-                algorithms=algorithms,
-                audience=audience,
-                issuer=issuer,
-            )
-        except jwt.PyJWTError:
+            return Token.decode(token, secret, algorithm, audience=audience, issuer=issuer).to_dict()
+        except ValueError:
             return None
 
     return verify
