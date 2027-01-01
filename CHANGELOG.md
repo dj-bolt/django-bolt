@@ -58,6 +58,9 @@ All notable changes to this project will be documented in this file.
   - A function with `@paginate` that is not the route: another handler calls it, or an override calls `super().list()`. Bolt now uses the return type of the function. For a `list` method with no return type, Bolt uses the serializer of the ViewSet.
 
   **Behavior change:** Two mistakes now raise `TypeError` at registration. The first is a paginated route with a response type that names fields but gives no item type, such as `Sequence[Item]` or a Struct that is not generic. Declare `list[Item]`. The second is one paginated function on two routes with different item types. Write one function for each. A value that does not fit the declared item type now gives a `500`. A page with no declared type, with `dict` or `Any`, or with the model class as its item type still has all the columns.
+### Added
+
+- **Layered `include_in_schema` and `validate_response` on routers** - `Router()` now accepts both options as defaults. View methods also accept `include_in_schema` as an attribute. Both settings follow the same precedence across views, viewsets and actions. The handler wins over the registration, then the class, routers and API. `None` inherits the next outer value. **Behavior change:** A method setting now wins over a conflicting registration argument. See [Class-Based Views](docs/src/topics/class-based-views.md#schema-and-validation-layers).
 - **A database backend with its own pool does not need `psycopg_pool`** - `runbolt` imported `psycopg_pool` for each PostgreSQL database with `OPTIONS["pool"]`. A backend that reuses the option for its own pool stopped at startup when `psycopg_pool` was not installed. The startup check now reads the pool of the connection. A backend with its own pool skips the check. A missing `psycopg_pool` for Django's pool still stops startup.
 
 ## [0.14.0]
