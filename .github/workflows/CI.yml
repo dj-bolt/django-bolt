@@ -492,7 +492,7 @@ jobs:
         run: uv run --no-sync pytest python/tests/integration -m platform_smoke -v
 
   # The production request path, measured by CodSpeed in two modes. The
-  # benchmarks: python/benchmark/http_benchmark.py.
+  # benchmarks: python/benchmark/{http,websocket}_benchmark.py.
   # - simulation counts CPU instructions. A count does not change with the load
   #   of the runner, so a small CPU change shows. It does not count system calls.
   # - walltime measures elapsed time, system calls and waits included. It runs on
@@ -559,7 +559,7 @@ jobs:
       - name: Run the benchmarks
         uses: CodSpeedHQ/action@821a40cd6c80e3cfe387caf55668287addd808da # v5.5.0
         with:
-          run: ${{ matrix.launcher }}uv run --no-sync pytest python/benchmark/http_benchmark.py -p no:django --codspeed
+          run: ${{ matrix.launcher }}uv run --no-sync pytest python/benchmark/http_benchmark.py python/benchmark/websocket_benchmark.py -p no:django --codspeed
           mode: ${{ matrix.mode }}
 
   # Build wheels for Linux x86_64 (covers most Linux users including Arch)
