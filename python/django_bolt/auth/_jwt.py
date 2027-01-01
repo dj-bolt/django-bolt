@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import warnings
 from calendar import timegm
@@ -59,7 +60,16 @@ def warn_for_key(algorithm: str, secret: str | bytes | None) -> None:
     with _warning_lock:
         if algorithm not in _warned_algorithms:
             # A warning that raises an exception must also raise on a retry.
-            warnings.warn(message, JWTKeyWarning, stacklevel=2)
+            # Use our process-local set instead of the caller's inherited warning registry.
+            caller = sys._getframe(1)
+            warnings.warn_explicit(
+                message,
+                JWTKeyWarning,
+                filename=caller.f_code.co_filename,
+                lineno=caller.f_lineno,
+                module=caller.f_globals["__name__"],
+                registry={},
+            )
             _warned_algorithms.add(algorithm)
 
 

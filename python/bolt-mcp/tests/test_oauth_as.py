@@ -12,6 +12,7 @@ import html as html_mod
 import json
 import re
 import secrets
+import warnings
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -32,6 +33,7 @@ from django.contrib.auth import get_user_model
 from django_bolt import BoltAPI, Requires
 from django_bolt.auth import IsAuthenticated, JWTAuthentication, JWTKeyWarning
 from django_bolt.auth._jwt import _reset_key_warnings
+from django_bolt.middleware import Middleware
 from django_bolt.responses import Redirect
 from django_bolt.testing import TestClient
 
@@ -117,21 +119,23 @@ def _get_code(client, params, username="alice"):
     return parse_qs(urlsplit(r.headers["location"]).query)
 
 
-def _obtain_tokens(client, *, username="alice", is_staff=False, scope="mcp"):
+def _authorization_grant(client, *, username="alice", is_staff=False, scope="mcp"):
     _make_user(username, is_staff=is_staff)
     client_id = _register_client(client)
     verifier, challenge = _pkce()
     q = _get_code(client, _authorize_params(client_id, challenge, scope=scope), username=username)
-    tok = client.post(
-        "/oauth/token",
-        data={
-            "grant_type": "authorization_code",
-            "code": q["code"][0],
-            "redirect_uri": REDIRECT_URI,
-            "client_id": client_id,
-            "code_verifier": verifier,
-        },
-    )
+    return {
+        "grant_type": "authorization_code",
+        "code": q["code"][0],
+        "redirect_uri": REDIRECT_URI,
+        "client_id": client_id,
+        "code_verifier": verifier,
+    }
+
+
+def _obtain_tokens(client, *, username="alice", is_staff=False, scope="mcp"):
+    grant = _authorization_grant(client, username=username, is_staff=is_staff, scope=scope)
+    tok = client.post("/oauth/token", data=grant)
     assert tok.status_code == 200, tok.text
     return tok.json()
 
@@ -356,6 +360,34 @@ def test_authorization_code_is_single_use():
         second = client.post("/oauth/token", data=data)
     assert first.status_code == 200
     assert second.status_code == 400 and second.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize("grant", ["authorization_code", "refresh_token"])
+def test_signing_warning_preserves_the_oauth_grant(grant):
+    # Set the filter in the worker. Free-threaded Python keeps filters in the current context.
+    class KeyWarnings(Middleware):
+        async def process_request(self, request):
+            with warnings.catch_warnings():
+                if request.headers.get("x-strict-keys"):
+                    warnings.simplefilter("error", JWTKeyWarning)
+                return await self.get_response(request)
+
+    api = BoltAPI(middleware=[KeyWarnings])
+    mount_mcp(api, MCP("oauth-grants"), oauth=_DemoAuth(auto_consent=True, jwt_secret="short"))
+    with TestClient(api) as client:
+        if grant == "refresh_token":
+            form = {"grant_type": grant, "refresh_token": _obtain_tokens(client)["refresh_token"]}
+        else:
+            form = _authorization_grant(client)
+
+        # The worker has not yet checked the key after a fork.
+        _reset_key_warnings()
+        with pytest.raises(JWTKeyWarning):
+            client.post("/oauth/token", data=form, headers={"x-strict-keys": "1"})
+
+        retry = client.post("/oauth/token", data=form)
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["refresh_token"]
 
 
 def test_refresh_token_rotation_and_reuse_detection():

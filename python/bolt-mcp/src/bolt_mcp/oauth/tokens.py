@@ -17,13 +17,18 @@ from django.conf import settings
 
 from django_bolt._core import JwtAccessVerifier
 from django_bolt.auth import create_jwt_for_user
-from django_bolt.auth._jwt import key_bytes
+from django_bolt.auth._jwt import key_bytes, warn_for_key
 
 from .config import AuthorizationServer
 
 
 def _secret(server: AuthorizationServer) -> str:
     return server.jwt_secret or settings.SECRET_KEY
+
+
+def check_signing_key(server: AuthorizationServer) -> None:
+    """Run the worker's key warning check before the store consumes a grant."""
+    warn_for_key(server.jwt_algorithm, _secret(server))
 
 
 def sha256_hex(value: str) -> str:

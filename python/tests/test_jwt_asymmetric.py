@@ -22,6 +22,10 @@ import base64
 import hashlib
 import hmac
 import json
+import os
+import subprocess
+import sys
+import textwrap
 import time
 import warnings
 
@@ -424,6 +428,39 @@ def test_short_key_warns_once_for_each_algorithm():
     assert len(caught) == 3
     for algorithm, item in zip(("HS256", "HS384", "HS512"), caught, strict=True):
         assert algorithm in str(item.message)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_forked_worker_warns_once_with_the_default_filter():
+    script = textwrap.dedent(
+        """
+        import os
+        import warnings
+
+        from django_bolt.auth import JWTKeyWarning, Token
+
+        warnings.simplefilter("default", JWTKeyWarning)
+        token = Token.create("alice")
+        token.encode("short")
+        token.encode("short")
+        pid = os.fork()
+        if pid == 0:
+            token.encode("short")
+            token.encode("short")
+            os._exit(0)
+        assert os.waitpid(pid, 0)[1] == 0
+        token.encode("short")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("JWTKeyWarning: JWT HS256") == 2, result.stderr
 
 
 def test_key_warning_as_error_keeps_its_category():

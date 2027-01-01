@@ -68,7 +68,8 @@ Supported algorithms: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `PS2
     The first check can occur at route registration, OAuth verifier setup, signing or token inspection.
     Route authentication does not check for warnings on each request.
     If you treat warnings as errors, Bolt checks again on the next attempt.
-    A signing key warning that raises an error stops rotation before Bolt consumes the refresh token.
+    If a signing key warning raises an error, Bolt keeps the refresh token valid.
+    The MCP OAuth server also checks the key before it consumes an authorization code.
 
     - [NIST](https://csrc.nist.gov/projects/crypto-transitions/timelines) deprecated P-256 (`ES256`) and Ed25519 (`EdDSA`).
       Migrate signing keys before January 1, 2028. NIST still permits verification of old signatures after that date.
