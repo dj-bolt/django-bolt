@@ -9,6 +9,7 @@ which dispatch ran.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import inspect
 import threading
@@ -58,6 +59,29 @@ def test_a_sync_request_handler_runs_with_no_task():
     assert response.json() == {"in_task": False, "token": "secret"}
 
 
+@pytest.mark.parametrize(
+    ("paths", "config"),
+    [
+        ([], True),
+        (["django.middleware.common.CommonMiddleware"], {"include": []}),
+        (["django.middleware.common.CommonMiddleware"], {"exclude": ["django.middleware.common.CommonMiddleware"]}),
+    ],
+    ids=["empty-settings", "empty-include", "exclude-all"],
+)
+def test_an_empty_django_middleware_stack_keeps_sync_dispatch(settings, paths, config):
+    settings.MIDDLEWARE = paths
+    api = BoltAPI(django_middleware=config)
+
+    @api.get("/items")
+    def items(request: Request):
+        return {"in_task": in_task(), "q": request.query.get("q")}
+
+    with TestClient(api) as client:
+        response = client.get("/items?q=bolt")
+
+    assert response.json() == {"in_task": False, "q": "bolt"}
+
+
 def test_an_async_request_handler_that_awaits_runs_in_a_task():
     api = BoltAPI()
 
@@ -70,6 +94,23 @@ def test_an_async_request_handler_that_awaits_runs_in_a_task():
         response = client.get("/items")
 
     assert response.json() == {"in_task": True}
+
+
+def test_inline_async_requests_do_not_share_context(settings):
+    settings.MIDDLEWARE = []
+    api = BoltAPI(django_middleware=True)
+    request_id = contextvars.ContextVar("request_id", default=None)
+
+    @api.get("/items")
+    async def items(request: Request):
+        previous = request_id.get()
+        request_id.set(request.query["id"])
+        return {"previous": previous, "current": request_id.get(), "in_task": in_task()}
+
+    with TestClient(api) as client:
+        for value in ("first", "second"):
+            response = client.get(f"/items?id={value}")
+            assert response.json() == {"previous": None, "current": value, "in_task": False}
 
 
 async def awaiting_items(request: Request, q: str = ""):

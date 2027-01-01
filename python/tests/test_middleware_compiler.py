@@ -17,7 +17,7 @@ from django.test import override_settings
 
 from django_bolt import BoltAPI, UploadFile
 from django_bolt.auth import JWTAuthentication, Requires
-from django_bolt.middleware import no_compress
+from django_bolt.middleware import no_compress, skip_middleware
 from django_bolt.middleware.compiler import _build_policy_without_nonce
 from django_bolt.param_functions import File, Form, Header, Query
 from django_bolt.testing import TestClient
@@ -38,6 +38,65 @@ class _BoundedTags(msgspec.Struct):
 
 class _Page(msgspec.Struct):
     page: int = 1
+
+
+def test_an_empty_filter_keeps_django_middleware(settings):
+    settings.MIDDLEWARE = ["django.middleware.clickjacking.XFrameOptionsMiddleware"]
+    api = BoltAPI(django_middleware={})
+
+    @api.get("/status")
+    def status():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        assert client.get("/status").headers["x-frame-options"] == "DENY"
+
+
+def test_skipping_the_last_middleware_affects_only_that_route(settings):
+    settings.MIDDLEWARE = ["django.middleware.clickjacking.XFrameOptionsMiddleware"]
+    api = BoltAPI(django_middleware=True)
+
+    @api.get("/skip")
+    @skip_middleware("XFrameOptionsMiddleware")
+    def skip():
+        return {"ok": True}
+
+    @api.get("/keep")
+    def keep():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/skip")
+        assert response.json() == {"ok": True}
+        assert "x-frame-options" not in response.headers
+        assert client.get("/keep").headers["x-frame-options"] == "DENY"
+
+    meta = api._handler_middleware[0]
+    assert meta["can_sync_dispatch"]
+    assert not meta["can_lane_dispatch"]
+    for flag in ("needs_headers", "needs_cookies", "needs_query", "needs_body"):
+        assert not meta[flag]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_only_loaded_django_middleware_requires_all_request_parts(settings, enabled):
+    path = "django.middleware.clickjacking.XFrameOptionsMiddleware"
+    settings.MIDDLEWARE = [path]
+    api = BoltAPI(django_middleware={"include": [path] if enabled else []})
+
+    @api.get("/status")
+    def status():
+        return {"ok": True}
+
+    with TestClient(api) as client:
+        response = client.get("/status")
+
+    assert response.json() == {"ok": True}
+    assert ("x-frame-options" in response.headers) is enabled
+    # The response cannot show which unused request parts Rust must parse.
+    meta = api._handler_middleware[0]
+    for flag in ("needs_headers", "needs_cookies", "needs_query", "needs_body"):
+        assert meta[flag] is enabled
 
 
 # --- A sequence parameter gets each value of its key ---------------------------
