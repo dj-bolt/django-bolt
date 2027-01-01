@@ -37,34 +37,53 @@ jobs:
         run: |
           set -euo pipefail
           file=python/django_bolt/openapi/_assets.py
-          if git diff --quiet -- "$file"; then
-            echo "The pins are current."
-            exit 0
-          fi
-
-          branch=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE&per_page=100" \
+          open=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE&per_page=100&sort=created&direction=desc" \
             --jq '.[] | select(.user.login == "github-actions[bot]" and .head.repo.id == .base.repo.id)
-              | .head.ref | select(test("^automation/openapi-assets-[0-9]+-[0-9]+$"))')
+              | select(.head.ref | test("^automation/openapi-assets-[0-9]+-[0-9]+$"))
+              | [.number, .head.ref] | @tsv')
           gh auth setup-git
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           title="Update OpenAPI UI assets"
-          if [[ -n "$branch" ]]; then
-            # Keep all earlier commits. Never run scripts from the pull request.
-            git fetch origin "refs/heads/$branch"
-            git read-tree FETCH_HEAD
-            git add -- "$file"
-            if git diff --cached --quiet FETCH_HEAD; then
-              echo "The open pull request already has these pins."
-              exit 0
+          keep=""
+          git add -- "$file"
+          if ! git diff --cached --quiet; then
+            # Append to the newest PR unless the base changed the same file.
+            if [[ -n "$open" ]]; then
+              read -r number branch <<< "$open"
+              git fetch origin "refs/heads/$branch"
+              ancestor=$(git merge-base HEAD FETCH_HEAD)
+              if git diff --quiet "$ancestor" HEAD -- "$file"; then
+                keep=$number
+                # Preserve earlier commits without checking out or running PR code.
+                git read-tree FETCH_HEAD
+                git add -- "$file"
+                if ! git diff --cached --quiet FETCH_HEAD; then
+                  commit=$(git commit-tree "$(git write-tree)" -p FETCH_HEAD -m "$title")
+                  git push origin "$commit:refs/heads/$branch"
+                fi
+              fi
             fi
-            commit=$(git commit-tree "$(git write-tree)" -p FETCH_HEAD -m "$title")
-            git push origin "$commit:refs/heads/$branch"
-          else
-            branch="automation/openapi-assets-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-            git add -- "$file"
-            git commit -m "$title"
-            git push origin "HEAD:refs/heads/$branch"
-            gh pr create --base "$BASE" --head "$branch" --title "$title" \
-              --body "Refresh the default UI versions and SHA-384 hashes. The weekly job compared the CDN files with their npm archives or Git sources. Check the rendered documentation before merging."
+
+            if [[ -z "$keep" ]]; then
+              branch="automation/openapi-assets-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+              git commit -m "$title"
+              git push origin "HEAD:refs/heads/$branch"
+              if ! gh pr create --base "$BASE" --head "$branch" --title "$title" \
+                --body "Refresh the default UI pins. The weekly job verified CDN files against npm archives or Git sources. Check the rendered documentation before merging."; then
+                # A lost response can hide a successful creation. Check before cleanup.
+                count=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=all&head=$GITHUB_REPOSITORY_OWNER:$branch" --jq length)
+                if [[ "$count" == 0 ]]; then
+                  git push --force-with-lease="refs/heads/$branch:$(git rev-parse HEAD)" origin ":refs/heads/$branch"
+                fi
+                exit 1
+              fi
+            fi
           fi
+
+          # Retire duplicates, superseded proposals and withdrawn updates.
+          while read -r number branch; do
+            if [[ -n "$number" && "$number" != "$keep" ]]; then
+              gh pr close "$number"
+            fi
+          done <<< "$open"

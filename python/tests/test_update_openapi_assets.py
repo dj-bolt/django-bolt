@@ -25,3 +25,10 @@ def test_require_matching_cdn_and_source_bytes():
 def test_reject_changed_content_at_an_existing_pin():
     with pytest.raises(ValueError, match="changed"):
         verified_digest("url", b"new", b"new", {"url": "sha384-old"})
+
+
+@pytest.mark.parametrize("origin", ["", "https://example.com", "*, *"])
+def test_cdn_must_allow_cross_origin_requests(origin):
+    with pytest.raises(ValueError, match="cross-origin"):
+        updater["require_cors"]("url", origin)
+    updater["require_cors"]("url", "*")
