@@ -13,6 +13,7 @@ import threading
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 
 import pytest
 import truststore
@@ -20,6 +21,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+from django.core.exceptions import ImproperlyConfigured
 
 from django_bolt.auth import JWTAuthentication
 from django_bolt.auth import backends as auth_backends
@@ -68,12 +70,16 @@ def provider(certificate, monkeypatch):
         def do_GET(self):
             self.server.seen.append((self.path, self.headers["User-Agent"]))
             self.server.hosts.append(self.headers["Host"])
-            status = {"/keys": 200, "/cut": 200, "/moved": 302}.get(self.path.partition("?")[0], 503)
-            body = json.dumps(KEYS).encode()
+            path = self.path.partition("?")[0]
+            status = {"/keys": 200, "/cut": 200, "/moved": 302, "/.well-known/openid-configuration": 200}.get(path, 503)
+            body = self.server.body
+            if path == "/.well-known/openid-configuration":
+                body = json.dumps({"issuer": self.server.url, "jwks_uri": self.server.jwks_uri}).encode()
             self.send_response(status)
             if status == 302:
-                self.send_header("Location", "/keys")
-            self.send_header("Content-Length", str(len(body) + (self.path == "/cut")))
+                self.send_header("Location", self.server.location)
+            if self.server.send_length:
+                self.send_header("Content-Length", str(len(body) + (path == "/cut")))
             self.end_headers()
             self.wfile.write(body)
 
@@ -91,6 +97,10 @@ def provider(certificate, monkeypatch):
     server.seen = []
     server.hosts = []
     server.url = f"https://127.0.0.1:{server.server_port}"
+    server.body = json.dumps(KEYS).encode()
+    server.jwks_uri = server.url + "/keys"
+    server.location = "/keys"
+    server.send_length = True
     monkeypatch.setenv("SSL_CERT_FILE", str(certificate))
     thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
@@ -110,11 +120,88 @@ def test_the_key_set_comes_from_the_provider(provider):
     assert provider.seen == [("/keys", "django-bolt")]
 
 
+@pytest.mark.parametrize(
+    "authority",
+    [
+        "issuer%40example.com",
+        "issuer%3A443",
+        "issuer\\name",
+        "issuer\tname",
+        "issuer:0",
+        "issuer:65536",
+        "issuer:",
+        "[::1]extra",
+        "[::1",
+    ],
+)
+def test_ambiguous_provider_addresses_are_rejected_before_connection(authority, monkeypatch):
+    def refuse(*args, **kwargs):
+        pytest.fail("The client tried to connect to an invalid provider")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    url = f"https://{authority}"
+    with pytest.raises(ImproperlyConfigured, match="jwks_url"):
+        _auth(f"{url}/keys")
+    with pytest.raises(ImproperlyConfigured, match="oidc_issuer"):
+        JWTAuthentication(oidc_issuer=url, audience="api")
+
+
+@pytest.mark.parametrize("suffix", ["?param=x", "#fragment"])
+def test_the_issuer_cannot_change_the_discovery_path(provider, suffix):
+    with pytest.raises(ImproperlyConfigured, match="oidc_issuer"):
+        JWTAuthentication(oidc_issuer=provider.url + suffix, audience="api")
+    assert provider.seen == []
+
+
+def test_the_fetch_rechecks_the_current_key_address(provider):
+    auth = _auth(f"{provider.url}/keys")
+    auth.jwks_url = "data:text/plain,invalid"
+    with pytest.raises(ImproperlyConfigured, match="HTTPS"):
+        auth._resolve_jwks()
+
+
+def test_discovery_cannot_supply_an_ambiguous_key_address(provider):
+    provider.jwks_uri = "https://issuer%40example.com/keys"
+    with pytest.raises(ImproperlyConfigured, match="jwks_url"):
+        JWTAuthentication(oidc_issuer=provider.url, audience="api")
+    assert provider.seen == [("/.well-known/openid-configuration", "django-bolt")]
+
+
+def test_oversized_discovery_fails_before_the_key_request(provider):
+    provider.jwks_uri += "?q=" + "x" * (1024 * 1024)
+    with pytest.raises(ValueError, match="1 MiB"):
+        JWTAuthentication(oidc_issuer=provider.url, audience="api")
+    assert provider.seen == [("/.well-known/openid-configuration", "django-bolt")]
+
+
+@pytest.mark.parametrize("send_length", [True, False])
+def test_a_large_response_cannot_replace_the_cached_keys(provider, send_length):
+    auth = _auth(f"{provider.url}/keys")
+    provider.send_length = send_length
+    provider.body = provider.body.ljust(1024 * 1024)
+    cached = auth._resolve_jwks()
+    assert json.loads(cached) == KEYS
+    provider.body += b" "
+    assert auth._refresh_jwks() is None
+    assert auth._resolve_jwks() == cached
+    with pytest.raises(ValueError, match="1 MiB"):
+        _auth(f"{provider.url}/keys")._resolve_jwks()
+
+
 def test_a_redirect_is_refused(provider):
     """A redirect could lead from HTTPS to plain HTTP, and then the keys could come from an attacker."""
     with pytest.raises(HTTPError, match="302"):
         _auth(f"{provider.url}/moved")._resolve_jwks()
     assert [path for path, _ in provider.seen] == ["/moved"]
+
+
+def test_a_redirect_cannot_put_secrets_in_a_startup_error(provider):
+    provider.location = "invalid://example.com/?token=secret-redirect-value"
+    with pytest.raises(HTTPError, match="302") as error:
+        _auth(f"{provider.url}/moved?token=secret-request-value")._resolve_jwks()
+    assert "secret-" not in str(error.value)
+    assert "secret-" not in error.value.url
+    assert provider.seen == [("/moved?token=secret-request-value", "django-bolt")]
 
 
 @pytest.mark.parametrize(("path", "error"), [("/down", HTTPError), ("/cut", IncompleteRead)])
@@ -157,9 +244,11 @@ def test_ssl_cert_file_has_priority_over_ssl_cert_dir(provider, tmp_path, monkey
 def test_the_default_fetch_uses_the_system_trust_store(provider, certificate, monkeypatch):
     monkeypatch.delenv("SSL_CERT_FILE")
     original = truststore.SSLContext
+    contexts = []
 
     def trust_test_provider(protocol):
         context = original(protocol)
+        contexts.append(context)
         assert context.verify_mode == ssl.CERT_REQUIRED
         assert context.check_hostname
         context.load_verify_locations(cafile=str(certificate))
@@ -167,6 +256,15 @@ def test_the_default_fetch_uses_the_system_trust_store(provider, certificate, mo
 
     monkeypatch.setattr(truststore, "SSLContext", trust_test_provider)
     assert json.loads(_auth(f"{provider.url}/keys")._resolve_jwks()) == KEYS
+    if sys.version_info >= (3, 13):
+        assert contexts[0].verify_flags & ssl.VERIFY_X509_STRICT
+
+
+def test_a_trusted_certificate_for_another_host_is_rejected(provider):
+    with pytest.raises(URLError) as error:
+        _auth(f"https://localhost:{provider.server_port}/keys")._resolve_jwks()
+    assert isinstance(error.value.reason, ssl.SSLCertVerificationError)
+    assert provider.seen == []
 
 
 @pytest.mark.parametrize("proxy_url", ["https://127.0.0.1:1", "socks5://127.0.0.1:1", "127.0.0.1:1", "http://"])
@@ -249,10 +347,59 @@ def test_an_http_proxy_without_a_port_uses_port_80(provider, monkeypatch):
     assert addresses == [("proxy.example", 80)]
 
 
-def test_a_failed_refresh_does_not_log_the_query_string(provider, caplog):
-    assert _auth(f"{provider.url}/down?token=secret-query-value")._refresh_jwks() is None
-    assert f"{provider.url}/down" in caplog.text
+@pytest.mark.parametrize(
+    ("rule", "target", "direct"),
+    [
+        ("::1", "[::1]", True),
+        ("::1", "[::1]:8443", True),
+        ("[::1]:443", "[::1]", True),
+        ("[::1]:443", "[::1]:8443", False),
+        ("[::1]:8443", "[::1]:8443", True),
+        ("::1:8443", "[::1]:8443", False),
+        ("::1", "[::2]", False),
+        (".example.com", "example.com", False),
+        (".example.com", "keys.example.com", True),
+        ("example.com", "example.com", True),
+        ("example.com", "keys.example.com", True),
+        ("example.com", "otherexample.com", False),
+        ("example.com:443", "example.com:8443", False),
+        ("other, EXAMPLE.com:443", "keys.example.com", True),
+        ("0.0.1", "127.0.0.1", False),
+        ("127.0.0.1", "127.0.0.1", True),
+        ("127.0.0.1", "other.127.0.0.1", False),
+        ("example.com:bad", "keys.example.com", False),
+        ("localhost", "other.localhost", False),
+        ("[0:0:0:0:0:0:0:1]", "[::1]", True),
+        ("*", "keys.example.com", True),
+    ],
+)
+def test_proxy_bypass_respects_host_and_port(monkeypatch, rule, target, direct):
+    addresses = []
+
+    def refuse(address, *args, **kwargs):
+        addresses.append(address)
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("NO_PROXY", rule)
+    with pytest.raises(URLError):
+        _auth(f"https://{target}/keys")._resolve_jwks()
+    endpoint = urlsplit(f"https://{target}")
+    assert addresses == [(endpoint.hostname, endpoint.port or 443) if direct else ("proxy.example", 8080)]
+
+
+@pytest.mark.parametrize(("path", "status"), [("/down", 503), ("/moved", 302)])
+def test_a_failed_refresh_does_not_log_the_query_string(provider, caplog, path, status):
+    provider.location = "invalid://example.com/?token=secret-redirect-value"
+    assert _auth(f"{provider.url}{path}?token=secret-query-value")._refresh_jwks() is None
+    assert f"{provider.url}{path}" in caplog.text
+    assert str(status) in caplog.text
     assert "secret-query-value" not in caplog.text
+    assert "secret-redirect-value" not in caplog.text
+    [record] = [r for r in caplog.records if r.name == "django_bolt.auth"]
+    assert record.exc_info is None
+    assert "secret-" not in repr(record.args)
 
 
 def test_a_missing_ssl_cert_file_is_an_error(monkeypatch):

@@ -413,6 +413,12 @@ Each route has its own copy of the key set, also when routes share one `JWTAuthe
 
 #### Certificates and proxies for remote keys
 
+Use absolute HTTPS URLs without credentials. Use ASCII host names and encode special characters in paths and queries.
+Keep queries and fragments out of `oidc_issuer`.
+Bolt rejects redirects and limits each discovery document and key set to 1 MiB.
+If a refresh fails, Bolt keeps the previous keys.
+The warning includes the provider host and path. Keep secrets out of the path.
+
 Bolt verifies the provider certificate for OIDC discovery and each key fetch.
 By default, Bolt uses `truststore` and the system CA certificates.
 Keep the system certificates up to date. Install the `ca-certificates` package in minimal Linux images.
@@ -420,8 +426,13 @@ Set `SSL_CERT_FILE` to use a different bundle, or `SSL_CERT_DIR` to use an OpenS
 If you set both, Bolt uses only the file.
 
 Bolt reads `HTTPS_PROXY` first and uses `ALL_PROXY` as a fallback.
-Set `NO_PROXY` to bypass the proxy for specific hosts.
-Bolt uses only proxy settings from the environment.
+Bolt uses only proxy settings from the environment. It ignores system proxy settings.
+Set `NO_PROXY` to a comma-separated list of hosts that can use a direct connection.
+
+- `example.com` matches the domain and its subdomains. `.example.com` matches only subdomains.
+- An IP address matches only that address. Use `::1` or `[::1]` for IPv6 loopback.
+- Add a port to restrict a rule, for example `example.com:443` or `[::1]:8443`. The default HTTPS port is 443.
+- `*` allows direct connections to all providers.
 
 Use an HTTP proxy without credentials, for example `HTTPS_PROXY=http://proxy.example.com:8080`.
 The proxy sees the provider host and port in the CONNECT request.

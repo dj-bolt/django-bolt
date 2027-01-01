@@ -736,7 +736,9 @@ class TestJwksRefreshFailuresAreLogged:
         [record] = [r for r in caplog.records if r.name == AUTH_LOGGER]
         assert record.levelno == logging.WARNING
         assert "https://issuer.example/jwks.json" in record.getMessage()
-        assert "offline" in str(record.exc_info[1])
+        assert "URLError" in record.getMessage()
+        assert "offline" not in caplog.text
+        assert record.exc_info is None
 
     def test_a_malformed_document_is_logged(self, monkeypatch, caplog):
         auth = _remote_jwks_auth(monkeypatch, JWKS, _serving({"keys": "not-a-list"}))
@@ -745,7 +747,8 @@ class TestJwksRefreshFailuresAreLogged:
             assert auth._refresh_jwks() is None
 
         [record] = [r for r in caplog.records if r.name == AUTH_LOGGER]
-        assert str(record.exc_info[1]) == "JWKS response must contain a keys array"
+        assert "JWKS response must contain a keys array" in record.getMessage()
+        assert record.exc_info is None
 
     def test_a_refresh_callback_that_raises_is_logged(self, monkeypatch, caplog):
         def broken(url):

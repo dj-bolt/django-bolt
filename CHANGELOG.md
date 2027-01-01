@@ -14,7 +14,8 @@ All notable changes to this project will be documented in this file.
   - Keep the system CA certificates up to date. To use your own certificates, set `SSL_CERT_FILE` or `SSL_CERT_DIR`. The file takes priority.
   - Install `django-bolt[testing]` to use `django_bolt.testing`. The clients now extend `httpx2.Client` and `httpx2.AsyncClient`. Use `httpx2` for response types and exceptions.
   - Bolt checks `HTTPS_PROXY`, then `ALL_PROXY`, and respects `NO_PROXY`. Use an `http://` proxy URL without credentials. Bolt rejects other proxy schemes and credentials before it connects.
-  - A `jwks_url` or `oidc_issuer` that contains a user name or password raises `ImproperlyConfigured`.
+  - Use absolute HTTPS URLs without credentials or encoded host names. The `oidc_issuer` URL cannot contain a query or fragment.
+  - Bolt rejects redirects and limits each discovery document and remote key set to 1 MiB. Refresh warnings omit queries and exception details.
 
 ## [0.14.1]
 
