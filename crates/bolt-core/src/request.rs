@@ -523,17 +523,16 @@ impl PyRequest {
         Ok(())
     }
 
-    /// Keep the original strings for request_started when a handler takes typed headers.
+    /// Give request_started its own header strings. A receiver can edit the dict.
     #[getter]
     fn _signal_headers<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
-        let Some(raw) = &self.raw_headers else {
-            return Ok(self.headers(py));
-        };
-        let headers = PyDict::new(py);
-        for (name, value) in raw {
-            headers.set_item(name, value)?;
+        if let Some(raw) = &self.raw_headers {
+            return Ok(crate::type_coercion::string_map_to_py_dict(py, raw, &[])?.unbind());
         }
-        Ok(headers.unbind())
+        match &self.headers {
+            Some(headers) => Ok(headers.bind(py).copy()?.unbind()),
+            None => Ok(PyDict::new(py).unbind()),
+        }
     }
 
     /// Supply the encoded bytes for request_started without building a full path.

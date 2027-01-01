@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 from collections.abc import Callable
 from typing import Annotated, Any
 
@@ -12,6 +13,7 @@ from django.db import close_old_connections
 from django.test import override_settings
 
 from django_bolt import BoltAPI, Request
+from django_bolt.api import _start_before_django_61
 from django_bolt.exceptions import HTTPException
 from django_bolt.params import Header
 from django_bolt.testing import TestClient
@@ -195,6 +197,65 @@ def test_start_failure_survives_a_finish_failure(settings, events):
         request_started.disconnect(fail_start, sender=BoltAPI)
 
 
+def test_legacy_start_propagates_receiver_cancellation(started_scopes):
+    async def cancel(sender, **kwargs):
+        raise asyncio.CancelledError("cancel start")
+
+    request_started.connect(cancel, sender=BoltAPI)
+    try:
+        with pytest.raises(asyncio.CancelledError, match="cancel start"):
+            asyncio.run(_start_before_django_61(sender=BoltAPI, scope={}))
+    finally:
+        request_started.disconnect(cancel, sender=BoltAPI)
+
+
+@pytest.mark.django_db
+def test_start_waits_for_a_receiver_that_returns_a_task(settings):
+    settings.BOLT_EMIT_SIGNALS = True
+    calls = []
+
+    async def record():
+        await asyncio.sleep(0)
+        calls.append("start")
+
+    @inspect.markcoroutinefunction
+    def start(sender, **kwargs):
+        return asyncio.create_task(record())
+
+    request_started.connect(start, sender=BoltAPI)
+    try:
+        with TestClient(_api(calls)) as client:
+            assert client.post("/items").status_code == 200
+        assert calls == ["start", ("handler",)]
+    finally:
+        request_started.disconnect(start, sender=BoltAPI)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_start_keeps_the_original_exception_cause(settings, caplog, cleanup_fails):
+    settings.BOLT_EMIT_SIGNALS = True
+
+    async def fail(sender, **kwargs):
+        raise ValueError("start failed") from KeyError("missing")
+
+    def finish(sender, **kwargs):
+        if cleanup_fails:
+            raise RuntimeError("cleanup failed")
+
+    request_started.connect(fail, sender=BoltAPI)
+    request_finished.connect(finish, sender=BoltAPI)
+    try:
+        with TestClient(_api([])) as client, pytest.raises(ValueError, match="start failed") as error:
+            client.post("/items")
+        assert isinstance(error.value.__cause__, KeyError)
+        if cleanup_fails:
+            assert "RuntimeError: cleanup failed" in caplog.text
+    finally:
+        request_finished.disconnect(finish, sender=BoltAPI)
+        request_started.disconnect(fail, sender=BoltAPI)
+
+
 @pytest.mark.django_db
 def test_finish_waits_for_other_start_receivers(settings):
     settings.BOLT_EMIT_SIGNALS = True
@@ -228,6 +289,27 @@ def test_finish_waits_for_other_start_receivers(settings):
         request_finished.disconnect(finish, sender=BoltAPI)
         request_started.disconnect(fail_start, sender=BoltAPI)
         request_started.disconnect(slow_start, sender=BoltAPI)
+
+
+def test_a_signal_receiver_cannot_change_handler_headers(started_scopes):
+    with override_settings(BOLT_EMIT_SIGNALS=True):
+        api = BoltAPI()
+
+    @api.get("/headers")
+    async def headers(request: Request):
+        return {"value": request.headers["x-test"]}
+
+    def redact(sender, scope, **kwargs):
+        scope["headers"]["x-test"] = "redacted"
+
+    request_started.connect(redact, sender=BoltAPI)
+    try:
+        with TestClient(api) as client:
+            result = client.get("/headers", headers={"X-Test": "original"})
+        assert started_scopes[0]["headers"]["x-test"] == "redacted"
+        assert result.json() == {"value": "original"}
+    finally:
+        request_started.disconnect(redact, sender=BoltAPI)
 
 
 def test_signal_headers_keep_strings_when_the_handler_takes_an_int(started_scopes):

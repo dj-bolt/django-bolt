@@ -77,6 +77,8 @@ A receiver of `request_started` gets a `scope` dict:
 | `query_string` | The query string as `bytes`, still encoded, for example `b"a=1&b=x%20y"`. It is `b""` for a request with no query. |
 | `headers` | A `dict` with lower-case names and the original string values, even when the handler takes typed headers. |
 
+The scope has its own header dictionary. Changes to it do not affect the headers that the handler reads.
+
 `request_finished` has no `scope`.
 
 ## Know which requests send the signals
@@ -111,7 +113,8 @@ Django 6.1 and later provide this behavior in `Signal.asend()`. Bolt supplies it
 Do not use the handler's `threading.local` data in a receiver.
 
 If a start receiver fails, Bolt skips the handler and waits for the other start receivers to finish or cancel.
-Bolt then sends `request_finished` once. If cleanup also fails, Bolt raises the original error with the cleanup error chained to it.
+Bolt then sends `request_finished` once. If cleanup also fails, Bolt raises the original error.
+Bolt chains the cleanup error or logs it if the original error already has a chain.
 
 `request_started` runs before the handler. `request_finished` runs when the handler returns. For a streaming response, `request_finished` runs before Bolt sends the body. The generator of the body runs after the signal.
 

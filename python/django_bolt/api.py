@@ -155,15 +155,27 @@ async def _start_before_django_61(*, sender, scope):
     sync_receivers, async_receivers = request_started._live_receivers(sender)
     if sync_receivers:
         await _start_sync_receivers(sync_receivers, sender, scope)
-    if async_receivers:
-        try:
-            async with asyncio.TaskGroup() as group:
-                for receiver in async_receivers:
-                    group.create_task(receiver(signal=request_started, sender=sender, scope=scope))
-        except ExceptionGroup as errors:
-            if len(errors.exceptions) == 1:
-                raise errors.exceptions[0] from None
+    if not async_receivers:
+        return
+
+    async def run(receiver):
+        # A marked receiver can return a Task. Call it inside the group.
+        await receiver(signal=request_started, sender=sender, scope=scope)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(run(receiver)) for receiver in async_receivers]
+    except ExceptionGroup as errors:
+        if len(errors.exceptions) != 1:
             raise
+        error = errors.exceptions[0]
+    else:
+        # A task group treats a cancelled child as a normal exit.
+        for task in tasks:
+            task.result()
+        return
+    # Raising outside the group handler preserves the receiver's exception chain.
+    raise error
 
 
 def _middleware_names(middleware: Any) -> frozenset[str]:
@@ -1015,7 +1027,9 @@ class BoltAPI:
                     try:
                         await request_finished.asend(sender=BoltAPI)
                     except Exception as cleanup_error:
-                        raise error from cleanup_error
+                        if error.__cause__ is None and error.__context__ is None:
+                            raise error from cleanup_error
+                        logger.exception("request_finished failed while handling an earlier error")
                     raise
                 await request_finished.asend(sender=BoltAPI)
                 return result
