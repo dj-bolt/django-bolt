@@ -18,11 +18,12 @@ import weakref
 import pytest
 
 from django_bolt import BoltAPI
-from django_bolt._worker_loop import _with_running_loop, worker_sync_dispatch
+from django_bolt._worker_loop import _with_running_loop, worker_dispatch_start, worker_sync_dispatch
 from django_bolt.testing import TestClient
 
 
-def test_dispatch_keeps_a_suspended_task_alive_until_the_response():
+@pytest.mark.parametrize("drop_caller", [False, True], ids=["connected", "disconnected"])
+def test_dispatch_keeps_a_suspended_task_alive_until_completion(drop_caller):
     api = BoltAPI()
     tasks = []
 
@@ -31,14 +32,23 @@ def test_dispatch_keeps_a_suspended_task_alive_until_the_response():
         if (waiter := waiter_ref()) is not None:
             waiter.set_result("awake")
 
-    @api.get("/suspend")
-    async def suspend():
+    async def handler(_request):
         loop = asyncio.get_running_loop()
         tasks.append(weakref.ref(asyncio.current_task()))
         waiter = loop.create_future()
         # Like a stream protocol, the callback has only a weak reference.
         loop.call_soon(wake, weakref.ref(waiter))
         return {"result": await waiter}
+
+    @api.get("/suspend")
+    async def suspend():
+        if not drop_caller:
+            return await handler(None)
+        # A disconnect drops the caller's task reference. Observe only the result.
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+        worker_dispatch_start(handler, None, loop, result)
+        return await asyncio.wait_for(result, timeout=3)
 
     with TestClient(api) as client:
         response = client.get("/suspend")

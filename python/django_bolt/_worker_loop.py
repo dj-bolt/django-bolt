@@ -71,6 +71,8 @@ class WorkerLoop(asyncio.SelectorEventLoop):
         # fd -> Handle, mirroring the stdlib selector's (reader, writer) data.
         self._readers = {}
         self._writers = {}
+        # Keep suspended handlers alive through client disconnects and asynchronous cancellation cleanup.
+        self._dispatch_tasks = {}
         # Database alias -> the connections of this loop to that database (see async_orm.py).
         self._query_pools = {}
 
@@ -255,16 +257,29 @@ def _worker_dispatch_start(dispatch, request, loop, resolver, task_sink=None):
             task_sink.set_task(task)
         if task.done():
             _resolve_task(task, resolver)
-            return None
-        task.add_done_callback(lambda done: _resolve_task(done, resolver))
-        return task
+            return
 
-    return _with_running_loop(loop, start)
+        # asyncio can hold only weak references during a stream read.
+        # A request can stop waiting before its handler finishes.
+        pending = loop._dispatch_tasks
+
+        def finish(done):
+            del pending[resolver]
+            _resolve_task(done, resolver)
+
+        pending[resolver] = task
+        try:
+            task.add_done_callback(finish)
+        except BaseException:
+            del pending[resolver]
+            raise
+
+    _with_running_loop(loop, start)
 
 
 def worker_dispatch_start(dispatch, request, loop, resolver):
-    """Return the suspended task so Rust can keep it alive until the response."""
-    return _worker_dispatch_start(dispatch, request, loop, resolver)
+    """Start one request and arrange for its resolver to complete."""
+    _worker_dispatch_start(dispatch, request, loop, resolver)
 
 
 def worker_dispatch_start_cancellable(dispatch, request, loop, resolver, task_sink):
