@@ -64,8 +64,11 @@ Verifies a JSON Web Token in Rust.
 Supported algorithms: `HS256`, `HS384`, `HS512`, `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`, `EdDSA`.
 
 !!! warning "JWT keys"
-    Bolt emits `django_bolt.auth.JWTKeyWarning` at route registration, OAuth verifier setup, token signing and token inspection.
-    The warning does not change which tokens Bolt accepts.
+    Bolt emits `django_bolt.auth.JWTKeyWarning` once per affected algorithm in each process.
+    The first check can occur at route registration, OAuth verifier setup, signing or token inspection.
+    Route authentication does not check for warnings on each request.
+    If you treat warnings as errors, Bolt checks again on the next attempt.
+    A signing key warning that raises an error stops rotation before Bolt consumes the refresh token.
 
     - [NIST](https://csrc.nist.gov/projects/crypto-transitions/timelines) deprecated P-256 (`ES256`) and Ed25519 (`EdDSA`).
       Migrate signing keys before January 1, 2028. NIST still permits verification of old signatures after that date.

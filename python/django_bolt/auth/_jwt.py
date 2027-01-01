@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import threading
 import warnings
 from calendar import timegm
 from datetime import datetime
@@ -14,29 +16,51 @@ from .._core import JwtSigner, decode_jwt
 _DEPRECATED_CURVES = {"ES256": "P-256", "EdDSA": "Ed25519"}
 _HMAC_MIN_BYTES = {"HS256": 32, "HS384": 48, "HS512": 64}
 
+# Each algorithm has at most one key issue. Store only the algorithm name.
+_warned_algorithms: set[str] = set()
+_warning_lock = threading.RLock()
+
+
+def _reset_key_warnings() -> None:
+    global _warning_lock
+    _warning_lock = threading.RLock()
+    _warned_algorithms.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_key_warnings)
+
 
 class JWTKeyWarning(UserWarning):
     """Bolt uses a deprecated JWT curve or a short HMAC secret."""
 
 
 def warn_for_key(algorithm: str, secret: str | bytes | None) -> None:
-    """Check the configured algorithm. Never take the algorithm from a token."""
+    """Warn once per process for each configured algorithm with a key issue."""
+    if algorithm in _warned_algorithms:
+        return
     if curve := _DEPRECATED_CURVES.get(algorithm):
-        warnings.warn(
+        message = (
             f"JWT {algorithm} uses {curve}, which NIST deprecated. "
             "Migrate signing keys before January 1, 2028. "
-            "See https://csrc.nist.gov/projects/crypto-transitions/timelines",
-            JWTKeyWarning,
-            stacklevel=2,
+            "See https://csrc.nist.gov/projects/crypto-transitions/timelines"
         )
     elif secret is not None and (minimum := _HMAC_MIN_BYTES.get(algorithm)):
         key = secret.encode() if isinstance(secret, str) else secret
-        if len(key) < minimum:
-            warnings.warn(
-                f"JWT {algorithm} uses a short HMAC key. Use at least {minimum} bytes of random key material (RFC 7518 §3.2).",
-                JWTKeyWarning,
-                stacklevel=2,
-            )
+        if len(key) >= minimum:
+            return
+        message = (
+            f"JWT {algorithm} uses a short HMAC key. "
+            f"Use at least {minimum} bytes of random key material (RFC 7518 §3.2)."
+        )
+    else:
+        return
+
+    with _warning_lock:
+        if algorithm not in _warned_algorithms:
+            # A warning that raises an exception must also raise on a retry.
+            warnings.warn(message, JWTKeyWarning, stacklevel=2)
+            _warned_algorithms.add(algorithm)
 
 
 def key_bytes(secret: str | bytes, algorithm: str) -> bytes:

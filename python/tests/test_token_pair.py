@@ -11,6 +11,7 @@ import asyncio
 import time
 import types
 import uuid
+import warnings
 
 import jwt
 import pytest
@@ -19,11 +20,13 @@ from django_bolt import BoltAPI
 from django_bolt.auth import (
     IsAuthenticated,
     JWTAuthentication,
+    JWTKeyWarning,
     TokenRotationError,
     create_token_pair,
     rotate_refresh_token,
 )
 from django_bolt.auth import tokens as tokens_module
+from django_bolt.auth._jwt import _reset_key_warnings
 from django_bolt.auth.revocation import InMemoryRevocation
 from django_bolt.testing import TestClient
 
@@ -107,6 +110,20 @@ class TestCreateTokenPair:
 
 
 class TestRotation:
+    @pytest.mark.asyncio
+    async def test_signing_warning_does_not_consume_the_refresh_token(self):
+        _reset_key_warnings()
+        store = InMemoryRevocation()
+        pair = create_token_pair("u", secret="a" * 32)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", JWTKeyWarning)
+            with pytest.raises(JWTKeyWarning):
+                await rotate_refresh_token(pair.refresh_claims, store=store, secret=SECRET)
+
+        rotated = await rotate_refresh_token(pair.refresh_claims, store=store, secret="a" * 32)
+        assert rotated.refresh_claims["fam"] == pair.refresh_claims["fam"]
+        assert not await store.is_family_revoked(pair.refresh_claims["fam"])
+
     @pytest.mark.asyncio
     async def test_rotation_adds_kid_to_new_tokens(self):
         store = InMemoryRevocation()

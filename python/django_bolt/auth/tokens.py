@@ -321,6 +321,8 @@ async def rotate_refresh_token(
     # `exp + leeway`, or a used token could be replayed after its marker
     # disappeared but while signature validation still accepts it.
     consume_exp = None if token_exp is None else max(token_exp, now) + leeway
+    # A key error or a warning can stop rotation. Check the signer before consuming the token.
+    signer = _signer(secret, algorithm, kid)
     if rotate and not await _consume(store, jti, exp=consume_exp):
         # A revoked-but-presented token under rotation is a replay: burn the
         # family so the legitimate holder's chain dies too (reuse detection).
@@ -340,8 +342,6 @@ async def rotate_refresh_token(
         carried["amr"] = amr
     if claims:
         carried.update(claims)
-
-    signer = _signer(secret, algorithm, kid)
 
     if not rotate:
         # Mode B: new access token only; refresh token stays valid.

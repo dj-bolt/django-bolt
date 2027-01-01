@@ -33,6 +33,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 from django_bolt import BoltAPI
 from django_bolt.auth import IsAuthenticated, JWTAuthentication, JWTKeyWarning, Token
+from django_bolt.auth._jwt import _reset_key_warnings
 from django_bolt.testing import TestClient
 
 HS_SECRET = "asymmetric-test-secret"
@@ -386,35 +387,47 @@ def test_token_inspection_with_ed25519_private_key():
     ],
     ids=["ES256", "EdDSA"],
 )
-def test_deprecated_curve_warns_on_configuration_signing_and_inspection(algorithm, curve, private, public):
-    message = f"{algorithm}.*{curve}.*NIST"
-    with pytest.warns(JWTKeyWarning, match=message):
+def test_deprecated_curve_warns_once_across_configuration_signing_and_inspection(algorithm, curve, private, public):
+    _reset_key_warnings()
+    with pytest.warns(JWTKeyWarning, match=f"{algorithm}.*{curve}.*NIST") as caught:
         JWTAuthentication(public_key=public, algorithms=[algorithm]).to_metadata()
-    with pytest.warns(JWTKeyWarning, match=message):
+        assert len(caught) == 1
         encoded = Token.create("alice").encode(private, algorithm)
-    with pytest.warns(JWTKeyWarning, match=message):
         assert Token.decode(encoded, public, algorithm).sub == "alice"
+    assert len(caught) == 1
 
 
 @pytest.mark.parametrize(("algorithm", "minimum"), [("HS256", 32), ("HS384", 48), ("HS512", 64)])
 def test_hmac_key_warning_counts_bytes(algorithm, minimum):
+    _reset_key_warnings()
     key = "é" * (minimum // 2)
     short = key[:-1] + "x"
-    message = f"{algorithm}.*{minimum} bytes"
-    with pytest.warns(JWTKeyWarning, match=message) as caught:
-        encoded = Token.create("alice").encode(short, algorithm)
-    assert short not in str(caught[0].message)
-    with pytest.warns(JWTKeyWarning, match=message):
-        assert Token.decode(encoded, short, algorithm).sub == "alice"
-    with pytest.warns(JWTKeyWarning, match=message):
-        JWTAuthentication(secret=short, algorithms=[algorithm]).to_metadata()
     with warnings.catch_warnings():
         warnings.simplefilter("error", JWTKeyWarning)
         JWTAuthentication(secret=key, algorithms=[algorithm]).to_metadata()
         assert Token.decode(Token.create("alice").encode(key, algorithm), key, algorithm).sub == "alice"
 
+    with pytest.warns(JWTKeyWarning, match=f"{algorithm}.*{minimum} bytes") as caught:
+        encoded = Token.create("alice").encode(short, algorithm)
+        assert len(caught) == 1
+        assert Token.decode(encoded, short, algorithm).sub == "alice"
+        JWTAuthentication(secret="another-short-key", algorithms=[algorithm]).to_metadata()
+    assert len(caught) == 1
+    assert short not in str(caught[0].message)
+
+
+def test_short_key_warns_once_for_each_algorithm():
+    _reset_key_warnings()
+    with pytest.warns(JWTKeyWarning) as caught:
+        for _ in range(2):
+            JWTAuthentication(secret="short", algorithms=["HS256", "HS384", "HS512"]).to_metadata()
+    assert len(caught) == 3
+    for algorithm, item in zip(("HS256", "HS384", "HS512"), caught, strict=True):
+        assert algorithm in str(item.message)
+
 
 def test_key_warning_as_error_keeps_its_category():
+    _reset_key_warnings()
     encoded = make_token("ES256", EC_PRIVATE_PEM)
     with warnings.catch_warnings():
         warnings.simplefilter("error", JWTKeyWarning)
