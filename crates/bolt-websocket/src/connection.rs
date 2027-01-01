@@ -201,7 +201,16 @@ where
                 Err(_) => return self.refuse(1007),
             },
             Ok(Frame::Binary(data)) => WsMessage::Binary(data.into()),
-            Ok(Frame::Continuation(item)) => match self.fragments.push(item) {
+            Ok(Frame::Continuation(item)) => match self.fragments.push_buffered(item, || {
+                match self.codec.decode(&mut self.buffer) {
+                    Ok(Some(Frame::Continuation(next))) => Some(next),
+                    other => {
+                        // Process an interleaved control frame or error in the main loop.
+                        self.pending_frame = other.transpose();
+                        None
+                    }
+                }
+            }) {
                 Ok(None) => return None,
                 Ok(Some(Joined::Text(text))) => WsMessage::Text(text),
                 Ok(Some(Joined::Binary(data))) => WsMessage::Binary(data),

@@ -68,6 +68,25 @@ impl FragmentJoiner {
         }
     }
 
+    /// Join up to 16 buffered fragments before the stream checks timers and replies again.
+    pub(crate) fn push_buffered(
+        &mut self,
+        first: Item,
+        mut next: impl FnMut() -> Option<Item>,
+    ) -> Result<Option<Joined>, JoinError> {
+        let mut joined = self.push(first)?;
+        for _ in 1..16 {
+            if joined.is_some() {
+                break;
+            }
+            let Some(item) = next() else {
+                break;
+            };
+            joined = self.push(item)?;
+        }
+        Ok(joined)
+    }
+
     /// Add one fragment. The last fragment gives the joined message.
     ///
     /// After an error, the joiner drops the message in progress.
@@ -155,6 +174,35 @@ mod tests {
     }
     fn last(data: &[u8]) -> Item {
         Item::Last(Bytes::copy_from_slice(data))
+    }
+
+    #[test]
+    fn buffered_fragments_stop_at_the_budget_and_the_message_boundary() {
+        let mut joiner = FragmentJoiner::new(64);
+        let mut remaining = (0..16)
+            .map(|_| cont(b"a"))
+            .chain([last(b"b"), first_text(b"next")]);
+        assert_eq!(
+            joiner.push_buffered(first_text(b"x"), || remaining.next()),
+            Ok(None)
+        );
+        assert_eq!(remaining.size_hint().0, 3);
+        assert_eq!(
+            joiner.push_buffered(remaining.next().unwrap(), || remaining.next()),
+            Ok(Some(Joined::Text(format!("x{}b", "a".repeat(16)))))
+        );
+        assert_eq!(remaining.size_hint().0, 1);
+    }
+
+    #[test]
+    fn a_fragment_error_stops_the_batch_before_another_read() {
+        let mut joiner = FragmentJoiner::new(1);
+        let mut remaining = [cont(b"b"), last(b"c")].into_iter();
+        assert_eq!(
+            joiner.push_buffered(first_binary(b"a"), || remaining.next()),
+            Err(JoinError::TooLarge)
+        );
+        assert_eq!(remaining.size_hint().0, 1);
     }
 
     #[test]
