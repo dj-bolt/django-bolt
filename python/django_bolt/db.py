@@ -17,7 +17,13 @@ type _Params = Sequence[Any] | Mapping[str, Any] | None
 def _fetch_on_thread(using: str, sql: str, params: _Params) -> list[tuple[Any, ...]]:
     with connections[using].cursor() as cursor:
         cursor.execute(sql, params)
-        return cursor.fetchall()
+        rows = cursor.fetchall()
+        if rows and isinstance(rows[0], Mapping):
+            names = [column[0] for column in cursor.description]
+            if len(set(names)) != len(names):
+                raise ValueError("A mapping cursor needs a distinct name for each column.")
+            return [tuple(row[name] for name in names) for row in rows]
+        return [tuple(row) for row in rows]
 
 
 async def fetch_all(
@@ -29,6 +35,9 @@ async def fetch_all(
     has no side effects. This function does not parse SQL or enforce database permissions.
     Use a Django transaction on a thread for writes and reads that need locks.
     """
+    # Some drivers accept named parameters only in a dict.
+    if params is not None and type(params) not in (list, tuple, dict) and isinstance(params, Mapping):
+        params = dict(params)
     if async_orm.enabled:
         rows = await async_orm.fetch(using, sql, params)
         if rows is not None:

@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
+from asgiref.sync import async_to_sync
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, models
+from django.db.backends.sqlite3.base import SQLiteCursorWrapper
 from django.db.models import QuerySet
 from django.test import override_settings
 
@@ -38,6 +40,29 @@ def test_sql_read_api_binds_values_and_returns_empty_rows(enabled):
             assert client.get("/read").json() == [[["a'b %s"]], []]
     finally:
         concurrency.check_pool_environment()
+
+
+@pytest.mark.django_db
+def test_sql_read_api_accepts_a_read_only_mapping():
+    params = MappingProxyType({"value": 42})
+    assert async_to_sync(fetch_all)("SELECT %(value)s", params) == [(42,)]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["empty", "positional", "mapping"])
+def test_sql_read_api_normalizes_driver_results(monkeypatch, kind):
+    # Use SQLite with a buffered cursor that returns a tuple, as mysqlclient does.
+    fetch = SQLiteCursorWrapper.fetchall
+
+    def buffered(cursor):
+        rows = fetch(cursor)
+        if kind == "mapping":
+            return tuple({"b": b, "a": a} for a, b in rows)
+        return tuple(list(row) for row in rows)
+
+    monkeypatch.setattr(SQLiteCursorWrapper, "fetchall", buffered)
+    rows = async_to_sync(fetch_all)("SELECT 1 AS a, 2 AS b WHERE %s", [kind != "empty"])
+    assert rows == ([] if kind == "empty" else [(1, 2)])
 
 
 class SqliteThreadNameField(models.CharField):

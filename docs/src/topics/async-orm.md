@@ -164,6 +164,7 @@ async def article_titles(author_id: int):
 ```
 
 Pass values through `params`. Keep the SQL and the database alias under application control.
+Give each column a distinct name if a custom cursor returns mappings.
 Use `using` to select the database. Raw SQL has no model for Django's routers.
 The database role must enforce read access. Bolt does not validate SQL or prevent writes.
 
