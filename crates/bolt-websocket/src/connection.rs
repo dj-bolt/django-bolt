@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use actix_http::ws::{CloseReason, Codec, Frame, Message, ProtocolError};
+use actix_http::ws::{CloseReason, Codec, Frame, Item, Message, ProtocolError};
 use actix_web::error::PayloadError;
 use actix_web::web::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream};
@@ -16,7 +16,7 @@ use tokio_util::codec::{Decoder, Encoder};
 
 use super::ConnectionSlot;
 use super::config::WsConfig;
-use super::fragments::{FragmentJoiner, Joined};
+use super::fragments::{FragmentJoiner, JoinError, Joined};
 use super::frame_limit::FrameLimit;
 use super::messages::WsMessage;
 use super::replies::{self, Replies, ReplySender};
@@ -64,24 +64,7 @@ where
     S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
 {
     let (sender, replies) = replies::channel();
-    let now = Instant::now();
-    let connection = Connection {
-        input: FrameLimit::new(input, config.max_message_size),
-        buffer: BytesMut::new(),
-        codec: Codec::new().max_size(config.max_message_size),
-        fragments: FragmentJoiner::new(config.max_message_size),
-        to_python,
-        replies,
-        remaining: 0,
-        pending_frame: None,
-        _slot: slot,
-        heartbeat: interval_at(now + config.heartbeat_interval, config.heartbeat_interval),
-        last_frame: now,
-        client_timeout: config.client_timeout,
-        drain: interval_at(now + DRAIN_POLL_INTERVAL, DRAIN_POLL_INTERVAL),
-        forwarded: false,
-        closing: None,
-    };
+    let connection = Connection::new(input, to_python, replies, slot, config);
 
     // Move only the pointer between the stream and its future for each reply.
     let output = stream::unfold(Some(Box::new(connection)), |state| async move {
@@ -124,6 +107,63 @@ impl<S> Connection<S>
 where
     S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
 {
+    fn new(
+        input: S,
+        to_python: mpsc::Sender<WsMessage>,
+        replies: Replies,
+        slot: ConnectionSlot,
+        config: &WsConfig,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            input: FrameLimit::new(input, config.max_message_size),
+            buffer: BytesMut::new(),
+            codec: Codec::new().max_size(config.max_message_size),
+            fragments: FragmentJoiner::new(config.max_message_size),
+            to_python,
+            replies,
+            remaining: 0,
+            pending_frame: None,
+            _slot: slot,
+            heartbeat: interval_at(now + config.heartbeat_interval, config.heartbeat_interval),
+            last_frame: now,
+            client_timeout: config.client_timeout,
+            drain: interval_at(now + DRAIN_POLL_INTERVAL, DRAIN_POLL_INTERVAL),
+            forwarded: false,
+            closing: None,
+        }
+    }
+
+    /// Decode one buffered frame. Count it once, even if the main loop must handle it.
+    /// The caller returns an unmatched frame so we can keep it in order.
+    fn take_buffered<T>(&mut self, take: impl FnOnce(Frame) -> Result<T, Frame>) -> Option<T> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let next = self.codec.decode(&mut self.buffer).transpose()?;
+        self.remaining -= 1;
+        self.pending_frame = Some(match next.map(take) {
+            Ok(Ok(value)) => return Some(value),
+            Ok(Err(other)) => Ok(other),
+            Err(error) => Err(error),
+        });
+        None
+    }
+
+    fn join_buffered(&mut self, first: Item) -> Result<Option<Joined>, JoinError> {
+        let mut joined = self.fragments.push(first)?;
+        while joined.is_none() {
+            let Some(item) = self.take_buffered(|frame| match frame {
+                Frame::Continuation(item) => Ok(item),
+                other => Err(other),
+            }) else {
+                break;
+            };
+            joined = self.fragments.push(item)?;
+        }
+        Ok(joined)
+    }
+
     fn encode(&mut self, message: Message) -> Result<Bytes, ProtocolError> {
         let mut bytes = BytesMut::new();
         let Message::Pong(first) = message else {
@@ -134,18 +174,11 @@ where
         // A pong has a two-byte header and at most 125 bytes of payload.
         bytes.reserve(2 + first.len() + self.buffer.len().min(self.remaining * 127));
         self.codec.encode(Message::Pong(first), &mut bytes)?;
-        // Batch only buffered pings. Never wait for another read or pass a data frame.
-        while self.remaining > 0 {
-            self.remaining -= 1;
-            match self.codec.decode(&mut self.buffer) {
-                Ok(Some(Frame::Ping(data))) => {
-                    self.codec.encode(Message::Pong(data), &mut bytes)?
-                }
-                other => {
-                    self.pending_frame = other.transpose();
-                    break;
-                }
-            }
+        while let Some(data) = self.take_buffered(|frame| match frame {
+            Frame::Ping(data) => Ok(data),
+            other => Err(other),
+        }) {
+            self.codec.encode(Message::Pong(data), &mut bytes)?;
         }
         Ok(bytes.freeze())
     }
@@ -188,7 +221,6 @@ where
                     return reply;
                 }
                 frame = read_frame(&mut self.input, &mut self.buffer, &mut self.codec) => {
-                    // A pending frame already used one place in this batch.
                     self.remaining = MAX_BATCH - 1;
                     self.last_frame = Instant::now();
                     if let Some(reply) = self.handle_frame(frame?) {
@@ -209,23 +241,12 @@ where
                 Err(_) => return self.refuse(1007),
             },
             Ok(Frame::Binary(data)) => WsMessage::Binary(data.into()),
-            Ok(Frame::Continuation(item)) => {
-                match self.fragments.push_buffered(item, &mut self.remaining, || {
-                    match self.codec.decode(&mut self.buffer) {
-                        Ok(Some(Frame::Continuation(next))) => Some(next),
-                        other => {
-                            // Process an interleaved control frame or error in the main loop.
-                            self.pending_frame = other.transpose();
-                            None
-                        }
-                    }
-                }) {
-                    Ok(None) => return None,
-                    Ok(Some(Joined::Text(text))) => WsMessage::Text(text),
-                    Ok(Some(Joined::Binary(data))) => WsMessage::Binary(data),
-                    Err(error) => return self.refuse(error.close_code()),
-                }
-            }
+            Ok(Frame::Continuation(item)) => match self.join_buffered(item) {
+                Ok(None) => return None,
+                Ok(Some(Joined::Text(text))) => WsMessage::Text(text),
+                Ok(Some(Joined::Binary(data))) => WsMessage::Binary(data),
+                Err(error) => return self.refuse(error.close_code()),
+            },
             Err(error) => {
                 log::debug!("WebSocket protocol error: {error}");
                 return self.refuse(protocol_error_close_code(&error));
@@ -360,6 +381,77 @@ mod tests {
             client_timeout: Duration::from_secs(60),
             max_message_size: 64,
         }
+    }
+
+    fn buffered_connection() -> Connection<stream::Pending<Result<Bytes, PayloadError>>> {
+        let (tx, _rx) = python_channel(1);
+        let (_sender, replies) = replies::channel();
+        Connection::new(
+            stream::pending(),
+            tx,
+            replies,
+            ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+            &test_config(),
+        )
+    }
+
+    #[test]
+    fn a_partial_frame_does_not_consume_a_batch_position() {
+        actix_web::rt::System::new().block_on(async {
+            let mut conn = buffered_connection();
+            conn.remaining = 1;
+            conn.buffer
+                .extend_from_slice(&client_frame(OpCode::Ping, b"x", 0)[..2]);
+            conn.encode(Message::Pong(Bytes::new())).unwrap();
+            assert_eq!(conn.remaining, 1);
+            assert!(conn.pending_frame.is_none());
+        });
+    }
+
+    fn start_fragment_batch<S>(conn: &mut Connection<S>) -> Item {
+        conn.remaining = MAX_BATCH - 1;
+        let Some(Frame::Continuation(item)) = conn.codec.decode(&mut conn.buffer).unwrap() else {
+            panic!("expected a fragment");
+        };
+        item
+    }
+
+    #[test]
+    fn buffered_fragments_stop_at_the_budget_and_the_message_boundary() {
+        actix_web::rt::System::new().block_on(async {
+            let mut conn = buffered_connection();
+            Parser::write_message(&mut conn.buffer, b"x", OpCode::Text, false, true);
+            for _ in 0..16 {
+                Parser::write_message(&mut conn.buffer, b"a", OpCode::Continue, false, true);
+            }
+            Parser::write_message(&mut conn.buffer, b"b", OpCode::Continue, true, true);
+            let next = client_frame(OpCode::Text, b"next", 0);
+            conn.buffer.extend_from_slice(&next);
+            let first = start_fragment_batch(&mut conn);
+            assert_eq!(conn.join_buffered(first), Ok(None));
+            assert_eq!(conn.remaining, 0);
+            let item = start_fragment_batch(&mut conn);
+            assert_eq!(
+                conn.join_buffered(item),
+                Ok(Some(Joined::Text(format!("x{}b", "a".repeat(16)))))
+            );
+            assert_eq!(conn.remaining, MAX_BATCH - 2);
+            assert_eq!(conn.buffer, next);
+        });
+    }
+
+    #[test]
+    fn a_fragment_error_stops_the_batch_before_another_read() {
+        actix_web::rt::System::new().block_on(async {
+            let mut conn = buffered_connection();
+            Parser::write_message(&mut conn.buffer, [0; 64], OpCode::Binary, false, true);
+            Parser::write_message(&mut conn.buffer, b"b", OpCode::Continue, false, true);
+            let last = client_frame(OpCode::Continue, b"c", 0);
+            conn.buffer.extend_from_slice(&last);
+            let first = start_fragment_batch(&mut conn);
+            assert_eq!(conn.join_buffered(first), Err(JoinError::TooLarge));
+            assert_eq!(conn.buffer, last);
+        });
     }
 
     #[test]
