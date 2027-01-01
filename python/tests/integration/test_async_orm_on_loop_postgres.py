@@ -26,6 +26,7 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import msgspec
@@ -970,31 +971,50 @@ def _api() -> BoltAPI:
 
     @api.get("/greedy-and-other")
     async def greedy_and_other():
-        loop = asyncio.get_running_loop()
-        start = loop.time()
+        await _backend_pid(nap=0)
+        order = []
 
-        async def greedy() -> None:
-            # One read after the other with no pause, as a loop of ``aget`` calls in a handler.
-            while loop.time() - start < 1:
-                await _backend_pid(nap=0.02)
-
-        async def other() -> float:
-            # The greedy task holds the one connection now.
-            await asyncio.sleep(0.1)
+        async def greedy() -> int:
             await _backend_pid(nap=0)
-            return loop.time() - start
+            order.append("first")
+            # Check that the other read joined the queue before this task asks again.
+            queued = async_orm.pool_stats(ALIAS)["queued"]
+            await _backend_pid(nap=0)
+            order.append("repeat")
+            return queued
 
-        _none, waited = await asyncio.gather(greedy(), other())
-        return {"other_read_in_time": waited < 0.5}
+        async def other() -> None:
+            await _backend_pid(nap=0)
+            order.append("waiting")
+
+        queued, _ = await asyncio.gather(greedy(), other())
+        return {"queued": queued, "order": order}
 
     @api.get("/cancelled-open")
     async def cancelled_open():
+        loop = asyncio.get_running_loop()
+        connected = asyncio.Event()
+        resume = threading.Event()
+
+        def hold_open(sender, connection, **kwargs):
+            if connection.alias == ALIAS:
+                loop.call_soon_threadsafe(connected.set)
+                if not resume.wait(10):
+                    raise TimeoutError("The read did not release the connection worker")
+
+        connection_created.connect(hold_open)
         try:
-            # The first read of a loop opens a connection, which takes more time than this.
-            await asyncio.wait_for(_backend_pid(), timeout=0.001)
-        except TimeoutError:
-            return {"cancelled": True, "after": [name async for name in _ada()]}
-        return {"cancelled": False}
+            opening = asyncio.create_task(_backend_pid(nap=0))
+            try:
+                await asyncio.wait_for(connected.wait(), timeout=5)
+            finally:
+                opening.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await opening
+        finally:
+            connection_created.disconnect(hold_open)
+            resume.set()
+        return {"cancelled": opening.cancelled(), "after": [name async for name in _ada()]}
 
     @api.get("/compiled/{name}")
     async def compiled(name: str):
@@ -3059,11 +3079,11 @@ def test_a_model_whose_rows_need_a_query_reads_on_a_thread(on_loop):
 def test_a_read_that_waits_gets_the_next_free_connection(on_loop, monkeypatch, one_statement_for_each_connection):
     """A task that reads again at once must not take the connection before the read that waits for it."""
     monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
-    with TestClient(_api()) as client:
+    with override_settings(BOLT_ORM_POOL_STATS=True), TestClient(_api()) as client:
         response = client.get("/greedy-and-other")
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"other_read_in_time": True}
+    assert response.json() == {"queued": 1, "order": ["first", "waiting", "repeat"]}
 
 
 def test_a_read_that_waits_opens_a_connection_when_the_one_in_use_closes(
@@ -3472,8 +3492,8 @@ def sentry_spans():
         transport=Recorder,
         default_integrations=False,
         integrations=[DjangoIntegration()],
-        # In this repository, Bolt is in the project root. In a project, it is an installed package.
-        in_app_exclude=["django_bolt"],
+        # Only the tests are the app. A local Python installation can put contextlib inside the repository.
+        project_root=str(Path(__file__).resolve().parents[1]),
     ) as client:
         # Close the client after the test. Its span thread uses the random state that Hypothesis checks.
         scope.set_client(client)
@@ -3525,6 +3545,7 @@ def test_sentry_gets_the_time_of_a_loop_query(on_loop, sentry_spans):
     assert span["attributes"]["db.system.name"]["value"] == "postgresql"
     assert span["attributes"]["db.namespace"]["value"] == on_loop.params["dbname"]
     # The source of the query is the handler. A query of a thread has no frame of the handler.
+    assert span["attributes"]["code.namespace"]["value"] == __name__, span
     assert span["attributes"]["code.function"]["value"] == "slow", span
 
 

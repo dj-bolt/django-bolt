@@ -15,17 +15,28 @@ def shutdown_closing_connections(pool: concurrent.futures.ThreadPoolExecutor) ->
     exits with the connection open leaves it to the garbage collector, which
     reports a ResourceWarning under a later, unrelated test.
 
-    One task runs on each thread: each task waits until every worker holds
-    one, so no thread runs two of them.
+    Only the existing threads can hold connections. The executor can start
+    fewer threads than its limit even when all cleanup tasks are queued.
     """
-    workers = pool._max_workers
-    barrier = threading.Barrier(workers, timeout=5)
+    pending = set(pool._threads)
+    arrived = threading.Condition()
 
     def close_on_this_thread() -> None:
-        barrier.wait()
+        with arrived:
+            if not pending:
+                return
+            # Keep each worker here until every original worker has a cleanup task.
+            pending.discard(threading.current_thread())
+            if not pending:
+                arrived.notify_all()
+            ready = arrived.wait_for(lambda: not pending, timeout=5)
         connections.close_all()
+        if not ready:
+            raise TimeoutError("Not all database workers reached cleanup")
 
     try:
+        # New workers can take tasks too. Queue enough for the whole pool.
+        workers = pool._max_workers if pending else 0
         for future in [pool.submit(close_on_this_thread) for _ in range(workers)]:
             future.result()
     finally:
