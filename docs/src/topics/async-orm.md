@@ -147,6 +147,31 @@ A sync ORM call in an `async def` handler raises Django's `SynchronousOnlyOperat
 Bolt sends each async ORM call to the ORM thread pool. Thus `DJANGO_BOLT_ORM_THREADS` limits the queries in flight. See [Tune the thread pools](#tune-the-thread-pools).
 On PostgreSQL, a returned QuerySet, `async for`, `aiterator()`, `aget()`, `afirst()`, `alast()`, `aexists()`, `acount()`, `aaggregate()` and `await request.auser()` can run with no thread. See [Run async reads on the event loop](#run-async-reads-on-the-event-loop).
 
+## Read rows with SQL
+
+Use `await fetch_all(sql, params=None, *, using="default")` for one trusted query that only reads data.
+It returns a list of tuples. An empty result gives an empty list.
+
+```python
+from django_bolt.db import fetch_all
+
+
+async def article_titles(author_id: int):
+    return await fetch_all(
+        "SELECT id, title FROM blog_article WHERE author_id = %s ORDER BY id",
+        [author_id],
+    )
+```
+
+Pass values through `params`. Keep the SQL and the database alias under application control.
+Use `using` to select the database. Raw SQL has no model for Django's routers.
+The database role must enforce read access. Bolt does not validate SQL or prevent writes.
+
+With `BOLT_ASYNC_ORM_ON_LOOP`, eligible PostgreSQL reads use the same connections as async QuerySets.
+Other reads use a Django cursor on the thread that `sync_to_async(thread_sensitive=True)` selects.
+An error after dispatch propagates to the caller. Bolt does not repeat the query on a thread.
+Use a sync function with `transaction.atomic()` for writes, locks or statements that share session state.
+
 ## Iterate over a QuerySet
 
 Use `async for`, or an async comprehension:

@@ -19,7 +19,25 @@ from django.db.models import QuerySet
 from django.test import override_settings
 
 from django_bolt import BoltAPI, async_orm, concurrency
+from django_bolt.db import fetch_all
 from django_bolt.testing import TestClient
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_sql_read_api_binds_values_and_returns_empty_rows(enabled):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        value = "a'b %s"
+        return [await fetch_all("SELECT %s", [value]), await fetch_all("SELECT 1 WHERE 1=0")]
+
+    try:
+        with override_settings(BOLT_ASYNC_ORM_ON_LOOP=enabled), TestClient(api) as client:
+            assert client.get("/read").json() == [[["a'b %s"]], []]
+    finally:
+        concurrency.check_pool_environment()
 
 
 class SqliteThreadNameField(models.CharField):
