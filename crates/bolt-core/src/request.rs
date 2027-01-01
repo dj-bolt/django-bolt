@@ -523,6 +523,19 @@ impl PyRequest {
         Ok(())
     }
 
+    /// Keep the original strings for request_started when a handler takes typed headers.
+    #[getter]
+    fn _signal_headers<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        let Some(raw) = &self.raw_headers else {
+            return Ok(self.headers(py));
+        };
+        let headers = PyDict::new(py);
+        for (name, value) in raw {
+            headers.set_item(name, value)?;
+        }
+        Ok(headers.unbind())
+    }
+
     /// Supply the encoded bytes for request_started without building a full path.
     #[getter]
     fn _signal_query_string<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {

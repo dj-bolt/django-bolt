@@ -21,7 +21,9 @@ except ImportError:
 
 
 # Import local modules
+import django
 import msgspec
+from asgiref.sync import sync_to_async
 from django.conf import settings as django_settings
 from django.core.asgi import get_asgi_application
 from django.core.exceptions import ImproperlyConfigured
@@ -135,6 +137,33 @@ from .views import (
 from .websocket import mark_websocket_handler
 
 logger = logging.getLogger(__name__)
+
+
+@sync_to_async
+def _start_sync_receivers(receivers, sender, scope):
+    for receiver in receivers:
+        receiver(signal=request_started, sender=sender, scope=scope)
+
+
+async def _start_before_django_61(*, sender, scope):
+    """Finish or cancel all start receivers before cleanup, as Django 6.1 does.
+
+    Earlier Signal.asend() uses gather(), which returns on the first error
+    while other receivers can still write. Keep Django's receiver selection
+    and run the synchronous group on its thread before the async group.
+    """
+    sync_receivers, async_receivers = request_started._live_receivers(sender)
+    if sync_receivers:
+        await _start_sync_receivers(sync_receivers, sender, scope)
+    if async_receivers:
+        try:
+            async with asyncio.TaskGroup() as group:
+                for receiver in async_receivers:
+                    group.create_task(receiver(signal=request_started, sender=sender, scope=scope))
+        except ExceptionGroup as errors:
+            if len(errors.exceptions) == 1:
+                raise errors.exceptions[0] from None
+            raise
 
 
 def _middleware_names(middleware: Any) -> frozenset[str]:
@@ -965,11 +994,12 @@ class BoltAPI:
         # This is done at init time (not per-request) for zero overhead when disabled
         if self._emit_signals:
             _original_dispatch = self._dispatch
+            send_start = request_started.asend if django.VERSION >= (6, 1) else _start_before_django_61
 
             async def _dispatch_with_signals(handler, request, handler_id=None):
                 """Dispatch wrapper that emits Django signals."""
                 try:
-                    await request_started.asend(
+                    await send_start(
                         sender=BoltAPI,
                         scope={
                             "type": "http",
@@ -977,12 +1007,18 @@ class BoltAPI:
                             "path": request.path,
                             # Rust keeps the query and headers on every route when signals are on.
                             "query_string": request._signal_query_string,
-                            "headers": request.headers,
+                            "headers": request._signal_headers,
                         },
                     )
-                    return await _original_dispatch(handler, request, handler_id)
-                finally:
-                    await request_finished.asend(sender=BoltAPI)
+                    result = await _original_dispatch(handler, request, handler_id)
+                except BaseException as error:
+                    try:
+                        await request_finished.asend(sender=BoltAPI)
+                    except Exception as cleanup_error:
+                        raise error from cleanup_error
+                    raise
+                await request_finished.asend(sender=BoltAPI)
+                return result
 
             self._dispatch = _dispatch_with_signals
 

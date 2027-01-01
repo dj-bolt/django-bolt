@@ -172,6 +172,80 @@ def test_request_finished_runs_when_a_start_receiver_fails(events, settings):
         request_started.disconnect(fail, sender=BoltAPI)
 
 
+@pytest.mark.django_db
+def test_start_failure_survives_a_finish_failure(settings, events):
+    settings.BOLT_EMIT_SIGNALS = True
+
+    def fail_start(sender, **kwargs):
+        raise ValueError("start failed")
+
+    def fail_finish(sender, **kwargs):
+        raise RuntimeError("finish failed")
+
+    request_started.connect(fail_start, sender=BoltAPI)
+    request_finished.connect(fail_finish, sender=BoltAPI)
+    try:
+        with TestClient(_api(events)) as client, pytest.raises(ValueError, match="start failed") as error:
+            client.post("/items")
+        assert isinstance(error.value.__cause__, RuntimeError)
+        assert str(error.value.__cause__) == "finish failed"
+        assert events == [("started", BoltAPI, "http", "POST", "/items"), ("finished", BoltAPI)]
+    finally:
+        request_finished.disconnect(fail_finish, sender=BoltAPI)
+        request_started.disconnect(fail_start, sender=BoltAPI)
+
+
+@pytest.mark.django_db
+def test_finish_waits_for_other_start_receivers(settings):
+    settings.BOLT_EMIT_SIGNALS = True
+    events = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_start(sender, **kwargs):
+        started.set()
+        try:
+            await asyncio.wait_for(release.wait(), timeout=2)
+        finally:
+            events.append("settled")
+
+    async def fail_start(sender, **kwargs):
+        await started.wait()
+        raise ValueError("start failed")
+
+    async def finish(sender, **kwargs):
+        events.append("finish")
+        release.set()
+
+    request_started.connect(slow_start, sender=BoltAPI)
+    request_started.connect(fail_start, sender=BoltAPI)
+    request_finished.connect(finish, sender=BoltAPI)
+    try:
+        with TestClient(_api(events), raise_server_exceptions=False) as client:
+            assert client.post("/items").status_code == 500
+        assert events == ["settled", "finish"]
+    finally:
+        request_finished.disconnect(finish, sender=BoltAPI)
+        request_started.disconnect(fail_start, sender=BoltAPI)
+        request_started.disconnect(slow_start, sender=BoltAPI)
+
+
+def test_signal_headers_keep_strings_when_the_handler_takes_an_int(started_scopes):
+    with override_settings(BOLT_EMIT_SIGNALS=True):
+        api = BoltAPI()
+
+    @api.get("/count")
+    async def count(x_count: Annotated[int, Header()]):
+        return {"count": x_count}
+
+    with TestClient(api) as client:
+        response = client.get("/count", headers={"X-Count": "007", "X-Other": "test"})
+        assert response.json() == {"count": 7}
+    (scope,) = started_scopes
+    assert scope["headers"]["x-count"] == "007"
+    assert scope["headers"]["x-other"] == "test"
+
+
 def test_signal_query_bytes_keep_the_original_encoding(started_scopes):
     with override_settings(BOLT_EMIT_SIGNALS=True):
         api = BoltAPI()
