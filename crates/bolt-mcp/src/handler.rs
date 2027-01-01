@@ -481,8 +481,10 @@ fn task_event(handle: &TaskHandle, inputs: &FuturesUnordered<PendingInput>, even
                     &reply,
                     &format!("This task used the input key '{key}' before. Pass another key."),
                 ),
-                // The task settled, so the dispatch cancels the coroutine.
-                Err(InputError::NotRunning) => {}
+                // Cleanup can ask for input after the coroutine has received cancellation.
+                Err(InputError::NotRunning) => {
+                    reply_error(&reply, "The task is no longer running.")
+                }
             }
         }
         CtxEvent::InputClosed { key } => handle.close_input(&key),
