@@ -76,6 +76,17 @@ stop_server() {
     return
   fi
 
+  local cleanup_failed=0 code
+  if [ "$USERS_SEEDED" = 1 ]; then
+    USERS_SEEDED=0
+    echo "Cleaning up test users..."
+    code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -X POST "http://$HOST:$PORT/users/delete")
+    if [ "$code" != 200 ]; then
+      echo "Failed to delete benchmark users. POST /users/delete returned $code." >&2
+      cleanup_failed=1
+    fi
+  fi
+
   kill -TERM -- "-$SERVER_PGID" 2>/dev/null || true
   local waited=0
   local max_waits=$((SHUTDOWN_GRACE * 4))
@@ -109,12 +120,21 @@ stop_server() {
     sleep 0.25
     waited=$((waited + 1))
   done
+  if [ "$cleanup_failed" = 1 ]; then
+    exit 1
+  fi
 }
 
-# Every abnormal exit — a failed readiness check, a `set -e` trip, Ctrl-C —
-# would otherwise leave the current section's server group running.
+# The benchmarks run in sequence. Reuse one request file and remove it on every exit.
+cleanup() {
+  local status=$?
+  rm -f -- "$BODY_FILE" || status=1
+  stop_server
+  exit "$status"
+}
+
 SERVER_PGID=
-trap stop_server EXIT INT TERM
+USERS_SEEDED=0
 
 start_server() {
   ${SETSID_BIN:+"$SETSID_BIN"} uv run python manage.py runbolt --host "$HOST" --port "$PORT" --processes "$P" --workers "$WORKERS" >/dev/null 2>&1 &
@@ -141,8 +161,17 @@ start_server() {
 # Check the command and the status counts before printing any timings.
 # Bombardier reports redirects as 3xx responses by default.
 benchmark() {
-  local path=$1 expected=$2 result
+  local path=$1 expected=$2 result code
   shift 2
+  # Bombardier groups status codes. Check the exact response for intentional errors and redirects.
+  if [[ "$expected" != 2xx ]]; then
+    code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "http://$HOST:$PORT$path") || exit 1
+    if [ "$code" != "$expected" ]; then
+      echo "Rejected benchmark for $path. Expected $expected but got $code." >&2
+      exit 1
+    fi
+    expected="${expected:0:1}xx"
+  fi
   result=$("$BOMBARDIER_BIN" -p result -c "$C" -n "$N" -l "$@" "http://$HOST:$PORT$path") || exit 1
   if [[ "$result" != *"$expected - $N,"* || "$result" != *"Reqs/sec"* ]]; then
     echo "Rejected benchmark for $path. Expected $N $expected responses and a throughput result." >&2
@@ -158,7 +187,11 @@ echo "Config: $P processes × $WORKERS workers | C=$C N=$N"
 echo ""
 
 echo "## Root Endpoint Performance"
-cd python/example
+cd python/example || exit 1
+BODY_FILE=$(mktemp) || exit 1
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # Migrate before the first server start. The auth benchmarks create a user and
 # a JWT for it, so a new checkout needs the auth tables before that section.
 uv run python manage.py makemigrations users --noinput >/dev/null 2>&1 || true
@@ -191,13 +224,13 @@ printf "### Cookie Endpoint (/cookie)\n"
 benchmark "/cookie" 2xx -H 'Cookie: session=abc'
 
 printf "### Exception Endpoint (/exc)\n"
-benchmark "/exc" 4xx
+benchmark "/exc" 404
 
 printf "### HTML Response (/html)\n"
 benchmark "/html" 2xx
 
 printf "### Redirect Response (/redirect)\n"
-benchmark "/redirect" 3xx
+benchmark "/redirect" 302
 
 printf "### File Static via FileResponse (/file-static)\n"
 benchmark "/file-static" 2xx
@@ -225,7 +258,7 @@ if [ "$SCODE" = "200" ]; then
   benchmark "/static/bench/asset_100k.js" 2xx
 
   printf "### Static 404 miss (GET /static/bench/missing.css)\n"
-  benchmark "/static/bench/missing.css" 4xx
+  benchmark "/static/bench/missing.css" 404
 else
   echo "Skipped static file benchmarks: /static/bench/asset_1k.css returned $SCODE" >&2
 fi
@@ -290,7 +323,6 @@ benchmark "/items/1?q=hello" 2xx
 # Additional endpoint: PUT /items/{item_id} with JSON body
 echo ""
 echo "## Items PUT JSON Performance (/items/1)"
-BODY_FILE=$(mktemp)
 echo '{"name":"bench","price":1.23,"is_offer":true}' > "$BODY_FILE"
 
 # Sanity check: ensure PUT returns 200 OK before benchmarking
@@ -300,7 +332,6 @@ if [ "$PCODE" != "200" ]; then
 else
   benchmark "/items/1" 2xx -m PUT -H 'Content-Type: application/json' -f "$BODY_FILE"
 fi
-rm -f "$BODY_FILE"
 
 stop_server
 sleep 1
@@ -324,6 +355,7 @@ SEED_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X GET http://$HOST:$PORT/use
 if [ "$SEED_CODE" != "200" ]; then
   echo "Warning: Failed to seed users (got $SEED_CODE), benchmarking with empty database" >&2
 else
+  USERS_SEEDED=1
   echo "Successfully seeded users"
 
   # Validate users exist by checking /users/full10
@@ -345,10 +377,6 @@ benchmark "/users/sync-full10" 2xx
 echo "### Users Mini10 (Async) (/users/mini10)"
 benchmark "/users/mini10" 2xx
 
-# Clean up: delete all users
-echo "Cleaning up test users..."
-curl -s -X POST http://$HOST:$PORT/users/delete >/dev/null 2>&1
-
 stop_server
 
 echo ""
@@ -360,10 +388,8 @@ echo "### Simple APIView GET (/cbv-simple)"
 benchmark "/cbv-simple" 2xx
 
 echo "### Simple APIView POST (/cbv-simple)"
-BODY_FILE=$(mktemp)
 echo '{"name":"bench","price":1.23,"is_offer":true}' > "$BODY_FILE"
 benchmark "/cbv-simple" 2xx -m POST -H 'Content-Type: application/json' -f "$BODY_FILE"
-rm -f "$BODY_FILE"
 echo ""
 echo "## CBV Items - Basic Operations"
 
@@ -376,7 +402,6 @@ else
 fi
 
 echo "### CBV Items PUT (Update) (/cbv-items/1)"
-BODY_FILE=$(mktemp)
 echo '{"name":"updated-item","price":79.99,"is_offer":true}' > "$BODY_FILE"
 PCODE=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'Content-Type: application/json' --data-binary @"$BODY_FILE" http://$HOST:$PORT/cbv-items/1)
 if [ "$PCODE" = "200" ]; then
@@ -384,7 +409,6 @@ if [ "$PCODE" = "200" ]; then
 else
   echo "Skipped: CBV Items PUT returned $PCODE" >&2
 fi
-rm -f "$BODY_FILE"
 
 stop_server
 
@@ -396,44 +420,37 @@ start_server
 
 echo "### Form Data (POST /form)"
 # Create form data
-FORM_FILE=$(mktemp)
-printf '%s' "name=TestUser&age=25&email=test%40example.com" > "$FORM_FILE"
-benchmark "/form" 2xx -m POST -H 'Content-Type: application/x-www-form-urlencoded' -f "$FORM_FILE"
-rm -f "$FORM_FILE"
+printf '%s' "name=TestUser&age=25&email=test%40example.com" > "$BODY_FILE"
+benchmark "/form" 2xx -m POST -H 'Content-Type: application/x-www-form-urlencoded' -f "$BODY_FILE"
 
 echo "### File Upload (POST /upload)"
 # Create a multipart form data file with proper CRLF line endings
-UPLOAD_FILE=$(mktemp)
 BOUNDARY="----BoltBenchmark$(date +%s)"
 # Use printf with \r\n for proper CRLF line endings (required by HTTP multipart/form-data spec)
-printf -- "--%s\r\n" "$BOUNDARY" > "$UPLOAD_FILE"
-printf "Content-Disposition: form-data; name=\"file\"; filename=\"test1.txt\"\r\n" >> "$UPLOAD_FILE"
-printf "Content-Type: text/plain\r\n" >> "$UPLOAD_FILE"
-printf "\r\n" >> "$UPLOAD_FILE"
-printf "This is test file content 1\r\n" >> "$UPLOAD_FILE"
-printf -- "--%s\r\n" "$BOUNDARY" >> "$UPLOAD_FILE"
-printf "Content-Disposition: form-data; name=\"file\"; filename=\"test2.txt\"\r\n" >> "$UPLOAD_FILE"
-printf "Content-Type: text/plain\r\n" >> "$UPLOAD_FILE"
-printf "\r\n" >> "$UPLOAD_FILE"
-printf "This is test file content 2\r\n" >> "$UPLOAD_FILE"
-printf -- "--%s--\r\n" "$BOUNDARY" >> "$UPLOAD_FILE"
-benchmark "/upload" 2xx -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$UPLOAD_FILE"
-rm -f "$UPLOAD_FILE"
+printf -- "--%s\r\n" "$BOUNDARY" > "$BODY_FILE"
+printf "Content-Disposition: form-data; name=\"file\"; filename=\"test1.txt\"\r\n" >> "$BODY_FILE"
+printf "Content-Type: text/plain\r\n" >> "$BODY_FILE"
+printf "\r\n" >> "$BODY_FILE"
+printf "This is test file content 1\r\n" >> "$BODY_FILE"
+printf -- "--%s\r\n" "$BOUNDARY" >> "$BODY_FILE"
+printf "Content-Disposition: form-data; name=\"file\"; filename=\"test2.txt\"\r\n" >> "$BODY_FILE"
+printf "Content-Type: text/plain\r\n" >> "$BODY_FILE"
+printf "\r\n" >> "$BODY_FILE"
+printf "This is test file content 2\r\n" >> "$BODY_FILE"
+printf -- "--%s--\r\n" "$BOUNDARY" >> "$BODY_FILE"
+benchmark "/upload" 2xx -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$BODY_FILE"
 echo "### Form Repeated Keys urlencoded (POST /form-list)"
-FORM_LIST_FILE=$(mktemp)
-printf '%s' "name=Bench&tags=red&tags=green&tags=blue&tags=yellow&counts=1&counts=2&counts=3" > "$FORM_LIST_FILE"
-benchmark "/form-list" 2xx -m POST -H 'Content-Type: application/x-www-form-urlencoded' -f "$FORM_LIST_FILE"
-rm -f "$FORM_LIST_FILE"
+printf '%s' "name=Bench&tags=red&tags=green&tags=blue&tags=yellow&counts=1&counts=2&counts=3" > "$BODY_FILE"
+benchmark "/form-list" 2xx -m POST -H 'Content-Type: application/x-www-form-urlencoded' -f "$BODY_FILE"
 
 echo "### Form Repeated Keys multipart (POST /form-list)"
-FORM_LIST_MULTI=$(mktemp)
 BOUNDARY="----BoltFormList$(date +%s)"
-# emit_part appends a multipart/form-data part for the given field name and value to the multipart body file `$FORM_LIST_MULTI`, using the current `BOUNDARY` and CRLF line endings.
+# Append one form field with CRLF line endings.
 emit_part() {
-    printf -- "--%s\r\n" "$BOUNDARY" >> "$FORM_LIST_MULTI"
-    printf "Content-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" "$1" "$2" >> "$FORM_LIST_MULTI"
+    printf -- "--%s\r\n" "$BOUNDARY" >> "$BODY_FILE"
+    printf "Content-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n" "$1" "$2" >> "$BODY_FILE"
 }
-: > "$FORM_LIST_MULTI"
+: > "$BODY_FILE"
 emit_part "name" "Bench"
 emit_part "tags" "red"
 emit_part "tags" "green"
@@ -442,9 +459,8 @@ emit_part "tags" "yellow"
 emit_part "counts" "1"
 emit_part "counts" "2"
 emit_part "counts" "3"
-printf -- "--%s--\r\n" "$BOUNDARY" >> "$FORM_LIST_MULTI"
-benchmark "/form-list" 2xx -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$FORM_LIST_MULTI"
-rm -f "$FORM_LIST_MULTI"
+printf -- "--%s--\r\n" "$BOUNDARY" >> "$BODY_FILE"
+benchmark "/form-list" 2xx -m POST -H "Content-Type: multipart/form-data; boundary=$BOUNDARY" -f "$BODY_FILE"
 
 stop_server
 
@@ -471,7 +487,6 @@ echo "## Django Ninja-style Benchmarks"
 
 # JSON Parsing/Validation
 
-BODY_FILE=$(mktemp)
 cat > "$BODY_FILE" << 'JSON'
 {
   "title": "bench",
@@ -493,7 +508,6 @@ if [ "$PCODE" != "200" ]; then
 else
   benchmark "/bench/parse" 2xx -m POST -H 'Content-Type: application/json' -f "$BODY_FILE"
 fi
-rm -f "$BODY_FILE"
 
 echo "## Union Response Performance"
 echo "Polymorphic feed with tagged msgspec Struct union (PostActivity | CommentActivity | LikeActivity)"
