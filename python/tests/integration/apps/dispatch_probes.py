@@ -495,6 +495,23 @@ async def t_stream_factory():
     return await t_stream_read()
 
 
+async def _close_stream():
+    _close_events.append(get_script_prefix())
+    await _finish_close.wait()
+    _close_events.append((await _worker_echo()).decode().strip())
+
+
+@api.get("/t-stream-exhaust")
+async def t_stream_exhaust():
+    async def chunks():
+        try:
+            yield b"first\n"
+        finally:
+            await _close_stream()
+
+    return StreamingResponse(chunks())
+
+
 @api.get("/t-stream-closing")
 async def t_stream_closing():
     class Body:
@@ -510,9 +527,7 @@ async def t_stream_closing():
             return b"first\n"
 
         async def aclose(self):
-            _close_events.append(get_script_prefix())
-            await _finish_close.wait()
-            _close_events.append((await _worker_echo()).decode().strip())
+            await _close_stream()
 
     return StreamingResponse(Body())
 

@@ -95,13 +95,22 @@ import functools
 import inspect
 import logging
 
+GENERATOR_DISCONNECT_GRACE = 1.0
+
 class Disconnect:
     task = None
     disconnected = False
+    timer = None
 
     def cancel(self):
         self.disconnected = True
-        if self.task is not None:
+        if self.task is None:
+            return
+        if self.is_generator:
+            # A generator can await cleanup inside its last __anext__ call.
+            # Give it time to finish, but still cancel a read that waits forever.
+            self.timer = asyncio.get_running_loop().call_later(GENERATOR_DISCONNECT_GRACE, self.task.cancel)
+        else:
             self.task.cancel()
 
 def schedule(loop, context, gen, sender):
@@ -118,6 +127,7 @@ async def forward(gen, sender, disconnect):
         iterator = gen.__aiter__() if hasattr(gen, "__aiter__") else gen
         if disconnect.disconnected:
             return
+        disconnect.is_generator = inspect.isasyncgen(iterator)
         disconnect.task = asyncio.current_task()
         while True:
             item = await iterator.__anext__()
@@ -135,6 +145,8 @@ async def forward(gen, sender, disconnect):
     finally:
         # A disconnect during aclose must not interrupt cleanup.
         disconnect.task = None
+        if disconnect.timer is not None:
+            disconnect.timer.cancel()
         try:
             aclose = getattr(iterator, "aclose", None)
             if aclose is not None:
