@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -17,9 +17,9 @@ def test_a_send_after_the_close_of_the_app_finds_no_client(make_server_project):
         with SimpleWebSocketClient(server.host, server.port, "/raw/ws") as websocket:
             assert websocket.receive_close() == (4000, "")
         deadline = time.monotonic() + 5
-        result = httpx.get(server.url("/result")).json()
+        result = httpx2.get(server.url("/result"), trust_env=False).json()
         while not result and time.monotonic() < deadline:
             time.sleep(0.05)
-            result = httpx.get(server.url("/result")).json()
+            result = httpx2.get(server.url("/result"), trust_env=False).json()
 
     assert result == {"send": "ConnectionResetError: WebSocket client disconnected"}

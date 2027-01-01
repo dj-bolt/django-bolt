@@ -13,7 +13,7 @@ Covers the real ``runbolt`` server:
 
 The load-based tests are the teeth behind the "no downtime" claim: a recycle
 that silently reset the fleet or dropped in-flight requests would surface here
-as non-zero failures. Load is generated in-process with ``httpx`` (see
+as non-zero failures. Load is generated in-process with ``httpx2`` (see
 ``helpers.generate_load``) so the suite has no external load-tool dependency.
 """
 
@@ -27,7 +27,7 @@ import socket
 import sys
 import time
 
-import httpx
+import httpx2
 import pytest
 
 from django_bolt.workers import MIB, get_rss_bytes
@@ -339,7 +339,7 @@ def test_respawn_failed_workers_replaces_crashed_worker(make_server_project):
         first_pid = server.get("/pid").json()["pid"]
 
         # os._exit(1) kills the worker mid-request; the connection drops.
-        with contextlib.suppress(httpx.HTTPError):
+        with contextlib.suppress(httpx2.HTTPError):
             server.get("/die")
 
         new_pid = _wait_for_pid_change(server, first_pid)
@@ -383,7 +383,7 @@ def test_runbolt_stops_with_exit_status_1_after_each_worker_failed(make_server_p
         for _ in range(40):
             if server.process.poll() is not None:
                 break
-            with contextlib.suppress(httpx.HTTPError):
+            with contextlib.suppress(httpx2.HTTPError):
                 server.get("/die", headers={"Connection": "close"})
         exit_code = server.process.wait(timeout=30)
     finally:

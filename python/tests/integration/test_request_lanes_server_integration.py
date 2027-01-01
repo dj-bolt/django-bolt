@@ -13,7 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -24,13 +24,13 @@ def test_thread_local_middleware_state_stays_with_its_request(make_server_projec
     project = make_server_project(api_module=app_module("request_lanes"))
 
     with project.start() as server:
-        # One client for each thread: a shared httpx.Client races on a free-threaded build.
+        # One client for each thread: a shared httpx2.Client races on a free-threaded build.
         clients = threading.local()
-        opened: list[httpx.Client] = []
+        opened: list[httpx2.Client] = []
 
         def fetch(index: int) -> tuple[dict, dict]:
             if not hasattr(clients, "client"):
-                clients.client = httpx.Client(timeout=10)
+                clients.client = httpx2.Client(timeout=10, trust_env=False)
                 opened.append(clients.client)
             tenant = f"t{index}"
             return (
@@ -72,8 +72,8 @@ def test_server_stop_waits_for_a_busy_lane(make_server_project, tmp_path):
     server = project.start(env={"BOLT_TEST_EXIT_REPORT": str(report)})
 
     # The client goes away. The request keeps its lane, which holds a connection for 1 s.
-    with pytest.raises(httpx.ReadTimeout):
-        server.client.get(server.url("/async-hold"), timeout=httpx.Timeout(0.3, connect=10))
+    with pytest.raises(httpx2.ReadTimeout):
+        server.client.get(server.url("/async-hold"), timeout=httpx2.Timeout(0.3, connect=10))
     # The lane keeps the connection until it stops, so the stop finds it open.
     deadline = time.monotonic() + 5
     while server.get("/connections").json() != {"open": 1}:

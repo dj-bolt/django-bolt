@@ -24,7 +24,7 @@ import re
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -114,18 +114,18 @@ def allauth_server(make_server_project):
         yield server
 
 
-def _client(server) -> httpx.Client:
-    return httpx.Client(base_url=server.base_url, follow_redirects=False, timeout=10)
+def _client(server) -> httpx2.Client:
+    return httpx2.Client(base_url=server.base_url, follow_redirects=False, timeout=10, trust_env=False)
 
 
-def _csrf_token(page: httpx.Response) -> str:
+def _csrf_token(page: httpx2.Response) -> str:
     match = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page.text)
     assert match, page.text[:500]
     return match.group(1)
 
 
 @contextlib.contextmanager
-def _login(server, username: str) -> Iterator[httpx.Client]:
+def _login(server, username: str) -> Iterator[httpx2.Client]:
     """A client with the session of a login through the form of allauth."""
     with _client(server) as client:
         page = client.get("/accounts/login/")
@@ -140,7 +140,7 @@ def _login(server, username: str) -> Iterator[httpx.Client]:
 
 
 @contextlib.contextmanager
-def _browser_login(server, username: str) -> Iterator[httpx.Client]:
+def _browser_login(server, username: str) -> Iterator[httpx2.Client]:
     """A client with the session of a login through the headless browser API."""
     with _client(server) as client:
         # A headless browser view sets the CSRF cookie; the next unsafe request sends it back as a header.
@@ -169,7 +169,7 @@ def _app_login(server, username: str) -> dict:
         return meta
 
 
-def _check_user(client: httpx.Client, prefix: str, username: str) -> None:
+def _check_user(client: httpx2.Client, prefix: str, username: str) -> None:
     for route in ROUTES:
         response = client.get(prefix + route)
         assert response.status_code == 200, (prefix + route, response.text)
@@ -221,8 +221,10 @@ def test_two_sessions_do_not_mix(allauth_server):
 
     def check(case: tuple[str, str]) -> None:
         name, prefix = case
-        # A client for each check: the connection pool of httpx is not safe to share between threads.
-        with httpx.Client(base_url=allauth_server.base_url, cookies=cookies[name], timeout=10) as client:
+        # A client for each check: the connection pool of httpx2 is not safe to share between threads.
+        with httpx2.Client(
+            base_url=allauth_server.base_url, cookies=cookies[name], timeout=10, trust_env=False
+        ) as client:
             _check_user(client, prefix, name)
 
     cases = [(name, prefix) for _ in range(20) for name in USERS for prefix in PREFIXES]

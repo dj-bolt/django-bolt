@@ -37,9 +37,9 @@ dependencies = [
     "Django>=5.2.19",
     "asgiref>=3.12",  # an async_to_sync wrapper picks its parent loop at each call
     "click>=8.1",
-    "httpx>=0.28.1",
     "msgspec>=0.23.0",
     "pyjwt>=2.10.1",
+    "truststore>=0.10.5",
     "typing-extensions>=4.5.0",  # required openapi docs
     "pyyaml>=6.0", # required openapi docs
     "uvloop>=0.22.1; sys_platform != 'win32'"
@@ -48,6 +48,8 @@ dependencies = [
 [project.optional-dependencies]
 yaml = ["pyyaml>=6.0"]
 nanodjango = ["nanodjango>=0.16"]
+# TestClient and AsyncTestClient extend the httpx2 clients.
+testing = ["httpx2>=2.18.4,<3"]
 # MCP add-on: a separately-published, version-coupled package. `mcp` is the
 # canonical extra; `bolt-mcp` is an alias so `pip install django-bolt[bolt-mcp]`
 # also works. tool.uv.sources keeps local dev on the workspace copy.
@@ -97,8 +99,8 @@ dev = [
     "vulture>=2.11", #for dead code detection
     "nanodjango>=0.16",
     "openapi-spec-validator>=0.8.5",
-    "zstandard>=0.25.0", # for testing with zstd-compressed payloads
-    # httpx decodes `br` responses only with a brotli binding. The CFFI binding
+    "httpx2[zstd]>=2.18.4,<3", # Decode zstd responses on Python 3.12 and 3.13.
+    # httpx2 decodes `br` responses only with a brotli binding. The CFFI binding
     # keeps the GIL off on free-threaded builds; the C `brotli` module turns it on.
     "brotlicffi>=1.2.1.0", # patched decoder for GHSA-9v8h-qqgm-4m35
     "cryptography>=42", # RSA/EC keypair generation for asymmetric JWT tests

@@ -12,6 +12,7 @@ import json
 import logging
 import threading
 import time
+from urllib.error import URLError
 
 import jwt
 import pytest
@@ -239,21 +240,10 @@ class TestJwksUrlCaching:
     def test_unknown_kid_triggers_runtime_refresh(self, monkeypatch):
         documents = [{"keys": [KEY1_JWK]}, {"keys": [KEY1_JWK, KEY2_JWK]}]
 
-        class FakeResponse:
-            def __init__(self, document):
-                self.document = document
-                self.text = json.dumps(document)
+        def fake_fetch(url):
+            return json.dumps(documents.pop(0))
 
-            def raise_for_status(self):
-                pass
-
-            def json(self):
-                return self.document
-
-        def fake_get(url, timeout):
-            return FakeResponse(documents.pop(0))
-
-        monkeypatch.setattr(auth_backends.httpx, "get", fake_get)
+        monkeypatch.setattr(auth_backends, "_fetch", fake_fetch)
         api = BoltAPI()
 
         @api.get(
@@ -284,17 +274,11 @@ class TestJwksUrlCaching:
         route."""
         calls = []
 
-        class FakeResponse:
-            text = json.dumps(JWKS)
-
-            def raise_for_status(self):
-                pass
-
-        def fake_get(url, timeout):
+        def fake_fetch(url):
             calls.append(url)
-            return FakeResponse()
+            return json.dumps(JWKS)
 
-        monkeypatch.setattr(auth_backends.httpx, "get", fake_get)
+        monkeypatch.setattr(auth_backends, "_fetch", fake_fetch)
 
         auth = JWTAuthentication(
             jwks_url="https://issuer.example/jwks.json",
@@ -311,22 +295,10 @@ class TestJwksUrlCaching:
     def test_remote_metadata_exposes_single_flight_refresh_callback(self, monkeypatch):
         responses = [JWKS, {"keys": [KEY2_JWK]}]
 
-        class FakeResponse:
-            def __init__(self, document):
-                self.document = document
-                self.text = json.dumps(document)
+        def next_document(_url):
+            return json.dumps(responses.pop(0))
 
-            def raise_for_status(self):
-                pass
-
-            def json(self):
-                return self.document
-
-        def next_response(_url, timeout):
-            assert timeout == 10.0
-            return FakeResponse(responses.pop(0))
-
-        monkeypatch.setattr(auth_backends.httpx, "get", next_response)
+        monkeypatch.setattr(auth_backends, "_fetch", next_document)
         auth = JWTAuthentication(
             jwks_url="https://issuer.example/jwks.json",
             algorithms=["RS256"],
@@ -342,17 +314,7 @@ class TestJwksUrlCaching:
         assert metadata["jwks_refresh_interval"] == 60
 
     def test_failed_refresh_keeps_cached_jwks(self, monkeypatch):
-        class FakeResponse:
-            text = json.dumps(JWKS)
-
-            def raise_for_status(self):
-                pass
-
-        def initial_response(_url, timeout):
-            assert timeout == 10.0
-            return FakeResponse()
-
-        monkeypatch.setattr(auth_backends.httpx, "get", initial_response)
+        monkeypatch.setattr(auth_backends, "_fetch", _serving(JWKS))
         auth = JWTAuthentication(
             jwks_url="https://issuer.example/jwks.json",
             algorithms=["RS256"],
@@ -361,63 +323,32 @@ class TestJwksUrlCaching:
         )
         metadata = auth.to_metadata()
 
-        def unavailable(url, timeout):
-            raise auth_backends.httpx.ConnectError("offline")
-
-        monkeypatch.setattr(auth_backends.httpx, "get", unavailable)
+        monkeypatch.setattr(auth_backends, "_fetch", _unreachable)
         assert metadata["jwks_refresh"]() is None
         assert auth._resolve_jwks() == json.dumps(JWKS)
 
 
-class _JwksResponse:
-    """The part of an ``httpx.Response`` that ``_refresh_jwks`` reads."""
-
-    def __init__(self, document):
-        self.document = document
-        self.text = json.dumps(document)
-
-    def raise_for_status(self):
-        pass
-
-    def json(self):
-        return self.document
-
-
 def _serving(document):
-    """Build a replacement for ``httpx.get`` that always answers with ``document``."""
-
-    def fetch(url, timeout):
-        return _JwksResponse(document)
-
-    return fetch
-
-
-class _TextResponse(_JwksResponse):
-    """A response whose body is ``text``, which need not be JSON."""
-
-    def __init__(self, text):
-        self.text = text
-
-    def json(self):
-        return json.loads(self.text)
+    """Build a replacement for ``_fetch`` that always answers with ``document``."""
+    return _serving_text(json.dumps(document))
 
 
 def _serving_text(text):
-    """Build a replacement for ``httpx.get`` that always answers with the body ``text``."""
+    """Build a replacement for ``_fetch`` that always answers with ``text``, which need not be JSON."""
 
-    def fetch(url, timeout):
-        return _TextResponse(text)
+    def fetch(url):
+        return text
 
     return fetch
 
 
-def _unreachable(url, timeout):
-    raise auth_backends.httpx.ConnectError("offline")
+def _unreachable(url):
+    raise URLError("offline")
 
 
 def _remote_jwks_auth(monkeypatch, first_document, fetch):
     """Build a remote JWKS backend whose first fetch gives ``first_document``, then swap in ``fetch``."""
-    monkeypatch.setattr(auth_backends.httpx, "get", _serving(first_document))
+    monkeypatch.setattr(auth_backends, "_fetch", _serving(first_document))
     auth = JWTAuthentication(
         jwks_url="https://issuer.example/jwks.json",
         algorithms=["RS256"],
@@ -425,7 +356,7 @@ def _remote_jwks_auth(monkeypatch, first_document, fetch):
         audience="api",
     )
     auth.to_metadata()
-    monkeypatch.setattr(auth_backends.httpx, "get", fetch)
+    monkeypatch.setattr(auth_backends, "_fetch", fetch)
     return auth
 
 
@@ -433,9 +364,9 @@ class TestJwksRefresh:
     def test_refresh_fetches_the_configured_url(self, monkeypatch):
         urls = []
 
-        def fetch(url, timeout):
+        def fetch(url):
             urls.append(url)
-            return _JwksResponse({"keys": [KEY2_JWK]})
+            return json.dumps({"keys": [KEY2_JWK]})
 
         auth = _remote_jwks_auth(monkeypatch, JWKS, fetch)
 
@@ -468,9 +399,9 @@ class TestJwksRefresh:
         """Only one refresh runs at a time. A second caller does not wait and does not fetch."""
         calls = []
 
-        def fetch(url, timeout):
+        def fetch(url):
             calls.append(url)
-            return _JwksResponse({"keys": [KEY2_JWK]})
+            return json.dumps({"keys": [KEY2_JWK]})
 
         auth = _remote_jwks_auth(monkeypatch, JWKS, fetch)
         outcome = []
@@ -494,30 +425,19 @@ class TestOidcDiscovery:
     def test_discovery_configures_issuer_jwks_and_algorithms(self, monkeypatch):
         calls = []
 
-        class FakeResponse:
-            def __init__(self, document):
-                self.document = document
-                self.text = json.dumps(document)
-
-            def raise_for_status(self):
-                pass
-
-            def json(self):
-                return self.document
-
-        def fake_get(url, timeout):
+        def fake_fetch(url):
             calls.append(url)
             if url.endswith("openid-configuration"):
-                return FakeResponse(
+                return json.dumps(
                     {
                         "issuer": "https://issuer.example",
                         "jwks_uri": "https://issuer.example/keys",
                         "id_token_signing_alg_values_supported": ["RS256", "none"],
                     }
                 )
-            return FakeResponse(JWKS)
+            return json.dumps(JWKS)
 
-        monkeypatch.setattr(auth_backends.httpx, "get", fake_get)
+        monkeypatch.setattr(auth_backends, "_fetch", fake_fetch)
         metadata = JWTAuthentication(
             oidc_issuer="https://issuer.example",
             audience="my-api",
@@ -534,18 +454,18 @@ class TestOidcDiscovery:
         with pytest.raises(ImproperlyConfigured, match="audience"):
             JWTAuthentication(oidc_issuer="https://issuer.example")
 
-    def test_discovery_request_uses_a_ten_second_timeout(self, monkeypatch):
+    def test_discovery_url_has_one_slash_after_the_issuer(self, monkeypatch):
         requests = []
 
-        def fetch(url, timeout):
-            requests.append((url, timeout))
-            return _JwksResponse(_discovery_document("https://issuer.example/tenantX"))
+        def fetch(url):
+            requests.append(url)
+            return json.dumps(_discovery_document("https://issuer.example/tenantX"))
 
-        monkeypatch.setattr(auth_backends.httpx, "get", fetch)
+        monkeypatch.setattr(auth_backends, "_fetch", fetch)
 
         auth = JWTAuthentication(oidc_issuer="https://issuer.example/tenantX/", audience="my-api")
 
-        assert requests == [("https://issuer.example/tenantX/.well-known/openid-configuration", 10.0)]
+        assert requests == ["https://issuer.example/tenantX/.well-known/openid-configuration"]
         assert auth.oidc_issuer == "https://issuer.example/tenantX/"
 
     @pytest.mark.parametrize(
@@ -557,7 +477,7 @@ class TestOidcDiscovery:
         ids=["slash-in-document", "slash-in-config"],
     )
     def test_a_trailing_slash_does_not_change_the_issuer(self, monkeypatch, oidc_issuer, discovered_issuer):
-        monkeypatch.setattr(auth_backends.httpx, "get", _serving(_discovery_document(discovered_issuer)))
+        monkeypatch.setattr(auth_backends, "_fetch", _serving(_discovery_document(discovered_issuer)))
 
         auth = JWTAuthentication(oidc_issuer=oidc_issuer, audience="my-api")
 
@@ -565,8 +485,8 @@ class TestOidcDiscovery:
 
     def test_a_different_issuer_in_the_document_is_rejected(self, monkeypatch):
         monkeypatch.setattr(
-            auth_backends.httpx,
-            "get",
+            auth_backends,
+            "_fetch",
             _serving(_discovery_document("https://evil.example")),
         )
 
@@ -585,7 +505,7 @@ class TestOidcDiscovery:
         ids=["no-jwks-uri", "no-issuer", "issuer-not-a-string"],
     )
     def test_an_incomplete_document_is_rejected(self, monkeypatch, document):
-        monkeypatch.setattr(auth_backends.httpx, "get", _serving(document))
+        monkeypatch.setattr(auth_backends, "_fetch", _serving(document))
 
         with pytest.raises(ImproperlyConfigured) as raised:
             JWTAuthentication(oidc_issuer="https://issuer.example", audience="my-api")
@@ -594,8 +514,8 @@ class TestOidcDiscovery:
 
     def test_algorithms_of_the_project_win_over_the_document(self, monkeypatch):
         monkeypatch.setattr(
-            auth_backends.httpx,
-            "get",
+            auth_backends,
+            "_fetch",
             _serving(_discovery_document("https://issuer.example", ["RS256", "ES256"])),
         )
 
@@ -712,6 +632,14 @@ REMOTE = {"issuer": "https://issuer.example/", "audience": "api"}
             "JWTAuthentication oidc_issuer must be an absolute HTTPS URL.",
         ),
         (
+            {"oidc_issuer": "https://user:pw@issuer.example", "audience": "api"},
+            "JWTAuthentication oidc_issuer must not contain a user name or password.",
+        ),
+        (
+            {"jwks_url": "https://user:pw@issuer.example/keys", **REMOTE},
+            "JWTAuthentication jwks_url must not contain a user name or password.",
+        ),
+        (
             {"oidc_issuer": "https://issuer.example"},
             "JWTAuthentication with oidc_issuer requires 'audience'.",
         ),
@@ -739,6 +667,8 @@ REMOTE = {"issuer": "https://issuer.example/", "audience": "api"}
         "refresh-interval-negative",
         "oidc-http",
         "oidc-no-host",
+        "oidc-with-password",
+        "jwks-url-with-password",
         "oidc-no-audience",
         "jwks-url-http",
         "jwks-url-no-issuer",
@@ -798,10 +728,7 @@ class TestJwksRefreshFailuresAreLogged:
     """A failed refresh keeps the last keys. The log is the only sign that the provider fails."""
 
     def test_an_unreachable_provider_is_logged(self, monkeypatch, caplog):
-        def unavailable(url, timeout):
-            raise auth_backends.httpx.ConnectError("offline")
-
-        auth = _remote_jwks_auth(monkeypatch, JWKS, unavailable)
+        auth = _remote_jwks_auth(monkeypatch, JWKS, _unreachable)
 
         with caplog.at_level(logging.WARNING, logger=AUTH_LOGGER):
             assert auth._refresh_jwks() is None
@@ -809,7 +736,9 @@ class TestJwksRefreshFailuresAreLogged:
         [record] = [r for r in caplog.records if r.name == AUTH_LOGGER]
         assert record.levelno == logging.WARNING
         assert "https://issuer.example/jwks.json" in record.getMessage()
-        assert str(record.exc_info[1]) == "offline"
+        assert "URLError" in record.getMessage()
+        assert "offline" not in caplog.text
+        assert record.exc_info is None
 
     def test_a_malformed_document_is_logged(self, monkeypatch, caplog):
         auth = _remote_jwks_auth(monkeypatch, JWKS, _serving({"keys": "not-a-list"}))
@@ -818,10 +747,11 @@ class TestJwksRefreshFailuresAreLogged:
             assert auth._refresh_jwks() is None
 
         [record] = [r for r in caplog.records if r.name == AUTH_LOGGER]
-        assert str(record.exc_info[1]) == "JWKS response must contain a keys array"
+        assert "JWKS response must contain a keys array" in record.getMessage()
+        assert record.exc_info is None
 
     def test_a_refresh_callback_that_raises_is_logged(self, monkeypatch, caplog):
-        def broken(url, timeout):
+        def broken(url):
             raise RuntimeError("bug in the fetch")
 
         auth = _remote_jwks_auth(monkeypatch, {"keys": [KEY1_JWK]}, broken)
@@ -859,7 +789,7 @@ class TestJwksRefreshWithNoUsableKey:
         assert "no usable key" in record.getMessage()
 
     def test_a_later_refresh_with_a_usable_key_restores_it(self, monkeypatch):
-        monkeypatch.setattr(auth_backends.httpx, "get", _serving({"keys": [KEY1_JWK]}))
+        monkeypatch.setattr(auth_backends, "_fetch", _serving({"keys": [KEY1_JWK]}))
         auth = JWTAuthentication(
             jwks_url="https://issuer.example/jwks.json",
             algorithms=["RS256"],
@@ -870,14 +800,14 @@ class TestJwksRefreshWithNoUsableKey:
         documents = [{"keys": []}, {"keys": [KEY1_JWK]}]
         fetched = threading.Event()
 
-        def fetch(url, timeout):
-            response = _JwksResponse(documents.pop(0))
+        def fetch(url):
+            text = json.dumps(documents.pop(0))
             fetched.set()
-            return response
+            return text
 
         with TestClient(_rotating_api(auth)) as client:
             assert _status(client, _key1_token()) == 200
-            monkeypatch.setattr(auth_backends.httpx, "get", fetch)
+            monkeypatch.setattr(auth_backends, "_fetch", fetch)
             time.sleep(1.1)
             # The interval ended: the cached key verifies, and a refresh
             # with no usable key starts in the background.

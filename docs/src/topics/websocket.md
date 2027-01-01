@@ -446,6 +446,7 @@ See [OpenAPI](openapi.md).
 ## Test a WebSocket route
 
 `WebSocketTestClient` connects to a route in the same process.
+Install the test clients with `pip install "django-bolt[testing]"`.
 It runs the route matching, the authentication and the guards of the server.
 It is async, so use it in an async test:
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -21,7 +21,7 @@ RUST_ERROR = (
 def test_runbolt_writes_a_rust_error_record_to_stderr(make_server_project):
     project = make_server_project(api_module=app_module("rust_logging"))
     with project.start() as server:
-        with httpx.Client(base_url=server.base_url, timeout=5) as client:
+        with httpx2.Client(base_url=server.base_url, timeout=5, trust_env=False) as client:
             assert client.get("/ok").status_code == 200
             assert client.get("/mounted/x").status_code == 500
         _stdout, stderr = server.stop()

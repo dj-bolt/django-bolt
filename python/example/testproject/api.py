@@ -771,7 +771,7 @@ async def check_external_api():
     """Custom health check for external API."""
     try:
         # Simulate checking external service
-        # In real app: await httpx.get("https://api.example.com/health")
+        # In real app: await client.get("https://api.example.com/health")
         await asyncio.sleep(0.001)
         return True, "External API OK"
     except Exception as e:

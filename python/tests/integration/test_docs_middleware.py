@@ -1,6 +1,6 @@
 """Test documentation middleware after runbolt merges multiple APIs."""
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -24,12 +24,12 @@ DEBUG_TOOLBAR_CONFIG = {{"RENDER_PANELS": True}}
     )
     with project.start() as server:
         for route in ["/docs", "/docs/swagger"]:
-            response = httpx.get(f"{server.base_url}{route}")
+            response = httpx2.get(f"{server.base_url}{route}", trust_env=False)
             assert response.status_code == 200, response.text
             assert 'id="djDebug"' in response.text
-        response = httpx.get(f"{server.base_url}/docs/openapi.json")
+        response = httpx2.get(f"{server.base_url}/docs/openapi.json", trust_env=False)
         assert "/other/health" in response.json()["paths"]
         assert "Server-Timing" in response.headers
-        response = httpx.get(f"{server.base_url}/other/health")
+        response = httpx2.get(f"{server.base_url}/other/health", trust_env=False)
         assert response.status_code == 200
         assert "Server-Timing" not in response.headers
