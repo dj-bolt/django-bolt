@@ -1003,7 +1003,7 @@ fn decoding_key(secret: &[u8], family: AlgorithmFamily) -> Result<DecodingKey, S
     match family {
         AlgorithmFamily::Hmac => {
             jwt::check_hmac_secret(secret)?;
-            Ok(DecodingKey::from_secret(secret))
+            DecodingKey::from_secret(secret).map_err(|e| format!("Invalid JWT HMAC key: {e}"))
         }
         AlgorithmFamily::Rsa => DecodingKey::from_rsa_pem(secret)
             .map_err(|e| format!("Invalid RSA public key PEM for JWT auth: {}", e)),
@@ -1803,8 +1803,12 @@ mod tests {
 
     const SECRET: &str = "test-secret";
 
+    fn test_decoding_key() -> DecodingKey {
+        DecodingKey::from_secret(SECRET.as_bytes()).unwrap()
+    }
+
     fn hs256_key() -> JwtKeySource {
-        JwtKeySource::Static(StaticKey::new(DecodingKey::from_secret(SECRET.as_bytes())))
+        JwtKeySource::Static(StaticKey::new(test_decoding_key()))
     }
 
     /// Build a token from raw JSON parts so tests can emit headers that
@@ -1822,7 +1826,7 @@ mod tests {
         );
         let signature = crypto::sign(
             message.as_bytes(),
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
             alg,
         )
         .unwrap();
@@ -1941,7 +1945,8 @@ mod tests {
     fn the_prebuilt_hmac_keys_accept_only_a_token_of_the_same_secret() {
         let claims_json = format!(r#"{{"sub":"42","exp":{}}}"#, future_exp());
         let allowed = [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
-        let other = JwtKeySource::Static(StaticKey::new(DecodingKey::from_secret(b"other")));
+        let other =
+            JwtKeySource::Static(StaticKey::new(DecodingKey::from_secret(b"other").unwrap()));
         let validate = |token: &str, keys: &JwtKeySource| {
             decode_and_validate(token, keys, &allowed, None, None, 60, None)
         };
@@ -2362,8 +2367,14 @@ mod tests {
         // which one verifies. (HMAC in a JwkSource is unusual but lets us
         // build the map without RSA machinery in a unit test.)
         let mut keys = HashMap::new();
-        keys.insert("key-a".to_string(), DecodingKey::from_secret(b"secret-a"));
-        keys.insert("key-b".to_string(), DecodingKey::from_secret(b"secret-b"));
+        keys.insert(
+            "key-a".to_string(),
+            DecodingKey::from_secret(b"secret-a").unwrap(),
+        );
+        keys.insert(
+            "key-b".to_string(),
+            DecodingKey::from_secret(b"secret-b").unwrap(),
+        );
         let source = JwtKeySource::Jwks(keys);
 
         assert!(source.select(Some("key-a")).is_some());
@@ -2376,7 +2387,7 @@ mod tests {
     #[test]
     fn jwks_without_kid_uses_sole_key() {
         let mut keys = HashMap::new();
-        keys.insert("only".to_string(), DecodingKey::from_secret(b"s"));
+        keys.insert("only".to_string(), DecodingKey::from_secret(b"s").unwrap());
         let source = JwtKeySource::Jwks(keys);
         assert!(source.select(None).is_some());
     }
@@ -2750,7 +2761,9 @@ mod tests {
 
     fn hs256_backend(secret: &str) -> AuthBackend {
         AuthBackend::JWT {
-            keys: JwtKeySource::Static(StaticKey::new(DecodingKey::from_secret(secret.as_bytes()))),
+            keys: JwtKeySource::Static(StaticKey::new(
+                DecodingKey::from_secret(secret.as_bytes()).unwrap(),
+            )),
             algorithms: vec![Algorithm::HS256],
             header: "authorization".to_string(),
             cookie: None,
@@ -2772,7 +2785,7 @@ mod tests {
         );
         let signature = crypto::sign(
             message.as_bytes(),
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
             Algorithm::HS256,
         )
         .unwrap();
@@ -2991,7 +3004,7 @@ mod tests {
         .unwrap();
         let keys = kids
             .iter()
-            .map(|kid| (kid.to_string(), DecodingKey::from_secret(SECRET.as_bytes())))
+            .map(|kid| (kid.to_string(), test_decoding_key()))
             .collect();
         let refresh = module.getattr("refresh").unwrap().unbind();
         let jwks = Arc::new(RefreshingJwks::new(keys, refresh, refresh_interval));
@@ -3048,7 +3061,7 @@ mod tests {
             .unwrap()
             .call_method1("extend", (documents.to_vec(),))
             .unwrap();
-        let keys = HashMap::from([("a".to_string(), DecodingKey::from_secret(SECRET.as_bytes()))]);
+        let keys = HashMap::from([("a".to_string(), test_decoding_key())]);
         let refresh = module.getattr("refresh").unwrap().unbind();
         let jwks = Arc::new(RefreshingJwks::new(keys, refresh, refresh_interval));
         (
@@ -3185,7 +3198,7 @@ mod tests {
                 c"failing_jwks_refresh",
             )
             .unwrap();
-            let key = DecodingKey::from_secret(SECRET.as_bytes());
+            let key = test_decoding_key();
             let keys = HashMap::from([("a".to_string(), key)]);
             let refresh = module.getattr("refresh").unwrap().unbind();
             let jwks = Arc::new(RefreshingJwks::new(
@@ -3604,7 +3617,7 @@ mod tests {
         let sign = |message: &str| {
             let signature = crypto::sign(
                 message.as_bytes(),
-                &EncodingKey::from_secret(SECRET.as_bytes()),
+                &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
                 Algorithm::HS256,
             )
             .unwrap();
