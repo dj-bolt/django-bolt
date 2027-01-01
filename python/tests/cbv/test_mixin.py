@@ -1,3 +1,6 @@
+import sys
+from typing import TYPE_CHECKING
+
 import pytest
 
 from django_bolt import BoltAPI, ModelViewSet, ViewSet, action
@@ -934,3 +937,28 @@ def test_list_and_retrieve_different_serializers(api, view_classes: list[type]):
         assert article2.title == "Patched Title"
         assert article2.content == "Content 2"
         assert article2.author == "Author 2"
+
+
+# Python 3.14 defers this annotation. The name then exists only for type checkers.
+if TYPE_CHECKING or sys.version_info < (3, 14):
+    ArticleWriteResult = ArticleSchema | ArticleCreateSchema
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("method", ["post", "put", "patch"])
+def test_write_serializer_without_action_argument(api, method):
+    article = Article.objects.create(title="Old", content="Text", author="Ana")
+
+    @api.viewset("/articles")
+    class Articles(ModelViewSet):
+        queryset = Article.objects.all()
+
+        def get_serializer_class(self) -> type[ArticleWriteResult]:
+            return ArticleSchema if self.action == "retrieve" else ArticleCreateSchema
+
+    path = "/articles" if method == "post" else f"/articles/{article.pk}"
+    with TestClient(api) as client:
+        response = getattr(client, method)(path, json={"title": "New", "content": "Text", "author": "Ana"})
+        assert response.status_code == (201 if method == "post" else 200)
+        assert response.json()["title"] == "New"
+    assert Article.objects.filter(title="New").exists()

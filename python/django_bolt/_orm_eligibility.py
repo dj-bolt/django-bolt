@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import enum
+import sys
 from decimal import Decimal
 from enum import EnumType, IntEnum, IntFlag, StrEnum
 from inspect import getattr_static
@@ -3130,6 +3131,13 @@ def can_bind(params, database) -> bool:
                 continue
             if database is not None and _driver_number(cls, database):
                 continue
+        # Django has already serialized the geometry. Avoid importing GIS
+        # on installations without GEOS and keep custom adapters on threads.
+        adapter = sys.modules.get("django.contrib.gis.db.backends.postgis.adapter")
+        if adapter is not None and cls is getattr(adapter, "PostGISAdapter", None):
+            if type(value.ewkb) is bytes and type(value.is_geometry) is bool and type(value.geography) is bool:
+                continue
+            return False
         if not safe_value(value, database=database):
             return False
     return True

@@ -11,8 +11,9 @@ import pytest
 from .helpers import create_server_project
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def make_server_project(tmp_path_factory):
+    """Share the factory. Each call creates a separate project."""
     project_counter = count()
 
     def factory(**kwargs):

@@ -42,6 +42,7 @@ from django_bolt.openapi import (
     ScalarRenderPlugin,
     StoplightRenderPlugin,
     SwaggerRenderPlugin,
+    _assets,
 )
 from django_bolt.openapi.spec import (
     Components,
@@ -174,7 +175,7 @@ def test_swagger_ui_endpoint():
 @pytest.mark.parametrize(
     ("options", "expected_url"),
     [
-        ({}, "https://cdn.jsdelivr.net/npm/redoc@2.5.3/bundles/redoc.standalone.js"),
+        ({}, f"https://cdn.jsdelivr.net/npm/redoc@{_assets.VERSIONS['redoc']}/bundles/redoc.standalone.js"),
         ({"version": "2.5.1"}, "https://cdn.jsdelivr.net/npm/redoc@2.5.1/bundles/redoc.standalone.js"),
         ({"version": "2.5.1", "js_url": "/static/redoc.js"}, "/static/redoc.js"),
     ],
@@ -195,7 +196,7 @@ def test_redoc_endpoint_uses_available_bundle(options, expected_url):
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/html")
-    assert f'<script src="{expected_url}" crossorigin></script>' in response.text
+    assert f'<script src="{expected_url}" crossorigin' in response.text
     assert "Redoc.init(" in response.text
     assert '"/items"' in response.text
 
@@ -250,7 +251,7 @@ def test_docs_pages_escape_the_text_of_the_api():
             "/docs/rapidoc",
             [
                 "<title>Docs UI API</title>",
-                '<script src="https://unpkg.com/rapidoc@9.3.4/dist/rapidoc-min.js" crossorigin></script>',
+                f'<script src="https://unpkg.com/rapidoc@{_assets.VERSIONS["rapidoc"]}/dist/rapidoc-min.js" crossorigin integrity="sha384-',
                 '<rapi-doc spec-url="/docs/openapi.json" />',
             ],
         ),
@@ -259,8 +260,8 @@ def test_docs_pages_escape_the_text_of_the_api():
             "/docs/elements",
             [
                 "<title>Docs UI API</title>",
-                '<link rel="stylesheet" href="https://unpkg.com/@stoplight/elements@7.7.18/styles.min.css">',
-                '<script src="https://unpkg.com/@stoplight/elements@7.7.18/web-components.min.js" crossorigin></script>',
+                f'<link rel="stylesheet" href="https://unpkg.com/@stoplight/elements@{_assets.VERSIONS["@stoplight/elements"]}/styles.min.css" crossorigin integrity="sha384-',
+                f'<script src="https://unpkg.com/@stoplight/elements@{_assets.VERSIONS["@stoplight/elements"]}/web-components.min.js" crossorigin integrity="sha384-',
                 'apiDescriptionUrl="/docs/openapi.json"',
                 'router="hash"',
                 'layout="sidebar"',
@@ -295,12 +296,12 @@ _STYLE = "<style>body { margin: 4px }</style>"
     [
         (
             SwaggerRenderPlugin,
-            {"version": "5.40.0"},
+            {"version": "5.30.0"},
             "/docs/swagger",
             [
-                '<link href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.40.0/swagger-ui.css" rel="stylesheet">',
-                '<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.40.0/swagger-ui-bundle.js" crossorigin>',
-                '<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.40.0/swagger-ui-standalone-preset.js"',
+                '<link href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.30.0/swagger-ui.css" rel="stylesheet">',
+                '<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.30.0/swagger-ui-bundle.js" crossorigin>',
+                '<script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.30.0/swagger-ui-standalone-preset.js"',
             ],
             [],
         ),
@@ -315,7 +316,13 @@ _STYLE = "<style>body { margin: 4px }</style>"
             ],
             ["cdn.jsdelivr.net"],
         ),
-        (RedocRenderPlugin, {}, "/docs/redoc", ['<link href="https://fonts.googleapis.com/css?family='], []),
+        (
+            RedocRenderPlugin,
+            {"google_fonts": True},
+            "/docs/redoc",
+            ['<link href="https://fonts.googleapis.com/css?family='],
+            [],
+        ),
         (RedocRenderPlugin, {"google_fonts": False}, "/docs/redoc", ["Redoc.init("], ["fonts.googleapis.com"]),
         (
             ScalarRenderPlugin,
@@ -323,7 +330,7 @@ _STYLE = "<style>body { margin: 4px }</style>"
             "/docs/scalar",
             [
                 '<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.25.0" crossorigin>',
-                f'<link rel="stylesheet" type="text/css" href="{ScalarRenderPlugin._default_css_url}">',
+                f'<link rel="stylesheet" type="text/css" href="{ScalarRenderPlugin._default_css_url}" crossorigin integrity="sha384-',
                 'data-url="/docs/openapi.json"',
             ],
             ["dataset.configuration"],
@@ -342,9 +349,9 @@ _STYLE = "<style>body { margin: 4px }</style>"
         ),
         (
             RapidocRenderPlugin,
-            {"version": "9.3.8"},
+            {"version": "9.3.3"},
             "/docs/rapidoc",
-            ['<script src="https://unpkg.com/rapidoc@9.3.8/dist/rapidoc-min.js" crossorigin>'],
+            ['<script src="https://unpkg.com/rapidoc@9.3.3/dist/rapidoc-min.js" crossorigin>'],
             [],
         ),
         (
@@ -406,6 +413,49 @@ def test_docs_page_options_change_the_page(plugin_class, options, url, present, 
         assert part not in page
 
 
+class _ExternalAssets(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.assets = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == "script" and "src" in attributes:
+            self.assets.append((attributes["src"], attributes))
+        elif tag == "link" and attributes.get("rel") == "stylesheet":
+            self.assets.append((attributes["href"], attributes))
+
+
+def test_default_docs_assets_are_pinned_and_have_integrity_hashes():
+    api = BoltAPI()
+    api._register_openapi_routes()
+    hashes = set()
+    with TestClient(api) as client:
+        for path, count in [("", 3), ("/redoc", 1), ("/scalar", 2), ("/rapidoc", 1), ("/stoplight", 2)]:
+            page = client.get("/docs" + path)
+            assert page.status_code == 200
+            assert re.search(r"django-bolt@[0-9a-f]{40}/docs/favicon.png", page.text)
+            parser = _ExternalAssets()
+            parser.feed(page.text)
+            assert len(parser.assets) == count
+            for url, attrs in parser.assets:
+                assert re.search(r"@(?:[0-9a-f]{40}|\d+\.\d+\.\d+)(?:/|$)", url)
+                assert "crossorigin" in attrs
+                assert re.fullmatch(r"sha384-[A-Za-z0-9+/]{64}", attrs["integrity"])
+                hashes.add(attrs["integrity"])
+    assert len(hashes) == 9
+
+
+def test_docs_integrity_only_applies_to_the_matching_url():
+    plugin = SwaggerRenderPlugin(js_url="/static/bundle.js?one=1&two=2")
+    api = BoltAPI(openapi_config=OpenAPIConfig(title="Example", version="1", render_plugins=[plugin]))
+    api._register_openapi_routes()
+    with TestClient(api) as client:
+        page = client.get("/docs/swagger").text
+    assert 'src="/static/bundle.js?one=1&amp;two=2" crossorigin>' in page
+    assert page.count('integrity="sha384-') == 2
+
+
 class _ShownText(HTMLParser):
     """Collect the text that a browser shows: the text outside the head, a script and a noscript element."""
 
@@ -427,8 +477,8 @@ class _ShownText(HTMLParser):
             self.text.append(data.strip())
 
 
-def test_scalar_page_with_no_options_loads_the_latest_bundle_and_shows_no_text():
-    """The default Scalar page loads the latest bundle. Until the script runs, the page shows no text."""
+def test_scalar_page_with_no_options_loads_the_pinned_bundle_and_shows_no_text():
+    """The default Scalar page loads the pinned bundle. Until the script runs, the page shows no text."""
     api = BoltAPI(
         openapi_config=OpenAPIConfig(title="Scalar API", version="1.0.0", render_plugins=[ScalarRenderPlugin()])
     )
@@ -437,7 +487,10 @@ def test_scalar_page_with_no_options_loads_the_latest_bundle_and_shows_no_text()
     with TestClient(api) as client:
         page = client.get("/docs/scalar").text
 
-    assert '<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@latest" crossorigin>' in page
+    assert (
+        f'<script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@{_assets.VERSIONS["@scalar/api-reference"]}" crossorigin integrity="sha384-'
+        in page
+    )
     parser = _ShownText()
     parser.feed(page)
     assert parser.text == []
@@ -1463,3 +1516,15 @@ def test_openapi_request_body_lists_the_content_types_that_the_route_accepts():
         assert client.post("/login", data={"username": "ann"}, files={"x": ("a.txt", b"x")}).json() == {
             "username": "ann"
         }
+
+
+@pytest.mark.parametrize(
+    ("path", "attribute"), [("scalar", "data-url"), ("rapidoc", "spec-url"), ("stoplight", "apiDescriptionUrl")]
+)
+def test_docs_schema_url_preserves_html_entities(path, attribute):
+    api = BoltAPI(openapi_config=OpenAPIConfig(title="Example", version="1", path="/docs&copy;"))
+    api._register_openapi_routes()
+    with TestClient(api) as client:
+        page = client.get(f"/docs&copy;/{path}")
+    assert page.status_code == 200
+    assert f'{attribute}="/docs&amp;copy;/openapi.json"' in page.text

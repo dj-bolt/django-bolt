@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "django-bolt"
-version = "0.14.0"
+version = "0.14.1"
 description = "The fastest Python web framework, built on Django: Rust (Actix Web) HTTP server, async typed handlers, msgspec validation - with the full Django ORM, Admin, middleware and auth. 300k+ req/s, no gunicorn or uvicorn needed."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -37,9 +37,9 @@ dependencies = [
     "Django>=5.2.19",
     "asgiref>=3.12",  # an async_to_sync wrapper picks its parent loop at each call
     "click>=8.1",
-    "httpx>=0.28.1",
     "msgspec>=0.23.0",
     "pyjwt>=2.10.1",
+    "truststore>=0.10.5",
     "typing-extensions>=4.5.0",  # required openapi docs
     "pyyaml>=6.0", # required openapi docs
     "uvloop>=0.22.1; sys_platform != 'win32'"
@@ -48,6 +48,8 @@ dependencies = [
 [project.optional-dependencies]
 yaml = ["pyyaml>=6.0"]
 nanodjango = ["nanodjango>=0.16"]
+# TestClient and AsyncTestClient extend the httpx2 clients.
+testing = ["httpx2>=2.18.4,<3"]
 # MCP add-on: a separately-published, version-coupled package. `mcp` is the
 # canonical extra; `bolt-mcp` is an alias so `pip install django-bolt[bolt-mcp]`
 # also works. tool.uv.sources keeps local dev on the workspace copy.
@@ -98,8 +100,8 @@ dev = [
     "vulture>=2.11", #for dead code detection
     "nanodjango>=0.16",
     "openapi-spec-validator>=0.8.5",
-    "zstandard>=0.25.0", # for testing with zstd-compressed payloads
-    # httpx decodes `br` responses only with a brotli binding. The CFFI binding
+    "httpx2[zstd]>=2.18.4,<3", # Decode zstd responses on Python 3.12 and 3.13.
+    # httpx2 decodes `br` responses only with a brotli binding. The CFFI binding
     # keeps the GIL off on free-threaded builds; the C `brotli` module turns it on.
     "brotlicffi>=1.2.1.0", # patched decoder for GHSA-9v8h-qqgm-4m35
     "cryptography>=42", # RSA/EC keypair generation for asymmetric JWT tests
@@ -188,6 +190,7 @@ source_paths = ["django_bolt"]
 only_mutate = [
     "django_bolt/analysis.py",
     "django_bolt/middleware/compiler.py",
+    "django_bolt/pagination.py",
     "django_bolt/serialization.py",
 ]
 # The test client starts Rust threads, and a forked child has none of them.
@@ -195,12 +198,13 @@ only_mutate = [
 process_isolation = "forkserver"
 forkserver_warmup = "none"
 # The integration tests run the code in a runbolt process, which mutmut does not reach.
-# Two tests read the repository layout (scripts/ and python/tests/), which the
+# Three tests read the repository layout (scripts/ and python/tests/), which the
 # work directory does not have. They test the docs and the test setup, not the
 # mutated modules.
 pytest_add_cli_args_test_selection = [
     "tests",
     "--ignore=tests/integration",
+    "--ignore=tests/test_check_support_matrix.py",
     "--ignore=tests/test_docs_snippets.py",
     "--ignore=tests/test_test_database_lifecycle.py",
     "-m",

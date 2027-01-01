@@ -19,15 +19,21 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
+import ssl
 import sys
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
+from http.client import HTTPException, IncompleteRead
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.error import HTTPError, URLError
+from urllib.parse import SplitResult, urlsplit
+from urllib.request import HTTPSHandler, OpenerDirector, Request, getproxies_environment
 
-import httpx
+import truststore
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
@@ -43,6 +49,137 @@ logger = logging.getLogger("django_bolt.auth")
 
 # (jti) -> True if the token is revoked, False otherwise.
 RevokedTokenHandler = Callable[[str], Awaitable[bool]] | Callable[[str, dict[str, Any]], Awaitable[bool]]
+
+_FETCH_TIMEOUT = 10.0  # seconds, for the connection and for each read
+_MAX_DOCUMENT_BYTES = 1024 * 1024
+
+
+def _split_endpoint(url: str) -> SplitResult:
+    """Reject addresses that urlsplit and urllib.request can interpret differently."""
+    if not url.isascii() or not url.isprintable() or " " in url:
+        raise ValueError("Invalid URL characters")
+    parsed = urlsplit(url)
+    if not parsed.hostname or parsed.port == 0 or parsed.netloc.endswith(":"):
+        raise ValueError("Invalid host or port")
+    # Request decodes the host before it connects. Keep percent escapes in the path and query only.
+    if "%" in parsed.netloc or "\\" in parsed.netloc:
+        raise ValueError("Invalid host")
+    return parsed
+
+
+def _validate_provider(url: str, option: str) -> SplitResult:
+    error = f"JWTAuthentication {option} must be an absolute HTTPS URL."
+    try:
+        parsed = _split_endpoint(url)
+    except ValueError:
+        raise ImproperlyConfigured(error) from None
+    if parsed.scheme != "https":
+        raise ImproperlyConfigured(error)
+    if parsed.username is not None:
+        raise ImproperlyConfigured(f"JWTAuthentication {option} must not contain a user name or password.")
+    return parsed
+
+
+def _ip_literal(host: str) -> IPv4Address | IPv6Address | None:
+    try:
+        return ip_address(host)
+    except ValueError:
+        return None
+
+
+def _bypass_proxy(url: str, no_proxy: str) -> bool:
+    """Match NO_PROXY against the provider host and effective HTTPS port."""
+    target = urlsplit(url)
+    host = target.hostname
+    address = _ip_literal(host)
+    for entry in no_proxy.lower().split(","):
+        rule = entry.strip()
+        if rule == "*":
+            return True
+        if not rule:
+            continue
+        # A bare IPv6 literal has no port. A port requires brackets.
+        if rule.count(":") > 1 and not rule.startswith("["):
+            rule = f"[{rule}]"
+        try:
+            parsed = _split_endpoint("//" + rule)
+        except ValueError:
+            # An invalid entry must never authorize a direct connection.
+            continue
+        if parsed.username is not None or parsed.netloc != rule:
+            continue
+        if parsed.port is not None and parsed.port != (target.port or 443):
+            continue
+        name = parsed.hostname
+        literal = _ip_literal(name)
+        if address is not None or literal is not None:
+            if address == literal:
+                return True
+        elif host == name or (name != "localhost" and host.endswith("." + name.removeprefix("."))):
+            return True
+    return False
+
+
+def _configure_proxy(request: Request) -> None:
+    """Use one snapshot of the environment for proxy selection and bypass."""
+    proxies = getproxies_environment()
+    url = proxies.get("https") or proxies.get("all")
+    if not url or _bypass_proxy(request.full_url, proxies.get("no", "")):
+        return
+
+    # urllib sends CONNECT before TLS. Never send credentials on that connection.
+    error = "The proxy for HTTPS must be an http:// URL without credentials, a path, a query or a fragment."
+    try:
+        proxy = _split_endpoint(url)
+    except ValueError:
+        raise URLError(error) from None
+    if (
+        proxy.scheme != "http"
+        or proxy.username is not None
+        or proxy.path not in ("", "/")
+        or proxy.query
+        or proxy.fragment
+    ):
+        raise URLError(error)
+    # set_proxy changes request.host. The HTTPS request inside the tunnel still addresses the provider.
+    request.add_unredirected_header("Host", request.host)
+    # HTTPSConnection defaults to 443, but the first connection is to an HTTP proxy.
+    request.set_proxy(proxy.netloc if proxy.port else f"{proxy.netloc}:80", "http")
+
+
+def _fetch(url: str) -> str:
+    """Fetch a document over HTTPS. Accept only a 2xx response."""
+    endpoint = _validate_provider(url, "provider URL")
+    # Keep trust local to this fetch. An explicit CA file or directory replaces the system roots.
+    cafile = os.environ.get("SSL_CERT_FILE") or None
+    capath = None if cafile else os.environ.get("SSL_CERT_DIR") or None
+    if cafile or capath:
+        context = ssl.create_default_context(cafile=cafile, capath=capath)
+    else:
+        context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        if sys.version_info >= (3, 13):
+            # Keep the strict certificate checks of ssl.create_default_context on OpenSSL.
+            context.verify_flags |= ssl.VERIFY_X509_STRICT
+    # Install only HTTPS. Never process redirects, discover proxies or open local files.
+    opener = OpenerDirector()
+    opener.add_handler(HTTPSHandler(context=context))
+    # Some firewalls refuse the default User-Agent of urllib.
+    request = Request(url, headers={"User-Agent": "django-bolt"})
+    _configure_proxy(request)
+    with opener.open(request, timeout=_FETCH_TIMEOUT) as response:
+        if not 200 <= response.status < 300:
+            safe_url = endpoint._replace(query="", fragment="").geturl()
+            error = HTTPError(safe_url, response.status, "Provider request failed", {}, None)
+            error.close()  # HTTPError owns a file even when the response is absent.
+            raise error
+        body = response.read(_MAX_DOCUMENT_BYTES + 1)
+        if len(body) > _MAX_DOCUMENT_BYTES:
+            raise ValueError("The provider document exceeds 1 MiB.")
+        # A bounded read can return early without raising IncompleteRead.
+        if response.length:
+            raise IncompleteRead(body, response.length)
+        return body.decode("utf-8-sig")
+
 
 _POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
 
@@ -262,15 +399,13 @@ class JWTAuthentication(BaseAuthentication):
         if jwks_refresh_interval <= 0:
             raise ImproperlyConfigured("JWTAuthentication jwks_refresh_interval must be > 0 seconds.")
         if oidc_issuer is not None:
-            parsed_oidc_issuer = urlsplit(oidc_issuer)
-            if parsed_oidc_issuer.scheme.lower() != "https" or not parsed_oidc_issuer.hostname:
-                raise ImproperlyConfigured("JWTAuthentication oidc_issuer must be an absolute HTTPS URL.")
+            _validate_provider(oidc_issuer, "oidc_issuer")
+            if "?" in oidc_issuer or "#" in oidc_issuer:
+                raise ImproperlyConfigured("JWTAuthentication oidc_issuer must not contain a query or fragment.")
             if audience is None:
                 raise ImproperlyConfigured("JWTAuthentication with oidc_issuer requires 'audience'.")
             discovery_url = f"{oidc_issuer.rstrip('/')}/.well-known/openid-configuration"
-            discovery_response = httpx.get(discovery_url, timeout=10.0)
-            discovery_response.raise_for_status()
-            discovery = discovery_response.json()
+            discovery = json.loads(_fetch(discovery_url))
             discovered_issuer = discovery.get("issuer")
             discovered_jwks_url = discovery.get("jwks_uri")
             discovered_algorithms = discovery.get("id_token_signing_alg_values_supported")
@@ -283,9 +418,7 @@ class JWTAuthentication(BaseAuthentication):
             if algorithms is None and isinstance(discovered_algorithms, list):
                 algorithms = [value for value in discovered_algorithms if isinstance(value, str) and value != "none"]
         if jwks_url is not None:
-            parsed_jwks_url = urlsplit(jwks_url)
-            if parsed_jwks_url.scheme.lower() != "https" or not parsed_jwks_url.hostname:
-                raise ImproperlyConfigured("JWTAuthentication jwks_url must be an absolute HTTPS URL.")
+            _validate_provider(jwks_url, "jwks_url")
             if audience is None or issuer is None:
                 raise ImproperlyConfigured(
                     "JWTAuthentication with jwks_url requires both 'issuer' and 'audience' "
@@ -379,9 +512,7 @@ class JWTAuthentication(BaseAuthentication):
         if self._jwks is not None:
             return self._jwks if isinstance(self._jwks, str) else json.dumps(self._jwks)
         if self.jwks_url is not None:
-            response = httpx.get(self.jwks_url, timeout=10.0)
-            response.raise_for_status()
-            self._jwks = response.text
+            self._jwks = _fetch(self.jwks_url)
             return self._jwks
         return None
 
@@ -392,20 +523,23 @@ class JWTAuthentication(BaseAuthentication):
         if not self._jwks_refresh_lock.acquire(blocking=False):
             return None
         try:
-            response = httpx.get(self.jwks_url, timeout=10.0)
-            response.raise_for_status()
+            text = _fetch(self.jwks_url)
             # Validate the shape before replacing a known-good cached value.
-            document = response.json()
-            if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
-                raise ValueError("JWKS response must contain a keys array")
-            self._jwks = response.text
-            return self._jwks
-        except (httpx.HTTPError, ValueError):
-            # Bolt keeps the last keys. A token from a new key gets a 401 until a refresh works.
-            logger.warning("JWKS refresh from %s failed. Bolt keeps the last keys.", self.jwks_url, exc_info=True)
-            return None
+            document = json.loads(text)
+            if isinstance(document, dict) and isinstance(document.get("keys"), list):
+                self._jwks = text
+                return text
+            reason = "JWKS response must contain a keys array"
+        except HTTPError as exc:
+            reason = f"HTTP {exc.code}"
+        except (OSError, HTTPException, ValueError, RecursionError) as exc:
+            reason = type(exc).__name__
         finally:
             self._jwks_refresh_lock.release()
+        # Exceptions can include the request target or a redirect URL. Log only the category or status.
+        endpoint = urlsplit(self.jwks_url)._replace(query="", fragment="").geturl()
+        logger.warning("JWKS refresh from %s failed (%s). Bolt keeps the last keys.", endpoint, reason)
+        return None
 
     def to_metadata(self) -> dict[str, Any]:
         metadata = {

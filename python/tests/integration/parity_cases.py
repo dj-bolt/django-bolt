@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import httpx
+import httpx2
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ class ParityCase:
             path.write_text(text)
         return {key: _fill(value, str(directory)) for key, value in self.settings.items()}
 
-    def check(self, response: httpx.Response) -> None:
+    def check(self, response: httpx2.Response) -> None:
         assert response.status_code == self.status, response.text
         for name, value in self.expect_headers.items():
             assert response.headers.get(name) == value, name
@@ -63,7 +63,7 @@ PREFLIGHT = {"Origin": "https://a.example", "Access-Control-Request-Method": "GE
 
 CASES = [
     ParityCase(
-        # The server sends the UTF-8 bytes of the value, and httpx decodes them.
+        # The server sends the UTF-8 bytes of the value, and httpx2 decodes them.
         id="a-utf8-header-value-reaches-the-client",
         settings={},
         method="GET",

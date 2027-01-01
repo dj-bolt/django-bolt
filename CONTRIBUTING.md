@@ -136,6 +136,7 @@ Guidelines:
   ```
 
 - **PostgreSQL tests** (`@pytest.mark.postgres`) skip unless `DJANGO_BOLT_TEST_POSTGRES_DSN` is set. `just test-pg` starts a Docker server and runs them. On macOS, set `PGGSSENCMODE=disable` (for example `PGGSSENCMODE=disable just test-pg`), because forked `runbolt` workers can hang in libpq. See [the FAQ](docs/src/faq.md#why-does-runbolt-hang-on-macos-when-it-connects-to-postgresql).
+- **PostGIS tests** use the same PostgreSQL DSN. Install GDAL and GEOS on the test host. Use a server with the PostGIS extension available. Set `DJANGO_BOLT_TEST_POSTGIS=1` to run the tests. The fixture creates the extension in each temporary test database.
 - **Subprocess (`runbolt`) tests** are only for behavior `TestClient` cannot exercise: startup wiring, auto-reload, multi-process, real TCP, streaming, WebSocket handshakes. Mark them `@pytest.mark.server_integration` and author the app as a real module in `python/tests/integration/apps/`.
 - **Mutation testing.** `just mutants` (Rust) and `just mutmut` (Python) change the code in small ways and check that a test fails. A mutant that no test catches shows a gap in the tests. To close a gap, add a test that fails for that mutant. If the mutant cannot change the behavior, make the code simpler. cargo-mutants runs only the Rust tests, so it cannot see the Python tests of a function. CI does not run these: a full run takes a long time.
 - **Test behavior, not implementation.** Assert on HTTP responses and observable side effects.

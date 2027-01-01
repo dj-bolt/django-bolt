@@ -35,7 +35,14 @@ from django_bolt.concurrency import in_lane_mode
 from django_bolt.error_handlers import BoltError, problem_details
 from django_bolt.exceptions import HTTPException, RequestValidationError, ResponseValidationError
 from django_bolt.management.commands.runbolt import Command
-from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack, rate_limit, skip_middleware
+from django_bolt.middleware import (
+    CompressionConfig,
+    DjangoMiddleware,
+    DjangoMiddlewareStack,
+    Middleware,
+    rate_limit,
+    skip_middleware,
+)
 from django_bolt.param_functions import File, Form
 from django_bolt.responses import HTML, JSON, FileResponse, PlainText, Response
 from django_bolt.serializers import Serializer
@@ -159,7 +166,7 @@ def test_route_miss_404_reaches_the_formatter(recorded):
 
 
 def test_invalid_host_400_reaches_the_formatter(recorded):
-    response = recorded.get("/conflict", headers={"Host": "user@example.com", "X-Probe": "p2"})
+    response = recorded.get("/conflict", headers={"Host": "a.example, b.example", "X-Probe": "p2"})
     assert response.status_code == 400
     data = response.json()
     assert (data["kind"], data["detail"], data["probe"]) == ("invalid_host", "Invalid Host header", "p2")
@@ -206,6 +213,49 @@ def test_rate_limit_429_keeps_retry_after(recorded):
     assert data["headers"]["retry-after"] == "1"
     assert response.headers["retry-after"] == "1"
     assert response.headers["x-ratelimit-limit"] == "1"
+
+
+@pytest.mark.parametrize("layout", ["direct", "mount", "merge"])
+def test_a_formatter_can_read_request_parts_the_handler_ignores(settings, layout):
+    settings.MIDDLEWARE = []
+
+    def formatter(error, request):
+        return JSON(
+            {
+                "probe": request.headers.get("x-probe"),
+                "query": request.query.get("q"),
+                "cookie": request.cookies.get("session"),
+                "body": request.body.decode(),
+            },
+            status_code=error.status,
+        )
+
+    api = BoltAPI(django_middleware=True, error_formatter=formatter if layout == "direct" else None)
+
+    @api.post("/conflict")
+    def conflict():
+        raise HTTPException(status_code=409, detail="Taken")
+
+    @api.post("/item/{item_id}")
+    def item(item_id: int):
+        raise HTTPException(status_code=409, detail="Taken")
+
+    prefix = ""
+    if layout == "mount":
+        parent = BoltAPI(error_formatter=formatter)
+        prefix = "/child"
+        parent.mount(prefix, api)
+        api = parent
+    elif layout == "merge":
+        api = Command().merge_apis([("a.api", api), ("b.api", _api_with_route("/b", formatter))])
+
+    with TestClient(api) as client:
+        for path in ("/conflict", "/item/1"):
+            response = client.post(
+                f"{prefix}{path}?q=bolt", content=b"data", headers={"X-Probe": "abc", "Cookie": "session=xyz"}
+            )
+            assert response.status_code == 409
+            assert response.json() == {"probe": "abc", "query": "bolt", "cookie": "xyz", "body": "data"}
 
 
 def test_payload_too_large_413_reaches_the_formatter(settings):
@@ -1230,7 +1280,7 @@ def test_async_formatter_formats_the_errors_of_the_rust_core(async_recorded):
 
 @pytest.mark.parametrize(
     ("headers", "status", "kind"),
-    [({"Host": "user@example.com"}, 400, "invalid_host"), ({"X-Big": "x" * 33}, 431, "header_too_large")],
+    [({"Host": "a.example, b.example"}, 400, "invalid_host"), ({"X-Big": "x" * 33}, 431, "header_too_large")],
     ids=["invalid-host", "header-too-large"],
 )
 @pytest.mark.parametrize("form", ["function", "suspends"])
@@ -1251,7 +1301,7 @@ def test_async_formatter_that_fails_on_a_refused_request_sends_the_default_error
     api = _routes(BoltAPI(error_formatter=_async_raises_late))
 
     with TestClient(api) as client, caplog.at_level(logging.ERROR, logger="django_bolt"):
-        response = client.get("/conflict", headers={"Host": "user@example.com"})
+        response = client.get("/conflict", headers={"Host": "a.example, b.example"})
 
     assert response.status_code == 400
     assert response.json() == {"detail": "Invalid Host header"}
@@ -1312,6 +1362,37 @@ class _TenantMiddleware(MiddlewareMixin):
 _tenant = threading.local()
 
 _KEY_AUTH = [APIKeyAuthentication(api_keys={"secret"}, header="x-api-key")]
+
+
+@pytest.mark.parametrize("formatter", [_record, _suspending_record])
+def test_head_keeps_the_formatted_guard_error_until_middleware_finishes(formatter):
+    class MeasureBody(Middleware):
+        async def process_request(self, request):
+            response = await self.get_response(request)
+            response.headers["X-Body-Size"] = str(len(response.body))
+            return response
+
+    api = BoltAPI(
+        middleware=[MeasureBody],
+        error_formatter=formatter,
+        compression=CompressionConfig(backend="gzip", minimum_size=1),
+    )
+
+    @api.head("/private", auth=_KEY_AUTH, guards=[IsAuthenticated()])
+    @api.get("/private", auth=_KEY_AUTH, guards=[IsAuthenticated()])
+    def private():
+        return {"ok": True}
+
+    with TestClient(api, headers={"Accept-Encoding": "gzip"}) as client:
+        get = client.get("/private")
+        head = client.head("/private")
+
+    assert head.status_code == get.status_code == 401
+    assert head.content == b""
+    assert len(get.content) > 0
+    assert int(head.headers["x-body-size"]) > 0
+    assert head.headers["content-encoding"] == get.headers["content-encoding"] == "gzip"
+    assert head.headers["vary"] == get.headers["vary"]
 
 
 def _dispatch_api(formatter, middleware=None) -> BoltAPI:
@@ -1502,7 +1583,7 @@ async def _context_formatter(error: BoltError, request) -> JSON:
 
 
 @pytest.mark.parametrize("layout", [None, "wrapper"])
-@pytest.mark.parametrize("path", ["/async", "/sync"])
+@pytest.mark.parametrize("path", ["/async", "/inline", "/sync"])
 def test_the_context_variables_of_the_request_are_visible_in_an_async_formatter(layout, path):
     api = BoltAPI(error_formatter=_context_formatter, middleware=_MIDDLEWARE_LAYOUTS[layout]() if layout else [])
 
@@ -1514,6 +1595,11 @@ def test_the_context_variables_of_the_request_are_visible_in_an_async_formatter(
 
     @api.get("/sync")
     def sync_route(request):
+        _seen.set("in-handler")
+        raise HTTPException(409, "Taken")
+
+    @api.get("/inline")
+    async def inline(request):
         _seen.set("in-handler")
         raise HTTPException(409, "Taken")
 

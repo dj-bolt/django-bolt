@@ -397,17 +397,19 @@ The `path` column gives the default of the constructor. The default UIs of `Open
 
 | Plugin | Default `path` | Other arguments |
 | --- | --- | --- |
-| `SwaggerRenderPlugin` | `"/swagger"` | `version="5.32.9"`, `js_url`, `css_url`, `standalone_preset_js_url` |
-| `RedocRenderPlugin` | `"/redoc"` | `version="2.5.3"`, `js_url`, `google_fonts=True` |
-| `ScalarRenderPlugin` | `["/scalar", "/"]` | `version="latest"`, `js_url`, `css_url`, `options` (a `dict` of Scalar settings) |
-| `RapidocRenderPlugin` | `"/rapidoc"` | `version="9.3.4"`, `js_url` |
-| `StoplightRenderPlugin` | `"/elements"` | `version="7.7.18"`, `js_url`, `css_url` |
+| `SwaggerRenderPlugin` | `"/swagger"` | `version`, `js_url`, `css_url`, `standalone_preset_js_url` |
+| `RedocRenderPlugin` | `"/redoc"` | `version`, `js_url`, `google_fonts=False` |
+| `ScalarRenderPlugin` | `["/scalar", "/"]` | `version`, `js_url`, `css_url`, `options` (a `dict` of Scalar settings) |
+| `RapidocRenderPlugin` | `"/rapidoc"` | `version`, `js_url` |
+| `StoplightRenderPlugin` | `"/elements"` | `version`, `js_url`, `css_url` |
 | `JsonRenderPlugin` | `"/openapi.json"` | |
 | `YamlRenderPlugin` | `["/openapi.yaml", "/openapi.yml"]` | |
 
 `path` takes a string or a list of strings. Bolt adds the leading slash and removes the trailing slash. Each plugin also takes `favicon` (an HTML `<link>` tag) and `style` (an HTML `<style>` tag).
 
-The UI pages load their JavaScript and CSS from jsDelivr or unpkg. Without access to these CDNs, or with a strict Content Security Policy, host the files yourself and pass `js_url` and `css_url`.
+The file `python/django_bolt/openapi/_assets.py` lists the default releases and commits. A weekly job checks for updates within each major version. The browser checks each file against its SHA-384 hash before use. A different URL or version does not inherit the default hash.
+
+To host the files yourself, pass `js_url` and `css_url` where applicable. For Swagger UI, also set `standalone_preset_js_url`. ReDoc loads Google Fonts only if you set `google_fonts=True`. That stylesheet varies by browser and has no integrity check.
 
 ### Favicon
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -21,7 +21,7 @@ REQUESTS = 40  # 40 x about 5 KB: well over a 64 KB pipe buffer, on each pipe
 def test_a_server_that_writes_more_than_the_pipe_buffer_keeps_answering(make_server_project):
     project = make_server_project(api_module=app_module("noisy_output"))
     with project.start() as server:
-        with httpx.Client(base_url=server.base_url, timeout=5) as client:
+        with httpx2.Client(base_url=server.base_url, timeout=5, trust_env=False) as client:
             for _ in range(REQUESTS):
                 assert client.get("/boom").status_code == 500
                 assert client.get("/shout").status_code == 200

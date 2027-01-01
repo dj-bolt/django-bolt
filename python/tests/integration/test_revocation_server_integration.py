@@ -1,7 +1,7 @@
 """
 Subprocess-based integration tests for token revocation.
 
-Spins up a real ``runbolt`` server, hits it with httpx, and verifies that
+Spins up a real ``runbolt`` server, hits it with httpx2, and verifies that
 revoking a JTI causes the auth pipeline to reject subsequent requests.
 Complements the in-process TestClient suite (`test_revocation_e2e.py`):
 

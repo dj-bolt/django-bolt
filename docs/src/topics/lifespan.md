@@ -112,23 +112,25 @@ The lifespan runs on its own event loop. Handlers run on the event loops of the 
 
 Do not make such an object in the lifespan for the handlers. In a handler, it fails, for example with `RuntimeError: ... got Future <Future pending> attached to a different loop`.
 
-Make one object for each worker loop when a handler first needs it. Each worker loop lives as long as the process, so each client lives as long as the process too:
+Make one object for each worker loop when a handler first needs it. Each worker loop and its client live as long as the process.
+
+Install `httpx2` to run this example.
 
 ```python title="news/clients.py"
 import asyncio
 import weakref
 
-import httpx
+import httpx2
 
-_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
+_clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx2.AsyncClient] = weakref.WeakKeyDictionary()
 
 
-def search_client() -> httpx.AsyncClient:
+def search_client() -> httpx2.AsyncClient:
     """Return the search client of the running event loop."""
     loop = asyncio.get_running_loop()
     client = _clients.get(loop)
     if client is None:
-        client = httpx.AsyncClient(base_url="https://search.example.com")
+        client = httpx2.AsyncClient(base_url="https://search.example.com")
         _clients[loop] = client
     return client
 ```

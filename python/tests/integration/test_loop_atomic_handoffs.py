@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import django
-import httpx
+import httpx2
 import pytest
 from asgiref.sync import ThreadSensitiveContext, sync_to_async
 from django.conf import settings
@@ -139,8 +139,8 @@ if __name__ == "__main__":
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
         await rollback()
         cursor = await asyncio.to_thread(lambda: connections["default"].cursor())
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=get_asgi_application()), base_url="http://testserver"
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=get_asgi_application()), base_url="http://testserver"
         ) as client:
             response = await client.get("/")
             assert response.json() == {"ok": True}

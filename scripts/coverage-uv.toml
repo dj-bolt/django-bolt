@@ -1,0 +1,4 @@
+# The dev group includes bolt-mcp, which depends on django-bolt.
+# Resolving that dependency would build django-bolt before maturin builds the instrumented extension.
+[pip]
+no-deps = true

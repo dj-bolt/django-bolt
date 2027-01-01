@@ -148,16 +148,19 @@ def test_a_timer_callback_runs_in_the_context_that_the_caller_gives():
     async def timers():
         loop = asyncio.get_running_loop()
         seen = {}
+        both_called = asyncio.Event()
 
         def record(name):
             seen[name] = var.get()
+            if len(seen) == 2:
+                both_called.set()
 
         context = contextvars.copy_context()
         context.run(var.set, "given")
         var.set("caller")
         loop.call_later(0.01, record, "with-context", context=context)
         loop.call_later(0.01, record, "no-context")
-        await asyncio.sleep(0.1)
+        await asyncio.wait_for(both_called.wait(), timeout=5)
         return seen
 
     with TestClient(api) as client:
@@ -174,16 +177,21 @@ def test_a_callback_that_raises_system_exit_goes_to_the_exception_handler_of_the
     async def exit_in_callback():
         loop = asyncio.get_running_loop()
         reports = []
+        reported = asyncio.Event()
 
         def stop():
             raise SystemExit(3)
 
+        def report(_loop, context):
+            reports.append(context)
+            reported.set()
+
         # The loop lives as long as the process, so put its handler back.
         previous = loop.get_exception_handler()
-        loop.set_exception_handler(lambda _loop, context: reports.append(context))
+        loop.set_exception_handler(report)
         try:
             handle = loop.call_soon(stop)
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(reported.wait(), timeout=5)
         finally:
             loop.set_exception_handler(previous)
         return [

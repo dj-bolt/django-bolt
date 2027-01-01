@@ -2,7 +2,7 @@
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.14.0"
+version = "0.14.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/dj-bolt/django-bolt"
@@ -21,7 +21,7 @@ pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 # builds Set-Cookie with cookie 0.18 directly. The other features are the defaults.
 actix-web = { version = "4.20.0", default-features = false, features = ["macros", "compress-gzip", "compress-brotli", "compress-zstd", "http2", "unicode", "compat", "ws"] }
 cookie = "0.18.3"
-actix-http = "3.22.1"
+actix-http = "3.23.3"
 actix-web-actors = "4"  # WebSocket support
 actix = "0.13"  # Actor framework for WebSocket
 actix-files = "0.7.4"
@@ -142,6 +142,9 @@ bolt-native-abi = { workspace = true }
 # Memory allocators (optional features)
 mimalloc = { workspace = true, optional = true }
 tikv-jemallocator = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
 
 [profile.release]
 codegen-units = 1        # Better optimization (single codegen unit allows more inlining)

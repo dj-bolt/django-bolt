@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 
-import httpx
+import httpx2
 import msgspec
 import pytest
 from _helpers import PROTOCOL, mcp_app_source, mcp_headers, rpc_body
@@ -55,8 +55,12 @@ def _round_trip(server, session_id, *, tool, arguments, expect_method, client_re
                 server_request_id = msg["id"]
                 # The client replies on a *separate* connection.
                 reply = msgspec.json.encode({"jsonrpc": "2.0", "id": server_request_id, "result": client_result})
-                ack = httpx.post(
-                    server.url("/mcp"), content=reply, headers=mcp_headers(session_id=session_id), timeout=10.0
+                ack = httpx2.post(
+                    server.url("/mcp"),
+                    content=reply,
+                    headers=mcp_headers(session_id=session_id),
+                    timeout=10.0,
+                    trust_env=False,
                 )
                 assert ack.status_code == 202
             elif "result" in msg:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Annotated
 
 import pytest
@@ -441,3 +442,24 @@ class TestMemorySpoolThreshold:
         # With 5MB threshold, 6MB file should be disk-spooled
         assert file_info["rolled_to_disk"] is True
         assert file_info["temp_path"] is not None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows does not read the temp directory from TMPDIR")
+def test_failed_temp_file_is_a_500_without_the_server_path(monkeypatch, tmp_path, capfd):
+    """A full or missing temp directory is a fault of the server. Its path goes to the log only."""
+    missing = str(tmp_path / "missing")
+    monkeypatch.setenv("TMPDIR", missing)
+    api = BoltAPI()
+
+    @api.post("/upload")
+    async def upload(file: Annotated[UploadFile, File()]) -> dict:
+        return {"size": file.size}
+
+    with TestClient(api) as client:
+        response = client.post("/upload", files={"file": ("big.bin", b"x" * (2 * 1024 * 1024))})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Internal Server Error"}
+    log = capfd.readouterr().err
+    assert "POST /upload: Failed to create temp file: " in log
+    assert missing in log

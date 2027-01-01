@@ -11,7 +11,7 @@ import contextlib
 import re
 from collections.abc import Iterator
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -84,9 +84,9 @@ def docs_server(make_server_project):
 
 
 @contextlib.contextmanager
-def _login(server, username: str, login_path: str) -> Iterator[httpx.Client]:
+def _login(server, username: str, login_path: str) -> Iterator[httpx2.Client]:
     """A client with the session of a login through a Django login form."""
-    with httpx.Client(base_url=server.base_url, follow_redirects=False, timeout=10) as client:
+    with httpx2.Client(base_url=server.base_url, follow_redirects=False, timeout=10, trust_env=False) as client:
         page = client.get(login_path)
         assert page.status_code == 200, page.text[:500]
         match = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page.text)
@@ -107,7 +107,7 @@ def _login(server, username: str, login_path: str) -> Iterator[httpx.Client]:
 
 
 def test_anonymous_browser_goes_to_the_admin_login(docs_server):
-    response = httpx.get(f"{docs_server.base_url}/docs", follow_redirects=False)
+    response = httpx2.get(f"{docs_server.base_url}/docs", follow_redirects=False, trust_env=False)
 
     assert response.status_code == 302, response.text
     assert response.headers["location"] == "/admin/login/?next=/docs"

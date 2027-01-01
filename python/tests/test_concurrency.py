@@ -10,16 +10,18 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 import os
+import sys
 import threading
-import time
 from types import SimpleNamespace
 
 import pytest
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
+from django.db.backends.postgresql.base import DatabaseWrapper
 
-from django_bolt import BoltAPI
+from django_bolt import BoltAPI, concurrency
 from django_bolt.auth import APIKeyAuthentication, IsAuthenticated
 from django_bolt.concurrency import check_pool_environment, run_in_orm_executor, run_orm_blocking, sync_to_thread
 from django_bolt.middleware import DjangoMiddleware, DjangoMiddlewareStack
@@ -175,11 +177,6 @@ def test_a_sync_read_in_a_loop_callback_runs():
     assert asyncio.run(main()) == 1
 
 
-def _slow_thread_name() -> str:
-    time.sleep(0.05)
-    return threading.current_thread().name
-
-
 def _documented_pool_size(pool: str) -> int:
     """The thread count that the settings reference gives for a pool of this process."""
     variable = {"orm": "DJANGO_BOLT_ORM_THREADS", "default": "DJANGO_BOLT_EXECUTOR_THREADS"}[pool]
@@ -197,9 +194,21 @@ def _documented_pool_size(pool: str) -> int:
 def test_each_pool_has_its_documented_thread_count(pool, helper, thread_prefix):
     """More blocking calls than threads at the same time use each thread of the pool, and no more."""
     size = _documented_pool_size(pool)
+    all_started = threading.Barrier(size, timeout=10)
+    submitted = threading.Event()
+
+    def thread_name(index: int) -> str:
+        # Hold the first batch until each worker has one call. The extra calls must reuse those threads.
+        if index < size:
+            all_started.wait()
+            assert submitted.wait(timeout=10)
+        return threading.current_thread().name
 
     async def main():
-        return await asyncio.gather(*(helper(_slow_thread_name) for _ in range(size + 4)))
+        calls = asyncio.gather(*(helper(thread_name, index) for index in range(size + 4)))
+        # The loop submits every call before this callback releases the first batch.
+        asyncio.get_running_loop().call_soon(submitted.set)
+        return await calls
 
     names = set(asyncio.run(main()))
 
@@ -233,3 +242,78 @@ def test_check_pool_environment_refuses_an_invalid_thread_count(monkeypatch, var
 
     with pytest.raises(ImproperlyConfigured, match=rf"^{variable} must be an int of 1 or more, got '0'\.$"):
         check_pool_environment()
+
+
+def _postgres_database(**overrides):
+    """The parts of a DATABASES entry that the connection and the check read."""
+    db = {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": "test",
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "localhost",
+        "PORT": "",
+        "OPTIONS": {"pool": {"max_size": 4}},
+        "CONN_MAX_AGE": 0,
+        "CONN_HEALTH_CHECKS": False,
+        "ATOMIC_REQUESTS": False,
+        "AUTOCOMMIT": True,
+        "TIME_ZONE": None,
+        "TEST": {},
+    }
+    db.update(overrides)
+    return db
+
+
+class _OneConnectionHandler:
+    """The parts of Django's connection handler that the startup check reads."""
+
+    def __init__(self, alias, db, connection):
+        self.settings = {alias: db}
+        self._connection = connection
+
+    def __getitem__(self, alias):
+        return self._connection
+
+
+def test_check_connection_pools_requires_psycopg_pool_for_django_pool(monkeypatch):
+    """Django's pool needs psycopg_pool, so a missing package must stop startup.
+
+    A missing ``django-bolt[pool]`` extra must not let the server start and
+    give 500 on each ORM request.
+    """
+    db = _postgres_database()
+    connection = DatabaseWrapper(db, "default")
+    monkeypatch.setattr(concurrency, "connections", _OneConnectionHandler("default", db, connection))
+    # A module that is None in sys.modules fails to import.
+    monkeypatch.setitem(sys.modules, "psycopg_pool", None)
+
+    with pytest.raises(ImproperlyConfigured, match="psycopg_pool"):
+        concurrency._check_connection_pools()
+
+
+@pytest.mark.parametrize("psycopg_pool_installed", [True, False])
+def test_check_connection_pools_skips_a_backend_with_its_own_pool(monkeypatch, caplog, psycopg_pool_installed):
+    """OPTIONS["pool"] is not always Django's psycopg pool: another backend reuses the option.
+
+    A backend with its own pool returns None from ``pool``. The startup check
+    skips it: it needs no psycopg_pool and logs no warning about a pool that
+    Bolt does not drain.
+    """
+    monkeypatch.setattr(logging.getLogger("django_bolt"), "propagate", True)
+
+    class _OwnPoolWrapper(DatabaseWrapper):
+        @property
+        def pool(self):
+            return None
+
+    db = _postgres_database(CONN_HEALTH_CHECKS=True)
+    connection = _OwnPoolWrapper(db, "default")
+    monkeypatch.setattr(concurrency, "connections", _OneConnectionHandler("default", db, connection))
+    if not psycopg_pool_installed:
+        monkeypatch.setitem(sys.modules, "psycopg_pool", None)
+    caplog.set_level(logging.WARNING, logger="django_bolt.concurrency")
+
+    concurrency._check_connection_pools()
+
+    assert [record.getMessage() for record in caplog.records] == []

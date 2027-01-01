@@ -185,11 +185,10 @@ fn extract_result_string(result: PyResult<Py<PyAny>>) -> Result<String, McpError
             }
         }),
         Err(err) => {
+            // Python maps each `Exception` to a result. The text of one that
+            // still gets here must not reach the client.
             log::error!("MCP Python dispatch raised: {err}");
-            Err(McpError::internal_error(
-                format!("MCP dispatch failed: {err}"),
-                None,
-            ))
+            Err(McpError::internal_error("MCP dispatch failed", None))
         }
     }
 }

@@ -20,8 +20,15 @@ from collections.abc import Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
-from httpx import Response
+try:
+    import httpx2
+    from httpx2 import Response
+except ModuleNotFoundError as exc:
+    if exc.name != "httpx2":
+        raise
+    raise ModuleNotFoundError(
+        'django_bolt.testing needs httpx2. Install it with: pip install "django-bolt[testing]"', name=exc.name
+    ) from exc
 
 from django_bolt import BoltAPI, _core, async_orm
 from django_bolt._script_prefix import asgi_mounts, lifespan_entry, mcp_mounts, refuse_files_at_script_name
@@ -179,7 +186,7 @@ def _warn_if_inside_atomic_block() -> None:
     )
 
 
-class BoltTestTransport(httpx.BaseTransport):
+class BoltTestTransport(httpx2.BaseTransport):
     """HTTP transport that routes requests through django-bolt's test handler.
 
     Each request runs on a test worker thread, through the request pipeline
@@ -197,7 +204,7 @@ class BoltTestTransport(httpx.BaseTransport):
         self.exceptions = exceptions
         self.raise_server_exceptions = raise_server_exceptions
 
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
         """Handle a request by routing it through Rust's Actix test infrastructure."""
         # Parse URL
         url = request.url
@@ -250,7 +257,7 @@ class BoltTestTransport(httpx.BaseTransport):
         )
 
 
-class AsyncBoltTestTransport(httpx.AsyncBaseTransport):
+class AsyncBoltTestTransport(httpx2.AsyncBaseTransport):
     """Async HTTP transport that routes requests through django-bolt's test handler.
 
     The Rust function waits for the response of a test worker thread. Thus
@@ -268,7 +275,7 @@ class AsyncBoltTestTransport(httpx.AsyncBaseTransport):
         self.exceptions = exceptions
         self.raise_server_exceptions = raise_server_exceptions
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         """Handle a request asynchronously through Rust's test infrastructure."""
         # Parse URL
         url = request.url
@@ -339,7 +346,7 @@ def _close_server_connections() -> None:
     async_orm.close_connections()
 
 
-class TestClient(httpx.Client):
+class TestClient(httpx2.Client):
     """Synchronous test client for django-bolt using async-native Rust testing.
 
     This client:
@@ -429,7 +436,7 @@ class TestClient(httpx.Client):
                                  or ``django_db(transaction=True)``.
             follow_redirects: If True (the default), follow redirects. If False, give the
                              redirect response.
-            **kwargs: Additional arguments passed to httpx.Client
+            **kwargs: Additional arguments passed to httpx2.Client
         """
         # use_http_layer is ignored - we always use the HTTP layer now
         _ = use_http_layer
@@ -492,7 +499,7 @@ class TestClient(httpx.Client):
 
         # Register middleware metadata if any exists
         if api._handler_middleware:
-            middleware_data = [(handler_id, meta) for handler_id, meta in api._handler_middleware.items()]
+            middleware_data = api._rust_middleware_metadata()
             _core.register_test_middleware_metadata(self.app_id, middleware_data)
 
         super().__init__(
@@ -616,56 +623,56 @@ class TestClient(httpx.Client):
         self._db_share.raise_if_conflict()
         return response
 
-    def get(self, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> Response:
+    def get(self, url: str | httpx2.URL, *, stream: bool = False, **kwargs: Any) -> Response:
         """GET request with optional streaming support."""
         response = super().get(url, **kwargs)
         if stream:
             response = self._add_streaming_methods(response)
         return response
 
-    def post(self, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> Response:
+    def post(self, url: str | httpx2.URL, *, stream: bool = False, **kwargs: Any) -> Response:
         """POST request with optional streaming support."""
         response = super().post(url, **kwargs)
         if stream:
             response = self._add_streaming_methods(response)
         return response
 
-    def put(self, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> Response:
+    def put(self, url: str | httpx2.URL, *, stream: bool = False, **kwargs: Any) -> Response:
         """PUT request with optional streaming support."""
         response = super().put(url, **kwargs)
         if stream:
             response = self._add_streaming_methods(response)
         return response
 
-    def patch(self, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> Response:
+    def patch(self, url: str | httpx2.URL, *, stream: bool = False, **kwargs: Any) -> Response:
         """PATCH request with optional streaming support."""
         response = super().patch(url, **kwargs)
         if stream:
             response = self._add_streaming_methods(response)
         return response
 
-    def delete(self, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> Response:
+    def delete(self, url: str | httpx2.URL, *, stream: bool = False, **kwargs: Any) -> Response:
         """DELETE request with optional streaming support."""
         response = super().delete(url, **kwargs)
         if stream:
             response = self._add_streaming_methods(response)
         return response
 
-    def head(self, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> Response:
+    def head(self, url: str | httpx2.URL, *, stream: bool = False, **kwargs: Any) -> Response:
         """HEAD request with optional streaming support."""
         response = super().head(url, **kwargs)
         if stream:
             response = self._add_streaming_methods(response)
         return response
 
-    def options(self, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> Response:
+    def options(self, url: str | httpx2.URL, *, stream: bool = False, **kwargs: Any) -> Response:
         """OPTIONS request with optional streaming support."""
         response = super().options(url, **kwargs)
         if stream:
             response = self._add_streaming_methods(response)
         return response
 
-    def query(self, url: str | httpx.URL, *, stream: bool = False, **kwargs: Any) -> Response:
+    def query(self, url: str | httpx2.URL, *, stream: bool = False, **kwargs: Any) -> Response:
         """QUERY request with optional streaming support."""
         response = self.request("QUERY", url, **kwargs)
         if stream:
@@ -719,7 +726,7 @@ class TestClient(httpx.Client):
             yield line.decode("utf-8") if decode_unicode else line
 
 
-class AsyncTestClient(httpx.AsyncClient):
+class AsyncTestClient(httpx2.AsyncClient):
     """Async test client for django-bolt using async-native Rust testing.
 
     This client:
@@ -772,7 +779,7 @@ class AsyncTestClient(httpx.AsyncClient):
                                  It replaces the static settings.
             follow_redirects: If True (the default), follow redirects. If False, give the
                              redirect response.
-            **kwargs: Additional arguments passed to httpx.AsyncClient
+            **kwargs: Additional arguments passed to httpx2.AsyncClient
         """
         api = served_api(api)
         # Register the docs routes as TestClient does.
@@ -831,7 +838,7 @@ class AsyncTestClient(httpx.AsyncClient):
 
         # Register middleware metadata
         if api._handler_middleware:
-            middleware_data = [(handler_id, meta) for handler_id, meta in api._handler_middleware.items()]
+            middleware_data = api._rust_middleware_metadata()
             _core.register_test_middleware_metadata(self.app_id, middleware_data)
 
         super().__init__(

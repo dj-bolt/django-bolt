@@ -19,8 +19,8 @@ from hypothesis.database import DirectoryBasedExampleDatabase
 
 import django_bolt.logging.config as logging_config
 
-# Suppress httpx INFO logs during tests
-logging.getLogger("httpx").setLevel(logging.WARNING)
+# Suppress httpx2 INFO logs during tests
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 
 # Hypothesis profiles. On CI, Hypothesis loads its own "ci" profile: the same
 # examples on each run and no deadline. A test request takes a variable time,

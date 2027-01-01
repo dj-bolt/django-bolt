@@ -21,7 +21,9 @@ except ImportError:
 
 
 # Import local modules
+import django
 import msgspec
+from asgiref.sync import sync_to_async
 from django.conf import settings as django_settings
 from django.core.asgi import get_asgi_application
 from django.core.exceptions import ImproperlyConfigured
@@ -100,7 +102,7 @@ from .openapi import (
     SwaggerRenderPlugin,
 )
 from .openapi.routes import OpenAPIRouteRegistrar
-from .pagination import extract_pagination_item_type, paginate
+from .pagination import declared_item_type, paginate
 from .responses import JSON as _JSONResponse
 from .router import CLASS_VIEW, CLASS_VIEWSET, Router, _leading_slash
 from .serialization import (
@@ -122,11 +124,58 @@ from .serialization import (
     serialize_response_sync,
 )
 from .status_codes import HTTP_201_CREATED, HTTP_204_NO_CONTENT
-from .typing import HandlerMetadata, HandlerPattern
-from .views import APIView, ViewSet, _copy_route_middleware, _layer, _plan_request_argument
+from .typing import HandlerMetadata, HandlerPattern, cacheable_response_type
+from .views import (
+    APIView,
+    ViewSet,
+    _copy_route_middleware,
+    _layer,
+    _plan_request_argument,
+    request_item_type,
+    serializer_action_args,
+)
 from .websocket import mark_websocket_handler
 
 logger = logging.getLogger(__name__)
+
+
+@sync_to_async
+def _start_sync_receivers(receivers, sender, scope):
+    for receiver in receivers:
+        receiver(signal=request_started, sender=sender, scope=scope)
+
+
+async def _start_before_django_61(*, sender, scope):
+    """Finish or cancel all start receivers before cleanup, as Django 6.1 does.
+
+    Earlier Signal.asend() uses gather(), which returns on the first error
+    while other receivers can still write. Keep Django's receiver selection
+    and run the synchronous group on its thread before the async group.
+    """
+    sync_receivers, async_receivers = request_started._live_receivers(sender)
+    if sync_receivers:
+        await _start_sync_receivers(sync_receivers, sender, scope)
+    if not async_receivers:
+        return
+
+    async def run(receiver):
+        # A marked receiver can return a Task. Call it inside the group.
+        await receiver(signal=request_started, sender=sender, scope=scope)
+
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(run(receiver)) for receiver in async_receivers]
+    except ExceptionGroup as errors:
+        if len(errors.exceptions) != 1:
+            raise
+        error = errors.exceptions[0]
+    else:
+        # A task group treats a cancelled child as a normal exit.
+        for task in tasks:
+            task.result()
+        return
+    # Raising outside the group handler preserves the receiver's exception chain.
+    raise error
 
 
 def _middleware_names(middleware: Any) -> frozenset[str]:
@@ -355,6 +404,16 @@ def _route_handler(fn: Any) -> Callable:
     if callable(fn):
         return fn.__call__
     raise TypeError(f"A route handler must be callable, not {type(fn).__name__} {fn!r}")
+
+
+def _view_item_type(args: tuple[Any, ...]) -> Any:
+    """Return the item type of a ``list`` method with ``@paginate``. The first argument is the view."""
+    return request_item_type(args[0])
+
+
+def _registered_view_item_type(view: ViewSet, args: tuple[Any, ...]) -> Any:
+    """Return the item type of a list that ``pagination_class`` paginates. Its handler does not get the view."""
+    return request_item_type(view)
 
 
 def _defer_async_websocket_injector(handler: Callable, injector: Callable) -> tuple[Callable, Callable]:
@@ -822,19 +881,12 @@ class BoltAPI:
         # Build middleware list: Django middleware first, then custom middleware
         self._middleware = []
 
-        # Load Django middleware if configured
-        # Store flag for optimization bypass (Django middleware needs cookies/headers)
-        self._has_django_middleware = bool(django_middleware)
-        if django_middleware:
+        if django_middleware is not None:
             self._middleware.extend(load_django_middleware(django_middleware))
 
         # Add custom middleware
         if middleware:
             self._middleware.extend(normalize_middleware_specs(middleware, context="api"))
-        self._has_python_global_middleware = any(self._is_python_middleware_spec(spec) for spec in self._middleware)
-        self._has_django_wrapper_middleware = any(
-            isinstance(spec, (DjangoMiddleware, DjangoMiddlewareStack)) for spec in self._middleware
-        )
 
         # Logging configuration (opt-in, setup happens at server startup)
         self._enable_logging = enable_logging
@@ -947,24 +999,33 @@ class BoltAPI:
         # This is done at init time (not per-request) for zero overhead when disabled
         if self._emit_signals:
             _original_dispatch = self._dispatch
+            send_start = request_started.asend if django.VERSION >= (6, 1) else _start_before_django_61
 
             async def _dispatch_with_signals(handler, request, handler_id=None):
                 """Dispatch wrapper that emits Django signals."""
-                await request_started.asend(
-                    sender=BoltAPI,
-                    scope={
-                        "type": "http",
-                        "method": request.get("method", "GET"),
-                        "path": request.get("path", "/"),
-                        # Rust keeps both for each route when signals are on.
-                        "query_string": request.get_full_path().partition("?")[2].encode(),
-                        "headers": request.headers,
-                    },
-                )
                 try:
-                    return await _original_dispatch(handler, request, handler_id)
-                finally:
-                    await request_finished.asend(sender=BoltAPI)
+                    await send_start(
+                        sender=BoltAPI,
+                        scope={
+                            "type": "http",
+                            "method": request.method,
+                            "path": request.path,
+                            # Rust keeps the query and headers on every route when signals are on.
+                            "query_string": request._signal_query_string,
+                            "headers": request._signal_headers,
+                        },
+                    )
+                    result = await _original_dispatch(handler, request, handler_id)
+                except BaseException as error:
+                    try:
+                        await request_finished.asend(sender=BoltAPI)
+                    except Exception as cleanup_error:
+                        if error.__cause__ is None and error.__context__ is None:
+                            raise error from cleanup_error
+                        logger.exception("request_finished failed while handling an earlier error")
+                    raise
+                await request_finished.asend(sender=BoltAPI)
+                return result
 
             self._dispatch = _dispatch_with_signals
 
@@ -1716,11 +1777,20 @@ class BoltAPI:
 
                 # Fallback to the viewset's serializer class when possible, but
                 # don't let dynamic runtime selection crash registration.
-                if method_response_model is _RESPONSE_MODEL_UNSET:
+                has_declared_type = method_response_model is not _RESPONSE_MODEL_UNSET
+                if not has_declared_type:
                     inferred_serializer = self._infer_viewset_serializer_class(
                         viewset_cls,
                         action_name if action_name == "list" else "retrieve",
+                        view_kwargs,
                     )
+                    if (
+                        inferred_serializer is None
+                        and action_name == "list"
+                        and (viewset_cls.pagination_class or getattr(handler, "__paginated__", False))
+                    ):
+                        # The request gives the item type of a page, or a 500.
+                        inferred_serializer = _RESPONSE_MODEL_UNSET
                     if inferred_serializer is not _RESPONSE_MODEL_UNSET:
                         if action_name == "list":
                             method_response_model = list[inferred_serializer]
@@ -1737,13 +1807,27 @@ class BoltAPI:
                 if merged_validate_response is None and hasattr(handler, "__bolt_validate_response__"):
                     merged_validate_response = handler.__bolt_validate_response__
 
-                # Apply pagination decorator for list actions when  handler is not paginated and pagination class is configured
-                if (
-                    action_name == "list"
-                    and not getattr(handler, "__paginated__", False)
-                    and viewset_cls.pagination_class
-                ):
-                    handler = paginate(viewset_cls.pagination_class)(handler)
+                if action_name == "list":
+                    # An override can call super().list(). The view then gives the item type there too.
+                    for base in viewset_cls.__mro__:
+                        method = base.__dict__.get("list")
+                        if (
+                            hasattr(method, "__pagination_items__")
+                            and not hasattr(method, "response_model")
+                            and "return" not in inspect.get_annotations(method)
+                        ):
+                            method.__pagination_items__.resolve = _view_item_type
+                    if getattr(handler, "__paginated__", False):
+                        # The ViewSets that inherit the method share its function, so the
+                        # view of the request gives the item type.
+                        if not has_declared_type:
+                            handler.__pagination_items__.resolve = _view_item_type
+                    elif viewset_cls.pagination_class:
+                        # Apply pagination decorator when the handler is not paginated
+                        view = handler.__view_instance__
+                        handler = paginate(viewset_cls.pagination_class)(handler)
+                        if not has_declared_type:
+                            handler.__pagination_items__.resolve = functools.partial(_registered_view_item_type, view)
 
                 # Derive route name from the viewset base + verbatim action suffix
                 # (e.g. "user-list", "user-retrieve", "user-partial_update").
@@ -1790,19 +1874,22 @@ class BoltAPI:
 
         return decorator
 
-    def _infer_viewset_serializer_class(self, viewset_cls: type[ViewSet], action_name: str):
+    def _infer_viewset_serializer_class(
+        self, viewset_cls: type[ViewSet], action_name: str, view_kwargs: dict[str, Any]
+    ):
         """
         Best-effort serializer inference for unannotated viewset actions.
 
-        Called at registration time (no request context). We pass *action_name*
-        explicitly, and ``self.action`` has the same value during the call, so
-        an override can read either of them. ``self.request`` is not available.
+        Use the same lookup field as the registered view. Set ``self.action``
+        and pass the action if the override accepts it. There is no request.
         """
         token = _current_action.set(action_name)
         try:
-            view_instance = viewset_cls()
-            return view_instance.get_serializer_class(action_name)
-        except (AttributeError, LookupError, TypeError, ValueError):
+            view = viewset_cls(**view_kwargs)
+            return view.get_serializer_class(*serializer_action_args(viewset_cls, action_name))
+        except Exception:
+            # A serializer can depend on the request. Only inference may omit it.
+            logger.debug("Cannot infer the serializer for %s.%s", viewset_cls.__name__, action_name, exc_info=True)
             return _RESPONSE_MODEL_UNSET
         finally:
             _current_action.reset(token)
@@ -1957,7 +2044,7 @@ class BoltAPI:
                     if getattr(unbound_fn, "__paginated__", False):
                         custom_action_handler.__paginated__ = True
                         custom_action_handler.__pagination_class__ = unbound_fn.__pagination_class__
-                        custom_action_handler.__original_handler__ = unbound_fn
+                        custom_action_handler.__pagination_items__ = unbound_fn.__pagination_items__
 
                     # Merge class-level auth/guards with action-specific auth/guards
                     # Action-specific takes precedence if explicitly set
@@ -2157,9 +2244,10 @@ class BoltAPI:
             # handler must then run on the thread of its request, not inline on
             # the event loop, so treat it as blocking work. The middleware can be
             # on the API, on a router, or on the route.
-            has_django_middleware = self._has_django_wrapper_middleware or any(
+            python_specs = [spec for spec in global_middleware if self._is_python_middleware_spec(spec)]
+            has_django_middleware = any(
                 isinstance(spec, (DjangoMiddleware, DjangoMiddlewareStack))
-                for spec in (*router_middleware, *route_middleware)
+                for spec in (*python_specs, *router_middleware, *route_middleware)
             )
             meta["is_blocking"] = handler_analysis.is_blocking or (not meta["is_async"] and has_django_middleware)
 
@@ -2201,12 +2289,13 @@ class BoltAPI:
                         )
 
                     meta["is_multi_response"] = True
-                    meta["response_map"] = response_model
+                    response_map = {code: cacheable_response_type(tp) for code, tp in response_model.items()}
+                    meta["response_map"] = response_map
 
                     # Pre-compute field names for each code's type, and for
                     # the ... entry, which serves each unlisted status.
                     field_names_map = {}
-                    for code, resp_type in response_model.items():
+                    for code, resp_type in response_map.items():
                         if resp_type is not None:
                             resp_meta = extract_response_metadata(resp_type)
                             if "response_field_names" in resp_meta:
@@ -2225,20 +2314,20 @@ class BoltAPI:
                     # A map with no 2xx code keeps the default status 200: a map of
                     # error types does not make an error status the default.
                     default_code = effective_status if effective_status is not None else 200
-                    default_type = response_model.get(default_code)
+                    default_type = response_map.get(default_code)
                     if default_type is not None:
                         final_response_type = default_type
                 else:
                     # Single type (existing behavior, unchanged)
                     meta["is_multi_response"] = False
-                    final_response_type = response_model
+                    final_response_type = cacheable_response_type(response_model)
             else:
                 # No response_model - check for return annotation
                 meta["is_multi_response"] = False
                 # Need to resolve string annotations (from __future__ import annotations)
                 globalns = annotation_globals(fn)
                 type_hints = get_type_hints(fn, globalns=globalns, include_extras=True)
-                final_response_type = type_hints.get("return", None)
+                final_response_type = cacheable_response_type(type_hints.get("return"))
 
             # Extract metadata from final type (after priority resolution)
             if final_response_type is not None:
@@ -2254,19 +2343,26 @@ class BoltAPI:
             # Pre-compute stream annotation analysis (registration time only)
             meta["_stream_info"] = _extract_stream_item_type(meta["response_type"])
 
-            # If handler is paginated, extract and store the item serializer
-            # This enables @paginate to use Serializer.dump_many() for efficient serialization
-            if getattr(fn, "__paginated__", False) and final_response_type is not None:
-                item_type = extract_pagination_item_type(final_response_type)
+            # If handler is paginated, extract and store the item type.
+            # @paginate converts each item of the page to it.
+            if getattr(fn, "__paginated__", False):
+                envelope = fn.__pagination_class__.response_class
+                page_type = final_response_type
+                if page_type is None and meta["is_multi_response"]:
+                    # The ... entry serves each status that the dict does not list.
+                    page_type = meta["response_map"].get(...)
+                item_type = declared_item_type(page_type, envelope)
+                fn.__pagination_items__.is_registered = True
                 if item_type is not None:
-                    fn.__serializer_class__ = item_type
-                    # For ViewSet methods wrapped by as_view(), also set on the original handler
-                    original = getattr(fn, "__original_handler__", None)
-                    if original is not None:
-                        original.__serializer_class__ = item_type
+                    if fn.__pagination_items__.resolve is None:
+                        fn.__pagination_items__.declare(item_type)
                     # The wire shape is the pagination envelope, not the item
                     # list: validate and document ``response_class[item]``.
-                    meta["response_type"] = fn.__pagination_class__.response_class[item_type]
+                    meta["response_type"] = envelope[item_type]
+                    if meta["is_multi_response"]:
+                        # OpenAPI shows the page. Runtime conversion still uses the declared status types.
+                        page_code = default_code if default_type is not None else ...
+                        meta["response_map"] = {**response_map, page_code: meta["response_type"]}
 
             # Guarantee all keys exist at registration time for direct access
             if meta["is_multi_response"]:
@@ -2295,7 +2391,6 @@ class BoltAPI:
                 handler_default_status = meta["default_status_code"]
                 # Per-status bodies are encoded as-is, never validated.
                 # The dict documents the schema only.
-                response_map = meta["response_map"]
                 if ... not in response_map:
                     response_map = {**response_map, ...: Any}
                 for code, resp_type in response_map.items():
@@ -2353,10 +2448,8 @@ class BoltAPI:
             )
             # The API that runs the Python middleware of this route, or None. A
             # mounted or merged API keeps this API: the route has its middleware.
-            if self._has_python_global_middleware or meta["_has_route_python_middleware"]:
-                meta["_middleware_api"] = self
-            else:
-                meta["_middleware_api"] = None
+            has_python_middleware = bool(python_specs) or meta["_has_route_python_middleware"]
+            meta["_middleware_api"] = self if has_python_middleware else None
 
             self._handler_meta[handler_id] = meta
 
@@ -2365,7 +2458,7 @@ class BoltAPI:
                 fn,
                 method,
                 full_path,
-                [*self._middleware, *router_middleware],
+                [*global_middleware, *router_middleware],
                 guards=guards,
                 auth=auth,
             )
@@ -2396,9 +2489,7 @@ class BoltAPI:
             # Revocation handlers are awaited, so opt out when configured.
             can_sync_dispatch = (
                 "_sync_executor" in meta
-                and not meta["_has_route_python_middleware"]
-                and not self._has_python_global_middleware
-                and not self._has_django_middleware
+                and not has_python_middleware
                 and not self._emit_signals
                 and not revocation_handlers
                 and meta["_session_guard_check"] is None
@@ -2406,7 +2497,6 @@ class BoltAPI:
             middleware_meta["can_sync_dispatch"] = can_sync_dispatch
             # Lane dispatch (crates/bolt-core/src/lane.rs) requires a request
             # flow with no real await.
-            python_specs = [spec for spec in self._middleware if self._is_python_middleware_spec(spec)]
             can_lane_dispatch = (
                 not meta["is_async"]
                 and not meta["injector_is_async"]
@@ -2424,8 +2514,8 @@ class BoltAPI:
             # A response that Rust gives before the handler then goes through
             # the Python middleware of the route: a 401 or a 403 of auth or a
             # guard, or the 404 or 405 of the route that is not routable.
-            middleware_meta["runs_python_middleware"] = meta["_middleware_api"] is not None
-            meta["_takes_rust_answer"] = meta["_middleware_api"] is not None and (
+            middleware_meta["runs_python_middleware"] = has_python_middleware
+            meta["_takes_rust_answer"] = has_python_middleware and (
                 not _routable or bool(effective_auth_backends) or bool(middleware_meta.get("guards"))
             )
             # Rust installs WorkerLoop as the running loop while executing the
@@ -2438,11 +2528,7 @@ class BoltAPI:
             # the query (request.GET, QUERY_STRING and get_full_path() for redirects),
             # and the body (CsrfViewMiddleware reads the form token from request.POST).
             # Custom middleware may also inspect headers for routing, auth, etc.
-            if (
-                self._has_django_middleware
-                or self._has_python_global_middleware
-                or meta["_has_route_python_middleware"]
-            ):
+            if has_python_middleware:
                 middleware_meta["needs_cookies"] = True
                 middleware_meta["needs_headers"] = True
                 middleware_meta["needs_query"] = True
@@ -3500,6 +3586,22 @@ class BoltAPI:
             )
         return _script_prefix.sync_entry(functools.partial(render_core_error, self._format_error), script_prefix)
 
+    def _rust_middleware_metadata(self) -> list[tuple[int, dict[str, Any]]]:
+        """Account for the final error formatter after mounting or merging APIs."""
+        if self._error_formatter is None:
+            return list(self._handler_middleware.items())
+        # A formatter can read any request part. Keep the source maps even when Rust binds all arguments.
+        # A merged API shares the original route metadata, so leave it unchanged.
+        return [
+            (
+                handler_id,
+                dict(
+                    meta, needs_headers=True, needs_cookies=True, needs_query=True, needs_body=True, prebind_only=False
+                ),
+            )
+            for handler_id, meta in self._handler_middleware.items()
+        ]
+
     def _rust_websocket_routes(self, script_prefix: str | None = None) -> list[tuple[str, int, Callable, Any]]:
         """Return the WebSocket routes in the form of ``_core.register_websocket_routes``.
 
@@ -4339,10 +4441,20 @@ class BoltAPI:
                     "mount_namespaces": (app.namespace or "", *meta.get("mount_namespaces", ())),
                 }
 
+                if self._emit_signals:
+                    self._handler_meta[new_handler_id]["can_lane_dispatch"] = False
+
             # Copy middleware metadata (with path updated)
             if handler_id in app._handler_middleware:
                 middleware_meta = app._handler_middleware[handler_id].copy()
                 middleware_meta["path"] = new_path
+                if self._emit_signals:
+                    # The parent dispatches the route. Its signals need the async path and both request maps.
+                    middleware_meta["can_sync_dispatch"] = False
+                    middleware_meta["can_lane_dispatch"] = False
+                    middleware_meta["needs_query"] = True
+                    middleware_meta["needs_headers"] = True
+                    middleware_meta.pop("prebind_only", None)
                 self._handler_middleware[new_handler_id] = middleware_meta
 
             # A route that ``app`` mounted from another API keeps that API.

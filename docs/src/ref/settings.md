@@ -69,6 +69,7 @@ BOLT_MAX_UPLOAD_SIZE = FileSize.MB_10
 Default: `1048576` (1 MiB). Type: `int`, 0 or more.
 
 An uploaded file up to this size stays in memory. A larger file goes to a temporary file on disk.
+When Bolt cannot write the temporary file, the client gets a `500`, and the log has the reason.
 Bolt reads it when it registers each route.
 
 ### BOLT_MAX_HEADER_SIZE
@@ -334,6 +335,7 @@ Bolt can run these reads directly on the loop.
 - `ain_bulk()` for model instances, including batches and composite primary keys, and for standard projections on Django 6.1 or newer
 - The count and page rows for `@paginate`, and `await request.auser()`
 
+Bolt also supports direct loop reads with Django's PostGIS engine and psycopg 3.
 It has no effect on Windows.
 See [Async ORM](../topics/async-orm.md#run-async-reads-on-the-event-loop).
 

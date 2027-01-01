@@ -40,7 +40,7 @@ import sys
 import time
 from typing import Annotated
 
-import httpx
+import httpx2
 
 from django_bolt import BoltAPI, _core
 from django_bolt.concurrency import sync_to_thread
@@ -222,10 +222,8 @@ async def t_start_tls():
         writer.write(b"STARTTLS\n")
         await writer.drain()
         assert await reader.readline() == b"READY\n"
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        await writer.start_tls(context)
+        context = ssl.create_default_context(cafile=os.environ["BOLT_PROBE_CERT"])
+        await writer.start_tls(context, server_hostname="127.0.0.1")
         writer.write(b"over-tls\n")
         await writer.drain()
         return {"reply": (await reader.readline()).decode().strip()}
@@ -586,7 +584,8 @@ async def t_shared_lock():
 async def t_cached_client():
     global _http_client
     if _http_client is None:
-        _http_client = httpx.AsyncClient(verify=False)
+        context = ssl.create_default_context(cafile=os.environ["BOLT_PROBE_CERT"])
+        _http_client = httpx2.AsyncClient(verify=context, trust_env=False)
     response = await _http_client.get(os.environ["BOLT_PROBE_HTTP_URL"])
     return response.json()
 

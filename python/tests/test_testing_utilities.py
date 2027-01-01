@@ -6,6 +6,7 @@ This file tests the TestClient (V2) that routes through Rust with per-instance s
 import asyncio
 from typing import Annotated
 
+import httpx2
 import msgspec
 import pytest
 from django.http import QueryDict
@@ -26,6 +27,8 @@ def test_simple_get_request():
 
     with TestClient(api) as client:
         response = client.get("/hello")
+        assert isinstance(client, httpx2.Client)
+        assert isinstance(response, httpx2.Response)
         assert response.status_code == 200
         assert response.json() == {"message": "world"}
 
@@ -79,7 +82,7 @@ def test_query_plus_decodes_to_space():
         assert response.status_code == 200
         assert response.json() == {"q": "hello world", "tag": "a+b"}
 
-        # httpx encodes a space in params as `+` and a `+` as `%2B`.
+        # httpx2 encodes a space in params as `+` and a `+` as `%2B`.
         response = client.get("/search", params={"q": "x y", "tag": "c+d"})
         assert response.status_code == 200
         assert response.json() == {"q": "x y", "tag": "c+d"}
@@ -271,6 +274,8 @@ def test_percent_encoded_path_params_async_client():
         async with AsyncTestClient(_percent_encoded_path_api()) as client:
             bad = await client.get("/int/%09")
             spaced = await client.get("/str/hello%20world")
+            assert isinstance(client, httpx2.AsyncClient)
+            assert isinstance(spaced, httpx2.Response)
             return bad.status_code, spaced.status_code, spaced.json()
 
     assert asyncio.run(run()) == (422, 200, {"value": "hello world"})

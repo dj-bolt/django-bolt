@@ -30,7 +30,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-import httpx
+import httpx2
 import jwt
 import psycopg
 import pytest
@@ -247,10 +247,14 @@ class FreezableProxy:
     def __init__(self, host: str, port: int) -> None:
         self._target = (host, port)
         self._frozen = threading.Event()
+        self._closed = threading.Event()
         self._sockets: list[socket.socket] = []
         self._listener = socket.create_server(("127.0.0.1", 0))
+        self._listener.settimeout(0.05)
         self.port = self._listener.getsockname()[1]
-        threading.Thread(target=self._accept, daemon=True).start()
+        self._forwarders: list[threading.Thread] = []
+        self._acceptor = threading.Thread(target=self._accept, daemon=True)
+        self._acceptor.start()
 
     def freeze(self) -> None:
         self._frozen.set()
@@ -259,20 +263,34 @@ class FreezableProxy:
         self._frozen.clear()
 
     def close(self) -> None:
+        # Stop the acceptor before we walk the sockets. Only the acceptor adds sockets and threads.
+        self._closed.set()
         self.thaw()
-        for sock in [self._listener, *self._sockets]:
+        self._acceptor.join()
+        self._listener.close()
+        # On Linux, close alone leaves a socket open while a thread waits in recv.
+        for sock in self._sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        for thread in self._forwarders:
+            thread.join()
+        for sock in self._sockets:
             sock.close()
 
     def _accept(self) -> None:
-        while True:
+        while not self._closed.is_set():
             try:
                 client, _ = self._listener.accept()
-            except OSError:
-                return
-            upstream = socket.create_connection(self._target)
-            self._sockets += [client, upstream]
+            except TimeoutError:
+                continue
+            self._sockets.append(client)
+            upstream = socket.create_connection(self._target, timeout=5)
+            upstream.settimeout(None)
+            self._sockets.append(upstream)
             for source, target in ((client, upstream), (upstream, client)):
-                threading.Thread(target=self._forward, args=(source, target), daemon=True).start()
+                thread = threading.Thread(target=self._forward, args=(source, target), daemon=True)
+                thread.start()
+                self._forwarders.append(thread)
 
     def _forward(self, source: socket.socket, target: socket.socket) -> None:
         try:
@@ -295,15 +313,15 @@ def test_a_dead_connection_does_not_wait_for_the_idle_connections_of_its_pool(ma
     """
     proxy = FreezableProxy(postgres_database["host"], int(postgres_database["port"]))
     params = {**postgres_database, "host": "127.0.0.1", "port": proxy.port}
-    server, _ = start_server(make_server_project, params, settings_extra=POOL)
     try:
+        server, _ = start_server(make_server_project, params, settings_extra=POOL)
         with server:
             assert query_each_orm_thread(server, 1) == ["ok"]
             proxy.freeze()
             started = time.monotonic()
             try:
                 response = server.get("/break-own-connection", timeout=10)
-            except httpx.TimeoutException:
+            except httpx2.TimeoutException:
                 pytest.fail("the request that met the dead connection waited on the frozen idle connections")
             took = time.monotonic() - started
             proxy.thaw()
@@ -342,15 +360,15 @@ def test_forked_workers_do_not_share_the_connections_of_the_parent(make_server_p
     # One client for each sender thread. httpcore does not make a client safe
     # to share between threads, and on a free-threaded build no GIL hides that.
     clients = threading.local()
-    opened: list[httpx.Client] = []
+    opened: list[httpx2.Client] = []
 
     def send(token: str) -> tuple[str, int | None, Any]:
         if not hasattr(clients, "client"):
-            clients.client = httpx.Client(timeout=10)
+            clients.client = httpx2.Client(timeout=10, trust_env=False)
             opened.append(clients.client)
         try:
             response = clients.client.get(server.url(f"/echo?token={token}"))
-        except httpx.HTTPError as exc:
+        except httpx2.HTTPError as exc:
             return token, None, type(exc).__name__
         return token, response.status_code, response.json() if response.status_code == 200 else response.text
 
@@ -380,13 +398,13 @@ def test_recycled_workers_do_not_share_the_connections_of_the_parent(make_server
     )
     server = project.start(processes=2, extra_args=["--workers-lifetime", "2", "--workers-kill-timeout", "5"])
     clients = threading.local()
-    opened: list[httpx.Client] = []
+    opened: list[httpx2.Client] = []
     results: list[tuple[str, int | None, Any]] = []
     workers: set[int] = set()
 
     def send(token: str) -> tuple[str, int | None, Any]:
         if not hasattr(clients, "client"):
-            clients.client = httpx.Client(timeout=10)
+            clients.client = httpx2.Client(timeout=10, trust_env=False)
             opened.append(clients.client)
         # A recycled worker closes its idle keep-alive connections. Send the
         # request again on a new connection. A wrong token is never sent again.
@@ -394,7 +412,7 @@ def test_recycled_workers_do_not_share_the_connections_of_the_parent(make_server
             try:
                 response = clients.client.get(server.url(f"/echo?token={token}"))
                 break
-            except httpx.TransportError as exc:
+            except httpx2.TransportError as exc:
                 error = type(exc).__name__
         else:
             return token, None, error
@@ -447,8 +465,8 @@ def test_runbolt_forks_no_worker_when_a_pool_of_the_parent_does_not_close(make_s
 
     assert process.returncode != 0, f"stdout:\n{stdout}\nstderr:\n{stderr}"
     assert "RuntimeError: this pool does not close" in stderr, stderr
-    with pytest.raises(httpx.ConnectError):
-        httpx.get(f"http://127.0.0.1:{port}/health", timeout=2)
+    with pytest.raises(httpx2.ConnectError):
+        httpx2.get(f"http://127.0.0.1:{port}/health", timeout=2, trust_env=False)
 
 
 ONE_CONNECTION_POOL = """
@@ -922,10 +940,10 @@ def test_the_pool_has_no_leaked_slot_after_backends_die_under_concurrent_load(ma
         counts = {"ok": 0, "error": 0}
         counts_lock = threading.Lock()
         clients = threading.local()
-        opened: list[httpx.Client] = []
+        opened: list[httpx2.Client] = []
 
         def hammer(index: int) -> None:
-            clients.client = httpx.Client(timeout=10)
+            clients.client = httpx2.Client(timeout=10, trust_env=False)
             opened.append(clients.client)
             while not stop.is_set():
                 path = paths[index % len(paths)]
@@ -933,7 +951,7 @@ def test_the_pool_has_no_leaked_slot_after_backends_die_under_concurrent_load(ma
                 try:
                     response = clients.client.get(server.url(path), headers=headers)
                     ok = response.status_code == 200
-                except httpx.HTTPError:
+                except httpx2.HTTPError:
                     ok = False
                 with counts_lock:
                     counts["ok" if ok else "error"] += 1

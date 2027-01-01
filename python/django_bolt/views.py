@@ -16,6 +16,7 @@ Example:
 """
 
 import inspect
+import sys
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from functools import cache
@@ -32,6 +33,10 @@ from .exceptions import HTTPException
 from .pagination import PaginationBase
 from .request import Request
 from .serializers.base import _RELATION_ATTNAMES, Serializer, _relation_attnames
+from .typing import cacheable_response_type
+
+if sys.version_info >= (3, 14):
+    import annotationlib
 
 
 def _layer(value: bool | None, outer: bool | None) -> bool | None:
@@ -315,8 +320,9 @@ class APIView:
             view_handler.__paginated__ = method_handler.__paginated__
         if hasattr(method_handler, "__pagination_class__"):
             view_handler.__pagination_class__ = method_handler.__pagination_class__
-        # Store reference to the paginate wrapper so serializer_class can be propagated
+            view_handler.__pagination_items__ = method_handler.__pagination_items__
         view_handler.__original_handler__ = method_handler
+        view_handler.__view_instance__ = view_instance
 
         return view_handler
 
@@ -660,6 +666,55 @@ class ViewSet[T: Model](APIView):
         await self.perform_destroy(obj)
 
 
+@cache
+def _serializer_class_args(viewset_cls: type[ViewSet]) -> tuple[str, ...] | None:
+    """Return the arguments of ``get_serializer_class()`` for the list action, or None if the ViewSet has no serializer.
+
+    An override can have no ``action`` parameter, as in Django REST framework.
+    """
+    if (
+        viewset_cls.get_serializer_class is ViewSet.get_serializer_class
+        and getattr(viewset_cls._get_default_serializer_class, "__func__", None)
+        is ViewSet._get_default_serializer_class.__func__
+        and viewset_cls.serializer_class is None
+        and viewset_cls.list_serializer_class is None
+    ):
+        return None
+    return serializer_action_args(viewset_cls, "list")
+
+
+@cache
+def serializer_action_args(viewset_cls: type[ViewSet], action: str) -> tuple[str, ...]:
+    """Some overrides read self.action and take no argument. Check the bound method before calling it."""
+    method = object.__new__(viewset_cls).get_serializer_class
+    # Binding only needs parameter names and kinds. A deferred annotation can use a type-only import.
+    if sys.version_info >= (3, 14):
+        signature = inspect.signature(method, annotation_format=annotationlib.Format.STRING)
+    else:
+        signature = inspect.signature(method)
+    try:
+        signature.bind(action)
+    except TypeError:
+        return ()
+    return (action,)
+
+
+def request_item_type(view: ViewSet) -> Any:
+    """Return the item type of a paginated list, from ``get_serializer_class()`` in the request.
+
+    None means that the ViewSet has no serializer. The page then has all the
+    columns, as for a function with no return type. A ViewSet that has one
+    must give it: an error here is a 500, and not a page with all the columns.
+    """
+    args = _serializer_class_args(type(view))
+    if args is None:
+        return None
+    serializer_class = view.get_serializer_class(*args)
+    if serializer_class is None:
+        raise TypeError(f"{type(view).__name__}.get_serializer_class() returned None for the list action.")
+    return serializer_class if isinstance(serializer_class, type) else cacheable_response_type(serializer_class)
+
+
 # Mixins for common CRUD operations
 # Runtime mixins inherit from `object` to avoid generic MRO issues, while
 # type checkers still see the full ViewSet API during development.
@@ -723,7 +778,7 @@ class CreateMixin(_ViewSet):
         Does not update an existing row. A primary key or a unique value that
         a row already has answers 409.
         """
-        serializer_class = self.get_serializer_class("create")
+        serializer_class = self.get_serializer_class(*serializer_action_args(type(self), "create"))
         validated_obj = _validate_json_body(serializer_class, request.body)
 
         # Get the model class
@@ -760,7 +815,7 @@ class UpdateMixin(_ViewSet):
         """
         obj = await self.get_object()
 
-        serializer_class = self.get_serializer_class("update")
+        serializer_class = self.get_serializer_class(*serializer_action_args(type(self), "update"))
         validated_obj = _validate_json_body(serializer_class, request.body)
 
         # Update object fields
@@ -792,7 +847,7 @@ class PartialUpdateMixin(_ViewSet):
         data = _decode_patch_body(request.body)
         obj = await self.get_object()
 
-        serializer_class = self.get_serializer_class("update")
+        serializer_class = self.get_serializer_class(*serializer_action_args(type(self), "update"))
         skip = self._unwritable_fields(serializer_class, obj)
         rename_map = getattr(serializer_class, "__rename_map__", {})
         input_key_to_field = {field_name: field_name for field_name in serializer_class.__struct_fields__}

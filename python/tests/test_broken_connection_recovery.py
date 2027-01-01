@@ -170,24 +170,24 @@ def test_sync_to_async_calls_of_different_requests_run_in_parallel(monkeypatch):
     monkeypatch.setattr(concurrency, "_orm_executor", pool)
     api = BoltAPI()
 
-    def sleep_on_pool() -> int:
-        time.sleep(0.2)
+    all_started = threading.Barrier(4, timeout=5)
+
+    def meet_on_pool() -> int:
+        all_started.wait()
         return threading.get_ident()
 
     @api.get("/slow")
     async def slow():
-        return {"thread": await sync_to_async(sleep_on_pool)()}
+        return {"thread": await sync_to_async(meet_on_pool)()}
 
-    with TestClient(api) as client, concurrent.futures.ThreadPoolExecutor(max_workers=4) as requests:
-        started = time.perf_counter()
-        responses = list(requests.map(lambda _: client.get("/slow"), range(4)))
-        elapsed = time.perf_counter() - started
-    shutdown_closing_connections(pool)
+    try:
+        with TestClient(api) as client, concurrent.futures.ThreadPoolExecutor(max_workers=4) as requests:
+            responses = list(requests.map(lambda _: client.get("/slow"), range(4)))
+    finally:
+        shutdown_closing_connections(pool)
 
     assert all(response.status_code == 200 for response in responses)
-    # One shared thread takes 4 × 0.2 s. The pool runs the four calls at the same time.
-    assert elapsed < 0.5, f"4 sleeps of 0.2 s took {elapsed:.2f} s"
-    assert len({response.json()["thread"] for response in responses}) > 1
+    assert len({response.json()["thread"] for response in responses}) == 4
 
 
 @pytest.mark.django_db(transaction=True)

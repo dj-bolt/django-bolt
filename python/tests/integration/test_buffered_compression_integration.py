@@ -9,7 +9,7 @@ These tests close the gap left by `python/tests/test_compression.py`,
 which mostly asserts ``status_code == 200`` without verifying the body
 was actually compressed on the wire or decodes back to the original.
 
-httpx auto-decodes ``Content-Encoding: br``/``gzip``/``zstd`` when the
+httpx2 auto-decodes ``Content-Encoding: br``/``gzip``/``zstd`` when the
 corresponding decoder package is installed, so ``resp.content`` is the
 *decoded* bytes. Tests assert on the ``Content-Encoding`` header (proves
 wire compression was applied) and on the decoded body (proves round-trip

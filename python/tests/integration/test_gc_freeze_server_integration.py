@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import subprocess
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -62,7 +62,7 @@ def test_each_worker_process_freezes_its_objects(make_server_project):
         frozen_of_each_process: dict[int, int] = {}
         for _ in range(200):
             # A new connection for each request: the kernel gives each connection to one of the processes.
-            state = httpx.get(f"{server.base_url}/collector", timeout=30).json()
+            state = httpx2.get(f"{server.base_url}/collector", timeout=30, trust_env=False).json()
             frozen_of_each_process[state["pid"]] = state["frozen"]
             if len(frozen_of_each_process) == 2:
                 break

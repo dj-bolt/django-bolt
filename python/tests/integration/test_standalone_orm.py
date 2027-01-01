@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import django
-import httpx
+import httpx2
 import pytest
 from asgiref.sync import SyncToAsync, ThreadSensitiveContext, async_to_sync, sync_to_async
 from django.conf import settings
@@ -275,8 +275,8 @@ if __name__ == "__main__":
     urlpatterns = [path("", view), path("counts", counts)]
 
     async def request_asgi(url="/"):
-        transport = httpx.ASGITransport(app=get_asgi_application())
-        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        transport = httpx2.ASGITransport(app=get_asgi_application())
+        async with httpx2.AsyncClient(transport=transport, base_url="http://testserver") as client:
             response = await client.get(url)
             assert response.status_code == 200, response.text
             assert response.json() == {"ok": True}

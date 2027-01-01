@@ -1,56 +1,21 @@
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
-from dataclasses import dataclass, field, fields, is_dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, cast
 
 from .base import BaseSchemaObject
 
-
-# Simple inline utility function
-def is_non_string_sequence(value: Any) -> bool:
-    """Check if value is a sequence but not a string."""
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes))
-
-
 if TYPE_CHECKING:
-    from typing import Protocol
-
     from .discriminator import Discriminator
     from .enums import OpenAPIFormat, OpenAPIType
     from .external_documentation import ExternalDocumentation
     from .reference import Reference
     from .xml import XML
 
-    class DataclassProtocol(Protocol):
-        """Simple dataclass protocol."""
-
-        __dataclass_fields__: Any
-
-
 __all__ = ("ReferenceWithKeywords", "Schema")
 
 _DEFAULT_UNSET = object()
-
-
-def _recursive_hash(value: Hashable | Sequence | Mapping | DataclassProtocol | type[DataclassProtocol]) -> int:
-    if isinstance(value, Mapping):
-        hash_value = 0
-        for k, v in value.items():
-            if k != "examples":
-                hash_value += hash(k)
-                hash_value += _recursive_hash(v)
-        return hash_value
-    if is_dataclass(value):
-        hash_value = hash(type(value).__name__)
-        for field in fields(value):
-            if field.name != "examples":
-                hash_value += hash(field.name)
-                hash_value += _recursive_hash(getattr(value, field.name, None))
-        return hash_value
-    if is_non_string_sequence(value):
-        return sum(_recursive_hash(v) for v in value)
-    return hash(value) if isinstance(value, Hashable) else 0
 
 
 @dataclass
@@ -660,9 +625,6 @@ class Schema(BaseSchemaObject):
     discouraged, and later versions of this specification may remove it.
     """
 
-    def __hash__(self) -> int:
-        return _recursive_hash(self)
-
     @classmethod
     def field_aliases(cls) -> dict[str, str]:
         if hasattr(cls, "_field_aliases"):
@@ -686,9 +648,6 @@ class ReferenceWithKeywords(Schema):
 
     reference: Reference
     """The shared reference to the component."""
-
-    def __hash__(self) -> int:
-        return _recursive_hash(self)
 
     @property
     def _exclude_fields(self) -> set[str]:

@@ -260,9 +260,19 @@ def worker_sync_dispatch(dispatch, request, loop):
     previous = _get_running_loop()
     _set_running_loop(loop)
     try:
-        return dispatch(request)
+        # An inline coroutine has no Task to isolate its context from the next request.
+        context = contextvars.copy_context()
+        result = context.run(dispatch, request)
+        if callable(result):
+            # A deferred error formatter or QuerySet still belongs to this request.
+            return functools.partial(_resume_in_context, context, result)
+        return result
     finally:
         _set_running_loop(previous)
+
+
+async def _resume_in_context(context, deferred, request):
+    return await asyncio.create_task(deferred(request), context=context)
 
 
 def mcp_resolve_future(fut, value):

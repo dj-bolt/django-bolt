@@ -8,6 +8,7 @@ import pytest
 
 from django_bolt import BoltAPI
 from django_bolt.admin.routes import AdminRouteRegistrar
+from django_bolt.openapi.spec import Reference, ReferenceWithKeywords, Schema
 from django_bolt.responses import HTML, JSON, PlainText, Response
 
 REMOVED = [
@@ -45,6 +46,14 @@ def test_the_name_is_not_in_the_module(module_name, name):
 
 def test_response_has_no_to_bytes():
     assert not hasattr(Response({"a": 1}), "to_bytes")
+
+
+@pytest.mark.parametrize(
+    "schema", [Schema(), ReferenceWithKeywords(reference=Reference(ref="#/components/schemas/Item"))]
+)
+def test_mutable_schemas_are_unhashable(schema):
+    with pytest.raises(TypeError, match="unhashable type"):
+        hash(schema)
 
 
 def test_the_serialized_response_types_keep_to_bytes():

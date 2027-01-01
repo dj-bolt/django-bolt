@@ -4,9 +4,55 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- OpenAPI pages pin the default scripts and stylesheets and use Subresource Integrity. Set `google_fonts=True` to load Google Fonts in ReDoc.
+
 ### Added
 
 - Add `"django_bolt.orm"` to `INSTALLED_APPS` to run eligible PostgreSQL reads on the event loop in an ordinary Django project. Bolt can compile joins, annotations and grouped aggregates in Rust. It can also build plain models and populate related objects. Enable supported writes separately with `BOLT_ASYNC_ORM_WRITES_ON_LOOP = True`. Set `BOLT_ASYNC_ORM_NATIVE = False` to keep Django's compiler with loop execution. See [Async ORM](docs/src/topics/async-orm.md#use-the-orm-in-a-standard-django-project). (#1025)
+- `django_bolt.db.fetch_all()` runs a parameterized SQL read on a loop connection or a Django cursor.
+- `BOLT_ASYNC_ORM_ON_LOOP` now supports Django's PostGIS backend with psycopg 3. The setting stays off by default.
+- Set `BOLT_ORM_POOL_STATS = True` to inspect queue waits and pipeline use on the current worker.
+
+### Changed
+
+- **Breaking** (#873). OpenAPI `Schema` and `ReferenceWithKeywords` objects are mutable and no longer support `hash()`. Use a stable component name as a dictionary key or set member.
+- An empty Django middleware stack now lets eligible routes use sync dispatch. This also applies when a route skips its last middleware.
+- `django_middleware={}` now loads the middleware from Django settings without filters. Use `False` to disable Django middleware.
+- When a Python handler raises `HTTPException`, custom error formatters can read headers, cookies and query parameters that the handler ignores.
+- Inline async handlers now get a separate context for each request. Changes to context variables no longer reach the next request.
+- Bolt rejects a `Content-Length` above `BOLT_MAX_UPLOAD_SIZE` even when the handler ignores the body.
+- **Bolt no longer requires httpx** (#1041). The standard library fetches OIDC discovery documents and remote JWT keys. Bolt uses `truststore` and the system CA certificates by default.
+  - Keep the system CA certificates up to date. To use your own certificates, set `SSL_CERT_FILE` or `SSL_CERT_DIR`. The file takes priority.
+  - Install `django-bolt[testing]` to use `django_bolt.testing`. The clients now extend `httpx2.Client` and `httpx2.AsyncClient`. Use `httpx2` for response types and exceptions.
+  - Bolt checks `HTTPS_PROXY`, then `ALL_PROXY`, and respects `NO_PROXY`. Use an `http://` proxy URL without credentials. Bolt rejects other proxy schemes and credentials before it connects.
+  - Use absolute HTTPS URLs without credentials or encoded host names. The `oidc_issuer` URL cannot contain a query or fragment.
+  - Bolt rejects redirects and limits each discovery document and remote key set to 1 MiB. Refresh warnings omit queries and exception details.
+
+## [0.14.1]
+
+### Security
+
+- **One request could stop the server: actix-http 3.23.3** - Bolt 0.14.0 used actix-http 3.22.1. An HTTP/1.1 request with a header name of 64 KiB made it panic, and the process stopped (GHSA-89wv-w357-6wpv). actix-http 3.23.3 also has the fixes of GHSA-qxvj-xvqw-q56p, GHSA-h336-38jf-xhjx, GHSA-whjw-r68g-gpmf and GHSA-5278-v7c3-446q. The new HTTP/1 parser is stricter. It refuses these requests with a `400` that has no body, before the error formatter and the access log: a `Host` that is empty or has `@`, `/`, `?` or `#`, a request target with a user name or a `#`, and a request with two `Content-Type` headers. A request with `Upgrade: websocket` and no `Connection: upgrade` now keeps its connection open. A WebSocket handshake that declares a body now gets a `400`. With the new parser, such a WebSocket could not read a message.
+- **An exception of a mounted ASGI app does not reach the client** - When the app raised before `http.response.start`, Bolt sent the exception type and text in the 500 response, also with `DEBUG=False`. The text can contain a database host, a file path or a secret. An example is a mounted Django app whose `handler500` also raises. Now the client gets `{"detail": "Internal Server Error"}`, as for a Bolt route. The log has the exception. Bolt now also logs an exception that the app raises before it returns a coroutine, and an exception text that is not valid UTF-8. **Behavior change:** the body is now JSON, not plain text. With `DEBUG=True`, it has the exception and the traceback.
+- **MCP dispatch errors** - If a Python exception escapes MCP dispatch, Django Bolt logs the exception and returns `MCP dispatch failed` to the client, even with `mask_error_details=False`. Masking errors while encoding tool, resource and prompt results also requires an update to the separately distributed `bolt-mcp` package. Version 0.3.0 of that package does not include those changes.
+- **A failed temporary file of an upload does not send its path to the client** - Bolt writes a large upload to a temporary file. When the temp directory was full, missing or read-only, the client got a 422 with the path of the file on the server. Now the client gets a 500 with `{"detail": "Internal Server Error"}`, and the log has the reason. **Behavior change:** the status is now 500, because the request was valid. An `error_formatter` gets the kind `internal_error`, not `validation`.
+
+### Fixed
+
+- **Paginated ViewSet schemas and response annotations** - Bolt uses the ViewSet serializer to infer the page item schema. Response annotations can now include unhashable `Annotated` metadata, such as a dictionary.
+- **A paginated list sends only the fields of its declared item type** - Some routes with `@paginate` or `pagination_class` ignored the declared item type. Each item then had all the columns of the model. With the `User` model, the columns include the password hash. Now Bolt converts each item to the declared type, as for a route with no `@paginate`. These routes had the problem:
+  - A route with an item type that is not a plain `Serializer` or `msgspec.Struct`: a dataclass, an attrs class, a `TypedDict`, a generic Struct or Serializer, `Annotated[...]`, a `type` alias, a `NewType` or `Item | None`.
+  - A route with a decorator that uses `functools.wraps` between the route decorator and `@paginate`. This includes a route with a plain `Serializer`.
+  - A route that declares the envelope of a custom `response_class`, such as `-> Page[Item]`.
+  - A ViewSet whose `get_serializer_class()` reads `self.request`, or has no `action` parameter. Bolt now calls the override in each request. With `pagination_class`, the serializer that the override gave at startup was used for each request.
+  - ViewSets that inherit one `list` method with `@paginate`. Each one used the serializer of the ViewSet that was registered last.
+  - A pagination class that sets `serializer_class`. Bolt ignored the attribute.
+  - A function with `@paginate` that is not the route: another handler calls it, or an override calls `super().list()`. Bolt now uses the return type of the function. For a `list` method with no return type, Bolt uses the serializer of the ViewSet.
+
+  **Behavior change:** Two mistakes now raise `TypeError` at registration. The first is a paginated route with a response type that names fields but gives no item type, such as `Sequence[Item]` or a Struct that is not generic. Declare `list[Item]`. The second is one paginated function on two routes with different item types. Write one function for each. A value that does not fit the declared item type now gives a `500`. A page with no declared type, with `dict` or `Any`, or with the model class as its item type still has all the columns.
+- **A database backend with its own pool does not need `psycopg_pool`** - `runbolt` imported `psycopg_pool` for each PostgreSQL database with `OPTIONS["pool"]`. A backend that reuses the option for its own pool stopped at startup when `psycopg_pool` was not installed. The startup check now reads the pool of the connection. A backend with its own pool skips the check. A missing `psycopg_pool` for Django's pool still stops startup.
 
 ## [0.14.0]
 

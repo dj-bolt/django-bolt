@@ -9,6 +9,7 @@ import threading
 import pytest
 from django.db import DataError, OperationalError
 from django.db.backends.signals import connection_created
+from django.test import override_settings
 
 from django_bolt import BoltAPI, async_orm
 from django_bolt.testing import TestClient
@@ -55,10 +56,13 @@ def test_warm_reads_use_a_pipeline_before_idle_connections(on_loop, monkeypatch,
         cold = await asyncio.gather(*(async_orm.fetch(pg.ALIAS, f"SELECT pg_backend_pid(), {n}", ()) for n in range(4)))
         for n in range(6):
             await _quick(n)
+        before = async_orm.pool_stats(pg.ALIAS)["pipelined"]
         hot = await asyncio.gather(*(_quick(n) for n in range(4)))
+        assert async_orm.pool_stats(pg.ALIAS)["pipelined"] - before == 4 - sessions
         return {"cold": len({rows[0][0] for rows in cold}), "hot": len(set(hot))}
 
-    assert _exercise(reads) == {"cold": 4, "hot": sessions}
+    with override_settings(BOLT_ORM_POOL_STATS=True):
+        assert _exercise(reads) == {"cold": 4, "hot": sessions}
 
 
 @pytest.mark.parametrize(("depth", "sessions"), [(2, 4), (4, 2), (8, 1)])

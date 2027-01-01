@@ -25,22 +25,26 @@ import asyncio
 import base64
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
-from functools import cache, wraps
-from typing import Any, Generic, TypeVar, get_args, get_origin
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from functools import lru_cache, wraps
+from types import SimpleNamespace
+from typing import Any, Generic, TypeVar, get_args, get_origin, get_type_hints, is_typeddict
 
 import msgspec
 from django.core.exceptions import FieldDoesNotExist, ValidationError
 from django.db import connections
-from django.db.models import CompositePrimaryKey, F, Field, IntegerField
+from django.db.models import CompositePrimaryKey, F, Field, IntegerField, Model
 from django.db.models.fields.tuple_lookups import Tuple, TupleGreaterThan, TupleLessThan
 
 from . import _json, async_orm
 from ._kwargs import StructRelationLoader, compile_response_coercer, compile_struct_relation_loader
+from ._response_dump import compile_serializer_dumper
+from .analysis import annotation_globals
 from .concurrency import run_in_orm_executor
 from .exceptions import ResponseValidationError, UnloadedRelationError
 from .middleware.middleware import note_config_decorator
-from .typing import REQUEST_PARAM_NAMES, unwrap_response_type
+from .serialization import split_response_annotation
+from .typing import REQUEST_PARAM_NAMES, cacheable_response_type, unwrap_response_type
 
 __all__ = [
     "PaginationBase",
@@ -55,6 +59,10 @@ __all__ = [
 T = TypeVar("T")
 # A cursor uses the URL-safe base64 alphabet. A cursor from an earlier release has "+" and "/".
 _URL_SAFE_TO_STANDARD = str.maketrans("-_", "+/")
+# The types that name no field. An item of such a type has all the columns of the model.
+_UNTYPED = (Any, object, dict, Mapping, MutableMapping)
+# get_serializer_class() can make a class in each request, so a cache by item type has a limit.
+_ITEM_TYPE_CACHE_SIZE = 256
 
 
 def _cursor_field(model: Any, name: str) -> Any:
@@ -150,9 +158,9 @@ class PaginatedResponse(msgspec.Struct, Generic[T], omit_defaults=True):  # noqa
     previous_cursor: str | None = None
 
 
-def extract_pagination_item_type(response_type: Any) -> type | None:
+def extract_pagination_item_type(response_type: Any, response_class: type = PaginatedResponse) -> type | None:
     """
-    Extract item type from list[T] or PaginatedResponse[T] for pagination.
+    Extract item type from list[T], PaginatedResponse[T] or response_class[T] for pagination.
 
     This is used by the route decorator to determine the serializer class
     when a handler is decorated with @paginate and has a response_model
@@ -160,6 +168,7 @@ def extract_pagination_item_type(response_type: Any) -> type | None:
 
     Args:
         response_type: Type annotation (e.g., list[UserSerializer])
+        response_class: The envelope type of the pagination class
 
     Returns:
         The item type (e.g., UserSerializer), or None if not extractable
@@ -175,11 +184,45 @@ def extract_pagination_item_type(response_type: Any) -> type | None:
     if origin is list:
         return args[0]
 
-    # Handle PaginatedResponse[T]
-    if origin is PaginatedResponse:
+    # Handle the envelope of the page
+    if origin is PaginatedResponse or origin is response_class:
         return args[0]
 
     return None
+
+
+def declared_item_type(response_type: Any, response_class: type) -> Any:
+    """Return the item type that the response type of a paginated route names, or None if it names no field.
+
+    Raises:
+        TypeError: The type names fields, but not as ``list[Item]`` or as an
+            envelope. Without the error, each item would have all the columns
+            of the model.
+    """
+    # `-> list[Item] | JSON` names the item type too.
+    response_type, _ = split_response_annotation(response_type)
+    if response_type is None or response_type is type(None):
+        return None
+    item_type = extract_pagination_item_type(response_type, response_class)
+    if item_type is not None:
+        # A hashable alias can hide unhashable metadata on the item.
+        return cacheable_response_type(item_type)
+    body_type = unwrap_response_type(response_type)
+    if (get_origin(body_type) or body_type) in _UNTYPED:
+        return None
+    if get_args(body_type) or (body_type is not response_class and _names_fields(body_type)):
+        raise TypeError(
+            f"@paginate cannot read the item type from the response type {response_type!r}. "
+            f"Declare list[Item], where Item is the type of one row."
+        )
+    return None
+
+
+def _names_fields(cls: Any) -> bool:
+    """Return True for a Struct, a dataclass, an attrs class, a NamedTuple or a TypedDict."""
+    return is_typeddict(cls) or any(
+        hasattr(cls, name) for name in ("__struct_fields__", "__dataclass_fields__", "__attrs_attrs__", "_fields")
+    )
 
 
 class PaginationBase(ABC):
@@ -299,41 +342,39 @@ class PaginationBase(ABC):
         Supports:
         - Bolt Serializer: from_model() + dump_many() (fastest). A dict is
           validated, as a ``list[Serializer]`` response type with no ``@paginate``
-        - msgspec.Struct: one msgspec.convert() for the page, as a
-          ``list[Struct]`` response type with no ``@paginate``
-        - Fallback: _model_to_dict() for backwards compatibility
+        - Each other type that names its fields, such as a msgspec.Struct or a
+          dataclass: one msgspec.convert() for the page, as a ``list[Item]``
+          response type with no ``@paginate``
+        - No type, or a type that names no field, such as dict or the model
+          itself: _model_to_dict(), which gives all the columns
 
         Args:
             items: List of raw items (Django models, dicts or Structs)
 
         Returns:
-            List of Struct instances for a plain msgspec.Struct item type,
-            else a list of dictionaries. Both are ready for JSON serialization.
+            List of dictionaries for a Bolt Serializer and for an item with no
+            type, else a list of instances of the item type. Both are ready for
+            JSON serialization.
 
         Raises:
-            ResponseValidationError: An item does not fit the Struct or the
-                Serializer item type.
+            ResponseValidationError: An item does not fit the item type.
         """
         if not items:
             return []
 
-        if self.serializer_class is None:
-            # Backwards compatibility: use _model_to_dict fallback
+        serializer_class = _bolt_serializer(self.serializer_class)
+        if serializer_class is not None:
+            return await _dump_serializer_page(serializer_class, items)
+
+        convert_page = _page_converter(self.serializer_class)
+        if convert_page is None:
             return [self._model_to_dict(item) for item in items]
 
-        convert_page = _struct_page_converter(self.serializer_class)
-        if convert_page is not None:
-            relation_loader = _struct_relation_loader(self.serializer_class)
-            if relation_loader is not None:
-                # After the cursor: a CursorPagination reads it from the instances.
-                items = relation_loader.rows(items)
-            return convert_page(items)
-
-        if getattr(self.serializer_class, "__is_bolt_serializer__", False):
-            return await _dump_serializer_page(self.serializer_class, items)
-
-        # Fallback for unknown serializer types
-        return [self._model_to_dict(item) for item in items]
+        relation_loader = _struct_relation_loader(self.serializer_class)
+        if relation_loader is not None:
+            # After the cursor: a CursorPagination reads it from the instances.
+            items = relation_loader.rows(items)
+        return convert_page(items)
 
     async def _evaluate_queryset_slice(self, queryset: Any) -> list[Any]:
         """
@@ -356,8 +397,8 @@ class PaginationBase(ABC):
         # both per-chunk overhead AND a cross-request serialization point.
         relation_loader = _struct_relation_loader(self.serializer_class)
         if hasattr(queryset, "_iterable_class") and hasattr(queryset, "model"):
-            serializer_class = self.serializer_class
-            if getattr(serializer_class, "__is_bolt_serializer__", False):
+            serializer_class = _bolt_serializer(self.serializer_class)
+            if serializer_class is not None:
                 # Pre-load what the item serializer reads (select_related /
                 # prefetch_related / annotate) so a page never costs N+1.
                 queryset = serializer_class._prepare_queryset(queryset)
@@ -892,32 +933,47 @@ async def _dump_serializer_page(serializer_class: Any, items: list[Any]) -> list
         raise ResponseValidationError([{"loc": ["response"], "msg": str(exc), "type": "validation_error"}]) from exc
 
 
-@cache
-def _struct_page_converter(item_type: type) -> Callable[[list[Any]], list[Any]] | None:
-    """The conversion of one page for a plain msgspec.Struct item type, else None. Built one time per type.
+@lru_cache(maxsize=_ITEM_TYPE_CACHE_SIZE)
+def _bolt_serializer(item_type: Any) -> Any:
+    """Return the Bolt Serializer that the item type names, else None. ``Annotated`` and an alias do not change it."""
+    item_type = unwrap_response_type(item_type)
+    is_serializer = isinstance(item_type, type) and getattr(item_type, "__is_bolt_serializer__", False)
+    return item_type if is_serializer else None
 
-    The conversion is that of a ``list[Struct]`` response type with no
+
+@lru_cache(maxsize=_ITEM_TYPE_CACHE_SIZE)
+def _page_converter(item_type: Any) -> Callable[[list[Any]], list[Any]] | None:
+    """The conversion of one page to the item type, or None if the type names no field. Built one time per type.
+
+    The conversion is that of a ``list[Item]`` response type with no
     ``@paginate``: msgspec reads a dict by key and each other object by
     attribute. Thus the page has the same items, and a value that does not fit
-    the Struct gives the same response validation error.
+    the item type gives the same response validation error. The model itself
+    names all its columns, so it needs no conversion.
     """
-    struct_type = unwrap_response_type(item_type)
-    if not (isinstance(struct_type, type) and issubclass(struct_type, msgspec.Struct)):
-        return None
-    if getattr(struct_type, "__is_bolt_serializer__", False):
+    body_type = unwrap_response_type(item_type)
+    if (
+        body_type is None
+        or (get_origin(body_type) or body_type) in _UNTYPED
+        or (isinstance(body_type, type) and issubclass(body_type, Model))
+    ):
         return None
     coerce, _ = compile_response_coercer(list[item_type])
+    # The response type of the route can hide the item type: a status map, or a
+    # handler that calls this one. Thus the page dumps each Serializer itself.
+    dump = compile_serializer_dumper(list[item_type])
 
     def convert_page(items: list[Any]) -> list[Any]:
         try:
-            return coerce(items)
+            page = coerce(items)
         except msgspec.ValidationError as exc:
             raise ResponseValidationError([exc]) from exc
+        return page if dump is None else dump(page)
 
     return convert_page
 
 
-@cache
+@lru_cache(maxsize=_ITEM_TYPE_CACHE_SIZE)
 def _struct_relation_loader(item_type: Any) -> StructRelationLoader | None:
     """The relation loader for a plain msgspec.Struct item type with a nested Struct, else None. Built one time per type."""
     item_type = unwrap_response_type(item_type)
@@ -926,6 +982,51 @@ def _struct_relation_loader(item_type: Any) -> StructRelationLoader | None:
     if getattr(item_type, "__is_bolt_serializer__", False):
         return None
     return compile_struct_relation_loader(item_type)
+
+
+class PageItems:
+    """The item type of a ``@paginate`` handler. Registration of the route sets it.
+
+    The handler and each wrapper of it share one object: ``functools.wraps``
+    copies the reference. Thus the item type also gets to the handler through a
+    decorator between the route and ``@paginate``.
+    """
+
+    __slots__ = ("is_registered", "item_type", "resolve")
+
+    def __init__(self) -> None:
+        self.is_registered = False
+        self.item_type: Any = None
+        # Gives the item type of one request, from the positional arguments of
+        # the handler. A ViewSet with no declared type for its list sets it.
+        self.resolve: Callable[[tuple[Any, ...]], Any] | None = None
+
+    def declare(self, item_type: Any) -> None:
+        """Set the item type. Two types are an error: one route would send the fields of the other."""
+        if self.item_type is not None and self.item_type != item_type:
+            raise TypeError(
+                f"One @paginate function cannot serve the item types {self.item_type!r} and {item_type!r}. "
+                f"Write one @paginate function for each item type."
+            )
+        self.item_type = item_type
+
+    def use_declared_type(self, handler: Callable, response_class: type) -> None:
+        """Take the item type from the ``response_model`` attribute or the return annotation of ``handler``.
+
+        No route has the handler: another handler or an overriding method calls it.
+        """
+        if hasattr(handler, "response_model"):
+            response_type = handler.response_model
+        else:
+            # Only the return type: a name of another annotation can be missing at run time.
+            returns = SimpleNamespace(__annotations__={"return": inspect.get_annotations(handler).get("return")})
+            response_type = get_type_hints(returns, globalns=annotation_globals(handler), include_extras=True)["return"]
+        if isinstance(response_type, dict):
+            # A status map: the page has the type of the first 2xx code, else of the ... entry.
+            code = min((c for c in response_type if isinstance(c, int) and 200 <= c < 300), default=...)
+            response_type = response_type.get(code)
+        self.item_type = declared_item_type(cacheable_response_type(response_type), response_class)
+        self.is_registered = True
 
 
 def paginate(pagination_class: type[PaginationBase] = PageNumberPagination):
@@ -975,16 +1076,18 @@ def paginate(pagination_class: type[PaginationBase] = PageNumberPagination):
         # Store original handler for introspection
         original_handler = handler
         signature, request_getter, added_request_index = _compile_request_getter(original_handler)
-        cached_paginator: PaginationBase | None = None
+        page_items = PageItems()
+
+        @lru_cache(maxsize=_ITEM_TYPE_CACHE_SIZE)
+        def paginator_for(item_type: Any) -> PaginationBase:
+            """Return the paginator of an item type. Only a ViewSet can have more than one."""
+            paginator = pagination_class()
+            if item_type is not None:
+                paginator.serializer_class = item_type
+            return paginator
 
         @wraps(handler)
         async def wrapper(*args, **kwargs):
-            nonlocal cached_paginator
-
-            if cached_paginator is None:
-                cached_paginator = pagination_class()
-                cached_paginator.serializer_class = getattr(wrapper, "__serializer_class__", None)
-
             request = request_getter(args, kwargs)
             if added_request_index is not None:
                 # The handler has no request parameter. Remove the argument that the signature adds.
@@ -1001,8 +1104,14 @@ def paginate(pagination_class: type[PaginationBase] = PageNumberPagination):
             if handler_is_async:
                 queryset = await queryset
 
+            if not page_items.is_registered:
+                page_items.use_declared_type(wrapper, pagination_class.response_class)
+            # After the call: a view sets its request and its action in the call.
+            item_type = page_items.item_type if page_items.resolve is None else page_items.resolve(args)
+            paginator = paginator_for(item_type)
+
             # Apply pagination using dict version
-            paginated = await cached_paginator.paginate_queryset(queryset, request)
+            paginated = await paginator.paginate_queryset(queryset, request)
 
             return paginated
 
@@ -1015,6 +1124,7 @@ def paginate(pagination_class: type[PaginationBase] = PageNumberPagination):
         # Mark that this handler returns PaginatedResponse for serialization
         wrapper.__paginated__ = True
         wrapper.__pagination_class__ = pagination_class
+        wrapper.__pagination_items__ = page_items
 
         return wrapper
 

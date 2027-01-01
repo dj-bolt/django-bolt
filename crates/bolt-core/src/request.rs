@@ -523,6 +523,24 @@ impl PyRequest {
         Ok(())
     }
 
+    /// Give request_started its own header strings. A receiver can edit the dict.
+    #[getter]
+    fn _signal_headers<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        if let Some(raw) = &self.raw_headers {
+            return Ok(crate::type_coercion::string_map_to_py_dict(py, raw, &[])?.unbind());
+        }
+        match &self.headers {
+            Some(headers) => Ok(headers.bind(py).copy()?.unbind()),
+            None => Ok(PyDict::new(py).unbind()),
+        }
+    }
+
+    /// Supply the encoded bytes for request_started without building a full path.
+    #[getter]
+    fn _signal_query_string<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, self.query_string.as_bytes())
+    }
+
     /// Get the full path with query string (Django-compatible).
     ///
     /// Example:
