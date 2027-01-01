@@ -11,6 +11,7 @@ from django.conf import settings
 from django.contrib.staticfiles.storage import staticfiles_storage
 
 from .. import _json
+from . import _assets
 from .diagnostics import _SafeSchemaDict, encode_schema
 
 if TYPE_CHECKING:
@@ -33,9 +34,7 @@ __all__ = (
     "StoplightRenderPlugin",
 )
 
-_favicon_url = (
-    "https://cdn.jsdelivr.net/gh/FarhanAliRaza/django-bolt@f753a90ad11fc930dedd926bc666226eb2902fe8/docs/favicon.png"
-)
+_favicon_url = _assets.FAVICON
 _default_favicon = f"<link rel='icon' type='image/png' href='{_favicon_url}'>"
 _favicon_setting = "OPENAPI_FAVICON"
 _favicon_media_types = {
@@ -49,23 +48,8 @@ _favicon_media_types = {
 _default_style = "<style>body { margin: 0; padding: 0 }</style>"
 
 
-# Match the complete URL. A custom file or another version has different bytes.
-# Verify each CDN file against its npm archive or Git commit before an update.
-_ASSET_INTEGRITY = {
-    "https://cdn.jsdelivr.net/gh/litestar-org/branding@1e0399890cc1370a610af02d196b5f643a7d523e/assets/openapi/scalar.css": "sha384-/O/iW3+WmnUKQT792WKb+Hi9lyyKIukp5AwNVcj6K/P62rB1JVZpNJ/MTqqDOtfk",
-    "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0": "sha384-xe2T/vWpnA8/GyHv6E94/qAF/Ajwj9UzVI2Q5fRon0voFzu5RRIIc+3+XDsFp5zB",
-    "https://cdn.jsdelivr.net/npm/redoc@2.5.3/bundles/redoc.standalone.js": "sha384-xiEssMQFSpSfLbzRZCGfxxIM5QDb2DTrU6vyoZdp2sV1L6pmOMy6MpTtUoLbpC96",
-    "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.32.9/swagger-ui-bundle.js": "sha384-7FpIrfnye9wip2SqkAsMf4AwNYHk26Vh4hFxfZsWK6dr1Zr2Ig5fk25hy9lNlGHq",
-    "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.32.9/swagger-ui-standalone-preset.js": "sha384-sm24U+dUFhSIgEfhSy6d7F66jTzh7YHwjwcdFANJ87OCxOWdQPERHk3xR2MtzMLa",
-    "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.32.9/swagger-ui.css": "sha384-9Q2fpS+xeS4ffJy6CagnwoUl+4ldAYhOs9pgZuEKxypVModhmZFzeMlvVsAjf7uT",
-    "https://unpkg.com/@stoplight/elements@7.7.18/styles.min.css": "sha384-1lLf7J28IOR7k5RlItk6Y+G3hDgVB3y4RCgWNq6ZSwjYfvJXPtZAdW0uklsAZbGW",
-    "https://unpkg.com/@stoplight/elements@7.7.18/web-components.min.js": "sha384-jwkEvYXoC9AfmUQ2FBNtkXpWwWIM+AhgQf1BIeuk1NUsN0Hb5XsPS4/8cOCIMtYX",
-    "https://unpkg.com/rapidoc@9.3.4/dist/rapidoc-min.js": "sha384-MDSxszbIJtK/9YakZ3tvi2bK6LaaHnB8+Hd2/fCfih0tLa+Mqlv6HO0bZdrICjjG",
-}
-
-
 def _integrity(url: str) -> str:
-    digest = _ASSET_INTEGRITY.get(url)
+    digest = _assets.INTEGRITY.get(url)
     return f' crossorigin integrity="{digest}"' if digest else ""
 
 
@@ -259,7 +243,7 @@ class SwaggerRenderPlugin(OpenAPIRenderPlugin):
         *,
         # Swagger UI versions before 5.32.0 reject OpenAPI 3.2 documents.
         # Bolt emits 3.2.0 when an API contains the QUERY HTTP method.
-        version: str = "5.32.9",
+        version: str = _assets.VERSIONS["swagger-ui-dist"],
         js_url: str | None = None,
         css_url: str | None = None,
         standalone_preset_js_url: str | None = None,
@@ -328,7 +312,7 @@ class RedocRenderPlugin(OpenAPIRenderPlugin):
     def __init__(
         self,
         *,
-        version: str = "2.5.3",
+        version: str = _assets.VERSIONS["redoc"],
         js_url: str | None = None,
         google_fonts: bool = False,
         path: str | list[str] = "/redoc",
@@ -376,12 +360,12 @@ class RedocRenderPlugin(OpenAPIRenderPlugin):
 class ScalarRenderPlugin(OpenAPIRenderPlugin):
     """Render the OpenAPI schema using Scalar."""
 
-    _default_css_url = "https://cdn.jsdelivr.net/gh/litestar-org/branding@1e0399890cc1370a610af02d196b5f643a7d523e/assets/openapi/scalar.css"
+    _default_css_url = _assets.SCALAR_CSS
 
     def __init__(
         self,
         *,
-        version: str = "1.89.0",
+        version: str = _assets.VERSIONS["@scalar/api-reference"],
         js_url: str | None = None,
         css_url: str | None = None,
         path: str | list[str] = None,
@@ -433,7 +417,7 @@ class ScalarRenderPlugin(OpenAPIRenderPlugin):
                 </noscript>
                 <script
                   id="api-reference"
-                  data-url="{schema_url}">
+                  data-url="{escape(schema_url)}">
                 </script>
                 {options_script}
                 {_script(self.js_url)}
@@ -455,7 +439,7 @@ class RapidocRenderPlugin(OpenAPIRenderPlugin):
     def __init__(
         self,
         *,
-        version: str = "9.3.4",
+        version: str = _assets.VERSIONS["rapidoc"],
         js_url: str | None = None,
         path: str | list[str] = "/rapidoc",
         **kwargs: Any,
@@ -486,7 +470,7 @@ class RapidocRenderPlugin(OpenAPIRenderPlugin):
 
         body = f"""
           <body>
-            <rapi-doc spec-url="{schema_url}" />
+            <rapi-doc spec-url="{escape(schema_url)}" />
           </body>
         """
 
@@ -505,7 +489,7 @@ class StoplightRenderPlugin(OpenAPIRenderPlugin):
     def __init__(
         self,
         *,
-        version: str = "7.7.18",
+        version: str = _assets.VERSIONS["@stoplight/elements"],
         js_url: str | None = None,
         css_url: str | None = None,
         path: str | list[str] = "/elements",
@@ -551,7 +535,7 @@ class StoplightRenderPlugin(OpenAPIRenderPlugin):
         body = f"""
           <body>
             <elements-api
-                apiDescriptionUrl="{schema_url}"
+                apiDescriptionUrl="{escape(schema_url)}"
                 router="hash"
                 layout="sidebar"
             />

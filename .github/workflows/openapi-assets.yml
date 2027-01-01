@@ -1,0 +1,70 @@
+name: OpenAPI assets
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: openapi-assets
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version-file: pyproject.toml
+      - name: Verify the CDN files and refresh the pins
+        run: python scripts/update_openapi_assets.py
+      - name: Open or update the asset pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          file=python/django_bolt/openapi/_assets.py
+          if git diff --quiet -- "$file"; then
+            echo "The pins are current."
+            exit 0
+          fi
+
+          branch=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE&per_page=100" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .head.repo.id == .base.repo.id)
+              | .head.ref | select(test("^automation/openapi-assets-[0-9]+-[0-9]+$"))')
+          gh auth setup-git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          title="Update OpenAPI UI assets"
+          if [[ -n "$branch" ]]; then
+            # Keep all earlier commits. Never run scripts from the pull request.
+            git fetch origin "refs/heads/$branch"
+            git read-tree FETCH_HEAD
+            git add -- "$file"
+            if git diff --cached --quiet FETCH_HEAD; then
+              echo "The open pull request already has these pins."
+              exit 0
+            fi
+            commit=$(git commit-tree "$(git write-tree)" -p FETCH_HEAD -m "$title")
+            git push origin "$commit:refs/heads/$branch"
+          else
+            branch="automation/openapi-assets-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            git add -- "$file"
+            git commit -m "$title"
+            git push origin "HEAD:refs/heads/$branch"
+            gh pr create --base "$BASE" --head "$branch" --title "$title" \
+              --body "Refresh the default UI versions and SHA-384 hashes. The weekly job compared the CDN files with their npm archives or Git sources. Check the rendered documentation before merging."
+          fi
