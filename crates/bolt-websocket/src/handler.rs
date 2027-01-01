@@ -37,6 +37,7 @@ use super::config::WsConfig;
 use super::connection;
 use super::messages::WsMessage;
 use super::origin;
+use super::replies::ReplySender;
 
 /// Cached Python imports - loaded once at first WebSocket connection
 static WS_CLASS: OnceCell<Py<PyAny>> = OnceCell::new();
@@ -420,8 +421,10 @@ fn build_asgi_scope(
 struct WsConnectionState {
     /// Messages from the client
     incoming: tokio::sync::Mutex<mpsc::Receiver<WsMessage>>,
+    /// Subsequent ASGI receives must report the same close code.
+    disconnect_code: OnceLock<u16>,
     /// Channel for replies, set on accept
-    outgoing: OnceLock<connection::ReplySender>,
+    outgoing: OnceLock<Arc<ReplySender>>,
     /// Sender of the handshake decision, taken by the first decision
     handshake: Mutex<Option<oneshot::Sender<Handshake>>>,
     /// Subprotocols that the client requested
@@ -453,7 +456,7 @@ impl WsConnectionState {
     }
 
     /// A missing sender after accept means that the client left during the handshake.
-    fn sender(&self) -> PyResult<connection::ReplySender> {
+    fn sender(&self) -> PyResult<Arc<ReplySender>> {
         if let Some(sender) = self.outgoing.get() {
             return Ok(sender.clone());
         }
@@ -528,39 +531,38 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                     });
                 }
                 let mut rx = state.incoming.lock().await;
-                match rx.recv().await {
-                    Some(WsMessage::Text(text)) => Python::attach(|py| {
-                        let dict = PyDict::new(py);
-                        dict.set_item("type", "websocket.receive")?;
-                        dict.set_item("text", text)?;
-                        Ok(dict.unbind())
-                    }),
-                    Some(WsMessage::Binary(data)) => Python::attach(|py| {
-                        let dict = PyDict::new(py);
-                        dict.set_item("type", "websocket.receive")?;
-                        dict.set_item("bytes", pyo3::types::PyBytes::new(py, &data))?;
-                        Ok(dict.unbind())
-                    }),
+                let code = match rx.recv().await {
+                    Some(WsMessage::Text(text)) => {
+                        return Python::attach(|py| {
+                            let dict = PyDict::new(py);
+                            dict.set_item("type", "websocket.receive")?;
+                            dict.set_item("text", text)?;
+                            Ok(dict.unbind())
+                        });
+                    }
+                    Some(WsMessage::Binary(data)) => {
+                        return Python::attach(|py| {
+                            let dict = PyDict::new(py);
+                            dict.set_item("type", "websocket.receive")?;
+                            dict.set_item("bytes", pyo3::types::PyBytes::new(py, &data))?;
+                            Ok(dict.unbind())
+                        });
+                    }
                     Some(WsMessage::Disconnect { code }) => {
-                        // End the grace period after all replies to previous messages.
                         if let Some(sender) = state.outgoing.get() {
                             sender.disconnect_read();
                         }
-                        Python::attach(|py| {
-                            let dict = PyDict::new(py);
-                            dict.set_item("type", "websocket.disconnect")?;
-                            dict.set_item("code", code)?;
-                            Ok(dict.unbind())
-                        })
+                        *state.disconnect_code.get_or_init(|| code)
                     }
-                    None => Python::attach(|py| {
-                        let dict = PyDict::new(py);
-                        dict.set_item("type", "websocket.disconnect")?;
-                        // The transport ended without a close frame.
-                        dict.set_item("code", 1006)?;
-                        Ok(dict.unbind())
-                    }),
-                }
+                    // Only a transport loss without a close frame gets 1006.
+                    None => state.disconnect_code.get().copied().unwrap_or(1006),
+                };
+                Python::attach(|py| {
+                    let dict = PyDict::new(py);
+                    dict.set_item("type", "websocket.disconnect")?;
+                    dict.set_item("code", code)?;
+                    Ok(dict.unbind())
+                })
             })?;
             Ok(future.into())
         }
@@ -947,6 +949,7 @@ pub async fn handle_websocket_upgrade(
     let (handshake_tx, handshake_rx) = oneshot::channel::<Handshake>();
     let ws_state = Arc::new(WsConnectionState {
         incoming: tokio::sync::Mutex::new(to_python_rx),
+        disconnect_code: OnceLock::new(),
         outgoing: OnceLock::new(),
         handshake: Mutex::new(Some(handshake_tx)),
         subprotocols,

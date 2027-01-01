@@ -6,11 +6,18 @@ it received, so the test can check the scope follows the ASGI specification.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 from django_bolt import BoltAPI, WebSocket
 
 api = BoltAPI()
+closes: list[int] = []
+
+
+@api.get("/closes")
+async def close_codes():
+    return {"codes": closes}
 
 
 @api.get("/health")
@@ -34,6 +41,11 @@ async def echo_app(scope, receive, send):
 
     # Channels always sends the subprotocol key, often as None.
     await send({"type": "websocket.accept", "subprotocol": None})
+
+    if scope["path"].endswith("/disconnect"):
+        events = await asyncio.gather(receive(), receive())
+        closes.extend(event["code"] for event in events)
+        return
 
     headers = {name.decode(): value.decode() for name, value in scope["headers"]}
     await send(

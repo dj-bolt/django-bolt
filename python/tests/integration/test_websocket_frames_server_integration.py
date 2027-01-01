@@ -120,6 +120,23 @@ def test_ping_between_fragments_gets_a_pong(server):
 
 
 @pytest.mark.server_integration
+def test_buffered_pings_preserve_fragments_and_the_close(server):
+    websocket, conn = connect(server)
+    payloads = [bytes([i]) for i in range(33)]
+    send_in_one_write(
+        websocket,
+        encode(TEXT, b"frag", fin=False),
+        *(encode(PING, data) for data in payloads),
+        encode(CONTINUATION, b"ment"),
+        encode(CLOSE, (4000).to_bytes(2, "big")),
+    )
+    for data in payloads:
+        assert next_frame(websocket) == (PONG, data)
+    assert next_frame(websocket) == (TEXT, b"fragment")
+    assert_closed(server, websocket, conn, 4000)
+
+
+@pytest.mark.server_integration
 def test_character_split_over_fragments_is_valid(server):
     """Autobahn 6.2.x: a fragment boundary can cut a character."""
     data = "κόσμε €".encode()

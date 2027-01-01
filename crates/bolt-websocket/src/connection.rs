@@ -10,7 +10,7 @@ use actix_http::ws::{CloseReason, Codec, Frame, Message, ProtocolError};
 use actix_web::error::PayloadError;
 use actix_web::web::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::{Instant, Interval, interval_at, timeout_at};
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -19,6 +19,7 @@ use super::config::WsConfig;
 use super::fragments::{FragmentJoiner, Joined};
 use super::frame_limit::FrameLimit;
 use super::messages::WsMessage;
+use super::replies::{self, Replies, ReplySender};
 
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Give the handler time to reply to messages that preceded a close.
@@ -29,56 +30,14 @@ pub(crate) fn python_channel(size: usize) -> (mpsc::Sender<WsMessage>, mpsc::Rec
     mpsc::channel(size + 1)
 }
 
-struct Reply {
-    message: Message,
-    taken: oneshot::Sender<()>,
-}
-
-impl Reply {
-    fn take(self) -> Message {
-        // A cancelled send no longer waits for confirmation.
-        let _ = self.taken.send(());
-        self.message
-    }
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct ReplySender {
-    queue: mpsc::Sender<Reply>,
-    disconnect: Arc<Notify>,
-}
-
-impl ReplySender {
-    /// Report success when the response stream takes the reply for output.
-    pub(crate) async fn send(&self, message: Message) -> Result<(), ()> {
-        let close = matches!(message, Message::Close(_));
-        let (taken, confirmed) = oneshot::channel();
-        self.queue
-            .send(Reply { message, taken })
-            .await
-            .map_err(|_| ())?;
-        confirmed.await.map_err(|_| ())?;
-        if close {
-            // Keep the handler state alive until the stream closes the queue.
-            self.queue.closed().await;
-        }
-        Ok(())
-    }
-
-    /// A cancelled receive must not lose the disconnect while it waits for queue space.
-    pub(crate) fn disconnect_read(&self) {
-        self.disconnect.notify_one();
-    }
-}
-
 struct Connection<S> {
     input: FrameLimit<S>,
     buffer: BytesMut,
     codec: Codec,
     fragments: FragmentJoiner,
     to_python: mpsc::Sender<WsMessage>,
-    replies: mpsc::Receiver<Reply>,
-    disconnect_read: Arc<Notify>,
+    replies: Replies,
+    pending_frame: Option<Result<Frame, ProtocolError>>,
     _slot: ConnectionSlot,
     heartbeat: Interval,
     last_frame: Instant,
@@ -95,17 +54,13 @@ pub(crate) fn connect<S>(
     slot: ConnectionSlot,
     config: &WsConfig,
 ) -> (
-    ReplySender,
+    Arc<ReplySender>,
     impl Stream<Item = Result<Bytes, ProtocolError>> + use<S>,
 )
 where
     S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
 {
-    let (queue, replies) = mpsc::channel(1);
-    let sender = ReplySender {
-        queue,
-        disconnect: Arc::new(Notify::new()),
-    };
+    let (sender, replies) = replies::channel();
     let now = Instant::now();
     let connection = Connection {
         input: FrameLimit::new(input, config.max_message_size),
@@ -114,7 +69,7 @@ where
         fragments: FragmentJoiner::new(config.max_message_size),
         to_python,
         replies,
-        disconnect_read: sender.disconnect.clone(),
+        pending_frame: None,
         _slot: slot,
         heartbeat: interval_at(now + config.heartbeat_interval, config.heartbeat_interval),
         last_frame: now,
@@ -124,15 +79,12 @@ where
         closing: None,
     };
 
-    let output = stream::unfold(Some(connection), |state| async move {
+    // Move only the pointer between the stream and its future for each reply.
+    let output = stream::unfold(Some(Box::new(connection)), |state| async move {
         let mut connection = state?;
         let message = connection.next_message().await?;
         let close = matches!(message, Message::Close(_));
-        let mut bytes = BytesMut::new();
-        let result = connection
-            .codec
-            .encode(message, &mut bytes)
-            .map(|()| bytes.freeze());
+        let result = connection.encode(message);
         let next = (!close && result.is_ok()).then_some(connection);
         Some((result, next))
     });
@@ -168,19 +120,37 @@ impl<S> Connection<S>
 where
     S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
 {
+    fn encode(&mut self, message: Message) -> Result<Bytes, ProtocolError> {
+        const MAX_PONGS: usize = 16;
+        let mut bytes = BytesMut::new();
+        let Message::Pong(first) = message else {
+            self.codec.encode(message, &mut bytes)?;
+            return Ok(bytes.freeze());
+        };
+
+        // A pong has a two-byte header and at most 125 bytes of payload.
+        bytes.reserve(2 + first.len() + self.buffer.len().min((MAX_PONGS - 1) * 127));
+        self.codec.encode(Message::Pong(first), &mut bytes)?;
+        // Batch only buffered pings. Never wait for another read or pass a data frame.
+        for _ in 1..MAX_PONGS {
+            match self.codec.decode(&mut self.buffer) {
+                Ok(Some(Frame::Ping(data))) => {
+                    self.codec.encode(Message::Pong(data), &mut bytes)?
+                }
+                other => {
+                    self.pending_frame = other.transpose();
+                    break;
+                }
+            }
+        }
+        Ok(bytes.freeze())
+    }
+
     async fn next_message(&mut self) -> Option<Message> {
         loop {
             if let Some((deadline, reason)) = self.closing.take() {
-                // Finish queued replies before we act on the disconnect notification.
-                let next = async {
-                    tokio::select! {
-                        biased;
-                        reply = self.replies.recv() => reply.map(Reply::take),
-                        _ = self.disconnect_read.notified() => None,
-                    }
-                };
                 if Instant::now() < deadline
-                    && let Ok(Some(reply)) = timeout_at(deadline, next).await
+                    && let Ok(Some(reply)) = timeout_at(deadline, self.replies.recv()).await
                     && !matches!(reply, Message::Close(_))
                 {
                     self.closing = Some((deadline, reason));
@@ -201,13 +171,17 @@ where
                     return Some(Message::Ping(Bytes::new()));
                 }
                 reply = self.replies.recv() => {
-                    let reply = reply.map(Reply::take);
                     if let Some(Message::Close(reason)) = &reply {
                         self.disconnect(reason);
                     }
                     return reply;
                 }
-                frame = read_frame(&mut self.input, &mut self.buffer, &mut self.codec) => {
+                frame = async {
+                    if let Some(frame) = self.pending_frame.take() {
+                        return Some(frame);
+                    }
+                    read_frame(&mut self.input, &mut self.buffer, &mut self.codec).await
+                } => {
                     self.last_frame = Instant::now();
                     if let Some(reply) = self.handle_frame(frame?) {
                         return Some(reply);
@@ -370,6 +344,92 @@ mod tests {
     }
 
     #[test]
+    fn buffered_pings_share_a_chunk_and_flush_before_a_partial_frame() {
+        actix_web::rt::System::new().block_on(async {
+            let mut input = client_frame(OpCode::Ping, b"one", 0);
+            input.extend_from_slice(&client_frame(OpCode::Ping, b"two", 0));
+            input.extend_from_slice(&client_frame(OpCode::Ping, b"three", 0)[..7]);
+            let (tx, _rx) = python_channel(1);
+            let (_sender, output) = connect(
+                stream::iter([Ok(input.freeze())]).chain(stream::pending()),
+                tx,
+                ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+                &test_config(),
+            );
+            let mut output = std::pin::pin!(output);
+            let chunk = output.next().now_or_never().unwrap().unwrap().unwrap();
+            assert_eq!(
+                server_frames(chunk.into()),
+                vec![
+                    (OpCode::Pong, b"one".to_vec()),
+                    (OpCode::Pong, b"two".to_vec())
+                ]
+            );
+            assert!(output.next().now_or_never().is_none());
+        });
+    }
+
+    #[test]
+    fn a_ping_batch_leaves_room_for_other_work() {
+        actix_web::rt::System::new().block_on(async {
+            let mut input = BytesMut::new();
+            for i in 0..40 {
+                input.extend_from_slice(&client_frame(OpCode::Ping, &[i], 0));
+            }
+            input.extend_from_slice(&client_frame(OpCode::Ping, b"bad", 0b100));
+            let (tx, _rx) = python_channel(1);
+            let (_sender, output) = connect(
+                stream::iter([Ok(input.freeze())]),
+                tx,
+                ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+                &test_config(),
+            );
+            let mut output = std::pin::pin!(output);
+            let mut frames = Vec::new();
+            let mut chunks = Vec::new();
+            while let Some(chunk) = output.next().await {
+                let batch = server_frames(chunk.unwrap().into());
+                chunks.push(batch.len());
+                frames.extend(batch);
+            }
+            assert_eq!(chunks, [16, 16, 8, 1]);
+            let mut expected: Vec<_> = (0..40).map(|i| (OpCode::Pong, vec![i])).collect();
+            expected.push((OpCode::Close, close_payload(1002, "Protocol error")));
+            assert_eq!(frames, expected);
+        });
+    }
+
+    #[test]
+    fn overlapping_sends_keep_order_and_fail_if_the_stream_ends() {
+        actix_web::rt::System::new().block_on(async {
+            let (tx, _rx) = python_channel(1);
+            let (sender, output) = connect(
+                stream::pending(),
+                tx,
+                ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+                &test_config(),
+            );
+            let mut output = Box::pin(output);
+            let mut first = Box::pin(sender.send(Message::Text("one".into())));
+            let mut second = Box::pin(sender.send(Message::Text("two".into())));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut second).is_pending());
+            let first_chunk = output.next().await.unwrap().unwrap();
+            first.await.unwrap();
+            assert_eq!(
+                server_frames(first_chunk.into()),
+                [(OpCode::Text, b"one".to_vec())]
+            );
+            assert!(futures_util::poll!(&mut second).is_pending());
+            let mut third = Box::pin(sender.send(Message::Text("three".into())));
+            assert!(futures_util::poll!(&mut third).is_pending());
+            drop(output);
+            assert!(second.await.is_err());
+            assert!(third.await.is_err());
+        });
+    }
+
+    #[test]
     fn a_reply_waits_until_the_stream_takes_it() {
         actix_web::rt::System::new().block_on(async {
             for message in [
@@ -433,7 +493,7 @@ mod tests {
     /// Gives the frames of the server and the time until the server ends the connection.
     fn run<F, Fut>(input: BytesMut, handler: F) -> (Vec<(OpCode, Vec<u8>)>, Duration)
     where
-        F: FnOnce(ReplySender, mpsc::Receiver<WsMessage>) -> Fut + 'static,
+        F: FnOnce(Arc<ReplySender>, mpsc::Receiver<WsMessage>) -> Fut + 'static,
         Fut: std::future::Future<Output = ()> + 'static,
     {
         actix_web::rt::System::new().block_on(async move {
@@ -459,7 +519,7 @@ mod tests {
     }
 
     /// The Python handler of an echo route: it replies to each message and ends at the disconnect.
-    async fn echo(sender: ReplySender, mut rx: mpsc::Receiver<WsMessage>) {
+    async fn echo(sender: Arc<ReplySender>, mut rx: mpsc::Receiver<WsMessage>) {
         while let Some(message) = rx.recv().await {
             let reply = match message {
                 WsMessage::Text(text) => Message::Text(text.into()),
