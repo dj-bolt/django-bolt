@@ -13,7 +13,7 @@ use crate::middleware::client_ip::TrustedProxies;
 use crate::middleware::rate_limit::RateLimiters;
 use crate::router::Router;
 use crate::streaming::StreamConfig;
-pub use bolt_loop::TASK_LOCALS;
+pub use bolt_loop::{TASK_LOCALS, run_startup_loop};
 
 /// ASGI sub-application mount configuration.
 ///

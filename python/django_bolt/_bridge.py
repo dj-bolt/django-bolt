@@ -7,6 +7,7 @@ produces the single-argument dispatch callable Rust stores per route.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from functools import partial
 
@@ -14,6 +15,16 @@ from django.urls import get_script_prefix, set_script_prefix
 
 from ._script_prefix import restore, stream_body
 from .serialization import _BODY_STREAM
+
+
+async def _defer_mount(coroutine):
+    """Let run_coroutine_threadsafe link the task before an eager app can exit."""
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        coroutine.close()
+        raise
+    return await coroutine
 
 
 def make_bound_dispatch(dispatch, handler, handler_id, script_prefix=None):

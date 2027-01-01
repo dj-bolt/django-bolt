@@ -55,4 +55,6 @@ def test_app_module_exposes_populated_api(module_name):
     api = getattr(module, "api", None)
     assert isinstance(api, BoltAPI), f"{module_name} must define `api = BoltAPI()`"
     route_count = len(api._routes) + len(getattr(api, "_websocket_routes", [])) + len(api._native_routes)
-    assert route_count >= 2, f"{module_name} must register a health route plus at least one real route"
+    # Some fixtures serve all requests except the health check through ASGI mounts.
+    route_count += len(api._asgi_mounts)
+    assert route_count >= 2, f"{module_name} must register a health route plus at least one other route or mount"

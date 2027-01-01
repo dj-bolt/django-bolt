@@ -30,6 +30,10 @@ All notable changes to this project will be documented in this file.
   - Bolt rejects redirects and limits each discovery document and remote key set to 1 MiB. Refresh warnings omit queries and exception details.
 - WebSockets now use the Actix HTTP codec directly. On a heartbeat timeout, the client and the handler both get close code 1001.
 
+### Fixed
+
+- **A mounted ASGI app that raises `SystemExit` does not stop the other mounts** - All mounted apps share one event loop. An app that raised `SystemExit` or `KeyboardInterrupt`, for example with `sys.exit()`, stopped the loop. Each later request to a mounted app then timed out with a 504 until the process started again. Bolt routes did not stop. Now the loop continues, and the request gets a 500 if the app did not start its response.
+
 ## [0.14.1]
 
 ### Security
