@@ -55,6 +55,7 @@ from django_bolt.auth import IsAuthenticated, JWTAuthentication
 from django_bolt.auth.jwt_utils import create_jwt_for_user
 from django_bolt.db import fetch_all
 from django_bolt.middleware import DjangoMiddlewareStack
+from django_bolt.queries import primary_key_reader
 from django_bolt.serializers import Serializer, computed_field, field_validator
 from django_bolt.testing import TestClient
 from tests.test_debug_toolbar_integration import TOOLBAR, toolbar_settings  # noqa: F401 - a fixture
@@ -2038,6 +2039,99 @@ def _last_statement(db: LoopDb, pid: int) -> str:
     with psycopg.connect(**db.params, autocommit=True) as admin:
         (statement,) = admin.execute("SELECT query FROM pg_stat_activity WHERE pid = %s", (pid,)).fetchone()
     return statement
+
+
+def test_primary_key_reader_binds_each_key_and_reads_again(on_loop):
+    read = primary_key_reader(Author, "name", "id", using=ALIAS)
+    api = BoltAPI()
+
+    @api.get("/rows")
+    async def rows():
+        return await asyncio.gather(read(1), read(2), read(99), read("3"))
+
+    with TestClient(api) as client:
+        assert client.get("/rows").json() == [["Ada", 1], ["Bob", 2], None, ["Cy", 3]]
+        Author.objects.using(ALIAS).filter(pk=1).update(name="Updated")
+        assert client.get("/rows").json() == [["Updated", 1], ["Bob", 2], None, ["Cy", 3]]
+
+
+def test_primary_key_reader_uses_the_compiled_projection(on_loop):
+    read = primary_key_reader(Author, "name", using=ALIAS)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read_two():
+        [(pid,)] = await async_orm.fetch(ALIAS, "SELECT pg_backend_pid()", ())
+        return [pid, await read(1), await read(2)]
+
+    with TestClient(api) as client:
+        pid, first, second = client.get("/read").json()
+        assert [first, second] == [["Ada"], ["Bob"]]
+        statement = _last_statement(on_loop, pid)
+        table = connections[ALIAS].ops.quote_name(Author._meta.db_table)
+        assert f'SELECT {table}."name"' in statement
+        assert f"FROM {table}" in statement
+        assert statement.endswith("LIMIT 2")
+
+
+def test_primary_key_reader_rejects_ambiguous_rows(on_loop):
+    table = connections[ALIAS].ops.quote_name(Author._meta.db_table)
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute(f"CREATE TABLE other_authors () INHERITS ({table})")
+        cursor.execute(f"INSERT INTO other_authors SELECT * FROM {table} WHERE id = 1")
+
+    read = primary_key_reader(Author, "name", using=ALIAS)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read_one():
+        with pytest.raises(Author.MultipleObjectsReturned):
+            await read(1)
+        return [await read(2)]
+
+    with TestClient(api) as client:
+        assert client.get("/read").json() == [["Bob"]]
+
+
+class _VisibleAuthors(models.Manager):
+    def get_queryset(self):
+        first = Author.objects.using(ALIAS).get(name="Ada")
+        return super().get_queryset().exclude(pk=first.pk)
+
+
+class VisibleAuthor(Author):
+    objects = _VisibleAuthors()
+
+    class Meta:
+        app_label = "django_bolt"
+        proxy = True
+
+
+def test_primary_key_reader_keeps_a_manager_that_reads_the_database(on_loop):
+    read = primary_key_reader(VisibleAuthor, "name", using=ALIAS)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read_two():
+        return [await read(1), await read(2)]
+
+    with TestClient(api) as client:
+        assert client.get("/read").json() == [None, ["Bob"]]
+
+
+def test_primary_key_reader_keeps_django_converters_and_joins(on_loop):
+    probe = primary_key_reader(LoopProbe, "built_on", using=ALIAS)
+    post = primary_key_reader(BlogPost, "author__name", using=ALIAS)
+    api = BoltAPI()
+
+    @api.get("/rows")
+    async def rows():
+        return [await probe(1), await post(1), threading.current_thread().name]
+
+    with TestClient(api) as client:
+        converted, joined, name = client.get("/rows").json()
+        assert converted == [name]
+        assert joined == ["Ada"]
 
 
 def test_aget_sends_the_sql_of_get(on_loop):
