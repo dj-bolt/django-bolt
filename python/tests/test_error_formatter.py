@@ -208,6 +208,49 @@ def test_rate_limit_429_keeps_retry_after(recorded):
     assert response.headers["x-ratelimit-limit"] == "1"
 
 
+@pytest.mark.parametrize("layout", ["direct", "mount", "merge"])
+def test_a_formatter_can_read_request_parts_the_handler_ignores(settings, layout):
+    settings.MIDDLEWARE = []
+
+    def formatter(error, request):
+        return JSON(
+            {
+                "probe": request.headers.get("x-probe"),
+                "query": request.query.get("q"),
+                "cookie": request.cookies.get("session"),
+                "body": request.body.decode(),
+            },
+            status_code=error.status,
+        )
+
+    api = BoltAPI(django_middleware=True, error_formatter=formatter if layout == "direct" else None)
+
+    @api.post("/conflict")
+    def conflict():
+        raise HTTPException(status_code=409, detail="Taken")
+
+    @api.post("/item/{item_id}")
+    def item(item_id: int):
+        raise HTTPException(status_code=409, detail="Taken")
+
+    prefix = ""
+    if layout == "mount":
+        parent = BoltAPI(error_formatter=formatter)
+        prefix = "/child"
+        parent.mount(prefix, api)
+        api = parent
+    elif layout == "merge":
+        api = Command().merge_apis([("a.api", api), ("b.api", _api_with_route("/b", formatter))])
+
+    with TestClient(api) as client:
+        for path in ("/conflict", "/item/1"):
+            response = client.post(
+                f"{prefix}{path}?q=bolt", content=b"data", headers={"X-Probe": "abc", "Cookie": "session=xyz"}
+            )
+            assert response.status_code == 409
+            assert response.json() == {"probe": "abc", "query": "bolt", "cookie": "xyz", "body": "data"}
+
+
 def test_payload_too_large_413_reaches_the_formatter(settings):
     settings.BOLT_MAX_UPLOAD_SIZE = 16
     with TestClient(_routes(BoltAPI(error_formatter=_record))) as client:
@@ -1502,7 +1545,7 @@ async def _context_formatter(error: BoltError, request) -> JSON:
 
 
 @pytest.mark.parametrize("layout", [None, "wrapper"])
-@pytest.mark.parametrize("path", ["/async", "/sync"])
+@pytest.mark.parametrize("path", ["/async", "/inline", "/sync"])
 def test_the_context_variables_of_the_request_are_visible_in_an_async_formatter(layout, path):
     api = BoltAPI(error_formatter=_context_formatter, middleware=_MIDDLEWARE_LAYOUTS[layout]() if layout else [])
 
@@ -1514,6 +1557,11 @@ def test_the_context_variables_of_the_request_are_visible_in_an_async_formatter(
 
     @api.get("/sync")
     def sync_route(request):
+        _seen.set("in-handler")
+        raise HTTPException(409, "Taken")
+
+    @api.get("/inline")
+    async def inline(request):
         _seen.set("in-handler")
         raise HTTPException(409, "Taken")
 

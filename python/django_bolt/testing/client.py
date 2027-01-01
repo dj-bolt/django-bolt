@@ -499,7 +499,7 @@ class TestClient(httpx2.Client):
 
         # Register middleware metadata if any exists
         if api._handler_middleware:
-            middleware_data = [(handler_id, meta) for handler_id, meta in api._handler_middleware.items()]
+            middleware_data = api._rust_middleware_metadata()
             _core.register_test_middleware_metadata(self.app_id, middleware_data)
 
         super().__init__(
@@ -838,7 +838,7 @@ class AsyncTestClient(httpx2.AsyncClient):
 
         # Register middleware metadata
         if api._handler_middleware:
-            middleware_data = [(handler_id, meta) for handler_id, meta in api._handler_middleware.items()]
+            middleware_data = api._rust_middleware_metadata()
             _core.register_test_middleware_metadata(self.app_id, middleware_data)
 
         super().__init__(

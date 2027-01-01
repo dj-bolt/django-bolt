@@ -59,6 +59,22 @@ def client():
 
 
 class TestNonMultipartPayloadLimit:
+    def test_a_route_that_ignores_the_body_still_checks_content_length(self, settings):
+        settings.MIDDLEWARE = []
+        settings.BOLT_MAX_UPLOAD_SIZE = MAX_PAYLOAD
+        api = BoltAPI(django_middleware=True)
+        calls = []
+
+        @api.post("/ignore")
+        def ignore():
+            calls.append(1)
+            return {"ok": True}
+
+        with TestClient(api) as client:
+            assert client.post("/ignore", content=b"x" * MAX_PAYLOAD).status_code == 200
+            assert client.post("/ignore", content=b"x" * (MAX_PAYLOAD + 1)).status_code == 413
+        assert len(calls) == 1
+
     def test_under_limit_succeeds(self, client):
         response = client.post("/json", json={"blob": "x" * 10})
         assert response.status_code == 200
