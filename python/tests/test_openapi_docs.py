@@ -470,6 +470,19 @@ def test_yaml_plugin_without_pyyaml_gives_the_json_document_after_a_comment(valu
     assert yaml.safe_load(result.stdout) == document
 
 
+def test_yaml_fallback_keeps_padded_exponents():
+    code = """
+import sys
+import msgspec
+sys.modules["yaml"] = None
+from django_bolt.openapi.plugins import YamlRenderPlugin
+schema = {"minimum": msgspec.Raw(b"1e" + b"0" * 4500 + b"1")}
+sys.stdout.write(YamlRenderPlugin().render(schema, ""))
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=60)
+    assert yaml.safe_load(result.stdout) == {"minimum": 10.0}
+
+
 def test_openapi_root_serves_the_plugin_with_the_root_path():
     """The docs root serves the plugin that has the "/" path. With no such plugin, it serves the first plugin."""
     scalar_last = BoltAPI(

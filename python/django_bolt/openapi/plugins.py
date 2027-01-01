@@ -208,7 +208,9 @@ def _yaml_token(match: re.Match[str]) -> str:
     # PyYAML requires a decimal point and an explicit exponent sign.
     if "." not in mantissa:
         mantissa += ".0"
-    return f"{mantissa}e{int(exponent):+d}"
+    if not exponent.startswith(("+", "-")):
+        exponent = "+" + exponent
+    return f"{mantissa}e{exponent}"
 
 
 class YamlRenderPlugin(OpenAPIRenderPlugin):
