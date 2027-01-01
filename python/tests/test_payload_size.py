@@ -14,6 +14,7 @@ before ``TestClient(api)``.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated
 
 import msgspec
@@ -21,6 +22,8 @@ import pytest
 from django.test import override_settings
 
 from django_bolt import BoltAPI, UploadFile
+from django_bolt.error_handlers import problem_details
+from django_bolt.middleware import CompressionConfig, no_compress
 from django_bolt.params import File, Form
 from django_bolt.testing import TestClient
 
@@ -41,6 +44,11 @@ def _max_payload(size: int):
     return override_settings(BOLT_MAX_UPLOAD_SIZE=size)
 
 
+async def _async_problem(error, request):
+    await asyncio.sleep(0)
+    return problem_details(error, request)
+
+
 @pytest.fixture
 def client():
     with _max_payload(MAX_PAYLOAD):
@@ -59,6 +67,41 @@ def client():
 
 
 class TestNonMultipartPayloadLimit:
+    @pytest.mark.parametrize("formatter", [None, problem_details, _async_problem])
+    def test_an_oversized_head_has_no_body(self, settings, formatter):
+        settings.BOLT_MAX_UPLOAD_SIZE = 4
+        api = BoltAPI(error_formatter=formatter)
+
+        @api.head("/ignore")
+        def ignore():
+            return {"ok": True}
+
+        with TestClient(api) as client:
+            response = client.request("HEAD", "/ignore", content=b"12345")
+        assert response.status_code == 413
+        assert response.content == b""
+
+    @pytest.mark.parametrize("formatter", [None, problem_details, _async_problem])
+    def test_a_size_rejection_respects_no_compress(self, settings, formatter):
+        settings.BOLT_MAX_UPLOAD_SIZE = 4
+        api = BoltAPI(compression=CompressionConfig(backend="gzip", minimum_size=0), error_formatter=formatter)
+
+        @api.post("/plain")
+        @no_compress
+        def plain():
+            return {"ok": True}
+
+        @api.post("/compressed")
+        def compressed():
+            return {"ok": True}
+
+        with TestClient(api, headers={"Accept-Encoding": "gzip"}) as client:
+            plain_response = client.post("/plain", content=b"12345")
+            compressed_response = client.post("/compressed", content=b"12345")
+        assert plain_response.status_code == compressed_response.status_code == 413
+        assert compressed_response.headers["content-encoding"] == "gzip"
+        assert "content-encoding" not in plain_response.headers
+
     def test_a_route_that_ignores_the_body_still_checks_content_length(self, settings):
         settings.MIDDLEWARE = []
         settings.BOLT_MAX_UPLOAD_SIZE = MAX_PAYLOAD

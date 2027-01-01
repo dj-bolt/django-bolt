@@ -10,8 +10,10 @@
 //! (`AppState::error_renderer_awaits`). It is one only for an async formatter
 //! that can suspend.
 
-use actix_web::http::StatusCode;
-use actix_web::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
+use actix_web::http::header::{
+    CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue,
+};
+use actix_web::http::{Method, StatusCode};
 use actix_web::{HttpRequest, HttpResponse};
 use ahash::AHashMap;
 use pyo3::exceptions::PyValueError;
@@ -61,11 +63,12 @@ pub fn format_error_response(
     let Some(info) = response.extensions_mut().remove::<ErrorInfo>() else {
         return Formatted::Ready(response);
     };
+    let head = req.method() == Method::HEAD;
     let started = Python::attach(|py| {
         let args = response_render_args(py, &response, &info, req, state)?;
         let mut task = bolt_loop::start(py, renderer.clone_ref(py), args.into_any().unbind())?;
         match task.try_result() {
-            Some(result) => formatted_response(result?.into_bound(py)).map(Ok),
+            Some(result) => formatted_response(result?.into_bound(py), head).map(Ok),
             None => Ok(Err(task)),
         }
     });
@@ -73,7 +76,7 @@ pub fn format_error_response(
         Ok(Ok(formatted)) => Formatted::Ready(formatted_or_default(Ok(formatted), response)),
         Ok(Err(task)) => Formatted::Pending(Box::pin(async move {
             let result = task.result().await;
-            let formatted = Python::attach(|py| formatted_response(result?.into_bound(py)));
+            let formatted = Python::attach(|py| formatted_response(result?.into_bound(py), head));
             formatted_or_default(formatted, response)
         })),
         Err(err) => Formatted::Ready(formatted_or_default(Err(err), response)),
@@ -96,7 +99,7 @@ pub fn format_without_await(
     };
     let formatted = Python::attach(|py| {
         let args = response_render_args(py, &response, &info, req, state)?;
-        formatted_response(renderer.bind(py).call1(args)?)
+        formatted_response(renderer.bind(py).call1(args)?, req.method() == Method::HEAD)
     });
     formatted_or_default(formatted, response)
 }
@@ -107,7 +110,20 @@ fn formatted_or_default(
     response: HttpResponse,
 ) -> HttpResponse {
     match formatted {
-        Ok(Some(formatted)) => formatted,
+        Ok(Some(mut formatted)) => {
+            // Keep the route's compression opt-out private and preserve an explicit coding.
+            if response
+                .headers()
+                .get(CONTENT_ENCODING)
+                .is_some_and(|v| v == "identity")
+                && !formatted.headers().contains_key(CONTENT_ENCODING)
+            {
+                formatted
+                    .headers_mut()
+                    .insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+            }
+            formatted
+        }
         Ok(None) => response,
         Err(err) => {
             // The Python renderer catches the errors of the formatter, so this
@@ -119,7 +135,7 @@ fn formatted_or_default(
 }
 
 /// The response for the `(status, headers, body)` of the renderer. None gives None.
-fn formatted_response(result: Bound<'_, PyAny>) -> PyResult<Option<HttpResponse>> {
+fn formatted_response(result: Bound<'_, PyAny>, head: bool) -> PyResult<Option<HttpResponse>> {
     if result.is_none() {
         return Ok(None);
     }
@@ -137,7 +153,12 @@ fn formatted_response(result: Bound<'_, PyAny>) -> PyResult<Option<HttpResponse>
             HeaderValue::try_from(value).map_err(|err| PyValueError::new_err(err.to_string()))?;
         builder.append_header((name, value));
     }
-    Ok(Some(builder.body(body)))
+    let response = builder.body(body);
+    Ok(Some(if head {
+        bolt_core::middleware::compression::head_answer(response)
+    } else {
+        response
+    }))
 }
 
 /// The arguments of the renderer for `response` and its `info`.
@@ -152,8 +173,11 @@ fn response_render_args<'py>(
     let headers: Vec<(&str, &str)> = response
         .headers()
         .iter()
-        .filter(|(name, _)| {
-            **name != CONTENT_TYPE && **name != CONTENT_LENGTH && **name != SKIP_CORS_HEADER_NAME
+        .filter(|(name, value)| {
+            **name != CONTENT_TYPE
+                && **name != CONTENT_LENGTH
+                && **name != SKIP_CORS_HEADER_NAME
+                && !(**name == CONTENT_ENCODING && *value == "identity")
         })
         .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
         .collect();
@@ -276,7 +300,7 @@ mod tests {
 
     fn formatted(source: &std::ffi::CStr) -> PyResult<Option<HttpResponse>> {
         Python::initialize();
-        Python::attach(|py| formatted_response(py.eval(source, None, None)?))
+        Python::attach(|py| formatted_response(py.eval(source, None, None)?, false))
     }
 
     #[test]
