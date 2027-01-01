@@ -50,9 +50,12 @@ pub static ACTIVE_WS_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct ConnectionSlot(());
 
 impl ConnectionSlot {
-    pub(crate) fn acquire() -> Self {
-        ACTIVE_WS_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
-        ConnectionSlot(())
+    pub(crate) fn try_acquire(limit: usize) -> Result<Self, usize> {
+        ACTIVE_WS_CONNECTIONS
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (count < limit).then(|| count + 1)
+            })
+            .map(|_| ConnectionSlot(()))
     }
 }
 
@@ -77,4 +80,16 @@ pub fn begin_drain() {
 /// Whether the server is currently draining for shutdown/recycle.
 pub fn is_draining() -> bool {
     DRAINING.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConnectionSlot;
+
+    #[test]
+    fn the_connection_limit_includes_pending_upgrades() {
+        let _pending = ConnectionSlot::try_acquire(usize::MAX).unwrap();
+        assert!(ConnectionSlot::try_acquire(1).is_err());
+        assert!(ConnectionSlot::try_acquire(0).is_err());
+    }
 }

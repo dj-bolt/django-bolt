@@ -7,6 +7,7 @@ need a raw socket. The case numbers are those of the Autobahn|Testsuite.
 from __future__ import annotations
 
 import secrets
+import socket
 import time
 from contextlib import closing, suppress
 
@@ -343,3 +344,15 @@ def test_heartbeat_timeout_sends_the_same_close_code_to_both_sides(make_server_p
     with project.start(env={"DJANGO_BOLT_WS_HEARTBEAT_INTERVAL": "1", "DJANGO_BOLT_WS_CLIENT_TIMEOUT": "0"}) as server:
         websocket, conn = connect(server)
         assert_closed(server, websocket, conn, 1001)
+
+
+@pytest.mark.server_integration
+@pytest.mark.parametrize("partial", [False, True])
+def test_transport_eof_reports_abnormal_close_only_to_handler(server, partial):
+    websocket, conn = connect(server)
+    with closing(websocket._require_socket()) as sock:
+        if partial:
+            sock.sendall(encode(TEXT, b"cut short")[:-1])
+        sock.shutdown(socket.SHUT_WR)
+        assert_connection_ends(websocket)
+    assert server.wait_for_json(f"/closes/{conn}", lambda _body: True) == {"code": 1006}

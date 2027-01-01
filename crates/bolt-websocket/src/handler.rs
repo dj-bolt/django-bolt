@@ -32,11 +32,11 @@ use bolt_core::state::AppState;
 use bolt_core::type_coercion::TypeHints;
 use bolt_core::validation::{AuthGuardResult, validate_auth_and_guards};
 
+use super::ConnectionSlot;
 use super::config::WsConfig;
 use super::connection;
 use super::messages::WsMessage;
 use super::origin;
-use super::{ACTIVE_WS_CONNECTIONS, ConnectionSlot};
 
 /// Cached Python imports - loaded once at first WebSocket connection
 static WS_CLASS: OnceCell<Py<PyAny>> = OnceCell::new();
@@ -421,7 +421,7 @@ struct WsConnectionState {
     /// Messages from the client
     incoming: tokio::sync::Mutex<mpsc::Receiver<WsMessage>>,
     /// Channel for replies, set on accept
-    outgoing: OnceLock<mpsc::Sender<ws::Message>>,
+    outgoing: OnceLock<connection::ReplySender>,
     /// Sender of the handshake decision, taken by the first decision
     handshake: Mutex<Option<oneshot::Sender<Handshake>>>,
     /// Subprotocols that the client requested
@@ -453,7 +453,7 @@ impl WsConnectionState {
     }
 
     /// A missing sender after accept means that the client left during the handshake.
-    fn sender(&self) -> PyResult<mpsc::Sender<ws::Message>> {
+    fn sender(&self) -> PyResult<connection::ReplySender> {
         if let Some(sender) = self.outgoing.get() {
             return Ok(sender.clone());
         }
@@ -544,7 +544,7 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                     Some(WsMessage::Disconnect { code }) => {
                         // End the grace period after all replies to previous messages.
                         if let Some(sender) = state.outgoing.get() {
-                            let _ = sender.send(ws::Message::Close(None)).await;
+                            sender.disconnect_read();
                         }
                         Python::attach(|py| {
                             let dict = PyDict::new(py);
@@ -556,7 +556,8 @@ fn create_receive_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<
                     None => Python::attach(|py| {
                         let dict = PyDict::new(py);
                         dict.set_item("type", "websocket.disconnect")?;
-                        dict.set_item("code", 1000)?;
+                        // The transport ended without a close frame.
+                        dict.set_item("code", 1006)?;
                         Ok(dict.unbind())
                     }),
                 }
@@ -699,8 +700,6 @@ fn create_send_fn(py: Python<'_>, state: Arc<WsConnectionState>) -> PyResult<Py<
                                 .send(close_message(code, reason))
                                 .await
                                 .map_err(|_| client_gone())?;
-                            // A later send must see the closed channel.
-                            sender.closed().await;
                         }
                         Ok(Python::attach(|py| py.None()))
                     })?;
@@ -794,17 +793,19 @@ pub async fn handle_websocket_upgrade(
             .body(r#"{"detail":"Server is shutting down"}"#));
     }
 
-    // Check connection limit FIRST (before any processing)
-    let current_connections = ACTIVE_WS_CONNECTIONS.load(Ordering::Relaxed);
-    if current_connections >= config.max_connections {
-        eprintln!(
-            "[django-bolt] WebSocket: Connection limit reached ({}/{})",
-            current_connections, config.max_connections
-        );
-        return Ok(HttpResponse::ServiceUnavailable()
-            .content_type("application/json")
-            .body(r#"{"detail":"Too many WebSocket connections"}"#));
-    }
+    // Reserve the slot before authentication can suspend the upgrade.
+    let slot = match ConnectionSlot::try_acquire(config.max_connections) {
+        Ok(slot) => slot,
+        Err(current_connections) => {
+            eprintln!(
+                "[django-bolt] WebSocket: Connection limit reached ({}/{})",
+                current_connections, config.max_connections
+            );
+            return Ok(HttpResponse::ServiceUnavailable()
+                .content_type("application/json")
+                .body(r#"{"detail":"Too many WebSocket connections"}"#));
+        }
+    };
 
     // Extract headers for rate limiting, auth and the scope
     // OPTIMIZATION: HeaderName::as_str() already returns lowercase (http crate canonical form)
@@ -904,9 +905,6 @@ pub async fn handle_websocket_upgrade(
             }
         }
     }
-
-    // The slot counts this connection until the handshake fails or the response ends.
-    let slot = ConnectionSlot::acquire();
 
     // Create channels for bidirectional communication (configurable size)
     let (to_python_tx, to_python_rx) = connection::python_channel(config.channel_buffer_size);

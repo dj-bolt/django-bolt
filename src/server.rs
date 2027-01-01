@@ -1065,12 +1065,9 @@ pub fn start_server(
                             {
                                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                             }
-                            // The 1012 close is delivered by each connection's
-                            // drain-watch poll tick; stopping Actix immediately
-                            // races it and can tear connections down with a
-                            // bare FIN before the close frame is written. Wait
-                            // (bounded) for the streams to finish closing, plus
-                            // a small margin for the final frame flush.
+                            // Each stream sends close code 1012 on its next drain check.
+                            // If we stop Actix immediately, the connection can end before
+                            // Actix writes the close frame.
                             let deadline =
                                 std::time::Instant::now() + std::time::Duration::from_secs(5);
                             while bolt_websocket::ACTIVE_WS_CONNECTIONS

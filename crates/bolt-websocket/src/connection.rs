@@ -3,13 +3,14 @@
 //! Actix polls this stream when the socket can take more data. Dropping the
 //! response drops both channels and releases the connection slot.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use actix_http::ws::{CloseReason, Codec, Frame, Message, ProtocolError};
 use actix_web::error::PayloadError;
 use actix_web::web::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt, stream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::time::{Instant, Interval, interval_at, timeout_at};
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -28,13 +29,56 @@ pub(crate) fn python_channel(size: usize) -> (mpsc::Sender<WsMessage>, mpsc::Rec
     mpsc::channel(size + 1)
 }
 
+struct Reply {
+    message: Message,
+    taken: oneshot::Sender<()>,
+}
+
+impl Reply {
+    fn take(self) -> Message {
+        // A cancelled send no longer waits for confirmation.
+        let _ = self.taken.send(());
+        self.message
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReplySender {
+    queue: mpsc::Sender<Reply>,
+    disconnect: Arc<Notify>,
+}
+
+impl ReplySender {
+    /// Report success when the response stream takes the reply for output.
+    pub(crate) async fn send(&self, message: Message) -> Result<(), ()> {
+        let close = matches!(message, Message::Close(_));
+        let (taken, confirmed) = oneshot::channel();
+        self.queue
+            .send(Reply { message, taken })
+            .await
+            .map_err(|_| ())?;
+        confirmed.await.map_err(|_| ())?;
+        if close {
+            // Keep the handler state alive until the stream closes the queue.
+            self.queue.closed().await;
+        }
+        Ok(())
+    }
+
+    /// A cancelled receive must not lose the disconnect while it waits for queue space.
+    pub(crate) fn disconnect_read(&self) {
+        self.disconnect.notify_one();
+    }
+}
+
 struct Connection<S> {
     input: FrameLimit<S>,
     buffer: BytesMut,
     codec: Codec,
     fragments: FragmentJoiner,
     to_python: mpsc::Sender<WsMessage>,
-    replies: mpsc::Receiver<Message>,
+    replies: mpsc::Receiver<Reply>,
+    disconnect_read: Arc<Notify>,
     _slot: ConnectionSlot,
     heartbeat: Interval,
     last_frame: Instant,
@@ -51,13 +95,17 @@ pub(crate) fn connect<S>(
     slot: ConnectionSlot,
     config: &WsConfig,
 ) -> (
-    mpsc::Sender<Message>,
+    ReplySender,
     impl Stream<Item = Result<Bytes, ProtocolError>> + use<S>,
 )
 where
     S: Stream<Item = Result<Bytes, PayloadError>> + Unpin,
 {
-    let (sender, replies) = mpsc::channel(1);
+    let (queue, replies) = mpsc::channel(1);
+    let sender = ReplySender {
+        queue,
+        disconnect: Arc::new(Notify::new()),
+    };
     let now = Instant::now();
     let connection = Connection {
         input: FrameLimit::new(input, config.max_message_size),
@@ -66,6 +114,7 @@ where
         fragments: FragmentJoiner::new(config.max_message_size),
         to_python,
         replies,
+        disconnect_read: sender.disconnect.clone(),
         _slot: slot,
         heartbeat: interval_at(now + config.heartbeat_interval, config.heartbeat_interval),
         last_frame: now,
@@ -107,7 +156,10 @@ where
         match input.next().await? {
             Ok(chunk) if buffer.is_empty() => *buffer = BytesMut::from(chunk),
             Ok(chunk) => buffer.extend_from_slice(&chunk),
-            Err(error) => return Some(Err(ProtocolError::Io(std::io::Error::other(error)))),
+            Err(error) => {
+                log::debug!("WebSocket transport error: {error}");
+                return None;
+            }
         }
     }
 }
@@ -119,10 +171,16 @@ where
     async fn next_message(&mut self) -> Option<Message> {
         loop {
             if let Some((deadline, reason)) = self.closing.take() {
-                // Python sends Close when it reads the disconnect or returns.
-                // The peer's close takes precedence over the handler's close.
+                // Finish queued replies before we act on the disconnect notification.
+                let next = async {
+                    tokio::select! {
+                        biased;
+                        reply = self.replies.recv() => reply.map(Reply::take),
+                        _ = self.disconnect_read.notified() => None,
+                    }
+                };
                 if Instant::now() < deadline
-                    && let Ok(Some(reply)) = timeout_at(deadline, self.replies.recv()).await
+                    && let Ok(Some(reply)) = timeout_at(deadline, next).await
                     && !matches!(reply, Message::Close(_))
                 {
                     self.closing = Some((deadline, reason));
@@ -143,6 +201,7 @@ where
                     return Some(Message::Ping(Bytes::new()));
                 }
                 reply = self.replies.recv() => {
+                    let reply = reply.map(Reply::take);
                     if let Some(Message::Close(reason)) = &reply {
                         self.disconnect(reason);
                     }
@@ -236,7 +295,7 @@ mod tests {
     use super::*;
     use actix_http::ws::{self, OpCode, Parser};
     use actix_web::web::{Bytes, BytesMut};
-    use futures_util::{StreamExt, stream};
+    use futures_util::{FutureExt, StreamExt, stream};
     use std::io;
 
     #[test]
@@ -300,26 +359,94 @@ mod tests {
         payload
     }
 
+    fn test_config() -> WsConfig {
+        WsConfig {
+            max_connections: 1,
+            channel_buffer_size: 16,
+            heartbeat_interval: Duration::from_secs(60),
+            client_timeout: Duration::from_secs(60),
+            max_message_size: 64,
+        }
+    }
+
+    #[test]
+    fn a_reply_waits_until_the_stream_takes_it() {
+        actix_web::rt::System::new().block_on(async {
+            for message in [
+                Message::Text("push".into()),
+                Message::Close(Some(ws::CloseCode::Normal.into())),
+            ] {
+                let (tx, _rx) = python_channel(1);
+                let (sender, output) = connect(
+                    stream::pending(),
+                    tx,
+                    ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+                    &test_config(),
+                );
+                let mut send = std::pin::pin!(sender.send(message));
+                assert!(futures_util::poll!(&mut send).is_pending());
+                drop(output);
+                assert!(send.await.is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn reading_a_disconnect_does_not_wait_for_or_overtake_a_queued_reply() {
+        actix_web::rt::System::new().block_on(async {
+            let (tx, mut rx) = python_channel(1);
+            let mut input = client_frame(OpCode::Text, b"one", 0);
+            input.extend_from_slice(&client_frame(OpCode::Close, &close_payload(4000, "bye"), 0));
+            let read = stream::iter([Ok(input.freeze())]);
+            let (sender, output) = connect(
+                read,
+                tx,
+                ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+                &test_config(),
+            );
+            let mut output = std::pin::pin!(output);
+            assert!(futures_util::poll!(output.next()).is_pending());
+            assert!(matches!(rx.recv().await, Some(WsMessage::Text(_))));
+            let mut send = std::pin::pin!(sender.send(Message::Text("one".into())));
+            assert!(futures_util::poll!(&mut send).is_pending());
+            assert!(matches!(
+                rx.recv().await,
+                Some(WsMessage::Disconnect { code: 4000 })
+            ));
+            sender.disconnect_read();
+            let reply = output.next().await.unwrap().unwrap();
+            send.await.unwrap();
+            assert_eq!(
+                server_frames(reply.into()),
+                vec![(OpCode::Text, b"one".to_vec())]
+            );
+            let close = output.next().now_or_never().unwrap().unwrap().unwrap();
+            assert_eq!(
+                server_frames(close.into()),
+                vec![(OpCode::Close, close_payload(4000, "bye"))]
+            );
+        });
+    }
+
     /// Run a connection that reads `input` in one read, with `handler` as the Python handler.
     ///
     /// Gives the frames of the server and the time until the server ends the connection.
     fn run<F, Fut>(input: BytesMut, handler: F) -> (Vec<(OpCode, Vec<u8>)>, Duration)
     where
-        F: FnOnce(mpsc::Sender<Message>, mpsc::Receiver<WsMessage>) -> Fut + 'static,
+        F: FnOnce(ReplySender, mpsc::Receiver<WsMessage>) -> Fut + 'static,
         Fut: std::future::Future<Output = ()> + 'static,
     {
         actix_web::rt::System::new().block_on(async move {
-            let config = WsConfig {
-                max_connections: 1,
-                channel_buffer_size: 16,
-                heartbeat_interval: Duration::from_secs(60),
-                client_timeout: Duration::from_secs(60),
-                max_message_size: 64,
-            };
+            let config = test_config();
             let (tx, rx) = python_channel(config.channel_buffer_size);
             // The client keeps the connection open after its frames.
             let read = stream::iter([Ok(input.freeze())]).chain(stream::pending());
-            let (sender, output) = connect(read, tx, ConnectionSlot::acquire(), &config);
+            let (sender, output) = connect(
+                read,
+                tx,
+                ConnectionSlot::try_acquire(usize::MAX).unwrap(),
+                &config,
+            );
             actix_web::rt::spawn(handler(sender, rx));
             let start = Instant::now();
             let chunks: Vec<Bytes> = output.map(|chunk| chunk.unwrap()).collect().await;
@@ -332,7 +459,7 @@ mod tests {
     }
 
     /// The Python handler of an echo route: it replies to each message and ends at the disconnect.
-    async fn echo(sender: mpsc::Sender<Message>, mut rx: mpsc::Receiver<WsMessage>) {
+    async fn echo(sender: ReplySender, mut rx: mpsc::Receiver<WsMessage>) {
         while let Some(message) = rx.recv().await {
             let reply = match message {
                 WsMessage::Text(text) => Message::Text(text.into()),
@@ -425,7 +552,7 @@ mod tests {
                     }
                     WsMessage::Disconnect { code } => {
                         seen.borrow_mut().push(code);
-                        let _ = sender.send(Message::Close(None)).await;
+                        sender.disconnect_read();
                         break;
                     }
                     _ => break,
@@ -469,7 +596,7 @@ mod tests {
                 }
             }
             // `receive` notifies the stream, then the handler works for a long time.
-            let _ = sender.send(Message::Close(None)).await;
+            sender.disconnect_read();
             actix_web::rt::time::sleep(Duration::from_secs(5)).await;
         });
         assert_eq!(
