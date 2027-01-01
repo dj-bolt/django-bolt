@@ -9,15 +9,43 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import gc
 import socket
 import subprocess
 import sys
+import weakref
 
 import pytest
 
 from django_bolt import BoltAPI
 from django_bolt._worker_loop import _with_running_loop, worker_sync_dispatch
 from django_bolt.testing import TestClient
+
+
+def test_dispatch_keeps_a_suspended_task_alive_until_the_response():
+    api = BoltAPI()
+    tasks = []
+
+    def wake(waiter_ref):
+        gc.collect()
+        if (waiter := waiter_ref()) is not None:
+            waiter.set_result("awake")
+
+    @api.get("/suspend")
+    async def suspend():
+        loop = asyncio.get_running_loop()
+        tasks.append(weakref.ref(asyncio.current_task()))
+        waiter = loop.create_future()
+        # Like a stream protocol, the callback has only a weak reference.
+        loop.call_soon(wake, weakref.ref(waiter))
+        return {"result": await waiter}
+
+    with TestClient(api) as client:
+        response = client.get("/suspend")
+        assert response.status_code == 200, response.text
+        assert response.json() == {"result": "awake"}
+        gc.collect()
+        assert tasks[0]() is None
 
 
 def test_with_running_loop_installs_and_restores():

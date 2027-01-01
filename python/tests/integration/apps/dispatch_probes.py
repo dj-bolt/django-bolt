@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import gc
 import os
 import signal
 import socket
@@ -428,6 +429,8 @@ async def t_worker_server():
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         writer.write(b"worker-server\n")
         await writer.drain()
+        # The stream protocol holds a weak reference to the reader while the request waits.
+        asyncio.get_running_loop().call_soon(gc.collect)
         reply = await reader.readline()
         writer.close()
         await writer.wait_closed()

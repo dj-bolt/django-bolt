@@ -648,14 +648,19 @@ impl WorkerDispatchResolver {
 }
 
 /// A task of a worker loop that `start` made.
-pub struct StartedTask(tokio::sync::oneshot::Receiver<PyResult<Py<PyAny>>>);
+pub struct StartedTask {
+    rx: tokio::sync::oneshot::Receiver<PyResult<Py<PyAny>>>,
+    // asyncio can hold only weak references while a task waits for a stream.
+    // Keep the task alive for as long as Rust waits for its result.
+    _task: Option<Py<PyAny>>,
+}
 
 impl StartedTask {
     /// The result, when the task has ended. A task that did not suspend has
     /// ended when `start` returns.
     pub fn try_result(&mut self) -> Option<PyResult<Py<PyAny>>> {
         use tokio::sync::oneshot::error::TryRecvError;
-        match self.0.try_recv() {
+        match self.rx.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Closed) => Some(Err(resolver_dropped())),
@@ -664,7 +669,7 @@ impl StartedTask {
 
     /// Wait for the end of the task.
     pub async fn result(self) -> PyResult<Py<PyAny>> {
-        self.0.await.unwrap_or_else(|_| Err(resolver_dropped()))
+        self.rx.await.unwrap_or_else(|_| Err(resolver_dropped()))
     }
 }
 
@@ -684,8 +689,11 @@ pub fn start(py: Python<'_>, dispatch: Py<PyAny>, request: Py<PyAny>) -> PyResul
     )?;
     let start = get_worker_fn(py, &WORKER_DISPATCH_START, "worker_dispatch_start")?;
     let worker_loop = current_loop(py)?;
-    start.call1(py, (dispatch, request, worker_loop.loop_obj(), resolver))?;
-    Ok(StartedTask(rx))
+    let task = start.call1(py, (dispatch, request, worker_loop.loop_obj(), resolver))?;
+    Ok(StartedTask {
+        rx,
+        _task: (!task.is_none(py)).then_some(task),
+    })
 }
 
 /// Deliberate: if the caller's future is dropped (client disconnect), the

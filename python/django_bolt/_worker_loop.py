@@ -255,15 +255,16 @@ def _worker_dispatch_start(dispatch, request, loop, resolver, task_sink=None):
             task_sink.set_task(task)
         if task.done():
             _resolve_task(task, resolver)
-        else:
-            task.add_done_callback(lambda done: _resolve_task(done, resolver))
+            return None
+        task.add_done_callback(lambda done: _resolve_task(done, resolver))
+        return task
 
-    _with_running_loop(loop, start)
+    return _with_running_loop(loop, start)
 
 
 def worker_dispatch_start(dispatch, request, loop, resolver):
-    """Start one request and arrange for its resolver to complete."""
-    _worker_dispatch_start(dispatch, request, loop, resolver)
+    """Return the suspended task so Rust can keep it alive until the response."""
+    return _worker_dispatch_start(dispatch, request, loop, resolver)
 
 
 def worker_dispatch_start_cancellable(dispatch, request, loop, resolver, task_sink):
