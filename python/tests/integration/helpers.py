@@ -452,7 +452,7 @@ class RunningServer:
                 if _process_tree_owns_listener(self.process.pid, self.port) is not False:
                     return
                 foreign_listener = True
-            time.sleep(0.2)
+            time.sleep(0.05)
         message = f"Server did not become ready on {self.base_url}{self.startup_path}"
         if foreign_listener:
             message += (

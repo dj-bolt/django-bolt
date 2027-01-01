@@ -424,10 +424,10 @@ jobs:
           artifacts: wheels-linux-x86_64-*
           wheel-pattern: ${{ fromJSON(needs.python-versions.outputs.wheel-patterns-json)[matrix.python-version] }}
 
-      # Each test starts its own server on a free port, and each PostgreSQL
-      # test makes its own database, so the tests run in parallel.
+      # Keep each file on one worker so its tests can share a server.
+      # Each server uses a free port. Each PostgreSQL test gets its own database.
       - name: Run server integration tests
-        run: uv run --no-sync pytest python/tests/integration -m "server_integration and not artifact_smoke" -n auto --dist loadfile -v
+        run: uv run --no-sync pytest python/tests/integration -m "server_integration and not artifact_smoke" -n auto --dist loadfile --durations=30 -v
 
   platform_smoke:
     name: Platform Smoke ${{ matrix.os }}

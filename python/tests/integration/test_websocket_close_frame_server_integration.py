@@ -11,7 +11,7 @@ REASON_ERROR = "ValueError: WebSocket close reason is {} bytes: the limit is 123
 CODE_ERROR = "ValueError: WebSocket close code {} is not valid: use 1000 to 1003, 1007 to 1014 or 3000 to 4999"
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def server(make_server_project):
     with make_server_project(api_module=app_module("websocket_close_frame")).start() as running:
         yield running
