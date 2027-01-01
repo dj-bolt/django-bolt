@@ -33,7 +33,9 @@ __all__ = (
     "StoplightRenderPlugin",
 )
 
-_favicon_url = "https://cdn.jsdelivr.net/gh/FarhanAliRaza/django-bolt@master/docs/favicon.png"
+_favicon_url = (
+    "https://cdn.jsdelivr.net/gh/FarhanAliRaza/django-bolt@f753a90ad11fc930dedd926bc666226eb2902fe8/docs/favicon.png"
+)
 _default_favicon = f"<link rel='icon' type='image/png' href='{_favicon_url}'>"
 _favicon_setting = "OPENAPI_FAVICON"
 _favicon_media_types = {
@@ -45,6 +47,31 @@ _favicon_media_types = {
     "webp": "image/webp",
 }
 _default_style = "<style>body { margin: 0; padding: 0 }</style>"
+
+
+# Match the complete URL. A custom file or another version has different bytes.
+# Verify each CDN file against its npm archive or Git commit before an update.
+_ASSET_INTEGRITY = {
+    "https://cdn.jsdelivr.net/gh/litestar-org/branding@1e0399890cc1370a610af02d196b5f643a7d523e/assets/openapi/scalar.css": "sha384-/O/iW3+WmnUKQT792WKb+Hi9lyyKIukp5AwNVcj6K/P62rB1JVZpNJ/MTqqDOtfk",
+    "https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0": "sha384-xe2T/vWpnA8/GyHv6E94/qAF/Ajwj9UzVI2Q5fRon0voFzu5RRIIc+3+XDsFp5zB",
+    "https://cdn.jsdelivr.net/npm/redoc@2.5.3/bundles/redoc.standalone.js": "sha384-xiEssMQFSpSfLbzRZCGfxxIM5QDb2DTrU6vyoZdp2sV1L6pmOMy6MpTtUoLbpC96",
+    "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.32.9/swagger-ui-bundle.js": "sha384-7FpIrfnye9wip2SqkAsMf4AwNYHk26Vh4hFxfZsWK6dr1Zr2Ig5fk25hy9lNlGHq",
+    "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.32.9/swagger-ui-standalone-preset.js": "sha384-sm24U+dUFhSIgEfhSy6d7F66jTzh7YHwjwcdFANJ87OCxOWdQPERHk3xR2MtzMLa",
+    "https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.32.9/swagger-ui.css": "sha384-9Q2fpS+xeS4ffJy6CagnwoUl+4ldAYhOs9pgZuEKxypVModhmZFzeMlvVsAjf7uT",
+    "https://unpkg.com/@stoplight/elements@7.7.18/styles.min.css": "sha384-1lLf7J28IOR7k5RlItk6Y+G3hDgVB3y4RCgWNq6ZSwjYfvJXPtZAdW0uklsAZbGW",
+    "https://unpkg.com/@stoplight/elements@7.7.18/web-components.min.js": "sha384-jwkEvYXoC9AfmUQ2FBNtkXpWwWIM+AhgQf1BIeuk1NUsN0Hb5XsPS4/8cOCIMtYX",
+    "https://unpkg.com/rapidoc@9.3.4/dist/rapidoc-min.js": "sha384-MDSxszbIJtK/9YakZ3tvi2bK6LaaHnB8+Hd2/fCfih0tLa+Mqlv6HO0bZdrICjjG",
+}
+
+
+def _integrity(url: str) -> str:
+    digest = _ASSET_INTEGRITY.get(url)
+    return f' crossorigin integrity="{digest}"' if digest else ""
+
+
+def _script(url: str) -> str:
+    attributes = _integrity(url) or " crossorigin"
+    return f'<script src="{escape(url)}"{attributes}></script>'
 
 
 def _favicon_link(url: str) -> str:
@@ -265,9 +292,9 @@ class SwaggerRenderPlugin(OpenAPIRenderPlugin):
             {self.favicon}
             <meta charset="utf-8"/>
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <link href="{self.css_url}" rel="stylesheet">
-            <script src="{self.js_url}" crossorigin></script>
-            <script src="{self.standalone_preset_js_url}" crossorigin></script>
+            <link href="{escape(self.css_url)}" rel="stylesheet"{_integrity(self.css_url)}>
+            {_script(self.js_url)}
+            {_script(self.standalone_preset_js_url)}
             {self.style}
           </head>
         """
@@ -303,7 +330,7 @@ class RedocRenderPlugin(OpenAPIRenderPlugin):
         *,
         version: str = "2.5.3",
         js_url: str | None = None,
-        google_fonts: bool = True,
+        google_fonts: bool = False,
         path: str | list[str] = "/redoc",
         **kwargs: Any,
     ) -> None:
@@ -336,7 +363,7 @@ class RedocRenderPlugin(OpenAPIRenderPlugin):
             """
 
         head += f"""
-            <script src="{self.js_url}" crossorigin></script>
+            {_script(self.js_url)}
             {self.style}
           </head>
         """
@@ -349,12 +376,12 @@ class RedocRenderPlugin(OpenAPIRenderPlugin):
 class ScalarRenderPlugin(OpenAPIRenderPlugin):
     """Render the OpenAPI schema using Scalar."""
 
-    _default_css_url = "https://cdn.jsdelivr.net/gh/litestar-org/branding@main/assets/openapi/scalar.css"
+    _default_css_url = "https://cdn.jsdelivr.net/gh/litestar-org/branding@1e0399890cc1370a610af02d196b5f643a7d523e/assets/openapi/scalar.css"
 
     def __init__(
         self,
         *,
-        version: str = "latest",
+        version: str = "1.89.0",
         js_url: str | None = None,
         css_url: str | None = None,
         path: str | list[str] = None,
@@ -387,7 +414,7 @@ class ScalarRenderPlugin(OpenAPIRenderPlugin):
                     <meta charset="utf-8"/>
                     <meta name="viewport" content="width=device-width, initial-scale=1">
                     {self.favicon}
-                    <link rel="stylesheet" type="text/css" href="{self.css_url}">
+                    <link rel="stylesheet" type="text/css" href="{escape(self.css_url)}"{_integrity(self.css_url)}>
                   </head>
                 """
 
@@ -409,7 +436,7 @@ class ScalarRenderPlugin(OpenAPIRenderPlugin):
                   data-url="{schema_url}">
                 </script>
                 {options_script}
-                <script src="{self.js_url}" crossorigin></script>
+                {_script(self.js_url)}
               </body>
                 """
 
@@ -452,7 +479,7 @@ class RapidocRenderPlugin(OpenAPIRenderPlugin):
             {self.favicon}
             <meta charset="utf-8"/>
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <script src="{self.js_url}" crossorigin></script>
+            {_script(self.js_url)}
             {self.style}
           </head>
         """
@@ -515,8 +542,8 @@ class StoplightRenderPlugin(OpenAPIRenderPlugin):
             {self.favicon}
             <meta charset="utf-8"/>
             <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
-            <link rel="stylesheet" href="{self.css_url}">
-            <script src="{self.js_url}" crossorigin></script>
+            <link rel="stylesheet" href="{escape(self.css_url)}"{_integrity(self.css_url)}>
+            {_script(self.js_url)}
             {self.style}
           </head>
         """

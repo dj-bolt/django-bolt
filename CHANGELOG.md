@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- OpenAPI pages pin the default scripts and stylesheets and use Subresource Integrity. Set `google_fonts=True` to load Google Fonts in ReDoc.
+
 ### Added
 
 - `django_bolt.db.fetch_all()` runs a parameterized SQL read on a loop connection or a Django cursor.
