@@ -5,6 +5,12 @@ P=${P:-2}
 WORKERS=${WORKERS:-2}
 C=${C:-50}
 N=${N:-10000}
+# Bombardier reports decimal counts without leading zeros.
+if [[ ! $N =~ ^0*([1-9][0-9]*)$ ]]; then
+    echo "N must be a positive decimal request count." >&2
+    exit 1
+fi
+N=${BASH_REMATCH[1]}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8000}
 # Slow-op benchmark knobs

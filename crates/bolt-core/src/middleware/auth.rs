@@ -128,7 +128,7 @@ impl TypedClaim {
     }
 
     /// Bolt checks this claim on each token, so a token with it in another
-    /// JSON form fails (see [`parse_token_claims`]).
+    /// JSON form fails (see [`parse_claims`]).
     fn checked_on_each_token(self) -> bool {
         matches!(
             self,
@@ -173,7 +173,7 @@ impl ClaimSet {
 /// its type. In another form, also `null`, the field is `None` and
 /// `malformed` has the claim. Each reader of a malformed claim fails: a
 /// guard refuses, and `auth_claims` gives `None`. A token with a malformed
-/// claim fails only for a claim that Bolt checks (see [`parse_token_claims`]).
+/// claim fails only for a claim that Bolt checks (see [`parse_claims`]).
 #[derive(Debug, Clone, Default)]
 pub struct Claims {
     pub sub: Option<String>,                       // Subject (user ID)
@@ -388,6 +388,9 @@ fn duplicate_name<E: de::Error>(name: &str) -> E {
 enum ClaimMode {
     Principal,
     Route,
+    /// Verify a bearer token and return the original claims to the OAuth server.
+    Access,
+    /// Inspect a token without enforcing its type.
     Inspection,
 }
 
@@ -423,8 +426,13 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
         let mut seen = ClaimSet::default();
         while let Some(Key(name)) = map.next_key()? {
             let Some(claim) = TypedClaim::from_name(&name) else {
-                // Inspection returns the original JSON. Keep only the names to detect duplicates.
-                let value = if self.mode == ClaimMode::Inspection {
+                // Both helpers return the signed bytes. Only the access check needs token types.
+                let skip = match self.mode {
+                    ClaimMode::Inspection => true,
+                    ClaimMode::Access => !OTHER_TOKEN_TYPE_CLAIMS.contains(&name.as_ref()),
+                    _ => false,
+                };
+                let value = if skip {
                     map.next_value::<IgnoredAny>()?;
                     serde_json::Value::Null
                 } else {
@@ -439,18 +447,15 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
             if !seen.insert(claim) {
                 return Err(duplicate_name(&name));
             }
-            if self.mode == ClaimMode::Inspection
-                && !matches!(
-                    claim,
-                    TypedClaim::Sub
-                        | TypedClaim::Jti
-                        | TypedClaim::Exp
-                        | TypedClaim::Nbf
-                        | TypedClaim::Iat
-                        | TypedClaim::Iss
-                        | TypedClaim::Aud
-                )
-            {
+            let read = match self.mode {
+                ClaimMode::Principal | ClaimMode::Route => true,
+                ClaimMode::Inspection if claim == TypedClaim::Typ => false,
+                ClaimMode::Inspection | ClaimMode::Access => {
+                    claim.checked_on_each_token()
+                        || matches!(claim, TypedClaim::Iss | TypedClaim::Aud)
+                }
+            };
+            if !read {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             }
@@ -501,8 +506,7 @@ fn token_text(bytes: &[u8]) -> serde_json::Result<&str> {
     std::str::from_utf8(bytes).map_err(de::Error::custom)
 }
 
-/// Parse the claims of a token. A claim that Bolt checks on each token must
-/// have its JSON type, see [`ClaimsVisitor`].
+#[cfg(test)]
 fn parse_token_claims(bytes: &[u8]) -> serde_json::Result<Claims> {
     parse_claims(bytes, ClaimMode::Route)
 }
@@ -1485,17 +1489,25 @@ fn decode_and_validate(
     token_type: Option<&str>,
 ) -> Option<Claims> {
     let claims_bytes = verify_compact_jws(token, keys, algorithms)?;
-    validate_route_claims(&claims_bytes, audience, issuer, leeway, token_type)
+    validate_route_claims(
+        &claims_bytes,
+        ClaimMode::Route,
+        audience,
+        issuer,
+        leeway,
+        token_type,
+    )
 }
 
 fn validate_route_claims(
     bytes: &[u8],
+    mode: ClaimMode,
     audience: Option<&str>,
     issuer: Option<&str>,
     leeway: i64,
     token_type: Option<&str>,
 ) -> Option<Claims> {
-    let claims = match parse_token_claims(bytes) {
+    let claims = match parse_claims(bytes, mode) {
         Ok(claims) => claims,
         Err(e) => {
             log::debug!("JWT rejected: claims failed to parse: {}", e);

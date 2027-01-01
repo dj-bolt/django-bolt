@@ -14,7 +14,10 @@ JSON as ``bytes`` — or a tagged envelope:
 
 from __future__ import annotations
 
+import json
 import logging
+import math
+import re
 from collections.abc import Awaitable, Callable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -296,6 +299,22 @@ def prompt_dispatch(mcp: MCP) -> Any:
     return partial(_get_prompt, mcp)
 
 
+# A 309-digit integer can exceed the range of a JSON number in the Rust guard evaluator.
+_LONG_DIGITS = re.compile(rb"[0-9]{309}")
+
+
+def _guard_integer(text: str) -> int | None:
+    return int(text) if math.isfinite(float(text)) else None
+
+
+def _guard_claims_json(claims: Mapping[str, Any]) -> str:
+    encoded = json_encode(claims)
+    if len(encoded) >= 309 and _LONG_DIGITS.search(encoded):
+        # Keep the original claims for the verifier. Expose unsupported integers as null to guards.
+        encoded = json_encode(json.loads(encoded, parse_int=_guard_integer))
+    return encoded.decode()
+
+
 def make_verify_token(oauth_resource: Any) -> Any:
     """Adapt a ``ProtectedResource`` to the flat principal contract Rust expects.
 
@@ -333,7 +352,7 @@ def make_verify_token(oauth_resource: Any) -> Any:
             permissions = []
         claims_json: str | None = None
         try:
-            claims_json = json_encode(claims).decode()
+            claims_json = _guard_claims_json(claims)
         except Exception:
             logger.exception("Failed to encode OAuth token claims")
         return {

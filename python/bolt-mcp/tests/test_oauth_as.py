@@ -775,3 +775,40 @@ def test_bearer_verifier_preserves_signed_claims_and_rejects_non_access_tokens()
     assert verify(jwt.encode(claims, key, algorithm="HS256")) == claims
     for invalid in ({"typ": "refresh"}, {"token_use": "id"}, {"token_type": "Offline"}, {"sub": ""}):
         assert verify(jwt.encode({**claims, **invalid}, key, algorithm="HS256")) is None
+
+
+def test_large_private_claim_reaches_mcp():
+    class LargeClaimAuth(_DemoAuth):
+        auto_consent = True
+
+        def get_extra_claims(self, user, *, scopes, client_id):
+            return {"counter": 10**350, "tenant": "acme"}
+
+    server = LargeClaimAuth()
+    api = BoltAPI()
+    mcp = MCP("large-claims")
+
+    @mcp.tool(guards=[Requires("tenant", "acme")])
+    async def allowed() -> dict:
+        return {"ok": True}
+
+    @mcp.tool(guards=[Requires("counter")])
+    async def unsupported() -> dict:
+        return {"ok": True}
+
+    @mcp.tool(guards=[Requires("tenant", "other")])
+    async def denied() -> dict:
+        return {"ok": True}
+
+    mount_mcp(api, mcp, oauth=server)
+    with TestClient(api) as client:
+        token = _obtain_tokens(client)["access_token"]
+        assert make_token_verifier(server)(token)["counter"] == 10**350
+        bearer = f"Bearer {token}"
+        resp, session_id = initialize(client, authorization=bearer)
+        assert resp.status_code == 200
+        listed = post_rpc(client, "tools/list", {}, session_id=session_id, authorization=bearer)
+        names = {t["name"] for t in parse_rpc(listed)["result"]["tools"]}
+        assert "allowed" in names
+        assert "denied" not in names
+        assert "unsupported" not in names

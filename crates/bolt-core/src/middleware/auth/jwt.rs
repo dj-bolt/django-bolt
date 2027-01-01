@@ -77,6 +77,16 @@ fn signing_key(secret: &[u8], alg: Algorithm) -> Result<EncodingKey, String> {
     .map_err(|e| format!("Invalid JWT signing key: {e}"))
 }
 
+fn verification_key_from_private(
+    secret: &[u8],
+    algorithm: Algorithm,
+) -> Result<DecodingKey, String> {
+    let signing = signing_key(secret, algorithm)?;
+    Jwk::from_encoding_key(&signing, algorithm)
+        .and_then(|jwk| DecodingKey::from_jwk(&jwk))
+        .map_err(|e| format!("Cannot derive JWT verification key: {e}"))
+}
+
 /// Reuse the encoded header and signing key for both tokens in a pair.
 #[pyclass(frozen, module = "django_bolt._core")]
 pub struct JwtSigner {
@@ -175,12 +185,7 @@ impl JwtAccessVerifier {
             .detach(|| {
                 let key = match algorithm.family() {
                     AlgorithmFamily::Hmac => decoding_key(secret, AlgorithmFamily::Hmac)?,
-                    _ => {
-                        let signing = signing_key(secret, algorithm)?;
-                        Jwk::from_encoding_key(&signing, algorithm)
-                            .and_then(|jwk| DecodingKey::from_jwk(&jwk))
-                            .map_err(|e| format!("Cannot derive JWT verification key: {e}"))?
-                    }
+                    _ => verification_key_from_private(secret, algorithm)?,
                 };
                 Ok::<_, String>(JwtKeySource::Static(StaticKey::new(key)))
             })
@@ -196,8 +201,14 @@ impl JwtAccessVerifier {
     fn verify<'py>(&self, py: Python<'py>, token: &str) -> Option<Bound<'py, PyBytes>> {
         let bytes = py.detach(|| {
             let bytes = verify_compact_jws(token, &self.keys, &[self.algorithm])?;
-            let claims =
-                validate_route_claims(&bytes, Some(&self.audience), Some(&self.issuer), 0, None)?;
+            let claims = validate_route_claims(
+                &bytes,
+                ClaimMode::Access,
+                Some(&self.audience),
+                Some(&self.issuer),
+                0,
+                None,
+            )?;
             claims.sub.filter(|sub| !sub.is_empty())?;
             Some(bytes)
         })?;
@@ -222,7 +233,13 @@ pub fn decode_jwt<'py>(
     let bytes = py
         .detach(|| {
             let alg = parse_jwt_algorithm(algorithm)?;
-            let key = decoding_key(secret, alg.family())?;
+            // Token inspection accepts EC private keys. Routes still require a public key.
+            let key = match decoding_key(secret, alg.family()) {
+                Err(_) if alg.family() == AlgorithmFamily::Ec => {
+                    verification_key_from_private(secret, alg)?
+                }
+                other => other?,
+            };
             let keys = JwtKeySource::Static(StaticKey { key, hmac: None });
             let bytes = verify_compact_jws(token, &keys, &[alg])
                 .ok_or("Invalid JWT header or signature")?;

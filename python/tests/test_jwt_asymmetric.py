@@ -346,3 +346,17 @@ def test_ssh_public_key_cannot_sign_hmac():
     ssh = public.public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH).decode()
     with pytest.raises(ValueError, match="HMAC"):
         Token.create("alice").encode(ssh)
+
+
+@pytest.mark.parametrize("curve, algorithm", [(ec.SECP256R1(), "ES256"), (ec.SECP384R1(), "ES384")])
+@pytest.mark.parametrize(
+    "key_format", [serialization.PrivateFormat.PKCS8, serialization.PrivateFormat.TraditionalOpenSSL]
+)
+def test_token_inspection_with_ec_private_key(curve, algorithm, key_format):
+    key = ec.generate_private_key(curve)
+    private = key.private_bytes(serialization.Encoding.PEM, key_format, serialization.NoEncryption()).decode()
+    encoded = make_token(algorithm, private)
+    assert Token.decode(encoded, private, algorithm).sub == "user123"
+    other, _ = _pem_pair(ec.generate_private_key(curve))
+    with pytest.raises(ValueError, match="signature"):
+        Token.decode(encoded, other, algorithm)
