@@ -533,37 +533,47 @@ def test_media_serves_csp_header_when_configured(make_server_project):
 # a declared `text/html`. The handler must rewrite Content-Type to
 # `application/octet-stream` and force `Content-Disposition: attachment` for
 # any extension that can carry executable script.
-@pytest.mark.parametrize(
-    ("filename", "body"),
-    [
-        ("evil.html", b"<script>alert(1)</script>"),
-        ("evil.htm", b"<script>alert(1)</script>"),
-        ("evil.xhtml", b"<html><script>alert(1)</script></html>"),
-        ("evil.shtml", b'<!--#exec cmd="x" --><script>alert(1)</script>'),
-        ("evil.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
-        ("evil.svgz", b"\x1f\x8bsvg-bytes-here"),
-        ("evil.xml", b"<?xml version='1.0'?><root/>"),
-        ("evil.xsl", b"<?xml version='1.0'?><xsl:stylesheet/>"),
-        ("evil.xslt", b"<?xml version='1.0'?><xsl:stylesheet/>"),
-        ("evil.js", b"alert(1)"),
-        ("evil.mjs", b"export default 1;"),
-        ("evil.wasm", b"\x00asm\x01\x00\x00\x00"),
-    ],
-)
-def test_media_dangerous_uploads_force_attachment_and_octet_stream(make_server_project, filename, body):
+_DANGEROUS_UPLOADS = [
+    ("evil.html", b"<script>alert(1)</script>"),
+    ("evil.htm", b"<script>alert(1)</script>"),
+    ("evil.xhtml", b"<html><script>alert(1)</script></html>"),
+    ("evil.shtml", b'<!--#exec cmd="x" --><script>alert(1)</script>'),
+    ("evil.svg", b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'),
+    ("evil.svgz", b"\x1f\x8bsvg-bytes-here"),
+    ("evil.xml", b"<?xml version='1.0'?><root/>"),
+    ("evil.xsl", b"<?xml version='1.0'?><xsl:stylesheet/>"),
+    ("evil.xslt", b"<?xml version='1.0'?><xsl:stylesheet/>"),
+    ("evil.js", b"alert(1)"),
+    ("evil.mjs", b"export default 1;"),
+    ("evil.wasm", b"\x00asm\x01\x00\x00\x00"),
+]
+
+_SAFE_UPLOADS = [
+    ("photo.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png"),
+    ("avatar.jpg", b"\xff\xd8\xff\xe0" + b"\x00" * 32, "image/jpeg"),
+    ("doc.pdf", b"%PDF-1.4\n%%EOF\n", "application/pdf"),
+    ("readme.txt", b"hello\n", "text/plain"),
+    ("data.json", b'{"ok":true}\n', "application/json"),
+]
+
+
+@pytest.fixture(scope="module")
+def media_server(make_server_project):
+    files = {f"mediafiles/{name}": body for name, body in _DANGEROUS_UPLOADS}
+    files.update({f"mediafiles/{name}": body for name, body, _ in _SAFE_UPLOADS})
+    with _media_project(make_server_project, extra_files=files).start() as server:
+        yield server
+
+
+@pytest.mark.parametrize(("filename", "body"), _DANGEROUS_UPLOADS)
+def test_media_dangerous_uploads_force_attachment_and_octet_stream(media_server, filename, body):
     """User-uploaded scriptable types must be downloaded, not rendered.
 
     The bug this guards against: stored XSS via a user uploading
     `<script>alert(document.cookie)</script>` as `.html`/`.svg`/`.js` and the
     browser executing it inline at `/media/...` (i.e. in the app's origin).
     """
-    project = _media_project(
-        make_server_project,
-        extra_files={f"mediafiles/{filename}": body},
-    )
-
-    with project.start() as server:
-        response = server.get(f"/media/{filename}")
+    response = media_server.get(f"/media/{filename}", headers={"Connection": "close"})
 
     assert response.status_code == 200
     # MUST be the inert type — the browser will not interpret octet-stream.
@@ -579,17 +589,8 @@ def test_media_dangerous_uploads_force_attachment_and_octet_stream(make_server_p
     assert response.content == body, f"{filename}: body should be served unchanged (this is a header-level fix)"
 
 
-@pytest.mark.parametrize(
-    ("filename", "body", "content_type_prefix"),
-    [
-        ("photo.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png"),
-        ("avatar.jpg", b"\xff\xd8\xff\xe0" + b"\x00" * 32, "image/jpeg"),
-        ("doc.pdf", b"%PDF-1.4\n%%EOF\n", "application/pdf"),
-        ("readme.txt", b"hello\n", "text/plain"),
-        ("data.json", b'{"ok":true}\n', "application/json"),
-    ],
-)
-def test_media_safe_types_keep_their_content_type(make_server_project, filename, body, content_type_prefix):
+@pytest.mark.parametrize(("filename", "body", "content_type_prefix"), _SAFE_UPLOADS)
+def test_media_safe_types_keep_their_content_type(media_server, filename, body, content_type_prefix):
     """Regression guard for the XSS fix.
 
     The dangerous-extension rewrite must NOT break legitimate inline serving
@@ -603,15 +604,10 @@ def test_media_safe_types_keep_their_content_type(make_server_project, filename,
     here because actix-files chooses inline vs. attachment per type (PDFs
     default to attachment with a filename, independent of our security fix).
     """
-    project = _media_project(
-        make_server_project,
-        extra_files={f"mediafiles/{filename}": body},
-    )
-
-    with project.start() as server:
-        response = server.get(f"/media/{filename}")
+    response = media_server.get(f"/media/{filename}", headers={"Connection": "close"})
 
     assert response.status_code == 200
+    assert response.content == body
     ct = response.headers.get("content-type", "")
     assert ct.startswith(content_type_prefix), (
         f"{filename}: expected Content-Type starting with {content_type_prefix!r}, got {ct!r}"

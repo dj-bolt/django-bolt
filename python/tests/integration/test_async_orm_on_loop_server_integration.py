@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -40,7 +40,7 @@ def test_a_server_reads_on_the_event_loop(make_server_project, postgres_database
 
     def read(index: int) -> tuple[int, object]:
         username = USERNAMES[index % len(USERNAMES)]
-        with httpx.Client(timeout=30) as client:
+        with httpx2.Client(timeout=30, trust_env=False) as client:
             response = client.get(f"{server.base_url}/user/{username}")
         return response.status_code, response.json()
 

@@ -2,7 +2,6 @@
 
 import asyncio
 import concurrent.futures
-import time
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -401,27 +400,28 @@ class TestHealthCheckScenarios:
         assert results["checks"]["check_queue"]["healthy"] is True
 
     @pytest.mark.asyncio
-    async def test_async_check_performance(self):
-        """Test that async checks run concurrently."""
+    async def test_async_checks_run_concurrently(self):
+        """Both checks must start before either can finish."""
         hc = HealthCheck()
-        start_time = time.time()
+        both_started = asyncio.Barrier(2)
 
-        async def slow_check1():
-            await asyncio.sleep(0.1)
+        async def first_check():
+            await both_started.wait()
             return True, "Check 1 OK"
 
-        async def slow_check2():
-            await asyncio.sleep(0.1)
+        async def second_check():
+            await both_started.wait()
             return True, "Check 2 OK"
 
-        hc.add_check(slow_check1)
-        hc.add_check(slow_check2)
+        hc.add_check(first_check)
+        hc.add_check(second_check)
 
-        await hc.run_checks()
-        elapsed = time.time() - start_time
-
-        # Two 0.1s checks running concurrently should complete in ~0.1s
-        assert elapsed < 0.15
+        async with asyncio.timeout(5):
+            results = await hc.run_checks()
+        assert results["checks"] == {
+            "first_check": {"healthy": True, "message": "Check 1 OK"},
+            "second_check": {"healthy": True, "message": "Check 2 OK"},
+        }
 
 
 if __name__ == "__main__":

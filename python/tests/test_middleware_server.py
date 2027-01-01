@@ -155,7 +155,7 @@ def test_compression_http_layer(http_client):
     response = http_client.get("/", headers={"Accept-Encoding": "gzip"})
     assert response.status_code == 200
     assert response.json() == {"message": "Hello, middleware!"}
-    # Note: httpx automatically decompresses, so we won't see content-encoding in response
+    # Note: httpx2 automatically decompresses, so we won't see content-encoding in response
     # But the middleware is applied in Actix layer
 
 

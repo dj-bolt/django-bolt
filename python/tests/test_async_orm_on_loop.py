@@ -9,17 +9,60 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
+from asgiref.sync import async_to_sync
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, models
+from django.db.backends.sqlite3.base import SQLiteCursorWrapper
 from django.db.models import QuerySet
 from django.test import override_settings
 
 from django_bolt import BoltAPI, async_orm, concurrency
+from django_bolt.db import fetch_all
 from django_bolt.testing import TestClient
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_sql_read_api_binds_values_and_returns_empty_rows(enabled):
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read():
+        value = "a'b %s"
+        return [await fetch_all("SELECT %s", [value]), await fetch_all("SELECT 1 WHERE 1=0")]
+
+    try:
+        with override_settings(BOLT_ASYNC_ORM_ON_LOOP=enabled), TestClient(api) as client:
+            assert client.get("/read").json() == [[["a'b %s"]], []]
+    finally:
+        concurrency.check_pool_environment()
+
+
+@pytest.mark.django_db
+def test_sql_read_api_accepts_a_read_only_mapping():
+    params = MappingProxyType({"value": 42})
+    assert async_to_sync(fetch_all)("SELECT %(value)s", params) == [(42,)]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["empty", "positional", "mapping"])
+def test_sql_read_api_normalizes_driver_results(monkeypatch, kind):
+    # Use SQLite with a buffered cursor that returns a tuple, as mysqlclient does.
+    fetch = SQLiteCursorWrapper.fetchall
+
+    def buffered(cursor):
+        rows = fetch(cursor)
+        if kind == "mapping":
+            return tuple({"b": b, "a": a} for a, b in rows)
+        return tuple(list(row) for row in rows)
+
+    monkeypatch.setattr(SQLiteCursorWrapper, "fetchall", buffered)
+    rows = async_to_sync(fetch_all)("SELECT 1 AS a, 2 AS b WHERE %s", [kind != "empty"])
+    assert rows == ([] if kind == "empty" else [(1, 2)])
 
 
 class SqliteThreadNameField(models.CharField):
@@ -86,6 +129,15 @@ def test_a_sqlite_read_uses_the_orm_pool(on_loop, probe_table):
     assert threads["aget"].startswith("bolt_orm"), threads
     assert len(threads["async_for"]) == 1, threads
     assert threads["async_for"][0].startswith("bolt_orm"), threads
+
+
+def test_bolt_orm_pool_stats_requires_a_bool():
+    with (
+        override_settings(BOLT_ORM_POOL_STATS="false"),
+        pytest.raises(ImproperlyConfigured, match="BOLT_ORM_POOL_STATS must be a bool"),
+    ):
+        TestClient(_api())
+    concurrency.check_pool_environment()
 
 
 @pytest.mark.parametrize("value", ["0", "many"])
@@ -174,6 +226,40 @@ def test_close_cursor_releases_both_slots_when_execute_raises():
     pool.close_cursor(link, "_bolt_curs_1")
     assert link.in_flight == 0
     assert len(finished_calls) == 2
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_pool_stats_cancel_after_the_queue_decides(monkeypatch, expired):
+    async def run():
+        loop = asyncio.get_running_loop()
+        pool = async_orm._Pool("default", None, {}, object, {})
+        # Reserve all the places without opening a real connection.
+        limit = async_orm._connection_limit
+        pool.opened = limit
+        with monkeypatch.context() as clock:
+            # Charge five seconds for returning the slot if timing includes cleanup.
+            clock.setattr(loop, "time", lambda: 10.0 if pool.opened == limit else 15.0)
+            task = asyncio.create_task(pool.acquire())
+            await asyncio.sleep(0)
+            assert pool.counters.queued == 1
+            if expired:
+                pool.expirer.cancel()
+                pool.waiting_since[0] -= async_orm._acquire_seconds + 1
+                pool._expire_waiters(loop)
+            else:
+                pool._closed_one()
+            # Cancel before the task can consume the exception or the slot.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            pool.close()
+            assert pool.opened == (limit if expired else limit - 1)
+            assert pool.counters.timeouts == int(expired)
+            assert pool.counters.cancelled == int(not expired)
+            assert pool.counters.wait_seconds == 0
+
+    with override_settings(BOLT_ORM_POOL_STATS=True):
+        asyncio.run(run())
 
 
 def test_pool_shutdown_and_cursor_completion_close_each_connection_once():

@@ -92,7 +92,7 @@ The `WWW-Authenticate` scheme of the backend is `Bearer` with the `authorization
 
 - both `secret` and `public_key`, or a key with `jwks_url` or `jwks`, or both `jwks_url` and `jwks`;
 - `oidc_issuer` with `issuer`, `jwks_url` or `jwks`; `oidc_issuer` with no `audience`; a discovery document with another issuer;
-- a `jwks_url` or `oidc_issuer` that is not an absolute HTTPS URL; `jwks_url` with no `issuer` or no `audience`;
+- a `jwks_url` or `oidc_issuer` that is not an absolute HTTPS URL, or that contains a user name or password; `jwks_url` with no `issuer` or no `audience`;
 - an empty `secret`, `header`, `cookie`, `audience`, `issuer` or `token_type`, or an empty `algorithms` list;
 - `leeway < 0`, `jwks_refresh_interval <= 0`, or a `revocation_store` whose `leeway` is smaller than `leeway`.
 

@@ -31,6 +31,7 @@ import asyncio
 import collections
 import contextlib
 import contextvars
+import copy
 import ctypes
 import logging
 import math
@@ -86,10 +87,10 @@ _SLOW_MARGIN = 0.001
 # ``_Connection.abandon``. ``cancel_safe`` of psycopg waits for the same time.
 _CANCEL_SECONDS = 30.0
 
-# The module of the backend that Bolt supports. A subclass can change how a
-# connection opens or how a cursor runs a query, and a loop connection would
-# not have that behavior.
-_BACKEND_MODULE = "django.db.backends.postgresql.base"
+# Django opens each loop connection and registers the PostGIS adapters.
+# Other backends can change how a cursor runs a query.
+_POSTGIS_MODULE = "django.contrib.gis.db.backends.postgis.base"
+_BACKEND_MODULES = ("django.db.backends.postgresql.base", _POSTGIS_MODULE)
 
 # The order of ``DatabaseErrorWrapper``: the first match gives the Django class.
 _DJANGO_ERRORS = (
@@ -521,6 +522,42 @@ class _Declare(_Statement):
         super().execute(f'DECLARE "{self.name}" NO SCROLL CURSOR WITH HOLD FOR {sql}', params)
 
 
+class _Counters:
+    """One set per pool. Only the worker that owns the pool changes it."""
+
+    def __init__(self) -> None:
+        self.immediate = 0
+        self.pipelined = 0
+        self.queued = 0
+        self.cancelled = 0
+        self.timeouts = 0
+        self.wait_seconds = 0.0
+
+
+def pool_stats(using: str = "default") -> dict[str, int | float] | None:
+    """Take a snapshot of one database pool on the current worker loop.
+
+    Return None outside a worker, before the first read or when counters are off.
+    This call never opens a connection.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    if type(loop) is not WorkerLoop:
+        return None
+    pool = loop._query_pools.get(using)
+    if pool is None or pool.counters is None:
+        return None
+    return {
+        **vars(pool.counters),
+        "connections": len(pool.links),
+        "idle": len(pool.idle),
+        "in_flight": sum(link.in_flight for link in pool.links),
+        "waiting": sum(not waiter.done() for waiter in pool.waiters),
+    }
+
+
 class _Pool:
     """The connections of one event loop to one database.
 
@@ -545,6 +582,7 @@ class _Pool:
         "addresses",
         "alias",
         "closed",
+        "counters",
         "database",
         "expirer",
         "fastest",
@@ -599,6 +637,7 @@ class _Pool:
         self.wrapped = False
         # Cached (attribute, value) pairs for Sentry DB spans, computed once per pool.
         self.sentry_db_attrs: tuple[tuple[str, Any], ...] | None = None
+        self.counters = _Counters() if getattr(settings, "BOLT_ORM_POOL_STATS", False) else None
         # Reads that start together wait for one ``prepare``.
         self.preparing = asyncio.Lock()
 
@@ -637,10 +676,14 @@ class _Pool:
             while idle:
                 link = idle.pop()
                 if now - link.born <= _lifetime_seconds:
+                    if self.counters is not None:
+                        self.counters.immediate += 1
                     link.in_flight = 1
                     return link
                 self.discard(link)
         if self.opened < _connection_limit:
+            if self.counters is not None:
+                self.counters.immediate += 1
             self.opened += 1
             return await self._open(loop)
         fewest = _pipeline_depth
@@ -659,18 +702,34 @@ class _Pool:
                     chosen = link
                     fewest = link.in_flight
             if chosen is not None:
+                if self.counters is not None:
+                    self.counters.pipelined += 1
                 chosen.in_flight += 1
                 return chosen
         waiter: asyncio.Future[_Connection | None] = loop.create_future()
         self.waiters.append(waiter)
-        self.waiting_since.append(loop.time())
+        started = loop.time()
+        self.waiting_since.append(started)
+        counters = self.counters
+        if counters is not None:
+            counters.queued += 1
         if self.expirer is None:
             self.expirer = loop.call_later(_acquire_seconds, self._expire_waiters, loop)
         try:
-            link = await waiter
+            try:
+                link = await waiter
+            finally:
+                if counters is not None:
+                    counters.wait_seconds += loop.time() - started
         except asyncio.CancelledError:
+            received = waiter.done() and not waiter.cancelled()
+            if received and waiter.exception() is not None:
+                # The queue already counted the timeout before the task resumed.
+                raise
+            if counters is not None:
+                counters.cancelled += 1
             # A read that got its turn and then stops gives the turn to the next read.
-            if waiter.done() and not waiter.cancelled() and waiter.exception() is None:
+            if received:
                 taken = waiter.result()
                 if taken is None:
                     self._closed_one()
@@ -701,6 +760,8 @@ class _Pool:
             waiting_since.popleft()
             waiter = waiters.popleft()
             if not waiter.done():
+                if self.counters is not None:
+                    self.counters.timeouts += 1
                 waiter.set_exception(
                     OperationalError(
                         f"No loop connection to the database {self.alias!r} came free in {_acquire_seconds:g} "
@@ -1192,7 +1253,7 @@ def _new_pool(loop: WorkerLoop, alias: str) -> _Pool | None:
     wrapper = connections[alias]
     database = wrapper.Database
     # psycopg 2 has no async connection.
-    if type(wrapper).__module__ != _BACKEND_MODULE or getattr(database, "AsyncClientCursor", None) is None:
+    if type(wrapper).__module__ not in _BACKEND_MODULES or getattr(database, "AsyncClientCursor", None) is None:
         return None
     settings_dict = wrapper.settings_dict
     addresses = None
@@ -1415,10 +1476,39 @@ def _build(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: 
         del query.get_compiler
 
 
+def _build_on_thread(queryset: QuerySet, compiler: Any, rows: Any, alias: str, **options: Any) -> list[Any]:
+    # Keep the selected columns and model layout of the executed statement.
+    # Each chunk can reach a different thread. Give converters its connection
+    # without changing the compiler that owns the read on the event loop.
+    local = copy.copy(compiler)
+    local.connection = connections[alias]
+    return _build(queryset, local, rows, alias, **options)
+
+
+def _remember_thread_model(queryset: QuerySet, compiler: Any, error: SynchronousOnlyOperation) -> None:
+    if type(compiler.connection).__module__ == _POSTGIS_MODULE:
+        # Only a failed lookup of the SRID itself is transient. A signal or a
+        # model hook can query even when the read has spatial annotations.
+        fields = sys.modules.get("django.contrib.gis.db.models.fields")
+        lookup = getattr(fields, "get_srid_info", None)
+        code = getattr(lookup, "__code__", None)
+        trace = error.__traceback__
+        while trace is not None:
+            if trace.tb_frame.f_code is code:
+                return
+            trace = trace.tb_next
+    _models_on_threads.add(queryset.model)
+
+
 async def _fetch_all(queryset: QuerySet, pool: _Pool) -> None:
     """Fill the result cache of ``queryset``: ``QuerySet._fetch_all`` with the query on the event loop."""
     # A router can give another database for each call of ``queryset.db``. The read uses the database of its pool.
     alias = pool.alias
+    # A custom filter() or order_by() can select another database on the clone.
+    # Let Django read that clone on its own connection without running the router again here.
+    if queryset._db is not None and queryset._db != alias:
+        await SyncToAsync(queryset._fetch_all)()
+        return
     compiler = queryset.query.get_compiler(using=alias)
     rows = await _rows(pool, compiler)
     if rows is None:
@@ -1427,12 +1517,11 @@ async def _fetch_all(queryset: QuerySet, pool: _Pool) -> None:
     try:
         queryset._result_cache = _build(queryset, compiler, rows, alias)
         return
-    except SynchronousOnlyOperation:
+    except SynchronousOnlyOperation as error:
         # The code that builds a row queried: a ``from_db`` method, a field
         # converter or a signal receiver. Only a thread can run it. The
-        # thread reads the rows again, and each later read of this model
-        # starts on a thread.
-        _models_on_threads.add(queryset.model)
+        # thread reads the rows again.
+        _remember_thread_model(queryset, compiler, error)
     await SyncToAsync(queryset._fetch_all)()
 
 
@@ -1521,13 +1610,13 @@ async def _aiterator(self: QuerySet, chunk_size: int = 2000) -> Any:
             if not on_thread:
                 try:
                     items = _build(self, compiler, chunk, alias, **options)
-                except SynchronousOnlyOperation:
+                except SynchronousOnlyOperation as error:
                     # The code that builds a row queried: see ``_fetch_all``. A thread builds
                     # this chunk again, and each later chunk.
-                    _models_on_threads.add(self.model)
+                    _remember_thread_model(self, compiler, error)
                     on_thread = True
             if on_thread:
-                items = await SyncToAsync(_build)(self, compiler, chunk, alias, **options)
+                items = await SyncToAsync(_build_on_thread)(self, compiler, chunk, alias, **options)
             for item in items:
                 yield item
             if len(chunk) < chunk_size:
@@ -1705,6 +1794,19 @@ def _to_the_statement(queryset: QuerySet, alias: str, ops: Any, method: Any, arg
         queryset._db = database_of_the_queryset
 
 
+def _convert_aggregate(compiler: Any, row: Any) -> Any:
+    cols = compiler.query.annotation_select.values()
+    converted = compiler.apply_converters((row,), compiler.get_converters(cols))
+    if compiler.has_composite_fields(cols):
+        converted = compiler.composite_fields_to_tuples(converted, cols)
+    return next(converted)
+
+
+def _convert_aggregate_on_thread(query: Any, alias: str, row: Any) -> Any:
+    # Converters receive the connection of the compiler. Get this thread's wrapper.
+    return _convert_aggregate(query.get_compiler(using=alias), row)
+
+
 async def _aggregation(queryset: QuerySet, pool: _Pool, method: Any, args: Any, kwargs: Any, key: str | None) -> Any:
     """Run ``count`` or ``aggregate`` of Django, with the statement on the event loop.
 
@@ -1738,11 +1840,12 @@ async def _aggregation(queryset: QuerySet, pool: _Pool, method: Any, args: Any, 
     annotations = compiler.query.annotation_select
     if rows:
         # ``execute_sql`` gives the first row, with the columns that the query asked for.
-        cols = annotations.values()
-        converted = compiler.apply_converters((rows[0][: compiler.col_count],), compiler.get_converters(cols))
-        if compiler.has_composite_fields(cols):
-            converted = compiler.composite_fields_to_tuples(converted, cols)
-        result = next(converted)
+        row = rows[0][: compiler.col_count]
+        try:
+            result = _convert_aggregate(compiler, row)
+        except SynchronousOnlyOperation:
+            # The SQL has already run and can have effects, for example nextval().
+            result = await SyncToAsync(_convert_aggregate_on_thread)(compiler.query, alias, row)
     else:
         # Django sends no statement for a query that can match nothing.
         result = [expression.empty_result_set_value for expression in annotations.values()]
@@ -1806,6 +1909,8 @@ def configure() -> None:
     depth = _thread_count(PIPELINE_VARIABLE)
     if not settings.configured:
         return
+    if type(getattr(settings, "BOLT_ORM_POOL_STATS", False)) is not bool:
+        raise ImproperlyConfigured("BOLT_ORM_POOL_STATS must be a bool.")
     _connection_limit = limit or DEFAULT_CONNECTIONS
     _pipeline_depth = depth or DEFAULT_PIPELINE_DEPTH
     _query_span = _sentry_span if _sentry_is_on() else None

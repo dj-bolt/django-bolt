@@ -20,6 +20,13 @@ pytestmark = pytest.mark.server_integration
 _UPGRADE = b"Connection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
 
 
+@pytest.fixture(scope="module")
+def server(make_server_project):
+    """Share the default server. Each case opens a new TCP connection."""
+    with make_server_project(api_module=app_module("http_semantics")).start() as running:
+        yield running
+
+
 def _send(server, raw: bytes) -> bytes:
     """Send the raw request on a new connection and return the reply up to EOF."""
     with socket.create_connection((server.host, server.port), timeout=5) as sock:
@@ -47,24 +54,21 @@ def _split(reply: bytes) -> tuple[bytes, dict[bytes, bytes], bytes]:
 
 
 @pytest.mark.parametrize("path", [b"/items", b"/nowhere", b"/mounted/x", b"/ws"])
-def test_http10_request_ignores_the_upgrade_header(make_server_project, path):
+def test_http10_request_ignores_the_upgrade_header(server, path):
     """RFC 9110 section 7.8: a server ignores Upgrade in an HTTP/1.0 request.
 
     The request gets the answer of the same request with no Upgrade, also on a
     WebSocket route. The body of the request is empty, so no read waits for EOF.
     """
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        plain = _send(server, b"GET %s HTTP/1.0\r\n\r\n" % path)
-        upgrade = _send(server, b"GET %s HTTP/1.0\r\n%s\r\n" % (path, _UPGRADE))
+    plain = _send(server, b"GET %s HTTP/1.0\r\n\r\n" % path)
+    upgrade = _send(server, b"GET %s HTTP/1.0\r\n%s\r\n" % (path, _UPGRADE))
     assert not _split(plain)[0].endswith(b"101 Switching Protocols"), plain[:200]
     assert _split(upgrade)[0] == _split(plain)[0], upgrade[:300]
     assert _split(upgrade)[2] == _split(plain)[2], upgrade[:300]
 
 
-def test_http11_upgrade_on_a_websocket_route_still_switches(make_server_project):
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server, socket.create_connection((server.host, server.port), timeout=5) as sock:
+def test_http11_upgrade_on_a_websocket_route_still_switches(server):
+    with socket.create_connection((server.host, server.port), timeout=5) as sock:
         sock.sendall(b"GET /ws HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (server.host.encode(), _UPGRADE))
         reply = sock.recv(65536)
     assert reply.startswith(b"HTTP/1.1 101 Switching Protocols"), reply[:200]
@@ -76,13 +80,11 @@ def test_http11_upgrade_on_a_websocket_route_still_switches(make_server_project)
     [(b"Content-Length: 1\r\n", b"x"), (b"Transfer-Encoding: chunked\r\n", b"1\r\nx\r\n0\r\n\r\n")],
     ids=["content-length", "chunked"],
 )
-def test_a_handshake_with_a_body_gets_a_400_and_a_close(make_server_project, path, framing, body):
+def test_a_handshake_with_a_body_gets_a_400_and_a_close(server, path, framing, body):
     """actix-http gives such a body to the handler, and not the frames after it. A 101 would give a dead WebSocket."""
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        reply = _send(
-            server, b"GET %s HTTP/1.1\r\nHost: %s\r\n%s%s\r\n%s" % (path, server.host.encode(), _UPGRADE, framing, body)
-        )
+    reply = _send(
+        server, b"GET %s HTTP/1.1\r\nHost: %s\r\n%s%s\r\n%s" % (path, server.host.encode(), _UPGRADE, framing, body)
+    )
     assert _split(reply)[0] == b"HTTP/1.1 400 Bad Request", reply[:200]
 
 
@@ -96,22 +98,19 @@ def test_a_handshake_with_a_body_gets_a_400_and_a_close(make_server_project, pat
         (b"/mounted/x", b"403 Forbidden"),
     ],
 )
-def test_http11_upgrade_with_no_websocket_route_gets_a_status_and_a_close(make_server_project, path, status):
+def test_http11_upgrade_with_no_websocket_route_gets_a_status_and_a_close(server, path, status):
     """RFC 6455 section 4.2.2: the server refuses the handshake with an HTTP status, and sends no 101.
 
     The request has no ``Connection: close``. The server closes the connection, so no read waits.
     """
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        reply = _send(server, b"GET %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (path, server.host.encode(), _UPGRADE))
+    reply = _send(server, b"GET %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (path, server.host.encode(), _UPGRADE))
     status_line, headers, _body = _split(reply)
     assert status_line == b"HTTP/1.1 " + status, reply[:300]
     assert headers[b"connection"] == b"close"
 
 
-def test_http11_upgrade_with_a_trailing_slash_finds_the_websocket_route(make_server_project):
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server, socket.create_connection((server.host, server.port), timeout=5) as sock:
+def test_http11_upgrade_with_a_trailing_slash_finds_the_websocket_route(server):
+    with socket.create_connection((server.host, server.port), timeout=5) as sock:
         sock.sendall(b"GET /ws/ HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (server.host.encode(), _UPGRADE))
         reply = sock.recv(65536)
     assert reply.startswith(b"HTTP/1.1 101 Switching Protocols"), reply[:200]
@@ -141,38 +140,31 @@ def test_http11_upgrade_with_a_trailing_slash_finds_the_websocket_route(make_ser
     ],
     ids=["post", "get-no-connection-upgrade", "post-no-connection-upgrade", "chunked", "http10-post", "mount"],
 )
-def test_a_request_with_upgrade_that_is_no_handshake_is_an_http_request(
-    make_server_project, request_line, headers, body, expected
-):
+def test_a_request_with_upgrade_that_is_no_handshake_is_an_http_request(server, request_line, headers, body, expected):
     """RFC 9110 section 7.8: the server ignores Upgrade. The body has its declared length.
 
     With `Connection: upgrade`, the server closes the connection after the response, so no read waits.
     """
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        reply = _send(server, b"%s\r\nHost: %s\r\n%s\r\n%s" % (request_line, server.host.encode(), headers, body))
+    reply = _send(server, b"%s\r\nHost: %s\r\n%s\r\n%s" % (request_line, server.host.encode(), headers, body))
     status_line, _headers, reply_body = _split(reply)
     assert status_line.endswith(b" 200 OK"), reply[:300]
     assert reply_body == expected
 
 
-def test_a_request_after_a_body_with_upgrade_uses_the_same_connection(make_server_project):
+def test_a_request_after_a_body_with_upgrade_uses_the_same_connection(server):
     """The body ends after Content-Length bytes. The next bytes are the next request, not a part of the body."""
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        host = server.host.encode()
-        reply = _send(
-            server,
-            b"POST /items HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nContent-Length: 3\r\n\r\nabc"
-            b"POST /items HTTP/1.1\r\nHost: %s\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello" % (host, host),
-        )
+    host = server.host.encode()
+    reply = _send(
+        server,
+        b"POST /items HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nContent-Length: 3\r\n\r\nabc"
+        b"POST /items HTTP/1.1\r\nHost: %s\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello" % (host, host),
+    )
     assert reply.count(b"HTTP/1.1 200 OK") == 2, reply
     assert reply.index(b'{"body":3}') < reply.index(b'{"body":5}')
 
 
-def test_a_multipart_request_with_upgrade_is_an_http_request(make_server_project):
+def test_a_multipart_request_with_upgrade_is_an_http_request(server):
     """The multipart reader reads the body again after its end. The worker must not stop."""
-    project = make_server_project(api_module=app_module("http_semantics"))
     body = (
         b'--XX\r\nContent-Disposition: form-data; name="file"; filename="a.txt"\r\n'
         b"Content-Type: text/plain\r\n\r\nhello\r\n--XX--\r\n"
@@ -181,9 +173,8 @@ def test_a_multipart_request_with_upgrade_is_an_http_request(make_server_project
         b"Upgrade: websocket\r\nConnection: close\r\n"
         b"Content-Type: multipart/form-data; boundary=XX\r\nContent-Length: %d\r\n" % len(body)
     )
-    with project.start() as server:
-        reply = _send(server, b"POST /upload HTTP/1.1\r\nHost: %s\r\n%s\r\n%s" % (server.host.encode(), head, body))
-        after = _http11(server, b"GET", b"/plain")
+    reply = _send(server, b"POST /upload HTTP/1.1\r\nHost: %s\r\n%s\r\n%s" % (server.host.encode(), head, body))
+    after = _http11(server, b"GET", b"/plain")
     assert _split(reply)[0] == b"HTTP/1.1 200 OK", reply[:300]
     assert _split(reply)[2] == b'{"sizes":[5]}'
     assert _split(after)[0] == b"HTTP/1.1 200 OK", after[:300]
@@ -194,11 +185,9 @@ def test_a_multipart_request_with_upgrade_is_an_http_request(make_server_project
     [b"", b"Origin: https://a.example\r\nAccess-Control-Request-Method: POST\r\n"],
     ids=["plain", "preflight-headers"],
 )
-def test_options_asterisk_gets_204_with_the_methods_of_the_server(make_server_project, extra):
+def test_options_asterisk_gets_204_with_the_methods_of_the_server(server, extra):
     """RFC 9110 section 9.3.7: ``OPTIONS *`` asks about the server, not a resource."""
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        reply = _http11(server, b"OPTIONS", b"*", extra)
+    reply = _http11(server, b"OPTIONS", b"*", extra)
     status, headers, body = _split(reply)
     assert status == b"HTTP/1.1 204 No Content", reply[:300]
     assert headers[b"allow"] == b"GET, POST, OPTIONS"
@@ -206,18 +195,16 @@ def test_options_asterisk_gets_204_with_the_methods_of_the_server(make_server_pr
 
 
 @pytest.mark.parametrize("method", [b"FOO", b"get", b"TRACE", b"CONNECT", b"X" * 4096])
-def test_a_method_that_bolt_cannot_route_gets_501(make_server_project, method):
+def test_a_method_that_bolt_cannot_route_gets_501(server, method):
     """RFC 9110 section 15.6.2: a server that does not know the method answers 501.
 
     A known method with no route on the path keeps 405 with ``Allow``.
     A mounted app gets each method, as Bolt cannot route it.
     """
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        route_path = _http11(server, method, b"/items")
-        no_path = _http11(server, method, b"/nowhere")
-        known = _http11(server, b"PUT", b"/items")
-        mounted = _http11(server, b"PROPFIND", b"/mounted/x")
+    route_path = _http11(server, method, b"/items")
+    no_path = _http11(server, method, b"/nowhere")
+    known = _http11(server, b"PUT", b"/items")
+    mounted = _http11(server, b"PROPFIND", b"/mounted/x")
     assert _split(route_path)[0] == b"HTTP/1.1 501 Not Implemented", route_path[:300]
     assert _split(no_path)[0] == b"HTTP/1.1 501 Not Implemented", no_path[:300]
     assert _split(known)[0] == b"HTTP/1.1 405 Method Not Allowed", known[:300]
@@ -226,12 +213,10 @@ def test_a_method_that_bolt_cannot_route_gets_501(make_server_project, method):
     assert _split(mounted)[2] == b"PROPFIND"
 
 
-def test_connect_to_a_mount_gets_501_and_a_close(make_server_project):
+def test_connect_to_a_mount_gets_501_and_a_close(server):
     """CONNECT asks for a tunnel. No mounted app gets it, and the server closes the connection."""
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        # No `Connection: close`: the server closes, as it reads no tunnel bytes.
-        reply = _send(server, b"CONNECT /mounted/x HTTP/1.1\r\nHost: %s\r\n\r\n" % server.host.encode())
+    # No `Connection: close`: the server closes, as it reads no tunnel bytes.
+    reply = _send(server, b"CONNECT /mounted/x HTTP/1.1\r\nHost: %s\r\n\r\n" % server.host.encode())
     assert _split(reply)[0] == b"HTTP/1.1 501 Not Implemented", reply[:300]
 
 
@@ -271,13 +256,11 @@ def test_options_asterisk_and_501_do_not_run_the_middleware_of_the_api(make_serv
         (b"GET /ws HTTP/1.1\r\nHost: user@localhost\r\n" + _UPGRADE, b"400"),
     ],
 )
-def test_the_server_answers_400_to_an_invalid_host(make_server_project, head, status):
+def test_the_server_answers_400_to_an_invalid_host(server, head, status):
     """RFC 9112, section 3.2: a server must answer 400 to an HTTP/1.1 request
     with no Host, with two, or with an invalid value. HTTP/1.0 needs no Host.
     """
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        reply = _send(server, head + b"Connection: close\r\n\r\n")
+    reply = _send(server, head + b"Connection: close\r\n\r\n")
     assert _split(reply)[0].split(b" ")[1] == status, reply[:300]
 
 
@@ -315,25 +298,23 @@ _ABSOLUTE_FORM = [
 ]
 
 
-def test_an_absolute_form_target_must_name_the_host_of_the_host_header(make_server_project):
+def test_an_absolute_form_target_must_name_the_host_of_the_host_header(server):
     """RFC 9112, section 3.2.2: a target with an authority and a different Host gets 400.
 
     Django and a mounted app read the host from Host, and actix routes by the
     path of the target. Thus a proxy that routes by the target authority and
     Bolt could see two different hosts in one request.
     """
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        for line, host, status in _ABSOLUTE_FORM:
-            host_line = b"" if host is None else b"Host: %s\r\n" % host
-            reply = _send(server, line + b"\r\n" + host_line + b"Connection: close\r\n\r\n")
-            assert _split(reply)[0].split(b" ")[1] == status, (line, host, reply[:300])
-            # actix-http refuses no Host in HTTP/1.1, a bad escape and a user name with no body. Bolt refuses the others.
-            if status == b"400" and host is not None and b"%zz" not in line and b"user@" not in line:
-                assert _split(reply)[2] == b'{"detail":"Invalid request target"}', (line, host, reply[:300])
-        # The 400 of the check goes through a WebSocket route too.
-        reply = _send(server, b"GET http://other.example/ws HTTP/1.1\r\nHost: localhost\r\n" + _UPGRADE + b"\r\n")
-        assert _split(reply)[0].split(b" ")[1] == b"400", reply[:300]
+    for line, host, status in _ABSOLUTE_FORM:
+        host_line = b"" if host is None else b"Host: %s\r\n" % host
+        reply = _send(server, line + b"\r\n" + host_line + b"Connection: close\r\n\r\n")
+        assert _split(reply)[0].split(b" ")[1] == status, (line, host, reply[:300])
+        # actix-http refuses no Host in HTTP/1.1, a bad escape and a user name with no body. Bolt refuses the others.
+        if status == b"400" and host is not None and b"%zz" not in line and b"user@" not in line:
+            assert _split(reply)[2] == b'{"detail":"Invalid request target"}', (line, host, reply[:300])
+    # The 400 of the check goes through a WebSocket route too.
+    reply = _send(server, b"GET http://other.example/ws HTTP/1.1\r\nHost: localhost\r\n" + _UPGRADE + b"\r\n")
+    assert _split(reply)[0].split(b" ")[1] == b"400", reply[:300]
 
 
 _BIG = b"X-Big: %s\r\n" % (b"x" * 9000)
@@ -349,10 +330,8 @@ _BIG = b"X-Big: %s\r\n" % (b"x" * 9000)
     ],
     ids=["9-kb-value", "over-the-count-of-actix"],
 )
-def test_the_default_header_limits_are_the_limits_of_actix_http(make_server_project, headers, status):
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        reply = _http11(server, b"GET", b"/plain", headers)
+def test_the_default_header_limits_are_the_limits_of_actix_http(server, headers, status):
+    reply = _http11(server, b"GET", b"/plain", headers)
     assert _split(reply)[0].split(b" ")[1] == status, reply[:300]
 
 
@@ -376,14 +355,12 @@ def test_bolt_max_header_size_gives_431_on_each_path_and_keeps_the_connection(ma
             assert _read_response(sock).startswith(b"HTTP/1.1 200 ")
 
 
-def test_actix_http_gives_431_to_a_head_of_128_kib(make_server_project):
+def test_actix_http_gives_431_to_a_head_of_128_kib(server):
     """actix-http reads at most 128 KiB of a head. The client sends exactly that
     much with no end of the head, so the server has no unread bytes when it closes.
     """
-    project = make_server_project(api_module=app_module("http_semantics"))
-    with project.start() as server:
-        start = b"GET /plain HTTP/1.1\r\nHost: %s\r\nX-Big: " % server.host.encode()
-        reply = _send(server, start + b"x" * (131_072 - len(start)))
+    start = b"GET /plain HTTP/1.1\r\nHost: %s\r\nX-Big: " % server.host.encode()
+    reply = _send(server, start + b"x" * (131_072 - len(start)))
     assert _split(reply)[0] == b"HTTP/1.1 431 Request Header Fields Too Large", reply[:300]
 
 

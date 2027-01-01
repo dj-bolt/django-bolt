@@ -978,6 +978,7 @@ A second server at the same path raises `ValueError`.
 ## Test the server
 
 `TestClient` sends requests through the MCP endpoint in the same process.
+Install the test clients with `pip install "django-bolt[testing]"`.
 It allows its own host, so the host check passes.
 Send requests of the 2026-07-28 revision. Each request is complete, so a test needs no session:
 

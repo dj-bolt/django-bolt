@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-import httpx
+import httpx2
 import pytest
 from django.contrib.auth import get_user_model
 
@@ -154,7 +154,7 @@ def _free_port() -> int:
 def bolt_server():
     port = _free_port()
     process = subprocess.Popen([sys.executable, "manage.py", "runbolt", "--host", "127.0.0.1", "--port", str(port)])
-    client = httpx.Client(base_url=f"http://127.0.0.1:{port}")
+    client = httpx2.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False)
     try:
         deadline = time.time() + 15
         while True:
@@ -163,7 +163,7 @@ def bolt_server():
             try:
                 client.get("/")  # any route works: a response means it's up
                 break
-            except httpx.TransportError as err:
+            except httpx2.TransportError as err:
                 if time.time() > deadline:
                     raise TimeoutError("server did not become ready in 15s") from err
                 time.sleep(0.2)

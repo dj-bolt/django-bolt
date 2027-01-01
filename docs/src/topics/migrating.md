@@ -382,7 +382,8 @@ A FastAPI project has no Django models. Move the tables to Django models first, 
 
 ## Port the tests
 
-`TestClient` runs the request pipeline of `runbolt` in the test process. It takes the `BoltAPI` object, not a URL:
+`TestClient` runs the request pipeline of `runbolt` in the test process. It takes the `BoltAPI` object, not a URL.
+Install the test clients with `pip install "django-bolt[testing]"`.
 
 ```python
 from django_bolt.testing import TestClient

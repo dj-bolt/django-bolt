@@ -351,7 +351,7 @@ def test_pre_compressed_response_with_compression_disabled():
         resp = client.get("/cached", headers={"Accept-Encoding": "gzip"})
         assert resp.status_code == 200
         assert resp.headers.get("content-encoding") == "gzip"
-        # httpx auto-decodes gzip; corrupted bytes raise DecodingError here.
+        # httpx2 auto-decodes gzip; corrupted bytes raise DecodingError here.
         assert resp.content == payload
 
 

@@ -17,6 +17,7 @@ import pytest
 from . import helpers
 from .apps import app_module
 from .helpers import create_server_project
+from .test_dead_connection_recovery_server_integration import FreezableProxy
 
 
 def test_api_module_requires_preserved_pythonpath(tmp_path):
@@ -43,6 +44,21 @@ def test_dev_start_requires_on_disk_api_for_api_module(make_server_project, monk
     finally:
         if server is not None:
             server.stop()
+
+
+def test_proxy_close_ends_an_idle_connection():
+    """PostgreSQL must see EOF even when the client has not finished authentication."""
+    with socket.create_server(("127.0.0.1", 0)) as listener, contextlib.ExitStack() as peers:
+        listener.settimeout(5)
+        with contextlib.closing(FreezableProxy(*listener.getsockname())) as proxy:
+            client = peers.enter_context(socket.create_connection(("127.0.0.1", proxy.port), timeout=5))
+            upstream, _ = listener.accept()
+            peers.enter_context(upstream)
+            upstream.settimeout(5)
+            upstream.sendall(b"?")
+            assert client.recv(1) == b"?"
+        assert upstream.recv(1) == b""
+        assert client.recv(1) == b""
 
 
 # --- Stale-server / port-collision guards ---

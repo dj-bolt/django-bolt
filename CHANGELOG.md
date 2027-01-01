@@ -7,6 +7,20 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **`auth_claims` kept nested JWT claims as `None`** - A custom claim whose value was a JSON object or array appeared in `auth_claims` as `None`. Scalar claims were correct. Now `auth_claims` converts nested objects and arrays to Python `dict` and `list`, as `json.loads` does. (#1038)
+### Added
+
+- `django_bolt.db.fetch_all()` runs a parameterized SQL read on a loop connection or a Django cursor.
+- `BOLT_ASYNC_ORM_ON_LOOP` now supports Django's PostGIS backend with psycopg 3. The setting stays off by default.
+- Set `BOLT_ORM_POOL_STATS = True` to inspect queue waits and pipeline use on the current worker.
+
+### Changed
+
+- **Bolt no longer requires httpx** (#1041). The standard library fetches OIDC discovery documents and remote JWT keys. Bolt uses `truststore` and the system CA certificates by default.
+  - Keep the system CA certificates up to date. To use your own certificates, set `SSL_CERT_FILE` or `SSL_CERT_DIR`. The file takes priority.
+  - Install `django-bolt[testing]` to use `django_bolt.testing`. The clients now extend `httpx2.Client` and `httpx2.AsyncClient`. Use `httpx2` for response types and exceptions.
+  - Bolt checks `HTTPS_PROXY`, then `ALL_PROXY`, and respects `NO_PROXY`. Use an `http://` proxy URL without credentials. Bolt rejects other proxy schemes and credentials before it connects.
+  - Use absolute HTTPS URLs without credentials or encoded host names. The `oidc_issuer` URL cannot contain a query or fragment.
+  - Bolt rejects redirects and limits each discovery document and remote key set to 1 MiB. Refresh warnings omit queries and exception details.
 
 ## [0.14.1]
 

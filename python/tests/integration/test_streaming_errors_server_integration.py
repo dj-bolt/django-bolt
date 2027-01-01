@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -14,7 +14,7 @@ LOG_MESSAGE = "The body of a streaming response raised an error. The response bo
 def test_runbolt_ends_a_streaming_body_at_its_error_and_logs_it(make_server_project):
     project = make_server_project(api_module=app_module("streaming_errors"))
     with project.start() as server:
-        with httpx.Client(base_url=server.base_url, timeout=5) as client:
+        with httpx2.Client(base_url=server.base_url, timeout=5, trust_env=False) as client:
             sync_response = client.get("/sync")
             async_response = client.get("/async")
             # The server still answers after the two errors.

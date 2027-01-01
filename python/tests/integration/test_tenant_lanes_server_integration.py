@@ -21,7 +21,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-import httpx
+import httpx2
 import jwt
 import pytest
 
@@ -73,7 +73,7 @@ def _headers(tenant: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", "Host": f"{tenant}.localhost"}
 
 
-def _check(server, route: str, tenant: str, client: httpx.Client | None = None) -> None:
+def _check(server, route: str, tenant: str, client: httpx2.Client | None = None) -> None:
     if client is None:
         response = server.get(route, headers=_headers(tenant))
     else:
@@ -97,15 +97,15 @@ def test_each_tenant_loads_its_own_user(make_server_project, postgres_database):
 
 def test_concurrent_requests_of_two_tenants_do_not_mix(make_server_project, postgres_database):
     """Lanes serve one request at a time and are reused. The state of one tenant must not leak."""
-    # One client for each thread: the connection pool of httpx is not safe to
+    # One client for each thread: the connection pool of httpx2 is not safe to
     # share between threads on free-threaded Python.
     clients = threading.local()
-    opened: list[httpx.Client] = []
+    opened: list[httpx2.Client] = []
 
     def check_on_this_thread(case: tuple[str, str]) -> None:
         client = getattr(clients, "client", None)
         if client is None:
-            client = clients.client = httpx.Client(timeout=10)
+            client = clients.client = httpx2.Client(timeout=10, trust_env=False)
             opened.append(client)
         _check(server, *case, client=client)
 

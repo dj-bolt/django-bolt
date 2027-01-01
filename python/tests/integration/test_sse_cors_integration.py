@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 
-import httpx
+import httpx2
 import pytest
 
 from .apps import app_module
@@ -60,7 +60,10 @@ def test_sse_without_cors_decorator_has_no_headers(make_server_project):
 def test_sse_streams_in_real_time(make_server_project):
     project = make_server_project(api_module=app_module("sse_cors"))
 
-    with project.start() as server, httpx.Client(timeout=10, headers={"Accept-Encoding": "identity"}) as client:
+    with (
+        project.start() as server,
+        httpx2.Client(timeout=10, headers={"Accept-Encoding": "identity"}, trust_env=False) as client,
+    ):
         timestamps: list[float] = []
         with client.stream("GET", server.url("/sse-timing")) as response:
             assert response.status_code == 200

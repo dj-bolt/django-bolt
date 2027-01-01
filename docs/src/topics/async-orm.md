@@ -147,6 +147,32 @@ A sync ORM call in an `async def` handler raises Django's `SynchronousOnlyOperat
 Bolt sends each async ORM call to the ORM thread pool. Thus `DJANGO_BOLT_ORM_THREADS` limits the queries in flight. See [Tune the thread pools](#tune-the-thread-pools).
 On PostgreSQL, a returned QuerySet, `async for`, `aiterator()`, `aget()`, `afirst()`, `alast()`, `aexists()`, `acount()`, `aaggregate()` and `await request.auser()` can run with no thread. See [Run async reads on the event loop](#run-async-reads-on-the-event-loop).
 
+## Read rows with SQL
+
+Use `await fetch_all(sql, params=None, *, using="default")` for one trusted query that only reads data.
+It returns a list of tuples. An empty result gives an empty list.
+
+```python
+from django_bolt.db import fetch_all
+
+
+async def article_titles(author_id: int):
+    return await fetch_all(
+        "SELECT id, title FROM blog_article WHERE author_id = %s ORDER BY id",
+        [author_id],
+    )
+```
+
+Pass values through `params`. Keep the SQL and the database alias under application control.
+Give each column a distinct name if a custom cursor returns mappings.
+Use `using` to select the database. Raw SQL has no model for Django's routers.
+The database role must enforce read access. Bolt does not validate SQL or prevent writes.
+
+With `BOLT_ASYNC_ORM_ON_LOOP`, eligible PostgreSQL reads use the same connections as async QuerySets.
+Other reads use a Django cursor on the thread that `sync_to_async(thread_sensitive=True)` selects.
+An error after dispatch propagates to the caller. Bolt does not repeat the query on a thread.
+Use a sync function with `transaction.atomic()` for writes, locks or statements that share session state.
+
 ## Iterate over a QuerySet
 
 Use `async for`, or an async comprehension:
@@ -227,7 +253,14 @@ Measured on six routes with one process, a local PostgreSQL and 64 connections, 
 | One core | 4 to 11% more requests in one second | 6 to 57% more |
 | Two cores | 82 to 119% more | 97 to 155% more |
 
-It needs PostgreSQL, psycopg 3 with libpq 14 or later, and the `django.db.backends.postgresql` engine. It has no effect on Windows.
+Use psycopg 3 with libpq 14 or later.
+Bolt supports Django's PostgreSQL engine (`django.db.backends.postgresql`) and PostGIS engine (`django.contrib.gis.db.backends.postgis`).
+Django registers the spatial types on each PostGIS connection that Bolt opens.
+The setting has no effect on Windows.
+
+The first PostGIS distance calculation can read the units of the spatial reference system from the database.
+If a field converter needs this read, Bolt uses a thread.
+Django caches the units, so later reads can use the event loop.
 
 For each worker thread and database, the `django_bolt.async_orm` logger tells where the reads run, at the `INFO` level.
 
@@ -241,7 +274,7 @@ Some reads need the database connection of a thread, or sync code. For these rea
 | A read on a route with custom sync Django middleware | The thread of the request keeps state, for example the schema of a tenant. Built-in Django middleware (including `SessionMiddleware`, `AuthenticationMiddleware` and `MessageMiddleware`), async-only Django middleware, and `DebugToolbarMiddleware` keep reads on the event loop. |
 | A read in a transaction | Only the connection of the transaction has its rows. A `TestClient` in a Django `TestCase` gives such a connection to the handlers. |
 | A read in async code that sync code calls with `async_to_sync()` | The thread of the sync code can have a transaction. |
-| A database with another `ENGINE`, for example PostGIS or django-tenants | Another backend can change how a connection opens. |
+| A database with another `ENGINE`, for example django-tenants | Another backend can change how a connection opens. |
 | A database with `OPTIONS["server_side_binding"]` or `OPTIONS["cursor_factory"]`, or with `AUTOCOMMIT` off | Bolt sends a statement with its parameters in it, outside a transaction. The cursor of Django puts the parameters in. |
 | A database whose connections have an execute wrapper from a `connection_created` receiver | A wrapper of `connection.execute_wrapper()` is sync code around the query. It measures the time of the query and gets its error. |
 | A QuerySet class with its own `get()`, `first()`, `last()`, `exists()`, `count()`, `aggregate()` or `_fetch_all()`, or with its own iterable class | Your code runs in place of Django's code, and it can query. |
@@ -316,6 +349,30 @@ With a local database and a limit of `10`, a depth of `16` gave 8 to 24% more re
 A string with two statements is an error in the pipeline mode. The reads of the ORM have one statement.
 A connection pooler between Bolt and the database must support the pipeline mode of libpq.
 
+### Measure the pool on one worker
+
+Set `BOLT_ORM_POOL_STATS = True` before you start the server. The default is off.
+Call `pool_stats(using="default")` inside the async handler. Pass a database alias to select another pool.
+
+```python
+from django_bolt.async_orm import pool_stats
+
+
+async def read_pool():
+    return pool_stats()
+```
+
+The function returns a new dictionary. It returns `None` outside a worker loop, before the first pool exists or when counters are off.
+A sample never opens a connection.
+
+- `connections`, `idle`, `in_flight` and `waiting` give the current counts of open connections, idle connections, occupied slots and pending waiters.
+- `immediate`, `pipelined` and `queued` count how each acquisition starts. The first includes attempts to open a connection.
+- `wait_seconds` sums the time until each queued task resumes, including timeouts and cancellations.
+- `timeouts` and `cancelled` count expired waits and cancellations during a wait.
+
+Counters start at zero with each pool. They include pool preparation. A pipelined query can still wait for PostgreSQL after acquisition.
+Compare snapshots from the same worker. Record query duration separately.
+
 ### Set the number of loop connections
 
 The server runs the statements of one connection one after the other. Thus the limit sets how many statements the database runs at the same time for one worker thread.
@@ -327,6 +384,33 @@ DJANGO_BOLT_LOOP_CONNECTIONS=16 python manage.py runbolt --processes 4
 ```
 
 Set `DJANGO_BOLT_LOOP_PIPELINE_DEPTH=1` when each read must have a connection of its own. A read at the limit then waits for a free connection.
+
+## Reuse a primary-key read
+
+For a frequent read of the same columns, create one reader at module level.
+
+```python
+from django_bolt.queries import primary_key_reader
+
+read_author = primary_key_reader(Author, "name", "email")
+
+@api.get("/authors/{author_id}")
+async def author(author_id: int):
+    row = await read_author(author_id)
+    return {"name": row[0]} if row is not None else None
+```
+
+The reader returns a tuple in field order, or `None` for a missing row.
+It raises the model's `MultipleObjectsReturned` if more than one row has that key.
+It binds the key and reads the database each time. It never caches results.
+Pass `using="reports"` to select a fixed database. The default is `"default"`.
+
+With loop reads, the reader can reuse the SQL that Django compiles.
+This needs the standard manager, an automatic integer or UUID key and simple local columns.
+Other reads use Django's `values_list().aget()`, including joins and custom field converters.
+
+Use a regular QuerySet if access depends on filters, a database router or a schema that changes per request.
+The reader does not add authorization checks.
 
 ## Avoid N+1 queries
 
