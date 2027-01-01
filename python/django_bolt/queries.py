@@ -6,10 +6,13 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import UUID
 
+from asgiref.sync import sync_to_async
+from django.core.exceptions import SynchronousOnlyOperation
 from django.db import DEFAULT_DB_ALIAS, connections, models
 from django.db.models.lookups import Exact, IntegerFieldExact
 
 from . import async_orm
+from .concurrency import run_in_orm_executor
 
 
 def primary_key_reader(
@@ -34,16 +37,24 @@ def primary_key_reader(
     lookup = Exact if key_type is UUID else IntegerFieldExact
     sql = None
 
+    def projection():
+        return model._default_manager.using(using).values_list(*fields)
+
+    def lookup_on_thread(key: Any):
+        return projection().get(pk=key)
+
     async def read(key: Any) -> tuple[Any, ...] | None:
         nonlocal sql
+        query = None
         if supported and async_orm.enabled and type(key) is key_type and pk.get_lookup("exact") is lookup:
-            if sql is None:
-                # Compile with a constant. Never store a key, a QuerySet or a connection.
-                sample = UUID(int=1) if key_type is UUID else 1
-                query = model._default_manager.using(using).values_list(*fields).filter(pk=sample).order_by()
+            if sql is None and async_orm.can_run_on_loop():
+                query = projection()
                 pool = async_orm._pool_for(query)
                 if pool is not None:
-                    compiler = query.query.get_compiler(using)
+                    # Retain only SQL. Inherited tables can have duplicate keys.
+                    sample = UUID(int=1) if key_type is UUID else 1
+                    template = query.filter(pk=sample).order_by()[:2]
+                    compiler = template.query.get_compiler(using)
                     statement = await async_orm._compiled(pool, compiler)
                     if (
                         statement
@@ -56,9 +67,21 @@ def primary_key_reader(
                 if key_type is UUID or _in_range(wrapper, pk, key):
                     rows = await async_orm.fetch(using, sql, (key,))
                     if rows is not None:
+                        if len(rows) > 1:
+                            raise model.MultipleObjectsReturned(
+                                f"Multiple {model._meta.object_name} rows match the key."
+                            )
                         return rows[0] if rows else None
         try:
-            return await model._default_manager.using(using).values_list(*fields).aget(pk=key)
+            if query is None:
+                try:
+                    query = projection()
+                except SynchronousOnlyOperation:
+                    # A custom manager can query before it returns a QuerySet.
+                    if async_orm.can_run_on_loop():
+                        return await run_in_orm_executor(lookup_on_thread, key)
+                    return await sync_to_async(lookup_on_thread, thread_sensitive=True)(key)
+            return await query.aget(pk=key)
         except model.DoesNotExist:
             return None
 

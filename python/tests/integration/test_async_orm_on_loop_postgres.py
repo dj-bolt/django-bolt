@@ -2066,8 +2066,55 @@ def test_primary_key_reader_uses_the_compiled_projection(on_loop):
         pid, first, second = client.get("/read").json()
         assert [first, second] == [["Ada"], ["Bob"]]
         statement = _last_statement(on_loop, pid)
-        # A fallback through aget() would add LIMIT 21.
-        assert "SELECT" in statement and "LIMIT" not in statement
+        table = connections[ALIAS].ops.quote_name(Author._meta.db_table)
+        assert f'SELECT {table}."name"' in statement
+        assert f"FROM {table}" in statement
+        assert statement.endswith("LIMIT 2")
+
+
+def test_primary_key_reader_rejects_ambiguous_rows(on_loop):
+    table = connections[ALIAS].ops.quote_name(Author._meta.db_table)
+    with connections[ALIAS].cursor() as cursor:
+        cursor.execute(f"CREATE TABLE other_authors () INHERITS ({table})")
+        cursor.execute(f"INSERT INTO other_authors SELECT * FROM {table} WHERE id = 1")
+
+    read = primary_key_reader(Author, "name", using=ALIAS)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read_one():
+        with pytest.raises(Author.MultipleObjectsReturned):
+            await read(1)
+        return [await read(2)]
+
+    with TestClient(api) as client:
+        assert client.get("/read").json() == [["Bob"]]
+
+
+class _VisibleAuthors(models.Manager):
+    def get_queryset(self):
+        first = Author.objects.using(ALIAS).get(name="Ada")
+        return super().get_queryset().exclude(pk=first.pk)
+
+
+class VisibleAuthor(Author):
+    objects = _VisibleAuthors()
+
+    class Meta:
+        app_label = "django_bolt"
+        proxy = True
+
+
+def test_primary_key_reader_keeps_a_manager_that_reads_the_database(on_loop):
+    read = primary_key_reader(VisibleAuthor, "name", using=ALIAS)
+    api = BoltAPI()
+
+    @api.get("/read")
+    async def read_two():
+        return [await read(1), await read(2)]
+
+    with TestClient(api) as client:
+        assert client.get("/read").json() == [None, ["Bob"]]
 
 
 def test_primary_key_reader_keeps_django_converters_and_joins(on_loop):

@@ -351,6 +351,7 @@ async def author(author_id: int):
 ```
 
 The reader returns a tuple in field order, or `None` for a missing row.
+It raises the model's `MultipleObjectsReturned` if more than one row has that key.
 It binds the key and reads the database each time. It never caches results.
 Pass `using="reports"` to select a fixed database. The default is `"default"`.
 
