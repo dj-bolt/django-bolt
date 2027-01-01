@@ -92,6 +92,9 @@ def test_installed_artifact_optional_yaml(
         schema = server.get("/docs/openapi.json").json()
 
     assert response.status_code == 200
+    operation = schema["paths"]["/constraint"]["get"]
+    assert operation["parameters"][0]["schema"]["minimum"] == 1e-10
+    assert operation["description"] == "Lower bound \x7f"
     assert yaml.safe_load(response.text) == schema
     if extra:
         assert "openapi: " in response.text

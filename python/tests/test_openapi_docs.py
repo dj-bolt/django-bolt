@@ -443,9 +443,16 @@ def test_scalar_page_with_no_options_loads_the_latest_bundle_and_shows_no_text()
     assert parser.text == []
 
 
-def test_yaml_plugin_without_pyyaml_gives_the_json_document_after_a_comment():
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"minimum": 1e-10, "maximum": 1e20, "default": -2.45e-31, "example": '1e-10 "2e10"'},
+        {"description": "before\x7f\x80\x85\x9f\u2028\u2029\ufffe\uffff🌊after"},
+    ],
+)
+def test_yaml_plugin_without_pyyaml_gives_the_json_document_after_a_comment(values):
     """With no PyYAML, the YAML text is the JSON document after a comment. A YAML parser reads the same document."""
-    document = {"openapi": "3.1.0", "info": {"title": "No YAML", "version": "1.0.0"}, "paths": {}}
+    document = {"openapi": "3.1.0", "info": {"title": "No YAML", "version": "1.0.0", **values}, "paths": {}}
     code = (
         "import json, sys\n"
         "sys.modules['yaml'] = None\n"

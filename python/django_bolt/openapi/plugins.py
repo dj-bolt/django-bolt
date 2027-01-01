@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from functools import cached_property, lru_cache
 from html import escape
@@ -194,6 +195,22 @@ class JsonRenderPlugin(OpenAPIRenderPlugin):
         return openapi_schema
 
 
+# YAML readers reject some JSON characters and can fold line separators.
+_YAML_ESCAPES = {c: f"\\u{c:04x}" for c in (*range(0x7F, 0xA0), 0x2028, 0x2029, 0xFFFE, 0xFFFF)}
+# Match whole strings to keep numbers in descriptions and examples intact.
+_JSON_TOKEN = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|(-?\d+(?:\.\d+)?)[eE]([+-]?\d+)')
+
+
+def _yaml_token(match: re.Match[str]) -> str:
+    mantissa, exponent = match.groups()
+    if mantissa is None:
+        return match[0]
+    # PyYAML requires a decimal point and an explicit exponent sign.
+    if "." not in mantissa:
+        mantissa += ".0"
+    return f"{mantissa}e{int(exponent):+d}"
+
+
 class YamlRenderPlugin(OpenAPIRenderPlugin):
     """Render the OpenAPI schema as YAML."""
 
@@ -219,9 +236,8 @@ class YamlRenderPlugin(OpenAPIRenderPlugin):
             )
             json_schema = _json.decode(encoded)
             return yaml.safe_dump(json_schema, default_flow_style=False)
-        else:
-            # Fallback to JSON if PyYAML not installed
-            return "# PyYAML not installed. Install with: pip install pyyaml\n" + self.render_json(openapi_schema)
+        document = self.render_json(openapi_schema).translate(_YAML_ESCAPES)
+        return "# PyYAML not installed. Install with: pip install pyyaml\n" + _JSON_TOKEN.sub(_yaml_token, document)
 
 
 class SwaggerRenderPlugin(OpenAPIRenderPlugin):
