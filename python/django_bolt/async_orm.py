@@ -312,6 +312,7 @@ class _Connection:
         "create_future",
         "cursors",
         "database",
+        "depth",
         "encoding",
         "idle_since",
         "in_flight",
@@ -330,6 +331,7 @@ class _Connection:
         self.pool = pool
         self.connection = connection
         self.database = database
+        self.depth = 1 if pool.adaptive else _pipeline_depth
         self.encoding = connection.info.encoding
         # ``mogrify`` of the cursor of Django: it merges the parameters into a statement.
         self.merge = cursor.mogrify
@@ -543,6 +545,7 @@ class _Pool:
     """
 
     __slots__ = (
+        "adaptive",
         "addresses",
         "alias",
         "closed",
@@ -567,6 +570,7 @@ class _Pool:
     def __init__(
         self, alias: str, database: Any, addresses: dict[str, int], wrapper_class: type, settings_dict: dict[str, Any]
     ) -> None:
+        self.adaptive = getattr(settings, "BOLT_ADAPTIVE_PIPELINING", False) and _pipeline_depth > 1
         self.alias = alias
         self.database = database
         # The libpq functions that Rust calls.
@@ -653,6 +657,7 @@ class _Pool:
             for link in self.links:
                 if (
                     link.in_flight < fewest
+                    and link.in_flight < link.depth
                     and not link.cancelling
                     and now - link.born <= _lifetime_seconds
                     and not link.native.stalled(slow_after)
@@ -770,6 +775,13 @@ class _Pool:
         link.in_flight -= 1
         if service is not None:
             # A slow statement moves the time up by a small step, and a fast one moves it down at once.
+            # Rust times only statements that started on an idle connection.
+            # Compare with the previous threshold before this sample changes it.
+            if self.adaptive:
+                if service > self.slow_after:
+                    link.depth = 1
+                elif not kind and link.depth < _pipeline_depth:
+                    link.depth += 1
             fastest = self.fastest * _FASTEST_DRIFT
             if service < fastest:
                 fastest = service
@@ -817,7 +829,8 @@ class _Pool:
 
     def _serve_waiters(self, link: _Connection) -> None:
         """Give the free places of ``link`` to the reads that waited longest."""
-        places = _pipeline_depth - link.in_flight
+        # A slow result can reduce the limit below the number already in flight.
+        places = link.depth - link.in_flight
         while places > 0:
             waiter = self._next_waiter()
             if waiter is None:
@@ -1857,6 +1870,8 @@ def configure() -> None:
     setting = getattr(settings, SETTING, False)
     if type(setting) is not bool:
         raise ImproperlyConfigured(f"{SETTING} must be a bool, got {type(setting).__name__} {setting!r}.")
+    if type(getattr(settings, "BOLT_ADAPTIVE_PIPELINING", False)) is not bool:
+        raise ImproperlyConfigured("BOLT_ADAPTIVE_PIPELINING must be a bool.")
     if setting and sys.platform == "win32":
         # The event loop of a worker watches sockets only on Unix.
         logger.warning("%s has no effect on Windows. The async ORM uses the ORM thread pool.", SETTING)

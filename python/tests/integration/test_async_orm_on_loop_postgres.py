@@ -43,6 +43,7 @@ from django.db.models import Avg, Count, Func, IntegerField, Max, Min, QuerySet,
 from django.db.models.expressions import RawSQL
 from django.db.models.query import ModelIterable
 from django.db.models.signals import post_init
+from django.db.utils import OperationalError
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils.deprecation import MiddlewareMixin
@@ -2423,6 +2424,34 @@ def test_an_error_of_one_statement_does_not_fail_the_statements_behind_it(on_loo
 
     assert response.status_code == 200, response.text
     assert response.json() == [6, {"module": "django.db.utils", "error": "DataError"}, 3]
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_adaptive_pipeline_limits_a_slow_connection_and_recovers(on_loop, monkeypatch, adaptive):
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_CONNECTIONS", "1")
+    monkeypatch.setenv("DJANGO_BOLT_LOOP_PIPELINE_DEPTH", "2")
+    monkeypatch.setattr(async_orm, "_acquire_seconds", 0.15)
+    api = BoltAPI()
+
+    @api.get("/pairs")
+    async def pairs():
+        async def pair():
+            first, second = await asyncio.gather(_backend_pid(nap=0.4), _backend_pid(nap=0), return_exceptions=True)
+            if isinstance(second, OperationalError):
+                return "queued"
+            assert first == second
+            return "pipelined"
+
+        # Give the pool a fast sample, then a much slower one.
+        await _backend_pid(nap=0)
+        await _backend_pid(nap=0.3)
+        after_slow = await pair()
+        for _ in range(4):
+            await _backend_pid(nap=0)
+        return [after_slow, await pair()]
+
+    with override_settings(BOLT_ADAPTIVE_PIPELINING=adaptive), TestClient(api) as client:
+        assert client.get("/pairs").json() == ["queued" if adaptive else "pipelined", "pipelined"]
 
 
 def test_a_statement_that_does_not_go_out_gives_its_place_back(on_loop, monkeypatch, one_statement_for_each_connection):

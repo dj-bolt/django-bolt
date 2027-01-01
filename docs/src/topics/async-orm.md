@@ -293,6 +293,19 @@ Django opens each loop connection, with the parameters of `DATABASES`. No thread
 
 Add the loop connections to the connection count of your database. See [Tune the thread pools](#tune-the-thread-pools).
 
+### Adapt to slow statements
+
+Set `BOLT_ADAPTIVE_PIPELINING = True` to limit the statements behind a slow read.
+The default is off. `DJANGO_BOLT_LOOP_PIPELINE_DEPTH` still sets the maximum. A maximum of one disables pipelining.
+
+Each connection starts with one slot. Bolt measures a statement only if it started on an idle connection.
+A fast result adds one slot, up to the maximum. A result above the pool's slow threshold reduces the limit to one.
+Statements already in flight finish normally. New reads and queued reads use the same limit.
+
+Try this option when slow queries share a pool with many short queries.
+Compare the latency of both groups and the number of acquire timeouts.
+A lower limit can increase queue time, especially on a network with variable latency.
+
 ### Statements in flight on one connection
 
 A loop connection is in the pipeline mode of libpq. Bolt sends a statement on it while the statements before are in flight.

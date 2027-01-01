@@ -108,6 +108,15 @@ def test_a_setting_that_is_not_a_bool_stops_the_server_at_startup(value):
     concurrency.check_pool_environment()
 
 
+def test_bolt_adaptive_pipelining_requires_a_bool():
+    with (
+        override_settings(BOLT_ADAPTIVE_PIPELINING="false"),
+        pytest.raises(ImproperlyConfigured, match="BOLT_ADAPTIVE_PIPELINING must be a bool"),
+    ):
+        TestClient(_api())
+    concurrency.check_pool_environment()
+
+
 def test_a_server_with_the_setting_off_keeps_the_queryset_method_of_another_library(monkeypatch):
     async def aget_of_a_library(self: Any, *args: Any, **kwargs: Any) -> Any:
         return None
