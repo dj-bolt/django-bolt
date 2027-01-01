@@ -92,7 +92,7 @@ else
 fi
 # A test that runs longer than 5 minutes writes the stack of each thread, so a
 # hung run shows where it waits.
-uv run --no-sync pytest python/tests -m "not artifact_smoke" -n auto --dist loadfile \
+uv run --no-sync pytest python/tests -m "not artifact_smoke" -n auto --dist loadfile --durations=30 \
     -o faulthandler_timeout=300 --cov --cov-report= || status=1
 drop_broken_coverage_data
 # bolt-mcp configures Django differently, so it runs in its own process.
