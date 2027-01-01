@@ -41,6 +41,13 @@ const MIN_DEFAULT_CAPACITY: usize = 32;
 const MAX_DEFAULT_CAPACITY: usize = 256;
 const MIN_DEFAULT_WAITERS: usize = 128;
 
+/// Extra lanes the coordinator may spawn beyond `capacity()` while there are
+/// waiters and no idle lane. Without this, a full pool makes the coordinator
+/// stop assigning and the last waiter blocks forever when the event loop also
+/// waits on it. The extra lanes are ordinary lanes: they close on the idle
+/// timeout, and they are only used while work is waiting.
+const OVER_CAP_LANES: usize = 2;
+
 /// How long `shutdown` and `stop_idle_lanes` wait for busy lanes. A lane can
 /// still run the last call of an async request after the response.
 #[cfg(not(test))]
@@ -63,6 +70,8 @@ static TEST_CAPACITY_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 static TEST_MAX_WAITERS_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_SPAWN_FAIL_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_OVER_CAP_LANES: AtomicUsize = AtomicUsize::new(0);
 
 /// Structured error returned by the lane scheduler for dispatch callers.
 #[derive(Debug)]
@@ -272,6 +281,33 @@ impl Reservation {
             Self::RequestLane { claimed, .. } => claimed.store(true, Ordering::Release),
         }
     }
+}
+
+/// How many lanes above `capacity()` the coordinator may spawn while waiters
+/// are queued and no lane is idle. Tests lower this to 0 to keep the
+/// deterministic base-capacity scheduling; production uses `OVER_CAP_LANES`.
+fn over_cap_limit() -> usize {
+    #[cfg(test)]
+    {
+        TEST_OVER_CAP_LANES.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        OVER_CAP_LANES
+    }
+}
+
+/// Whether the front waiter can use a bounded over-capacity lane: a sync
+/// `dispatch` submission with room left in the wait queue. Async lane submits
+/// and full queues keep the hard capacity and 503 bounds.
+fn over_cap_waiter(guard: &SchedulerState) -> bool {
+    if guard.waiting_active >= max_waiters() {
+        return false;
+    }
+    matches!(
+        guard.waiting.front(),
+        Some(waiter) if matches!(waiter, Reservation::Request { .. })
+    )
 }
 
 struct SchedulerState {
@@ -777,6 +813,22 @@ fn admission_main(receiver: Receiver<CoordinatorMsg>) {
                         }
                     }
                 } else if guard.lanes.len() + guard.pending_spawns < capacity() {
+                    match pop_next_eligible_waiter(&mut guard) {
+                        Some(waiter) => {
+                            guard.pending_spawns += 1;
+                            guard.update_live_peak();
+                            guard.wake_transfers += 1;
+                            CoordinatorAction::Spawn(waiter)
+                        }
+                        None => break,
+                    }
+                } else if guard.lanes.len() + guard.pending_spawns < capacity() + over_cap_limit()
+                    && over_cap_waiter(&guard)
+                {
+                    // At capacity with a sync waiter and queue room, spawn a
+                    // bounded extra lane instead of blocking the coordinator
+                    // when the event loop waits on it. Async waiters and full
+                    // queues keep the hard capacity and 503 bounds.
                     match pop_next_eligible_waiter(&mut guard) {
                         Some(waiter) => {
                             guard.pending_spawns += 1;
@@ -1548,6 +1600,7 @@ mod tests {
         TEST_CAPACITY_OVERRIDE.store(max_lanes, Ordering::Relaxed);
         TEST_MAX_WAITERS_OVERRIDE.store(max_waiters, Ordering::Relaxed);
         TEST_SPAWN_FAIL_COUNT.store(0, Ordering::Relaxed);
+        TEST_OVER_CAP_LANES.store(0, Ordering::Relaxed);
         {
             let mut guard = state().lock();
             *guard = SchedulerState::new_with_maps();
@@ -2317,6 +2370,57 @@ mod tests {
         release_blocker(&b_release);
         drop(fc);
         reset_test_scheduler(1, 16);
+    }
+
+    #[test]
+    fn over_cap_spawn_unblocks_a_saturated_pool() {
+        Python::initialize();
+        let _globals = GLOBALS.lock();
+        reset_test_scheduler(1, 64);
+        TEST_OVER_CAP_LANES.store(OVER_CAP_LANES, Ordering::Relaxed);
+
+        struct OverCapReset;
+        impl Drop for OverCapReset {
+            fn drop(&mut self) {
+                TEST_OVER_CAP_LANES.store(0, Ordering::Relaxed);
+            }
+        }
+        let _over_cap_reset = OverCapReset;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // A holds the only lane and blocks it.
+            let a = make_blocker();
+            let a_fut = dispatch(a.cb, none_request());
+            wait_started(&a.started);
+
+            // B waits behind the full pool. The coordinator must spawn a
+            // bounded extra lane so B is served instead of stalling behind A.
+            let b_fut = dispatch(echo_callable(), none_request());
+            let b = tokio::time::timeout(Duration::from_secs(5), b_fut)
+                .await
+                .expect("over-cap lane should serve the waiter instead of deadlocking")
+                .unwrap();
+            let value: i32 = Python::attach(|py| b.extract(py).unwrap());
+            assert_eq!(value, 0, "B should run on an over-cap lane");
+
+            {
+                let guard = state().lock();
+                assert!(
+                    guard.lanes.len() + guard.pending_spawns <= 1 + OVER_CAP_LANES,
+                    "over-cap spawn must stay bounded"
+                );
+            }
+
+            release_blocker(&a.release);
+            a_fut.await.unwrap();
+        });
+
+        reset_test_scheduler(4, 16);
     }
 
     #[test]
