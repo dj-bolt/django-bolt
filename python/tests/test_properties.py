@@ -14,6 +14,7 @@ import decimal
 import io
 import ipaddress
 import itertools
+import json
 import re
 import sys
 import time
@@ -40,8 +41,9 @@ from hypothesis import assume, event, example, given
 from hypothesis import strategies as st
 
 from django_bolt import BoltAPI
+from django_bolt._core import JwtAccessVerifier
 from django_bolt._urlconf import join_mount_path, urlconf_mounts
-from django_bolt.auth import JWTAuthentication
+from django_bolt.auth import JWTAuthentication, Token
 from django_bolt.auth.revocation import DjangoCacheRevocation, DjangoORMRevocation
 from django_bolt.param_functions import Body, Cookie, Form, Query
 from django_bolt.responses import JSON, FileResponse
@@ -1329,3 +1331,33 @@ def test_bolt_and_pyjwt_agree_on_a_random_token(jwt_client, parts, backend):
         assert bolt == jwt_parity.pyjwt_accepts(backend, token)
     else:
         assert not bolt, reason
+
+
+@given(
+    name=st.sampled_from(jwt_parity.TOKEN_TYPE_CLAIMS) | st.text(max_size=12).map(lambda text: "custom_" + text),
+    value=st.sampled_from(["access", "Refresh", "ID", "offline"]) | json_values,
+)
+@example(name="token_use", value="ID")
+@example(name="token_use", value="access")
+@example(name="custom_counter", value=10**350)
+def test_jwt_inspection_and_access_claims(name, value):
+    header = {"alg": "HS256"}
+    claims = {"sub": "alice", "exp": 4102444800, "aud": "api", "iss": "issuer", name: value}
+    token = jwt_parity.make_token(header, claims)
+    verifier = JwtAccessVerifier(jwt_parity.SECRET.encode(), "HS256", "api", "issuer")
+
+    assert Token.decode(token, jwt_parity.SECRET, audience="api", issuer="issuer").extras[name] == value
+    payload = verifier.verify(token)
+    if name in jwt_parity.TOKEN_TYPE_CLAIMS and (
+        not isinstance(value, str) or value.lower() in jwt_parity.NON_ACCESS_TYPES
+    ):
+        assert payload is None
+    else:
+        assert payload is not None
+        assert json.loads(payload) == claims
+
+    duplicate = json.dumps(claims)[:-1] + "," + json.dumps(name) + ':"access"}'
+    token = jwt_parity.make_token(header, duplicate)
+    with pytest.raises(ValueError, match="duplicate"):
+        Token.decode(token, jwt_parity.SECRET, audience="api", issuer="issuer")
+    assert verifier.verify(token) is None

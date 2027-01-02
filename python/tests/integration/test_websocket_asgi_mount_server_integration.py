@@ -125,3 +125,11 @@ def test_django_mount_does_not_take_websocket_connections(make_server_project):
     head = b"".join(chunks).partition(b"\r\n\r\n")[0].lower()
     assert head.startswith(b"http/1.1 404 not found"), head
     assert b"connection: close" in head
+
+
+def test_pending_receives_get_the_same_disconnect_code(make_server_project):
+    with _make_project(make_server_project).start() as server:
+        with SimpleWebSocketClient(server.host, server.port, "/mounted/disconnect") as websocket:
+            websocket._send_frame(8, (4000).to_bytes(2, "big"))
+            assert websocket.receive_close() == (4000, "")
+        assert server.wait_for_json("/closes", lambda body: len(body["codes"]) == 2) == {"codes": [4000, 4000]}

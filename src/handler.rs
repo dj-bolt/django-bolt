@@ -753,10 +753,8 @@ pub(crate) fn parse_content_length(req: &HttpRequest) -> Option<usize> {
         .and_then(|v| v.parse::<usize>().ok())
 }
 
-/// Whether the given `Content-Length` exceeds the limit and must be fast-rejected
-/// with 413 before reading the body. Callers pass `None` (e.g. no-body routes or
-/// chunked requests with no Content-Length), for which this returns false and the
-/// per-path streaming checks bound the body instead.
+/// Reject a declared size over the limit before reading the body.
+/// Without a Content-Length, the readers check the size as the body arrives.
 #[inline]
 pub(crate) fn content_length_exceeds_limit(
     content_length: Option<usize>,
@@ -1039,7 +1037,8 @@ impl RustAnswer {
             unformatted = answer.extensions_mut().remove::<error::ErrorInfo>();
             answer
         } else if state.error_renderer.is_some() {
-            format_without_await(answer, req, state)
+            // Python middleware still needs the complete response, even for HEAD.
+            format_without_await(answer, req, state, false)
         } else {
             answer
         };
@@ -1613,23 +1612,30 @@ async fn route_request(
     let is_multipart = content_type.starts_with("multipart/form-data");
     let is_urlencoded = content_type.starts_with("application/x-www-form-urlencoded");
 
-    // Parse Content-Length and fast-reject oversized requests before reading any
-    // body bytes. Applies to both multipart and non-multipart paths so the
-    // payload-size limit is enforced consistently regardless of content type.
-    // Only computed for routes that read a body — no-body routes (e.g. the hot
-    // GET path) skip the header lookup entirely.
-    // Bolt does not read the body of a request that Rust answers: a flood of
-    // rejected requests reads no body, and a 413 cannot replace the answer.
-    let reads_body = (needs_body || needs_form_parsing) && !answered;
-    let content_length = if reads_body {
-        parse_content_length(&req)
-    } else {
-        None
+    // Body errors return before the usual response builder applies the route options.
+    let body_error = |mut response: HttpResponse| {
+        if skip_compression {
+            response.headers_mut().insert(
+                actix_web::http::header::CONTENT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+        }
+        mark_skip_cors(&mut response, skip_cors);
+        if method == "HEAD" {
+            middleware::compression::head_answer(response)
+        } else {
+            response
+        }
     };
-    if content_length_exceeds_limit(content_length, state.max_payload_size) {
-        return responses::error_413();
+
+    // Enforce the declared limit even when the route ignores the body.
+    // Keep an earlier response from Rust, such as a guard rejection.
+    if !answered && content_length_exceeds_limit(parse_content_length(&req), state.max_payload_size)
+    {
+        return body_error(responses::error_413());
     }
 
+    let reads_body = (needs_body || needs_form_parsing) && !answered;
     // Read body from payload only when needed.
     // For multipart, we need the payload stream directly.
     let (body, form_result): (Vec<u8>, Option<FormParseResult>) = if !reads_body {
@@ -1673,7 +1679,7 @@ async fn route_request(
                 // Aggregate-size overflow maps to 413 to match the non-multipart
                 // path; other multipart failures stay 422 validation errors.
                 if exceeded.get() || validation_error.error_type == ERROR_TYPE_PAYLOAD_TOO_LARGE {
-                    return responses::error_413();
+                    return body_error(responses::error_413());
                 }
                 if validation_error.error_type == ERROR_TYPE_SPOOL_FAILED {
                     return spool_failed_response(&req, &validation_error.msg);
@@ -1684,7 +1690,7 @@ async fn route_request(
     } else {
         let body_vec = match read_body(&mut payload, state.max_payload_size).await {
             Ok(body) => body,
-            Err(response) => return response,
+            Err(response) => return body_error(response),
         };
 
         // URL-encoded form parsing

@@ -10,12 +10,13 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, Annotated, Any
 
-import jwt
 from django.conf import settings
 
 from django_bolt.exceptions import Unauthorized
 from django_bolt.params import Depends
 from django_bolt.types import Request
+
+from . import _jwt
 
 if TYPE_CHECKING:
     from django.contrib.auth.base_user import AbstractBaseUser
@@ -115,7 +116,7 @@ def create_jwt_for_user(
             )
         payload.update(extra_claims)
 
-    return jwt.encode(payload, secret, algorithm=algorithm)
+    return _jwt.Signer(secret, algorithm).encode(payload)
 
 
 async def get_current_user(request: Request) -> Any:

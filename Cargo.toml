@@ -2,7 +2,7 @@
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.14.1"
+version = "0.14.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/dj-bolt/django-bolt"
@@ -22,8 +22,6 @@ pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
 actix-web = { version = "4.20.0", default-features = false, features = ["macros", "compress-gzip", "compress-brotli", "compress-zstd", "http2", "unicode", "compat", "ws"] }
 cookie = "0.18.3"
 actix-http = "3.23.3"
-actix-web-actors = "4"  # WebSocket support
-actix = "0.13"  # Actor framework for WebSocket
 actix-files = "0.7.4"
 mime_guess = "2.0.5"  # dev: walk every extension that actix-files can serve
 tokio = { version = "1", features = ["full"] }
@@ -31,18 +29,19 @@ socket2 = { version = "0.6", features = ["all"] }
 matchit = "0.9"
 # Middleware dependencies
 governor = "0.10"  # Rate limiting
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }  # JWT authentication
+pem = "4"  # Also used by jsonwebtoken. Read traditional EC keys.
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }  # JWT authentication
 aws-lc-rs = "1"  # HMAC keys built once per JWT secret; jsonwebtoken uses the same crate
 base64 = "0.23"  # base64url token-segment decoding for the JWT validation loop
 dashmap = "6"  # Fast concurrent hashmap for rate limiting
-parking_lot = "0.12"  # Fast RwLock for shared state
+parking_lot = "0.13"  # Fast RwLock for shared state
 serde = { version = "1", features = ["derive"] }
 memchr = "2"  # SIMD byte search for the path param decode check
 serde_json = { version = "1", features = ["float_roundtrip"] }
 ahash = "0.8"
 # Memory allocators (optional features)
-mimalloc = { version = "0.1", default-features = false }
-tikv-jemallocator = { version = "0.7" }
+mimalloc = { version = "3", default-features = false }
+tikv-jemallocator = { version = "0.8" }
 urlencoding = "2"
 once_cell = "1"
 futures-util = "0.3"
@@ -59,7 +58,7 @@ actix-multipart = "0.8"
 serde_urlencoded = "0.7"
 tempfile = "3"
 log = "0.4"
-notify = "8"
+notify = "9"
 # termination: the dev supervisor also stops its worker on SIGTERM and SIGHUP.
 ctrlc = { version = "3", features = ["termination"] }
 libc = "0.2"

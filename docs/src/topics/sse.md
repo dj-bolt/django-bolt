@@ -198,12 +198,29 @@ async def view_counter(article_id: int) -> AsyncIterator[dict]:
         print(f"Reader left after {sent} events")
 ```
 
-A client that stays for 2.5 seconds gets 3 events.
-The server then prints `Reader left after 4 events`.
+The counter includes events that the generator produces before Bolt detects the disconnect.
 
-Bolt finds the disconnect when the generator yields the next item.
-It then closes the generator, and the `finally` block runs.
-A generator that waits a long time between items keeps its resources for that time.
+After a disconnect, Bolt gives a pending async generator read one second to finish.
+The last read can include the generator's `finally` block.
+After one second, Bolt cancels the read, which can interrupt cleanup that already started.
+If cleanup can take longer, use an async iterator with an explicit `aclose()` method in a `StreamingResponse`.
+Bolt waits for that method to finish without a deadline.
+
+For a sync generator, Bolt detects the disconnect when the generator yields the next item.
+
+## Share an update between streams
+
+If two streams await the same `asyncio.Future` directly, a disconnect can cancel the future and end both streams.
+Call `asyncio.shield()` separately in each stream so cancellation affects only that subscriber.
+
+```python
+async def updates(shared_future: asyncio.Future[dict]) -> AsyncIterator[dict]:
+    yield await asyncio.shield(shared_future)
+```
+
+Pass the same future to each subscriber on the same event loop.
+Share the original future and keep the result of `shield()` private to each subscriber.
+The producer can still cancel the original future for all subscribers.
 
 ## Use a sync generator
 

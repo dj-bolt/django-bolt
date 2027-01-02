@@ -180,3 +180,24 @@ def test_runbolt_warns_on_a_pool_without_drain(make_server_project, pool_without
     output = stdout + stderr
     assert "psycopg_pool before 3.3" in output, output
     assert 'Install "django-bolt[pool]"' in output, output
+
+
+def test_jwt_without_pyjwt(installed_artifact_python: Path):
+    subprocess.run(
+        [
+            str(installed_artifact_python),
+            "-I",
+            "-c",
+            """
+import importlib.util
+from django_bolt.auth import Token, create_token_pair
+
+assert importlib.util.find_spec("jwt") is None
+key = "test-secret-for-the-installed-wheel"
+pair = create_token_pair("alice", secret=key)
+assert Token.decode(pair.access_token, key).sub == "alice"
+assert Token.decode(pair.refresh_token, key).extras["typ"] == "refresh"
+""",
+        ],
+        check=True,
+    )

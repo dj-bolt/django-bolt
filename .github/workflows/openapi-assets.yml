@@ -1,0 +1,89 @@
+name: OpenAPI assets
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: openapi-assets
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version-file: pyproject.toml
+      - name: Verify the CDN files and refresh the pins
+        run: python scripts/update_openapi_assets.py
+      - name: Open or update the asset pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          file=python/django_bolt/openapi/_assets.py
+          open=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&base=$BASE&per_page=100&sort=created&direction=desc" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and .head.repo.id == .base.repo.id)
+              | select(.head.ref | test("^automation/openapi-assets-[0-9]+-[0-9]+$"))
+              | [.number, .head.ref] | @tsv')
+          gh auth setup-git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          title="Update OpenAPI UI assets"
+          keep=""
+          git add -- "$file"
+          if ! git diff --cached --quiet; then
+            # Append to the newest PR unless the base changed the same file.
+            if [[ -n "$open" ]]; then
+              read -r number branch <<< "$open"
+              git fetch origin "refs/heads/$branch"
+              ancestor=$(git merge-base HEAD FETCH_HEAD)
+              if git diff --quiet "$ancestor" HEAD -- "$file"; then
+                keep=$number
+                # Preserve earlier commits without checking out or running PR code.
+                git read-tree FETCH_HEAD
+                git add -- "$file"
+                if ! git diff --cached --quiet FETCH_HEAD; then
+                  commit=$(git commit-tree "$(git write-tree)" -p FETCH_HEAD -m "$title")
+                  git push origin "$commit:refs/heads/$branch"
+                fi
+              fi
+            fi
+
+            if [[ -z "$keep" ]]; then
+              branch="automation/openapi-assets-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+              git commit -m "$title"
+              git push origin "HEAD:refs/heads/$branch"
+              if ! gh pr create --base "$BASE" --head "$branch" --title "$title" \
+                --body "Refresh the default UI pins. The weekly job verified CDN files against npm archives or Git sources. Check the rendered documentation before merging."; then
+                # A lost response can hide a successful creation. Check before cleanup.
+                count=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=all&head=$GITHUB_REPOSITORY_OWNER:$branch" --jq length)
+                if [[ "$count" == 0 ]]; then
+                  git push --force-with-lease="refs/heads/$branch:$(git rev-parse HEAD)" origin ":refs/heads/$branch"
+                fi
+                exit 1
+              fi
+            fi
+          fi
+
+          # Retire duplicates, superseded proposals and withdrawn updates.
+          while read -r number branch; do
+            if [[ -n "$number" && "$number" != "$keep" ]]; then
+              gh pr close "$number"
+            fi
+          done <<< "$open"

@@ -1139,7 +1139,7 @@ class Command(BaseCommand):
         # Register middleware metadata if present
         middleware_count = 0
         if merged_api._handler_middleware:
-            middleware_data = [(handler_id, meta) for handler_id, meta in merged_api._handler_middleware.items()]
+            middleware_data = merged_api._rust_middleware_metadata()
             _core.register_middleware_metadata(middleware_data)
             middleware_count = len(middleware_data)
 

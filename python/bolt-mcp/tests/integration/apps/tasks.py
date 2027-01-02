@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import time
+import weakref
 from pathlib import Path
 
 from bolt_mcp import MCP, Context, mount_mcp
@@ -43,6 +45,17 @@ async def cleanup(marker: str) -> dict:
     try:
         await asyncio.sleep(30)
     finally:
+        # Suspend cleanup with only a weak reference from the wakeup callback.
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+
+        def wake(ref):
+            gc.collect()
+            if (future := ref()) is not None:
+                future.set_result(None)
+
+        loop.call_soon(wake, weakref.ref(waiter))
+        await waiter
         Path(marker, "finally").touch()
     return {"never": True}
 

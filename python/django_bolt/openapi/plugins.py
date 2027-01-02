@@ -11,6 +11,7 @@ from django.conf import settings
 from django.contrib.staticfiles.storage import staticfiles_storage
 
 from .. import _json
+from . import _assets
 from .diagnostics import _SafeSchemaDict, encode_schema
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ __all__ = (
     "StoplightRenderPlugin",
 )
 
-_favicon_url = "https://cdn.jsdelivr.net/gh/FarhanAliRaza/django-bolt@master/docs/favicon.png"
+_favicon_url = _assets.FAVICON
 _default_favicon = f"<link rel='icon' type='image/png' href='{_favicon_url}'>"
 _favicon_setting = "OPENAPI_FAVICON"
 _favicon_media_types = {
@@ -45,6 +46,16 @@ _favicon_media_types = {
     "webp": "image/webp",
 }
 _default_style = "<style>body { margin: 0; padding: 0 }</style>"
+
+
+def _integrity(url: str) -> str:
+    digest = _assets.INTEGRITY.get(url)
+    return f' crossorigin integrity="{digest}"' if digest else ""
+
+
+def _script(url: str) -> str:
+    attributes = _integrity(url) or " crossorigin"
+    return f'<script src="{escape(url)}"{attributes}></script>'
 
 
 def _favicon_link(url: str) -> str:
@@ -232,7 +243,7 @@ class SwaggerRenderPlugin(OpenAPIRenderPlugin):
         *,
         # Swagger UI versions before 5.32.0 reject OpenAPI 3.2 documents.
         # Bolt emits 3.2.0 when an API contains the QUERY HTTP method.
-        version: str = "5.32.9",
+        version: str = _assets.VERSIONS["swagger-ui-dist"],
         js_url: str | None = None,
         css_url: str | None = None,
         standalone_preset_js_url: str | None = None,
@@ -265,9 +276,9 @@ class SwaggerRenderPlugin(OpenAPIRenderPlugin):
             {self.favicon}
             <meta charset="utf-8"/>
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <link href="{self.css_url}" rel="stylesheet">
-            <script src="{self.js_url}" crossorigin></script>
-            <script src="{self.standalone_preset_js_url}" crossorigin></script>
+            <link href="{escape(self.css_url)}" rel="stylesheet"{_integrity(self.css_url)}>
+            {_script(self.js_url)}
+            {_script(self.standalone_preset_js_url)}
             {self.style}
           </head>
         """
@@ -301,9 +312,9 @@ class RedocRenderPlugin(OpenAPIRenderPlugin):
     def __init__(
         self,
         *,
-        version: str = "2.5.3",
+        version: str = _assets.VERSIONS["redoc"],
         js_url: str | None = None,
-        google_fonts: bool = True,
+        google_fonts: bool = False,
         path: str | list[str] = "/redoc",
         **kwargs: Any,
     ) -> None:
@@ -336,7 +347,7 @@ class RedocRenderPlugin(OpenAPIRenderPlugin):
             """
 
         head += f"""
-            <script src="{self.js_url}" crossorigin></script>
+            {_script(self.js_url)}
             {self.style}
           </head>
         """
@@ -349,12 +360,12 @@ class RedocRenderPlugin(OpenAPIRenderPlugin):
 class ScalarRenderPlugin(OpenAPIRenderPlugin):
     """Render the OpenAPI schema using Scalar."""
 
-    _default_css_url = "https://cdn.jsdelivr.net/gh/litestar-org/branding@main/assets/openapi/scalar.css"
+    _default_css_url = _assets.SCALAR_CSS
 
     def __init__(
         self,
         *,
-        version: str = "latest",
+        version: str = _assets.VERSIONS["@scalar/api-reference"],
         js_url: str | None = None,
         css_url: str | None = None,
         path: str | list[str] = None,
@@ -387,7 +398,7 @@ class ScalarRenderPlugin(OpenAPIRenderPlugin):
                     <meta charset="utf-8"/>
                     <meta name="viewport" content="width=device-width, initial-scale=1">
                     {self.favicon}
-                    <link rel="stylesheet" type="text/css" href="{self.css_url}">
+                    <link rel="stylesheet" type="text/css" href="{escape(self.css_url)}"{_integrity(self.css_url)}>
                   </head>
                 """
 
@@ -406,10 +417,10 @@ class ScalarRenderPlugin(OpenAPIRenderPlugin):
                 </noscript>
                 <script
                   id="api-reference"
-                  data-url="{schema_url}">
+                  data-url="{escape(schema_url)}">
                 </script>
                 {options_script}
-                <script src="{self.js_url}" crossorigin></script>
+                {_script(self.js_url)}
               </body>
                 """
 
@@ -428,7 +439,7 @@ class RapidocRenderPlugin(OpenAPIRenderPlugin):
     def __init__(
         self,
         *,
-        version: str = "9.3.4",
+        version: str = _assets.VERSIONS["rapidoc"],
         js_url: str | None = None,
         path: str | list[str] = "/rapidoc",
         **kwargs: Any,
@@ -452,14 +463,14 @@ class RapidocRenderPlugin(OpenAPIRenderPlugin):
             {self.favicon}
             <meta charset="utf-8"/>
             <meta name="viewport" content="width=device-width, initial-scale=1">
-            <script src="{self.js_url}" crossorigin></script>
+            {_script(self.js_url)}
             {self.style}
           </head>
         """
 
         body = f"""
           <body>
-            <rapi-doc spec-url="{schema_url}" />
+            <rapi-doc spec-url="{escape(schema_url)}" />
           </body>
         """
 
@@ -478,7 +489,7 @@ class StoplightRenderPlugin(OpenAPIRenderPlugin):
     def __init__(
         self,
         *,
-        version: str = "7.7.18",
+        version: str = _assets.VERSIONS["@stoplight/elements"],
         js_url: str | None = None,
         css_url: str | None = None,
         path: str | list[str] = "/elements",
@@ -515,8 +526,8 @@ class StoplightRenderPlugin(OpenAPIRenderPlugin):
             {self.favicon}
             <meta charset="utf-8"/>
             <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
-            <link rel="stylesheet" href="{self.css_url}">
-            <script src="{self.js_url}" crossorigin></script>
+            <link rel="stylesheet" href="{escape(self.css_url)}"{_integrity(self.css_url)}>
+            {_script(self.js_url)}
             {self.style}
           </head>
         """
@@ -524,7 +535,7 @@ class StoplightRenderPlugin(OpenAPIRenderPlugin):
         body = f"""
           <body>
             <elements-api
-                apiDescriptionUrl="{schema_url}"
+                apiDescriptionUrl="{escape(schema_url)}"
                 router="hash"
                 layout="sidebar"
             />

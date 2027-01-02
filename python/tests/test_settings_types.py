@@ -11,6 +11,7 @@ tests cover the production reader.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -365,3 +366,16 @@ def test_test_client_applies_bolt_allowed_file_paths_from_override_settings(tmp_
         unlimited = client.get("/secret").status_code
 
     assert (limited, unlimited) == (403, 200)
+
+
+@pytest.mark.parametrize("environment", [False, True])
+def test_websocket_channel_requires_space_for_a_disconnect(monkeypatch, environment):
+    # Tokio reserves three bits in its semaphore counter.
+    limit = sys.maxsize >> 2
+    if environment:
+        monkeypatch.setenv("DJANGO_BOLT_WS_CHANNEL_SIZE", str(limit))
+    with (
+        override_settings(BOLT_WS_CHANNEL_SIZE=100 if environment else limit),
+        pytest.raises(ImproperlyConfigured, match=rf"BOLT_WS_CHANNEL_SIZE.*{limit - 1}"),
+    ):
+        TestClient(_upload_api())

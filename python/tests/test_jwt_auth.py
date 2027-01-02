@@ -8,6 +8,7 @@ Uses pytest-django for proper Django configuration.
 """
 
 import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -564,3 +565,9 @@ def test_get_user_sync_reports_a_load_error_on_stderr_and_gives_no_user(capsys):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+def test_create_jwt_preserves_datetime_not_before():
+    nbf = datetime(2020, 1, 1, 3, tzinfo=timezone(timedelta(hours=3)))
+    encoded = create_jwt_for_user(_plain_user(), secret="secret", extra_claims={"nbf": nbf})
+    assert jwt.decode(encoded, "secret", algorithms=["HS256"])["nbf"] == int(nbf.timestamp())

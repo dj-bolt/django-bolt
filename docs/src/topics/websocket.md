@@ -527,7 +527,7 @@ An environment variable with the `DJANGO_BOLT_` prefix overrides the setting, fo
 | `BOLT_WS_MAX_CONNECTIONS` | `10000` | Open connections in one process. A new handshake over the limit gets `503`. |
 | `BOLT_WS_MAX_MESSAGE_SIZE` | `1048576` (1 MiB) | The largest message in bytes. The limit applies to one frame and to all fragments of a message. A larger message closes the connection with code 1009. |
 | `BOLT_WS_HEARTBEAT_INTERVAL` | `5` | Seconds between the pings that Bolt sends. |
-| `BOLT_WS_CLIENT_TIMEOUT` | `10` | Seconds with no frame and no pong from the client. Bolt then closes the connection, and the handler gets code 1001. |
+| `BOLT_WS_CLIENT_TIMEOUT` | `10` | Seconds with no frame and no pong from the client. Bolt sends close code 1001 to the client and the handler. |
 | `BOLT_WS_CHANNEL_SIZE` | `100` | Messages from the client that wait for the handler. When the handler falls behind and the queue is full, Bolt closes the connection with code 1011. |
 
 When `runbolt` drains a worker, for example on `SIGTERM` or a recycle, it closes each open connection with code 1012 (Service Restart).

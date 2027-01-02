@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **`auth_claims` kept nested JWT claims as `None`** - A custom claim whose value was a JSON object or array appeared in `auth_claims` as `None`. Scalar claims were correct. Now `auth_claims` converts nested objects and arrays to Python `dict` and `list`, as `json.loads` does. (#1038)
+### Security
+
+- OpenAPI pages pin the default scripts and stylesheets and use Subresource Integrity. Set `google_fonts=True` to load Google Fonts in ReDoc.
+
 ### Added
 
 - `django_bolt.db.fetch_all()` runs a parameterized SQL read on a loop connection or a Django cursor.
@@ -15,12 +19,25 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Django-Bolt and bolt-mcp no longer require PyJWT. Rust signs and verifies JWTs. Install PyJWT separately if your application imports it.
+  - Bolt emits `JWTKeyWarning` for P-256, Ed25519 and short HMAC secrets. See [JWT authentication](docs/src/ref/auth.md).
+  - `Token.decode()` now rejects duplicate claims and malformed timestamps, as route authentication does.
+  - The built-in MCP OAuth server requires Django-Bolt 0.14.2 or later. It checks the issuer, audience, subject, expiration and token type.
+  - The OAuth server derives the verification key from the signing key at startup. It returns only the claims in the signed token.
+  - Use a shared secret for HMAC. For asymmetric signing, supply a PEM private key. The `alg` header cannot change the configured algorithm.
+- **Breaking** (#873). OpenAPI `Schema` and `ReferenceWithKeywords` objects are mutable and no longer support `hash()`. Use a stable component name as a dictionary key or set member.
+- An empty Django middleware stack now lets eligible routes use sync dispatch. This also applies when a route skips its last middleware.
+- `django_middleware={}` now loads the middleware from Django settings without filters. Use `False` to disable Django middleware.
+- When a Python handler raises `HTTPException`, custom error formatters can read headers, cookies and query parameters that the handler ignores.
+- Inline async handlers now get a separate context for each request. Changes to context variables no longer reach the next request.
+- Bolt rejects a `Content-Length` above `BOLT_MAX_UPLOAD_SIZE` even when the handler ignores the body.
 - **Bolt no longer requires httpx** (#1041). The standard library fetches OIDC discovery documents and remote JWT keys. Bolt uses `truststore` and the system CA certificates by default.
   - Keep the system CA certificates up to date. To use your own certificates, set `SSL_CERT_FILE` or `SSL_CERT_DIR`. The file takes priority.
   - Install `django-bolt[testing]` to use `django_bolt.testing`. The clients now extend `httpx2.Client` and `httpx2.AsyncClient`. Use `httpx2` for response types and exceptions.
   - Bolt checks `HTTPS_PROXY`, then `ALL_PROXY`, and respects `NO_PROXY`. Use an `http://` proxy URL without credentials. Bolt rejects other proxy schemes and credentials before it connects.
   - Use absolute HTTPS URLs without credentials or encoded host names. The `oidc_issuer` URL cannot contain a query or fragment.
   - Bolt rejects redirects and limits each discovery document and remote key set to 1 MiB. Refresh warnings omit queries and exception details.
+- WebSockets now use the Actix HTTP codec directly. On a heartbeat timeout, the client and the handler both get close code 1001.
 
 ## [0.14.1]
 

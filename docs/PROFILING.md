@@ -44,10 +44,16 @@ does not change with the load of the machine. Over three runs, each case
 stayed within 0.5%. A count is for a round of 100 requests.
 
 The count has limits. It does not include the time in system calls, for
-example socket I/O, or the time a thread waits. Each case sends one request at
+example socket I/O, or the time a thread waits. Each HTTP case sends one request at
 a time, so it shows no queueing and no contention. The ORM cases read 10 users
 from SQLite. Use the count to find a CPU regression. Use bombardier for
 throughput and latency under concurrency.
+
+The job also runs `python/benchmark/websocket_benchmark.py` against the example
+server. Each case opens one connection to `/ws` before measurement. A round
+sends 32 text messages, one at a time, or 32 batches of 32 pings.
+The text case measures the Python echo handler. The ping case measures the
+Rust control frames. Each case checks every reply.
 
 The job also measures walltime on GitHub's `ubuntu-26.04-arm` runner and uploads
 the results to CodSpeed. Walltime includes system calls and the time a thread
@@ -64,7 +70,7 @@ reduces this variation but does not eliminate shared-host noise. Pin the process
 the same way to measure walltime locally:
 
 ```bash
-taskset -c 3 uv run pytest python/benchmark/http_benchmark.py -p no:django --codspeed --codspeed-mode walltime
+taskset -c 3 uv run pytest python/benchmark/http_benchmark.py python/benchmark/websocket_benchmark.py -p no:django --codspeed --codspeed-mode walltime
 ```
 
 ```bash

@@ -1,3 +1,5 @@
+pub mod jwt;
+
 use ahash::AHashMap;
 use aws_lc_rs::{constant_time, hmac};
 use base64::Engine;
@@ -126,7 +128,7 @@ impl TypedClaim {
     }
 
     /// Bolt checks this claim on each token, so a token with it in another
-    /// JSON form fails (see [`parse_token_claims`]).
+    /// JSON form fails (see [`parse_claims`]).
     fn checked_on_each_token(self) -> bool {
         matches!(
             self,
@@ -171,7 +173,7 @@ impl ClaimSet {
 /// its type. In another form, also `null`, the field is `None` and
 /// `malformed` has the claim. Each reader of a malformed claim fails: a
 /// guard refuses, and `auth_claims` gives `None`. A token with a malformed
-/// claim fails only for a claim that Bolt checks (see [`parse_token_claims`]).
+/// claim fails only for a claim that Bolt checks (see [`parse_claims`]).
 #[derive(Debug, Clone, Default)]
 pub struct Claims {
     pub sub: Option<String>,                       // Subject (user ID)
@@ -382,15 +384,25 @@ fn duplicate_name<E: de::Error>(name: &str) -> E {
     E::custom(format_args!("duplicate name `{name}`"))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ClaimMode {
+    Principal,
+    Route,
+    /// Verify a bearer token and return the original claims to the OAuth server.
+    Access,
+    /// Inspect a token without enforcing its type.
+    Inspection,
+}
+
 /// Reads a JSON object of claims in one pass.
 ///
 /// A name that occurs two times is an error (RFC 7519, section 4 allows it).
 /// A typed claim in another JSON type, also `null`, is malformed. With
-/// `strict`, a malformed claim that Bolt checks on each token is an error:
+/// route checks, a malformed claim that Bolt checks on each token is an error:
 /// `sub` and `jti` (strings, as PyJWT requires), `typ` (a string), and `exp`,
 /// `nbf` and `iat` (numbers).
 struct ClaimsVisitor {
-    strict: bool,
+    mode: ClaimMode,
 }
 
 /// Read the next value into `field`. False when the value is malformed.
@@ -414,7 +426,18 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
         let mut seen = ClaimSet::default();
         while let Some(Key(name)) = map.next_key()? {
             let Some(claim) = TypedClaim::from_name(&name) else {
-                let value = map.next_value()?;
+                // Both helpers return the signed bytes. Only the access check needs token types.
+                let skip = match self.mode {
+                    ClaimMode::Inspection => true,
+                    ClaimMode::Access => !OTHER_TOKEN_TYPE_CLAIMS.contains(&name.as_ref()),
+                    _ => false,
+                };
+                let value = if skip {
+                    map.next_value::<IgnoredAny>()?;
+                    serde_json::Value::Null
+                } else {
+                    map.next_value()?
+                };
                 match claims.extra.entry(name.into_owned()) {
                     Entry::Occupied(entry) => return Err(duplicate_name(entry.key())),
                     Entry::Vacant(entry) => entry.insert(value),
@@ -423,6 +446,18 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
             };
             if !seen.insert(claim) {
                 return Err(duplicate_name(&name));
+            }
+            let read = match self.mode {
+                ClaimMode::Principal | ClaimMode::Route => true,
+                ClaimMode::Inspection if claim == TypedClaim::Typ => false,
+                ClaimMode::Inspection | ClaimMode::Access => {
+                    claim.checked_on_each_token()
+                        || matches!(claim, TypedClaim::Iss | TypedClaim::Aud)
+                }
+            };
+            if !read {
+                map.next_value::<IgnoredAny>()?;
+                continue;
             }
             let valid = match claim {
                 TypedClaim::Sub => read_typed(&mut map, &mut claims.sub)?,
@@ -443,7 +478,7 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
                 TypedClaim::Permissions => read_typed(&mut map, &mut claims.permissions)?,
             };
             if !valid {
-                if self.strict && claim.checked_on_each_token() {
+                if self.mode != ClaimMode::Principal && claim.checked_on_each_token() {
                     return Err(de::Error::custom(format_args!(
                         "claim `{name}` has the wrong JSON type"
                     )));
@@ -459,7 +494,9 @@ impl<'de> Visitor<'de> for ClaimsVisitor {
 /// error. The MCP bridge reads the claims of a verified principal this way.
 impl<'de> Deserialize<'de> for Claims {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_map(ClaimsVisitor { strict: false })
+        deserializer.deserialize_map(ClaimsVisitor {
+            mode: ClaimMode::Principal,
+        })
     }
 }
 
@@ -469,11 +506,14 @@ fn token_text(bytes: &[u8]) -> serde_json::Result<&str> {
     std::str::from_utf8(bytes).map_err(de::Error::custom)
 }
 
-/// Parse the claims of a token. A claim that Bolt checks on each token must
-/// have its JSON type, see [`ClaimsVisitor`].
+#[cfg(test)]
 fn parse_token_claims(bytes: &[u8]) -> serde_json::Result<Claims> {
+    parse_claims(bytes, ClaimMode::Route)
+}
+
+fn parse_claims(bytes: &[u8], mode: ClaimMode) -> serde_json::Result<Claims> {
     let mut deserializer = serde_json::Deserializer::from_str(token_text(bytes)?);
-    let claims = deserializer.deserialize_map(ClaimsVisitor { strict: true })?;
+    let claims = deserializer.deserialize_map(ClaimsVisitor { mode })?;
     deserializer.end()?;
     Ok(claims)
 }
@@ -956,13 +996,20 @@ pub fn build_jwt_decoding_key(
             ));
         }
     }
+    decoding_key(secret.as_bytes(), family)
+}
+
+fn decoding_key(secret: &[u8], family: AlgorithmFamily) -> Result<DecodingKey, String> {
     match family {
-        AlgorithmFamily::Hmac => Ok(DecodingKey::from_secret(secret.as_bytes())),
-        AlgorithmFamily::Rsa => DecodingKey::from_rsa_pem(secret.as_bytes())
+        AlgorithmFamily::Hmac => {
+            jwt::check_hmac_secret(secret)?;
+            DecodingKey::from_secret(secret).map_err(|e| format!("Invalid JWT HMAC key: {e}"))
+        }
+        AlgorithmFamily::Rsa => DecodingKey::from_rsa_pem(secret)
             .map_err(|e| format!("Invalid RSA public key PEM for JWT auth: {}", e)),
-        AlgorithmFamily::Ec => DecodingKey::from_ec_pem(secret.as_bytes())
+        AlgorithmFamily::Ec => DecodingKey::from_ec_pem(secret)
             .map_err(|e| format!("Invalid EC public key PEM for JWT auth: {}", e)),
-        AlgorithmFamily::Ed => DecodingKey::from_ed_pem(secret.as_bytes())
+        AlgorithmFamily::Ed => DecodingKey::from_ed_pem(secret)
             .map_err(|e| format!("Invalid Ed25519 public key PEM for JWT auth: {}", e)),
     }
 }
@@ -1316,7 +1363,13 @@ fn now_seconds() -> f64 {
 /// lives longer than PyJWT allows. `nbf` and `iat` are not rounded: a token
 /// counts only from `leeway` seconds before the time that it states (RFC
 /// 7519, section 4.1.5). Each test is the condition to accept, so a NaN refuses.
-fn check_time_claims(claims: &Claims, now: f64, leeway: f64) -> Result<(), &'static str> {
+fn check_time_claims(
+    claims: &Claims,
+    now: f64,
+    leeway: f64,
+    verify_exp: bool,
+    verify_nbf: bool,
+) -> Result<(), &'static str> {
     let live = claims
         .exp
         .as_ref()
@@ -1324,15 +1377,15 @@ fn check_time_claims(claims: &Claims, now: f64, leeway: f64) -> Result<(), &'sta
         .map(|exp| exp.trunc() > now - leeway);
     match live {
         None => return Err("missing required exp claim"),
-        Some(false) => return Err("token expired"),
-        Some(true) => {}
+        Some(false) if verify_exp => return Err("token expired"),
+        Some(_) => {}
     }
     let not_after = |claim: &Option<Number>| {
         claim
             .as_ref()
             .is_none_or(|time| time.as_f64().is_some_and(|time| time <= now + leeway))
     };
-    if !not_after(&claims.nbf) {
+    if verify_nbf && !not_after(&claims.nbf) {
         return Err("token not yet valid (nbf)");
     }
     if !not_after(&claims.iat) {
@@ -1436,7 +1489,25 @@ fn decode_and_validate(
     token_type: Option<&str>,
 ) -> Option<Claims> {
     let claims_bytes = verify_compact_jws(token, keys, algorithms)?;
-    let claims = match parse_token_claims(&claims_bytes) {
+    validate_route_claims(
+        &claims_bytes,
+        ClaimMode::Route,
+        audience,
+        issuer,
+        leeway,
+        token_type,
+    )
+}
+
+fn validate_route_claims(
+    bytes: &[u8],
+    mode: ClaimMode,
+    audience: Option<&str>,
+    issuer: Option<&str>,
+    leeway: i64,
+    token_type: Option<&str>,
+) -> Option<Claims> {
+    let claims = match parse_claims(bytes, mode) {
         Ok(claims) => claims,
         Err(e) => {
             log::debug!("JWT rejected: claims failed to parse: {}", e);
@@ -1469,34 +1540,36 @@ fn decode_and_validate(
         }
     }
 
-    if let Err(reason) = check_time_claims(&claims, now_seconds(), leeway as f64) {
+    if let Err(reason) = validate_registered_claims(&claims, audience, issuer, leeway, true, true) {
         log::debug!("JWT rejected: {}", reason);
         return None;
     }
-    // aud is only validated when an audience is configured; a token merely
-    // carrying an aud claim is not rejected (unlike jsonwebtoken's default).
-    // An aud that is not a string or an array of strings is None here.
-    if let Some(expected) = audience {
-        match &claims.aud {
-            Some(aud) if aud.contains(expected) => {}
-            _ => {
-                log::debug!("JWT rejected: audience mismatch");
-                return None;
-            }
-        }
-    }
-    // When an issuer is configured, a token without a string iss is rejected.
-    if let Some(expected) = issuer {
-        match claims.iss.as_deref() {
-            Some(iss) if iss == expected => {}
-            _ => {
-                log::debug!("JWT rejected: issuer mismatch");
-                return None;
-            }
-        }
-    }
-
     Some(claims)
+}
+
+fn validate_registered_claims(
+    claims: &Claims,
+    audience: Option<&str>,
+    issuer: Option<&str>,
+    leeway: i64,
+    verify_exp: bool,
+    verify_nbf: bool,
+) -> Result<(), &'static str> {
+    check_time_claims(claims, now_seconds(), leeway as f64, verify_exp, verify_nbf)?;
+    if let Some(expected) = audience
+        && !claims
+            .aud
+            .as_ref()
+            .is_some_and(|aud| aud.contains(expected))
+    {
+        return Err("audience mismatch");
+    }
+    if let Some(expected) = issuer
+        && claims.iss.as_deref() != Some(expected)
+    {
+        return Err("issuer mismatch");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1748,8 +1821,12 @@ mod tests {
 
     const SECRET: &str = "test-secret";
 
+    fn test_decoding_key() -> DecodingKey {
+        DecodingKey::from_secret(SECRET.as_bytes()).unwrap()
+    }
+
     fn hs256_key() -> JwtKeySource {
-        JwtKeySource::Static(StaticKey::new(DecodingKey::from_secret(SECRET.as_bytes())))
+        JwtKeySource::Static(StaticKey::new(test_decoding_key()))
     }
 
     /// Build a token from raw JSON parts so tests can emit headers that
@@ -1767,7 +1844,7 @@ mod tests {
         );
         let signature = crypto::sign(
             message.as_bytes(),
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
             alg,
         )
         .unwrap();
@@ -1886,7 +1963,8 @@ mod tests {
     fn the_prebuilt_hmac_keys_accept_only_a_token_of_the_same_secret() {
         let claims_json = format!(r#"{{"sub":"42","exp":{}}}"#, future_exp());
         let allowed = [Algorithm::HS256, Algorithm::HS384, Algorithm::HS512];
-        let other = JwtKeySource::Static(StaticKey::new(DecodingKey::from_secret(b"other")));
+        let other =
+            JwtKeySource::Static(StaticKey::new(DecodingKey::from_secret(b"other").unwrap()));
         let validate = |token: &str, keys: &JwtKeySource| {
             decode_and_validate(token, keys, &allowed, None, None, 60, None)
         };
@@ -2307,8 +2385,14 @@ mod tests {
         // which one verifies. (HMAC in a JwkSource is unusual but lets us
         // build the map without RSA machinery in a unit test.)
         let mut keys = HashMap::new();
-        keys.insert("key-a".to_string(), DecodingKey::from_secret(b"secret-a"));
-        keys.insert("key-b".to_string(), DecodingKey::from_secret(b"secret-b"));
+        keys.insert(
+            "key-a".to_string(),
+            DecodingKey::from_secret(b"secret-a").unwrap(),
+        );
+        keys.insert(
+            "key-b".to_string(),
+            DecodingKey::from_secret(b"secret-b").unwrap(),
+        );
         let source = JwtKeySource::Jwks(keys);
 
         assert!(source.select(Some("key-a")).is_some());
@@ -2321,7 +2405,7 @@ mod tests {
     #[test]
     fn jwks_without_kid_uses_sole_key() {
         let mut keys = HashMap::new();
-        keys.insert("only".to_string(), DecodingKey::from_secret(b"s"));
+        keys.insert("only".to_string(), DecodingKey::from_secret(b"s").unwrap());
         let source = JwtKeySource::Jwks(keys);
         assert!(source.select(None).is_some());
     }
@@ -2695,7 +2779,9 @@ mod tests {
 
     fn hs256_backend(secret: &str) -> AuthBackend {
         AuthBackend::JWT {
-            keys: JwtKeySource::Static(StaticKey::new(DecodingKey::from_secret(secret.as_bytes()))),
+            keys: JwtKeySource::Static(StaticKey::new(
+                DecodingKey::from_secret(secret.as_bytes()).unwrap(),
+            )),
             algorithms: vec![Algorithm::HS256],
             header: "authorization".to_string(),
             cookie: None,
@@ -2717,7 +2803,7 @@ mod tests {
         );
         let signature = crypto::sign(
             message.as_bytes(),
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
             Algorithm::HS256,
         )
         .unwrap();
@@ -2936,7 +3022,7 @@ mod tests {
         .unwrap();
         let keys = kids
             .iter()
-            .map(|kid| (kid.to_string(), DecodingKey::from_secret(SECRET.as_bytes())))
+            .map(|kid| (kid.to_string(), test_decoding_key()))
             .collect();
         let refresh = module.getattr("refresh").unwrap().unbind();
         let jwks = Arc::new(RefreshingJwks::new(keys, refresh, refresh_interval));
@@ -2993,7 +3079,7 @@ mod tests {
             .unwrap()
             .call_method1("extend", (documents.to_vec(),))
             .unwrap();
-        let keys = HashMap::from([("a".to_string(), DecodingKey::from_secret(SECRET.as_bytes()))]);
+        let keys = HashMap::from([("a".to_string(), test_decoding_key())]);
         let refresh = module.getattr("refresh").unwrap().unbind();
         let jwks = Arc::new(RefreshingJwks::new(keys, refresh, refresh_interval));
         (
@@ -3130,7 +3216,7 @@ mod tests {
                 c"failing_jwks_refresh",
             )
             .unwrap();
-            let key = DecodingKey::from_secret(SECRET.as_bytes());
+            let key = test_decoding_key();
             let keys = HashMap::from([("a".to_string(), key)]);
             let refresh = module.getattr("refresh").unwrap().unbind();
             let jwks = Arc::new(RefreshingJwks::new(
@@ -3551,7 +3637,7 @@ mod tests {
         let sign = |message: &str| {
             let signature = crypto::sign(
                 message.as_bytes(),
-                &EncodingKey::from_secret(SECRET.as_bytes()),
+                &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
                 Algorithm::HS256,
             )
             .unwrap();
@@ -3683,7 +3769,7 @@ mod tests {
 
     fn time_check(claims: &str, now: f64, leeway: f64) -> Result<(), &'static str> {
         let claims = parse_token_claims(claims.as_bytes()).unwrap();
-        check_time_claims(&claims, now, leeway)
+        check_time_claims(&claims, now, leeway, true, true)
     }
 
     /// PyJWT compares `int(exp) <= now - leeway` and `int(nbf) > now + leeway`
@@ -3944,6 +4030,41 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn inspection_and_access_claims(
+            name in prop_oneof![
+                prop::sample::select(vec!["typ", "token_type", "token_use"]).prop_map(str::to_owned),
+                "custom_.{0,12}",
+            ],
+            value in prop_oneof![
+                prop::sample::select(vec!["access", "Refresh", "ID", "offline"]).prop_map(serde_json::Value::from),
+                ".{0,16}".prop_map(serde_json::Value::from),
+                any::<i64>().prop_map(serde_json::Value::from),
+                Just(serde_json::Value::Null),
+                Just(serde_json::json!(["access"])),
+            ],
+        ) {
+            let kind = matches!(name.as_str(), "typ" | "token_type" | "token_use");
+            let access = !kind || value.as_str().is_some_and(|s| {
+                !matches!(s.to_ascii_lowercase().as_str(), "refresh" | "id" | "offline")
+            });
+            let key = serde_json::to_string(&name).unwrap();
+            let claims = format!(r#"{{"exp":4102444800,{key}:{value}"#);
+            let unique = format!("{claims}}}");
+            let duplicate = format!(r#"{claims},{key}:"access"}}"#);
+            for (text, repeated) in [(unique, false), (duplicate, true)] {
+                let bytes = text.as_bytes();
+                prop_assert_eq!(parse_claims(bytes, ClaimMode::Inspection).is_ok(), !repeated);
+                if repeated {
+                    prop_assert!(parse_claims(bytes, ClaimMode::Access).is_err());
+                }
+                prop_assert_eq!(
+                    validate_route_claims(bytes, ClaimMode::Access, None, None, 0, None).is_some(),
+                    access && !repeated,
+                );
+            }
+        }
+
         /// The scheme has no case, and one or more spaces end it. Any other
         /// character there, a tab too, leaves the value as it is.
         #[test]

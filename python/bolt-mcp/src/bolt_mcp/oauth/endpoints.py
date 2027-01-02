@@ -229,6 +229,7 @@ def register_oauth_endpoints(api: BoltAPI, server: AuthorizationServer) -> None:
         code = form.get("code")
         if not code:
             return _json_error("invalid_request", "code is required")
+        tokens.check_signing_key(server)
         data = await store.consume_authorization_code(code)
         if data is None:
             return _json_error("invalid_grant", "authorization code is invalid, expired, or already used")
@@ -253,6 +254,7 @@ def register_oauth_endpoints(api: BoltAPI, server: AuthorizationServer) -> None:
         raw = form.get("refresh_token")
         if not raw:
             return _json_error("invalid_request", "refresh_token is required")
+        tokens.check_signing_key(server)
         status, data = await store.rotate_refresh_token(raw, server.refresh_token_ttl)
         if status != "ok":
             descriptions = {

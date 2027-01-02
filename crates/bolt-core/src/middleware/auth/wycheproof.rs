@@ -96,7 +96,7 @@ fn bolt_key(group: &TestGroup, alg: Algorithm) -> Result<JwtKeySource, String> {
         let secret = URL_SAFE_NO_PAD.decode(k).expect("k is base64url");
         let key = match std::str::from_utf8(&secret) {
             Ok(text) => build_jwt_decoding_key(text, &[alg])?,
-            Err(_) => DecodingKey::from_secret(&secret),
+            Err(_) => DecodingKey::from_secret(&secret).map_err(|e| e.to_string())?,
         };
         return Ok(JwtKeySource::Static(StaticKey::new(key)));
     }

@@ -3,7 +3,7 @@
 //! Settings are read once from environment variables and Django settings.
 //! The app state holds the result, so a connection reads it without the GIL.
 
-use bolt_core::settings::{DjangoSettings, env_var};
+use bolt_core::settings::{DjangoSettings, env_var, improperly_configured};
 use pyo3::prelude::*;
 use std::time::Duration;
 
@@ -49,6 +49,16 @@ impl WsConfig {
                 Some(size) => size,
                 None => settings.positive_int("BOLT_WS_CHANNEL_SIZE", 100)?, // Default: 100 messages buffer
             };
+        // The stream needs one extra place for the disconnect.
+        const MAX_CHANNEL_SIZE: usize = tokio::sync::Semaphore::MAX_PERMITS - 1;
+        if channel_buffer_size > MAX_CHANNEL_SIZE {
+            return Err(improperly_configured(
+                py,
+                format!(
+                    "BOLT_WS_CHANNEL_SIZE must be at most {MAX_CHANNEL_SIZE}, got {channel_buffer_size}."
+                ),
+            ));
+        }
         let heartbeat_secs = match env_var(
             py,
             "DJANGO_BOLT_WS_HEARTBEAT_INTERVAL",

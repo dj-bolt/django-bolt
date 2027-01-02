@@ -12,16 +12,23 @@ import hashlib
 import secrets
 from typing import Any
 
-import jwt
+import msgspec
 from django.conf import settings
 
-from django_bolt.auth.jwt_utils import create_jwt_for_user
+from django_bolt._core import JwtAccessVerifier
+from django_bolt.auth import create_jwt_for_user
+from django_bolt.auth._jwt import key_bytes, warn_for_key
 
 from .config import AuthorizationServer
 
 
 def _secret(server: AuthorizationServer) -> str:
     return server.jwt_secret or settings.SECRET_KEY
+
+
+def check_signing_key(server: AuthorizationServer) -> None:
+    """Run the worker's key warning check before the store consumes a grant."""
+    warn_for_key(server.jwt_algorithm, _secret(server))
 
 
 def sha256_hex(value: str) -> str:
@@ -59,21 +66,20 @@ def make_token_verifier(server: AuthorizationServer):
     Returns the claims dict on success or ``None`` (the transport then issues the 401
     challenge). Pure JWT validation — no DB hit, so ``/mcp`` stays fast.
     """
-    secret = _secret(server)
-    algorithms = [server.jwt_algorithm]
-    audience = server.effective_resource_url()
-    issuer = server.effective_issuer()
+    verifier = JwtAccessVerifier(
+        key_bytes(_secret(server), server.jwt_algorithm),
+        server.jwt_algorithm,
+        server.effective_resource_url(),
+        server.effective_issuer(),
+    )
 
     def verify(token: str) -> dict | None:
+        payload = verifier.verify(token)
+        if payload is None:
+            return None
         try:
-            return jwt.decode(
-                token,
-                secret,
-                algorithms=algorithms,
-                audience=audience,
-                issuer=issuer,
-            )
-        except jwt.PyJWTError:
+            return msgspec.json.decode(payload)
+        except msgspec.DecodeError:
             return None
 
     return verify

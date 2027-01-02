@@ -1,10 +1,7 @@
 //! Refuse a frame over the size limit when its header arrives.
 //!
-//! actix-http checks the size of a frame after it has the whole payload, and
-//! actix-web-actors buffers each byte until then. A client can thus make the
-//! server hold a frame of any size. `FrameLimit` reads the frame headers of
-//! the byte stream before the codec does. For a frame over the limit, it gives
-//! the codec a length that the codec refuses at once, and it reads no more.
+//! Reject long frames before the codec waits for the mask or payload.
+//! Keep the original byte order so the handler gets each earlier message.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
