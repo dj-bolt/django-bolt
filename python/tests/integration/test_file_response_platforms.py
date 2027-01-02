@@ -70,7 +70,11 @@ def test_a_path_that_names_the_allowed_dir_in_another_form_gets_the_same_statuse
     # pytest resolves its temp dir. The OS temp dir can name it through /var on macOS, or a short name on Windows.
     public, _ = tree
     temp = Path(tempfile.gettempdir())
-    other = temp / public.relative_to(temp.resolve())
+    if public.is_relative_to(temp.resolve()):
+        other = temp / public.relative_to(temp.resolve())
+    else:
+        # pytest --basetemp can put tmp_path outside the system temp dir. Name the same dir through ".".
+        other = public.parent / "." / public.name
 
     assert (_status(other / "known.txt"), _status(other / "missing.txt")) == (200, 404)
 
