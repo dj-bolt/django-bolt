@@ -11,12 +11,12 @@ makes many apps, and a frozen object stays for the life of the process.
 from __future__ import annotations
 
 import subprocess
+import sys
 
-import httpx2
 import pytest
 
 from .apps import app_module
-from .helpers import _terminate_process
+from .helpers import _terminate_process, child_pids
 
 pytestmark = pytest.mark.server_integration
 
@@ -56,19 +56,20 @@ def test_a_server_freezes_the_objects_that_its_lifespan_makes(make_server_projec
 
 
 def test_each_worker_process_freezes_its_objects(make_server_project):
-    project = make_server_project(api_module=app_module("gc_freeze"))
+    project = make_server_project(api_module=app_module("gc_freeze_workers"))
 
     with project.start(processes=2) as server:
-        frozen_of_each_process: dict[int, int] = {}
-        for _ in range(200):
-            # A new connection for each request: the kernel gives each connection to one of the processes.
-            state = httpx2.get(f"{server.base_url}/collector", timeout=30, trust_env=False).json()
-            frozen_of_each_process[state["pid"]] = state["frozen"]
-            if len(frozen_of_each_process) == 2:
-                break
-
-    assert len(frozen_of_each_process) == 2, frozen_of_each_process
-    assert all(frozen > MANY_OBJECTS for frozen in frozen_of_each_process.values()), frozen_of_each_process
+        # macOS can route every connection to one worker. Either worker can return both reports.
+        reports = server.wait_for_json("/workers", lambda records: len(records) >= 2)
+        assert len(reports) == 2, reports
+        assert {report["slot"] for report in reports} == {0, 1}, reports
+        pids = {report["pid"] for report in reports}
+        assert len(pids) == 2, reports
+        assert pids == child_pids(server.process.pid), reports
+        for report in reports:
+            assert report["frozen"] > MANY_OBJECTS, report
+        if sys.platform != "darwin":
+            assert server.wait_for_workers(2, path="/health") == pids
 
 
 def test_a_setting_that_is_not_a_bool_stops_the_server_at_startup(make_server_project):
