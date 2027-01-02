@@ -59,7 +59,7 @@ Django-Bolt replaces the HTTP server and the API layer. The rest of your project
 ## What Django-Bolt adds
 
 - Parameters from type hints: path, query, header, cookie, form, file and JSON body. See [Requests](../topics/requests.md).
-- Validation and serialization with [msgspec](https://jcristharif.com/msgspec/). See [Serializers](../topics/serializers.md).
+- Validation and serialization with [msgspec](https://msgspec.dev/). See [Serializers](../topics/serializers.md).
 - JWT, API key and session authentication, and guards. Bolt checks tokens and guards in Rust before it calls Python. See [Authentication](../topics/authentication.md).
 - OpenAPI docs at `/docs`. See [OpenAPI](../topics/openapi.md).
 - CORS, rate limiting and compression, configured in Python and applied in Rust.

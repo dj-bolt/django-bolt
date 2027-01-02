@@ -67,7 +67,7 @@ Yes. Bolt serves the schema and Swagger UI, ReDoc, Scalar, RapiDoc and Stoplight
 
 ## Can I use Pydantic models?
 
-No. Bolt validates with [msgspec](https://jcristharif.com/msgspec/). Use `msgspec.Struct` or the Bolt `Serializer`. See [Serializers](topics/serializers.md).
+No. Bolt validates with [msgspec](https://msgspec.dev/). Use `msgspec.Struct` or the Bolt `Serializer`. See [Serializers](topics/serializers.md).
 
 ## Why does runbolt stop on macOS when it connects to PostgreSQL?
 
