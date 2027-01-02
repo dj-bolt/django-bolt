@@ -53,7 +53,7 @@ A route with Python or Django middleware is different: a 401, 403, 404 or 405 of
 | Authentication, guards | Rust | Checks JWT signatures and expiry, API keys, and the guards of the route. |
 | Parameter parsing | Rust and Python | Rust parses the query string, headers, cookies and forms. msgspec decodes and validates the JSON body. |
 | Handler | Python | Your code. |
-| Serialization | Python ([msgspec](https://jcristharif.com/msgspec/)) | Encodes the return value to JSON bytes. |
+| Serialization | Python ([msgspec](https://msgspec.dev/)) | Encodes the return value to JSON bytes. |
 | Response | Rust | Builds headers and cookies, compresses the body, writes it. |
 | Static and media files | Rust | Serves `STATIC_URL` and `MEDIA_URL` without Python. |
 
