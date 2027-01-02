@@ -161,7 +161,7 @@ async def whoami(request: Request) -> dict:
 ```
 
 The context has a `permissions` list when the token or the API key has permissions. Bolt moves the `permissions` claim there.
-The context has `auth_claims` only for a JWT. In `auth_claims`, a custom claim whose value is a JSON array or object is `None`.
+The context has `auth_claims` only for a JWT. In `auth_claims`, a custom claim keeps its JSON value. A nested object or array uses plain Python `dict` and `list` values.
 The claims `aud` and `amr` keep their lists. A guard still reads the full value of each claim.
 
 `await request.auser()` loads the Django user from the database. It does not block the event loop.

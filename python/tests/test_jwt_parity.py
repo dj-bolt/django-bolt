@@ -343,6 +343,42 @@ def test_auth_claims_give_a_malformed_claim_as_none():
     }
 
 
+def test_auth_claims_keep_nested_objects_and_lists():
+    """Custom JWT claims that are JSON objects or arrays must appear in auth_claims (#1038)."""
+    api = BoltAPI()
+
+    @api.get("/claims", auth=[JWTAuthentication(secret=SECRET)])
+    async def claims(request) -> dict[str, Any]:
+        return {"claims": request.context["auth_claims"]}
+
+    now = int(time.time())
+    token = make_token(
+        HS256,
+        {
+            "sub": "1",
+            "exp": now + 3600,
+            "track": {"id": 1, "slug": "python"},
+            "tags": ["read", "write"],
+            "ratio": 0.25,
+            "active": True,
+            "meta": {"nested": {"ok": None}},
+        },
+    )
+    with TestClient(api) as test_client:
+        body = test_client.get("/claims", headers={"Authorization": f"Bearer {token}"}).json()
+    assert body == {
+        "claims": {
+            "sub": "1",
+            "exp": now + 3600,
+            "track": {"id": 1, "slug": "python"},
+            "tags": ["read", "write"],
+            "ratio": 0.25,
+            "active": True,
+            "meta": {"nested": {"ok": None}},
+        },
+    }
+
+
 @pytest.mark.parametrize("separator", [" ", "  ", "     "])
 def test_one_or_more_spaces_end_the_scheme(client, separator):
     """RFC 9110, section 11.4: credentials = auth-scheme [ 1*SP ( token68 / #auth-param ) ]."""

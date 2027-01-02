@@ -8,7 +8,7 @@ use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, crypto};
 use pyo3::IntoPyObjectExt;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyString};
+use pyo3::types::{PyDict, PyList, PyString};
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::Number;
@@ -1748,13 +1748,7 @@ fn claims_to_dict<'py>(py: Python<'py>, claims: &Claims) -> Bound<'py, PyDict> {
     // Extra claims keys come from the JWT payload — can't be interned
     // statically since the set is open. set_item(&str, ...) handles them.
     for (key, value) in &claims.extra {
-        let py_value = match value {
-            serde_json::Value::String(s) => PyString::new(py, s).into_any().unbind(),
-            serde_json::Value::Number(n) => number_to_py(py, n),
-            serde_json::Value::Bool(b) => (*b).into_py_any(py).unwrap_or_else(|_| py.None()),
-            _ => py.None(),
-        };
-        let _ = claims_dict.set_item(key, py_value);
+        let _ = claims_dict.set_item(key, json_value_to_py(py, value));
     }
     if !claims.malformed.is_empty() {
         for claim in claims.malformed.iter() {
@@ -1763,6 +1757,30 @@ fn claims_to_dict<'py>(py: Python<'py>, claims: &Claims) -> Bound<'py, PyDict> {
     }
 
     claims_dict
+}
+
+/// A `serde_json::Value` as Python's `json.loads` gives it for the same JSON.
+fn json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> Py<PyAny> {
+    match value {
+        serde_json::Value::String(s) => PyString::new(py, s).into_any().unbind(),
+        serde_json::Value::Number(n) => number_to_py(py, n),
+        serde_json::Value::Bool(b) => (*b).into_py_any(py).unwrap_or_else(|_| py.None()),
+        serde_json::Value::Null => py.None(),
+        serde_json::Value::Array(items) => {
+            let list = PyList::empty(py);
+            for item in items {
+                let _ = list.append(json_value_to_py(py, item));
+            }
+            list.into_any().unbind()
+        }
+        serde_json::Value::Object(map) => {
+            let dict = PyDict::new(py);
+            for (key, item) in map {
+                let _ = dict.set_item(key, json_value_to_py(py, item));
+            }
+            dict.into_any().unbind()
+        }
+    }
 }
 
 /// A JSON number as Python's `json.loads` gives it: an int for an integer,
@@ -3313,8 +3331,10 @@ mod tests {
             assert_eq!(item("ratio").extract::<f64>().unwrap(), 0.5);
             assert!(item("beta").extract::<bool>().unwrap());
             assert_eq!(item("team").extract::<String>().unwrap(), "core");
-            // A list or an object is not converted.
-            assert!(item("tags").is_none());
+            assert_eq!(
+                item("tags").extract::<Vec<String>>().unwrap(),
+                ["x".to_string()]
+            );
         });
     }
 

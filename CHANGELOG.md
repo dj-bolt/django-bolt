@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`auth_claims` kept nested JWT claims as `None`** - A custom claim whose value was a JSON object or array appeared in `auth_claims` as `None`. Scalar claims were correct. Now `auth_claims` converts nested objects and arrays to Python `dict` and `list`, as `json.loads` does. (#1038)
 ### Security
 
 - OpenAPI pages pin the default scripts and stylesheets and use Subresource Integrity. Set `google_fonts=True` to load Google Fonts in ReDoc.
